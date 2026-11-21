@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::{
-    ACCEPTED_WORKER_PROTOCOL_VERSIONS, ChannelError, ErrorBody, GenerationSource, HandshakeField,
-    HandshakeOutcome, MAX_DOMAIN_OP_REQUEST_BYTES, MAX_WORKER_REQUEST_BYTES, PhaseReply,
-    ProtocolViolation, SessionError, UnknownOutcome, WORKER_PROTOCOL_VERSION, WorkerCallError,
-    WorkerChannel, WorkerSession, handshake_outcome, perform_handshake, perform_initialize,
-    perform_invoke,
+    ACCEPTED_WORKER_PROTOCOL_VERSIONS, ChannelError, ContentSteps, ErrorBody, GenerationSource,
+    HandshakeField, HandshakeOutcome, MAX_DOMAIN_OP_REQUEST_BYTES, MAX_WORKER_REQUEST_BYTES,
+    PhaseReply, ProtocolViolation, SessionError, UnknownOutcome, WORKER_PROTOCOL_VERSION,
+    WorkerCallError, WorkerChannel, WorkerSession, handshake_outcome, perform_handshake,
+    perform_initialize, perform_invoke,
 };
 #[cfg(unix)]
 use super::{RUNNER_DEFAULT, RunnerMode, WorkerHandshake};
@@ -185,7 +185,13 @@ async fn handshake_request_bytes_match_corpus() {
 #[tokio::test]
 async fn initialize_and_invoke_request_bytes_match_corpus() {
     let mut channel = ScriptedChannel::replying([Ok(case_response("initialize before handshake"))]);
-    let refused = perform_initialize(&mut channel, &mut session_at(7), "storage_and_config").await;
+    let refused = perform_initialize(
+        &mut channel,
+        &mut session_at(7),
+        "storage_and_config",
+        ContentSteps::ALL,
+    )
+    .await;
     assert_eq!(
         refusal(refused.expect_err("corpus refusal")).code,
         "not_handshaken"
@@ -304,11 +310,19 @@ async fn request_over_64k_refused_before_exchange() {
     // Initialize shares the 64 KiB bound.
     let probe = "x".repeat(MAX_WORKER_REQUEST_BYTES);
     let mut channel = ScriptedChannel::default();
-    let (bytes, _) = too_large(perform_initialize(&mut channel, &mut session_at(7), &probe).await);
+    let (bytes, _) = too_large(
+        perform_initialize(&mut channel, &mut session_at(7), &probe, ContentSteps::ALL).await,
+    );
     let overhead = bytes - probe.len();
     let at_limit = "x".repeat(MAX_WORKER_REQUEST_BYTES - overhead);
     let mut channel = ScriptedChannel::replying([Ok(case_response("initialize before handshake"))]);
-    let refused = perform_initialize(&mut channel, &mut session_at(7), &at_limit).await;
+    let refused = perform_initialize(
+        &mut channel,
+        &mut session_at(7),
+        &at_limit,
+        ContentSteps::ALL,
+    )
+    .await;
     assert_eq!(
         refusal(refused.expect_err("refused")).code,
         "not_handshaken"
@@ -316,7 +330,9 @@ async fn request_over_64k_refused_before_exchange() {
     assert_eq!(channel.requests[0].len(), MAX_WORKER_REQUEST_BYTES);
     let over = "x".repeat(MAX_WORKER_REQUEST_BYTES - overhead + 1);
     let mut channel = ScriptedChannel::default();
-    let (bytes, _) = too_large(perform_initialize(&mut channel, &mut session_at(7), &over).await);
+    let (bytes, _) = too_large(
+        perform_initialize(&mut channel, &mut session_at(7), &over, ContentSteps::ALL).await,
+    );
     assert_eq!(bytes, MAX_WORKER_REQUEST_BYTES + 1);
     assert!(channel.requests.is_empty());
 }
@@ -365,9 +381,14 @@ async fn invoke_over_16mib_refused_before_exchange() {
 #[tokio::test]
 async fn initialize_lost_reply_is_unknown_and_not_resent() {
     let mut channel = ScriptedChannel::replying([Err(ChannelError)]);
-    let err = perform_initialize(&mut channel, &mut session_at(7), "storage_and_config")
-        .await
-        .expect_err("lost reply");
+    let err = perform_initialize(
+        &mut channel,
+        &mut session_at(7),
+        "storage_and_config",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect_err("lost reply");
     let outcome = unknown_outcome(err);
     assert_eq!(outcome.command, "initialize");
     assert_eq!(outcome.generation, 7);
@@ -544,10 +565,14 @@ async fn error_reply_is_refused() {
 #[tokio::test]
 async fn initialize_reply_parses_phase_reply() {
     let mut channel = ScriptedChannel::replying([Ok(response("ready with next phase"))]);
-    let reply: PhaseReply =
-        perform_initialize(&mut channel, &mut session_at(7), "storage_and_config")
-            .await
-            .expect("ready phase");
+    let reply: PhaseReply = perform_initialize(
+        &mut channel,
+        &mut session_at(7),
+        "storage_and_config",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect("ready phase");
     assert_eq!(reply.phase, "storage_and_config");
     assert_eq!(reply.status, "ready");
     assert_eq!(reply.next_phase.as_deref(), Some("content_refusal"));
@@ -571,9 +596,14 @@ async fn invalid_reply_is_unknown_for_initialize_and_invoke() {
     // A reply with neither result nor error fails validation after the exchange.
     let invalid = br#"{"generation":7,"operation_id":"7:1","protocol_version":1}"#;
     let mut channel = ScriptedChannel::replying([Ok(invalid.to_vec()), Ok(invalid.to_vec())]);
-    let err = perform_initialize(&mut channel, &mut session_at(7), "storage_and_config")
-        .await
-        .expect_err("invalid reply");
+    let err = perform_initialize(
+        &mut channel,
+        &mut session_at(7),
+        "storage_and_config",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect_err("invalid reply");
     assert_eq!(unknown_outcome(err).command, "initialize");
     let err = perform_invoke(&mut channel, &mut session_at(7), "anything", json!({}))
         .await
@@ -701,3 +731,7 @@ fn packaged_identity_equals_embedded_contract() {
 /// Reply-validation tests, in a sibling file so this module stays small.
 #[path = "reply_tests.rs"]
 mod reply_tests;
+
+/// Initialize body and first-phase reply tests, in a sibling file so this module stays small.
+#[path = "initialize_tests.rs"]
+mod initialize_tests;

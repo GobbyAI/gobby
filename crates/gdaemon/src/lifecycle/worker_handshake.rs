@@ -56,7 +56,7 @@ const ENVELOPE_KEYS: [&str; 5] = [
 /// The handshake result's `commands`, sorted (contract 5.5).
 const HANDSHAKE_COMMANDS: [&str; 3] = [HANDSHAKE, INITIALIZE, INVOKE];
 /// The initialize phases in declaration order (contract 5.4).
-const INIT_PHASES: [&str; 5] = [
+pub const INIT_PHASES: [&str; 5] = [
     "storage_and_config",
     "content_refusal",
     "startup_content",
@@ -124,6 +124,24 @@ pub enum RunnerMode {
 
 /// The compiled runner default. Its activation commit sets it to `Rust`.
 pub const RUNNER_DEFAULT: RunnerMode = RunnerMode::Python;
+
+/// Which steps the `startup_content` phase runs. A false member is sent on that phase's request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentSteps {
+    pub sync_bundled: bool,
+    pub import_landed: bool,
+}
+
+impl ContentSteps {
+    /// Every step runs: the full runner's content phase.
+    pub const ALL: Self = Self {
+        sync_bundled: true,
+        import_landed: true,
+    };
+}
+
+/// The compiled content steps the supervisor passes. Each member's activation flips it.
+pub const CONTENT_STEPS: ContentSteps = ContentSteps::ALL;
 
 /// Assigns worker generations. The first value is 1, so a generation is never 0.
 #[derive(Debug)]
@@ -301,6 +319,9 @@ pub struct PhaseReply {
     pub next_phase: Option<String>,
     pub message: Option<String>,
     pub error_type: Option<String>,
+    /// The worker's install directory, which only the first phase's reply may carry.
+    #[serde(default)]
+    pub install_dir: Option<String>,
 }
 
 /// The outcome of the supervisor's handshake for a runner mode.
@@ -369,17 +390,23 @@ pub async fn perform_handshake<C: WorkerChannel>(
     Ok(result)
 }
 
+/// The body of the initialize request for `phase`.
+fn initialize_body(phase: &str, _steps: ContentSteps) -> Value {
+    json!({ "phase": phase })
+}
+
 /// Sends the construction command for one initialize phase.
 pub async fn perform_initialize<C: WorkerChannel>(
     channel: &mut C,
     session: &mut WorkerSession,
     phase: &str,
+    steps: ContentSteps,
 ) -> Result<PhaseReply, WorkerCallError> {
     let (call, reply) = exchange(
         channel,
         session,
         INITIALIZE,
-        json!({ "phase": phase }),
+        initialize_body(phase, steps),
         MAX_WORKER_REQUEST_BYTES,
         MAX_WORKER_REPLY_BYTES,
     )

@@ -11,7 +11,7 @@ use super::{
     unknown_outcome,
 };
 use crate::lifecycle::worker_handshake::{
-    ErrorBody, HandshakeField, HandshakeResult, MAX_DOMAIN_OP_REQUEST_BYTES,
+    ContentSteps, ErrorBody, HandshakeField, HandshakeResult, MAX_DOMAIN_OP_REQUEST_BYTES,
     MAX_WORKER_REQUEST_BYTES, PhaseReply, ProtocolViolation, UnknownOutcome, WorkerCallError,
     WorkerSession, perform_handshake, perform_initialize, perform_invoke,
 };
@@ -85,7 +85,7 @@ fn session_at_seq(generation: u64, seq: u64) -> WorkerSession {
 /// Runs one initialize for `phase` on a fresh session, answering `result` to its first operation.
 async fn answer_initialize(phase: &str, result: Value) -> Result<PhaseReply, WorkerCallError> {
     let mut channel = ScriptedChannel::replying([Ok(envelope("7:1", "result", result))]);
-    perform_initialize(&mut channel, &mut session_at(7), phase).await
+    perform_initialize(&mut channel, &mut session_at(7), phase, ContentSteps::ALL).await
 }
 
 /// The unknown outcome of an initialize whose reply for `phase` fails validation.
@@ -398,9 +398,14 @@ async fn phase_message_limit_counts_characters() {
 #[tokio::test]
 async fn error_code_outside_the_contract_is_unknown_for_initialize() {
     let mut channel = ScriptedChannel::replying([Ok(error_reply("7:1", "bogus", "x"))]);
-    let err = perform_initialize(&mut channel, &mut session_at(7), "storage_and_config")
-        .await
-        .expect_err("the code is outside the contract");
+    let err = perform_initialize(
+        &mut channel,
+        &mut session_at(7),
+        "storage_and_config",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect_err("the code is outside the contract");
     assert_eq!(unknown_outcome(err).command, "initialize");
 }
 
@@ -497,9 +502,14 @@ async fn handshake_error(code: &str, message: &str) -> WorkerCallError {
 /// Answers one error reply to an initialize for the first phase.
 async fn initialize_error(code: &str, message: &str) -> WorkerCallError {
     let mut channel = ScriptedChannel::replying([Ok(error_reply("7:1", code, message))]);
-    perform_initialize(&mut channel, &mut session_at(7), "storage_and_config")
-        .await
-        .expect_err("an error reply is an error")
+    perform_initialize(
+        &mut channel,
+        &mut session_at(7),
+        "storage_and_config",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect_err("an error reply is an error")
 }
 
 /// Answers one error reply to an invoke.
@@ -810,9 +820,14 @@ fn byte_limits_are_pinned_to_literal_values() {
 #[tokio::test]
 async fn corpus_refused_vector_is_a_refused_phase() {
     let mut channel = ScriptedChannel::replying([Ok(response("refused"))]);
-    let reply = perform_initialize(&mut channel, &mut session_at_seq(7, 2), "content_refusal")
-        .await
-        .expect("a refused phase is a result");
+    let reply = perform_initialize(
+        &mut channel,
+        &mut session_at_seq(7, 2),
+        "content_refusal",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect("a refused phase is a result");
     assert_eq!(reply.status, "refused");
     assert_eq!(reply.next_phase, None);
     assert_eq!(reply.message.as_deref(), Some("bundled content is refused"));
@@ -822,9 +837,14 @@ async fn corpus_refused_vector_is_a_refused_phase() {
 #[tokio::test]
 async fn corpus_failed_vector_is_a_failed_phase() {
     let mut channel = ScriptedChannel::replying([Ok(response("failed"))]);
-    let reply = perform_initialize(&mut channel, &mut session_at_seq(7, 3), "startup_content")
-        .await
-        .expect("a failed phase is a result");
+    let reply = perform_initialize(
+        &mut channel,
+        &mut session_at_seq(7, 3),
+        "startup_content",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect("a failed phase is a result");
     assert_eq!(reply.status, "failed");
     assert_eq!(reply.next_phase, None);
     assert_eq!(reply.message.as_deref(), Some("boom"));
@@ -834,9 +854,14 @@ async fn corpus_failed_vector_is_a_failed_phase() {
 #[tokio::test]
 async fn corpus_last_phase_vector_has_null_next_phase() {
     let mut channel = ScriptedChannel::replying([Ok(response("ready on last phase"))]);
-    let reply = perform_initialize(&mut channel, &mut session_at_seq(7, 5), "runtime_services")
-        .await
-        .expect("a ready last phase is a result");
+    let reply = perform_initialize(
+        &mut channel,
+        &mut session_at_seq(7, 5),
+        "runtime_services",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect("a ready last phase is a result");
     assert_eq!(reply.status, "ready");
     assert_eq!(reply.next_phase, None);
     assert_eq!(reply.message, None);
@@ -846,9 +871,14 @@ async fn corpus_last_phase_vector_has_null_next_phase() {
 #[tokio::test]
 async fn corpus_worker_unusable_vector_is_refused() {
     let mut channel = ScriptedChannel::replying([Ok(response("worker_unusable"))]);
-    let err = perform_initialize(&mut channel, &mut session_at_seq(7, 4), "config_runtime")
-        .await
-        .expect_err("worker_unusable is an error");
+    let err = perform_initialize(
+        &mut channel,
+        &mut session_at_seq(7, 4),
+        "config_runtime",
+        ContentSteps::ALL,
+    )
+    .await
+    .expect_err("worker_unusable is an error");
     let body = refusal(err);
     assert_eq!(body.code, "worker_unusable");
     assert_eq!(body.message, "worker is unusable");

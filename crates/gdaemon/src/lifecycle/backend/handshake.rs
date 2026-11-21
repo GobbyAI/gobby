@@ -7,14 +7,15 @@ use super::{BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, sh
 use crate::lifecycle::{
     worker_channel::WorkerAttachment,
     worker_handshake::{HandshakeOutcome, WorkerCallError, handshake_outcome},
+    worker_phases::WorkerStartError,
 };
 
 /// How a child's handshake ended.
 pub(super) enum HandshakeStep {
     /// The worker answered, and its session is bound.
     Ready,
-    /// The handshake failed. Its classification decides what the supervisor does next.
-    Failed(WorkerCallError),
+    /// The start failed. Its classification decides what the supervisor does next.
+    Failed(WorkerStartError),
     /// A shutdown was requested before the handshake ended.
     Shutdown,
     /// The lease was lost before the handshake ended.
@@ -41,7 +42,7 @@ impl BackendSupervisor {
                 outcome = &mut handshake => {
                     return match outcome {
                         Ok(_) => HandshakeStep::Ready,
-                        Err(error) => HandshakeStep::Failed(error),
+                        Err(error) => HandshakeStep::Failed(WorkerStartError::Handshake(error)),
                     };
                 }
                 _ = shutdown_signal(shutdown) => return HandshakeStep::Shutdown,
@@ -59,8 +60,11 @@ impl BackendSupervisor {
     /// and returns the exit; a crash returns None, and the supervisor respawns the child.
     pub(super) fn handle_handshake_failure(
         &self,
-        error: &WorkerCallError,
+        error: &WorkerStartError,
     ) -> Option<SupervisorExit> {
+        let WorkerStartError::Handshake(error) = error else {
+            return None;
+        };
         if handshake_outcome(error) == HandshakeOutcome::Crash {
             return None;
         }
