@@ -1,17 +1,9 @@
-//! Native datastore readiness: PostgreSQL, Qdrant and FalkorDB answer before the daemon admits.
-//!
-//! The configuration is read once from `config_store` on the serve pool, and the FalkorDB password
-//! reference is opened through the secret store. The check then runs the three probes in order,
-//! retrying a failed attempt every [`RETRY`] until [`DEADLINE`]. Every failure is a fixed text that
-//! carries no credential, URL userinfo or URL query.
+//! Native datastore readiness: PostgreSQL, Qdrant and FalkorDB answer before the daemon admits,
+//! retried until [`DEADLINE`]; every failure is a fixed text with no credential or URL secret.
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{collections::BTreeMap, fmt, future::Future, sync::Arc, time::Duration};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use deadpool_postgres::tokio_postgres::IsolationLevel;
 use gobby_core::config::{
     DaemonServedConfig, FalkorConfig, contains_secret_marker, decode_config_value,
@@ -21,16 +13,14 @@ use gobby_core::falkor::GraphClient;
 use gobby_core::postgres_pool::{Pool, PoolError};
 use gobby_core::qdrant::{StatusCode, display_url, healthz};
 use gobby_runtime::secrets::SecretStore;
+use tokio::time::Instant;
 
 /// How long readiness keeps retrying before the last attempt's error ends the start.
 pub const DEADLINE: Duration = Duration::from_secs(30);
-
 /// The pause between two attempts.
 pub const RETRY: Duration = Duration::from_secs(1);
-
 /// The largest configuration revision Python accepts, `2^53 - 1`.
 const MAX_CONFIG_REVISION: i64 = (1 << 53) - 1;
-
 /// The Qdrant and FalkorDB probes' connect and I/O bound.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -40,7 +30,6 @@ const FALKOR_HOST_KEY: &str = "databases.falkordb.host";
 const FALKOR_PORT_KEY: &str = "databases.falkordb.port";
 const FALKOR_PASSWORD_KEY: &str = "databases.falkordb.password";
 const FALKOR_GRAPH_KEY: &str = "databases.falkordb.graph_name";
-
 /// The keys readiness reads; no other key of `config_store` is fetched.
 const KEYS: [&str; 6] = [
     TEST_MODE_KEY,
@@ -50,30 +39,22 @@ const KEYS: [&str; 6] = [
     FALKOR_PASSWORD_KEY,
     FALKOR_GRAPH_KEY,
 ];
-
 const DEFAULT_FALKOR_HOST: &str = "127.0.0.1";
 const DEFAULT_GRAPH: &str = "gobby_kg";
 const SECRET_REFERENCE_PREFIX: &str = "$secret:";
-
-const SCHEMA_UNREADABLE: &str = "hub schema is missing or unreadable; run gobby start";
-const READ_FAILED: &str = "configuration read failed; see the daemon log";
-const UNSEAL_FAILED: &str = "FalkorDB credentials could not be opened; run `gobby install`";
 const FALKOR_INVALID: &str = "FalkorDB configuration is invalid";
-const QDRANT_INVALID: &str = "Qdrant configuration is invalid";
-const QDRANT_MISSING: &str = "Qdrant configuration is missing; run `gobby install`";
-const FALKOR_MISSING: &str = "FalkorDB credentials are missing; run `gobby install`";
+const SCHEMA_MISSING: &str = "hub schema is missing or unreadable; run gobby start";
+const READ_FAILED: &str = "configuration read failed; see the daemon log";
+const PG_FAILED: &str = "Managed PostgreSQL readiness check failed: ";
 
-/// A plaintext secret that never reaches a formatted output: `Debug` prints `<redacted>`, and there
-/// is no `Display`.
+/// A plaintext secret whose `Debug` prints `<redacted>`; it has no `Display`.
 pub struct RedactedSecret(String);
 
 impl RedactedSecret {
-    /// Wraps a plaintext.
     pub fn new(plaintext: String) -> Self {
         Self(plaintext)
     }
 
-    /// True when the plaintext is empty.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -103,43 +84,36 @@ pub struct ReadinessConfig {
 }
 
 impl ReadinessConfig {
-    /// Builds the configuration from the decoded non-secret values and the opened password:
-    /// absent keys take Python's defaults, and gcore's FalkorDB and Qdrant resolvers run over
-    /// the rest.
+    /// Applies Python's defaults to absent keys and runs gcore's FalkorDB and Qdrant resolvers.
     pub fn from_values(
         revision: i64,
         test_mode: bool,
         mut values: BTreeMap<String, String>,
-        password: Option<RedactedSecret>,
+        falkor_password: Option<RedactedSecret>,
     ) -> Self {
         values.remove(FALKOR_PASSWORD_KEY);
         values.remove(TEST_MODE_KEY);
-        // The resolver gives no FalkorDB config for an absent or unusable host. The presence
-        // check refuses a present unusable host before this runs, so here it means absent.
-        if !usable(
-            FALKOR_HOST_KEY,
-            values.get(FALKOR_HOST_KEY).map(String::as_str),
-        ) {
+        // The resolver gives no FalkorDB config without a usable host, so an absent host takes the
+        // default. So does an unusable one, which only reaches here when test_mode skips the check.
+        let host = values.get(FALKOR_HOST_KEY).map(String::as_str);
+        if !usable(FALKOR_HOST_KEY, host) {
             values.insert(FALKOR_HOST_KEY.to_owned(), DEFAULT_FALKOR_HOST.to_owned());
         }
-        let graph = values
-            .get(FALKOR_GRAPH_KEY)
-            .cloned()
-            .unwrap_or_else(|| DEFAULT_GRAPH.to_owned());
+        let graph = values.get(FALKOR_GRAPH_KEY).cloned();
         let mut source = DaemonServedConfig::new(revision, values);
         let qdrant_url = resolve_qdrant_config(&mut source).and_then(|qdrant| qdrant.url);
         // With a usable host the resolver always answers; port 0 would only fail the probe.
-        let (falkor_host, falkor_port) = match resolve_falkordb_config(&mut source) {
-            Some(FalkorConfig { host, port, .. }) => (host, port),
-            None => (DEFAULT_FALKOR_HOST.to_owned(), 0),
-        };
+        let (falkor_host, falkor_port) = resolve_falkordb_config(&mut source).map_or_else(
+            || (DEFAULT_FALKOR_HOST.to_owned(), 0),
+            |falkor| (falkor.host, falkor.port),
+        );
         Self {
             test_mode,
             qdrant_url,
             falkor_host,
             falkor_port,
-            falkor_password: password,
-            graph,
+            falkor_password,
+            graph: graph.unwrap_or_else(|| DEFAULT_GRAPH.to_owned()),
         }
     }
 }
@@ -164,14 +138,12 @@ pub fn stored_test_mode(raw: Option<&str>) -> bool {
         == Some(serde_json::Value::Bool(true))
 }
 
-/// Refuses a present FalkorDB host, port or graph name, or a present Qdrant URL, that is blank,
-/// null, carries a secret marker or (for the port) does not parse. `values` holds every fetched
-/// row's key and decoded value, so a JSON null is a present `None`.
+/// Refuses an unusable FalkorDB host, port or graph name, or Qdrant URL; a stored null is present.
 pub fn check_present_values(values: &BTreeMap<String, Option<String>>) -> Result<(), &'static str> {
     for (key, value) in values {
         let refusal = match key.as_str() {
             FALKOR_HOST_KEY | FALKOR_PORT_KEY | FALKOR_GRAPH_KEY => FALKOR_INVALID,
-            QDRANT_URL_KEY => QDRANT_INVALID,
+            QDRANT_URL_KEY => "Qdrant configuration is invalid",
             _ => continue,
         };
         if !usable(key, value.as_deref()) {
@@ -182,8 +154,7 @@ pub fn check_present_values(values: &BTreeMap<String, Option<String>>) -> Result
     Ok(())
 }
 
-/// A present value the resolvers would use as given: not blank, no secret marker, and for the
-/// port a `u16`.
+/// A present value the resolvers use as given: not blank, no secret marker, a port that is a `u16`.
 fn usable(key: &str, value: Option<&str>) -> bool {
     value.is_some_and(|text| {
         !text.trim().is_empty()
@@ -208,8 +179,7 @@ impl StoredConfigReader {
         Self { pool, secrets }
     }
 
-    /// The revision and the stored rows of [`KEYS`], in one read-only snapshot. The checkout is
-    /// released before this returns.
+    /// The revision and the [`KEYS`] rows in one read-only snapshot, released before it returns.
     async fn stored_rows(&self) -> Result<(Option<i64>, BTreeMap<String, String>), ProbeError> {
         let mut client = self.pool.get().await.map_err(ProbeError::Pool)?;
         let transaction = client
@@ -217,90 +187,64 @@ impl StoredConfigReader {
             .isolation_level(IsolationLevel::RepeatableRead)
             .read_only(true)
             .start()
-            .await
-            .map_err(ProbeError::Database)?;
+            .await?;
         let revision = transaction
             .query_opt("SELECT revision FROM config_state WHERE id = true", &[])
-            .await
-            .map_err(ProbeError::Database)?
+            .await?
             .map(|row| row.try_get::<_, i64>("revision"))
-            .transpose()
-            .map_err(ProbeError::Database)?;
-        let keys: Vec<&str> = KEYS.to_vec();
+            .transpose()?;
+        let query = "SELECT key, value FROM config_store WHERE key = ANY($1)";
         let mut rows = BTreeMap::new();
-        for row in transaction
-            .query(
-                "SELECT key, value FROM config_store WHERE key = ANY($1)",
-                &[&keys],
-            )
-            .await
-            .map_err(ProbeError::Database)?
-        {
-            let key: String = row.try_get("key").map_err(ProbeError::Database)?;
-            let value: String = row.try_get("value").map_err(ProbeError::Database)?;
-            rows.insert(key, value);
+        for row in transaction.query(query, &[&KEYS.as_slice()]).await? {
+            rows.insert(row.try_get("key")?, row.try_get("value")?);
         }
-        transaction.commit().await.map_err(ProbeError::Database)?;
+        transaction.commit().await?;
         Ok((revision, rows))
     }
 
-    /// Opens the stored password reference: Python's refusals for a value that is no reference,
-    /// `None` when no secret row holds it, and a fixed text when the secret cannot be opened.
+    /// Opens the password reference with Python's refusals; `None` when no secret row holds it.
     async fn password(
         &self,
         stored: Option<Option<String>>,
     ) -> anyhow::Result<Option<RedactedSecret>> {
-        let Some(decoded) = stored else {
-            return Ok(None);
-        };
-        let Some(name) = decoded
+        let Some(value) = stored else { return Ok(None) };
+        let name = value
             .as_deref()
             .and_then(|value| value.strip_prefix(SECRET_REFERENCE_PREFIX))
-        else {
-            return Err(anyhow!(
-                "Secret configuration key '{FALKOR_PASSWORD_KEY}' has no reference"
-            ));
-        };
-        if name.is_empty() {
-            return Err(anyhow!(
-                "Secret configuration key '{FALKOR_PASSWORD_KEY}' has an empty reference"
-            ));
-        }
-        match self.secrets.secret(name).await {
-            Ok(plaintext) => Ok(plaintext.map(RedactedSecret::new)),
-            Err(error) => {
+            .ok_or_else(|| {
+                anyhow!("Secret configuration key '{FALKOR_PASSWORD_KEY}' has no reference")
+            })?;
+        ensure!(
+            !name.is_empty(),
+            "Secret configuration key '{FALKOR_PASSWORD_KEY}' has an empty reference"
+        );
+        self.secrets
+            .secret(name)
+            .await
+            .map(|plaintext| plaintext.map(RedactedSecret::new))
+            .map_err(|error| {
                 tracing::error!(
                     "readiness: FalkorDB password reference could not be opened ({error})"
                 );
-                Err(anyhow!(UNSEAL_FAILED))
-            }
-        }
+                anyhow!("FalkorDB credentials could not be opened; run `gobby install`")
+            })
     }
 }
 
 impl ReadinessConfigReader for StoredConfigReader {
     async fn read(&self) -> anyhow::Result<ReadinessConfig> {
-        let (revision, mut rows) = match self.stored_rows().await {
-            Ok(read) => read,
-            Err(error) => {
-                let class = postgres_error_class(&error);
-                tracing::error!("readiness: configuration read failed ({class})");
-                let schema = matches!(&error, ProbeError::Database(source)
-                    if source.code().is_some_and(|code| code.code().starts_with("42")));
-                return Err(anyhow!(if schema {
-                    SCHEMA_UNREADABLE
-                } else {
-                    READ_FAILED
-                }));
-            }
-        };
+        let (revision, mut rows) = self.stored_rows().await.map_err(|error| {
+            let class = postgres_error_class(&error);
+            tracing::error!("readiness: configuration read failed ({class})");
+            let schema = class.starts_with("SQLSTATE 42");
+            anyhow!(if schema { SCHEMA_MISSING } else { READ_FAILED })
+        })?;
         let revision =
             revision.ok_or_else(|| anyhow!("Configuration revision state is missing"))?;
-        if !(0..=MAX_CONFIG_REVISION).contains(&revision) {
-            return Err(anyhow!(
-                "Configuration revision is outside the safe domain: {revision}"
-            ));
-        }
+        ensure!(
+            (0..=MAX_CONFIG_REVISION).contains(&revision),
+            "Configuration revision is outside the safe domain: {revision}"
+        );
         let test_mode = stored_test_mode(rows.remove(TEST_MODE_KEY).as_deref());
         let mut decoded: BTreeMap<String, Option<String>> = rows
             .iter()
@@ -317,43 +261,43 @@ impl ReadinessConfigReader for StoredConfigReader {
             .into_iter()
             .filter_map(|(key, value)| value.map(|value| (key, value)))
             .collect();
-        Ok(ReadinessConfig::from_values(
-            revision, test_mode, values, password,
-        ))
+        let config = ReadinessConfig::from_values(revision, test_mode, values, password);
+        Ok(config)
     }
 }
 
-/// The error of the PostgreSQL probe and of the configuration read. Its `Debug` prints only the
-/// fixed class text.
+/// The error of the PostgreSQL probe and of the configuration read; `Debug` prints its class.
 pub enum ProbeError {
     Pool(PoolError),
     Database(deadpool_postgres::tokio_postgres::Error),
 }
 
+impl From<deadpool_postgres::tokio_postgres::Error> for ProbeError {
+    fn from(error: deadpool_postgres::tokio_postgres::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
 impl fmt::Debug for ProbeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("ProbeError")
-            .field(&postgres_error_class(self))
-            .finish()
+        write!(formatter, "ProbeError({:?})", postgres_error_class(self))
     }
 }
 
 /// The fixed text for a probe or read error's class, never its Display chain.
 pub fn postgres_error_class(error: &ProbeError) -> String {
-    match error {
+    let class = match error {
         ProbeError::Database(source) => match source.code() {
-            Some(code) => format!("SQLSTATE {}", code.code()),
-            None if source.is_closed() => "connection closed".to_owned(),
-            None => "database error".to_owned(),
+            Some(code) => return format!("SQLSTATE {}", code.code()),
+            None if source.is_closed() => "connection closed",
+            None => "database error",
         },
-        ProbeError::Pool(PoolError::Unavailable { .. }) => "pool unavailable".to_owned(),
-        ProbeError::Pool(PoolError::RuntimeRoleUnavailable { .. }) => {
-            "runtime role unavailable".to_owned()
-        }
-        ProbeError::Pool(PoolError::AcquireTimeout) => "pool timeout".to_owned(),
-        ProbeError::Pool(_) => "pool error".to_owned(),
-    }
+        ProbeError::Pool(PoolError::Unavailable { .. }) => "pool unavailable",
+        ProbeError::Pool(PoolError::RuntimeRoleUnavailable { .. }) => "runtime role unavailable",
+        ProbeError::Pool(PoolError::AcquireTimeout) => "pool timeout",
+        ProbeError::Pool(_) => "pool error",
+    };
+    class.to_owned()
 }
 
 /// One attempt's probes.
@@ -380,41 +324,30 @@ impl ProductionProbes {
 impl ReadinessProbes for ProductionProbes {
     async fn postgres(&self) -> Result<bool, ProbeError> {
         let client = self.pool.get().await.map_err(ProbeError::Pool)?;
-        let row = client
-            .query_opt("SELECT 1 AS ready", &[])
-            .await
-            .map_err(ProbeError::Database)?;
-        Ok(row.is_some())
+        Ok(client.query_opt("SELECT 1 AS ready", &[]).await?.is_some())
     }
 
+    /// The client is built, used and dropped on the blocking pool; its error is never formatted.
     async fn qdrant(&self, url: &str) -> bool {
         let url = url.to_owned();
-        // The blocking client is built, used and dropped on the blocking pool; its error is
-        // dropped unformatted.
         let status = tokio::task::spawn_blocking(move || healthz(&url, PROBE_TIMEOUT)).await;
         matches!(status, Ok(Ok(StatusCode::OK)))
     }
 
+    /// The client's error is dropped unformatted.
     async fn falkor(&self, config: &ReadinessConfig, graph: &str) -> bool {
+        let secret = config.falkor_password.as_ref();
         let falkor = FalkorConfig {
             host: config.falkor_host.clone(),
             port: config.falkor_port,
-            password: config
-                .falkor_password
-                .as_ref()
-                .map(|secret| secret.expose().to_owned()),
+            password: secret.map(|secret| secret.expose().to_owned()),
         };
         let graph = graph.to_owned();
-        // The client's error is dropped unformatted.
         let answered = tokio::task::spawn_blocking(move || {
-            let mut client = GraphClient::from_config_with_timeouts(
-                &falkor,
-                &graph,
-                PROBE_TIMEOUT,
-                PROBE_TIMEOUT,
-            )
-            .ok()?;
-            client.query("RETURN 1 AS ok", None).ok()
+            GraphClient::from_config_with_timeouts(&falkor, &graph, PROBE_TIMEOUT, PROBE_TIMEOUT)
+                .ok()?
+                .query("RETURN 1 AS ok", None)
+                .ok()
         })
         .await;
         matches!(answered, Ok(Some(_)))
@@ -429,8 +362,8 @@ pub async fn run_readiness(
     run_readiness_with_deadline(config, probes, DEADLINE).await
 }
 
-/// Runs readiness: the skip for `test_mode`, the two pre-checks, then attempts until one passes
-/// or `deadline` has passed. The error is always one of the fixed texts.
+/// Skips for `test_mode`, runs the two pre-checks, then attempts until one passes or `deadline`
+/// has passed. The error is always one of the fixed texts.
 pub async fn run_readiness_with_deadline(
     config: &ReadinessConfig,
     probes: &impl ReadinessProbes,
@@ -440,26 +373,23 @@ pub async fn run_readiness_with_deadline(
         return Ok(());
     }
     let Some(url) = config.qdrant_url.as_deref() else {
-        return Err(QDRANT_MISSING.to_owned());
+        return Err("Qdrant configuration is missing; run `gobby install`".to_owned());
     };
-    if config
-        .falkor_password
-        .as_ref()
-        .is_none_or(RedactedSecret::is_empty)
-    {
-        return Err(FALKOR_MISSING.to_owned());
+    let password = config.falkor_password.as_ref();
+    if password.is_none_or(RedactedSecret::is_empty) {
+        return Err("FalkorDB credentials are missing; run `gobby install`".to_owned());
     }
-    let deadline = tokio::time::Instant::now() + deadline;
+    let deadline = Instant::now() + deadline;
     loop {
         let Err(message) = attempt(config, url, probes).await else {
             return Ok(());
         };
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(message);
         }
         tokio::time::sleep(remaining.min(RETRY)).await;
-        if tokio::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(message);
         }
     }
@@ -474,21 +404,14 @@ async fn attempt(
     match probes.postgres().await {
         Ok(true) => {}
         Ok(false) => return Err("Managed PostgreSQL readiness check returned no result".to_owned()),
-        Err(error) => {
-            return Err(format!(
-                "Managed PostgreSQL readiness check failed: {}",
-                postgres_error_class(&error)
-            ));
-        }
+        Err(error) => return Err(format!("{PG_FAILED}{}", postgres_error_class(&error))),
     }
     if !probes.qdrant(url).await {
         return Err(format!("Qdrant is not healthy at {}", display_url(url)));
     }
     if !probes.falkor(config, &config.graph).await {
-        return Err(format!(
-            "FalkorDB authentication or PING failed at {}:{}",
-            config.falkor_host, config.falkor_port
-        ));
+        let at = format!("{}:{}", config.falkor_host, config.falkor_port);
+        return Err(format!("FalkorDB authentication or PING failed at {at}"));
     }
     Ok(())
 }

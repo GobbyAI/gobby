@@ -663,16 +663,17 @@ fn operation_method(operation: &str) -> &'static str {
 }
 
 /// `GET {url}/healthz` with `timeout`, following no redirect, and returns the response status.
-/// The path is joined to the parsed URL's path and its query is kept; environment proxies are
-/// bypassed for an `http` URL that carries userinfo or a query.
+/// The path, its trailing slashes removed as Python's `rstrip('/')` removes them, is joined to the
+/// parsed URL's path and its query is kept; environment proxies are bypassed for an `http` URL
+/// that carries userinfo or a query.
 pub fn healthz(url: &str, timeout: Duration) -> anyhow::Result<StatusCode> {
     let mut target = reqwest::Url::parse(url)?;
     target.set_fragment(None);
-    target
-        .path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("the Qdrant URL cannot carry a path"))?
-        .pop_if_empty()
-        .push("healthz");
+    if target.cannot_be_a_base() {
+        anyhow::bail!("the Qdrant URL cannot carry a path");
+    }
+    let path = format!("{}/healthz", target.path().trim_end_matches('/'));
+    target.set_path(&path);
     // reqwest sends userinfo as a Basic `Authorization` header, which a plain-HTTP forward proxy
     // would receive, and a query can carry a key; such a URL is dialed directly.
     let direct = target.scheme() == "http"

@@ -770,6 +770,27 @@ fn healthz_returns_the_status() {
 }
 
 #[test]
+fn healthz_strips_every_trailing_slash_before_joining_the_path() {
+    let (base, server) = serve_statuses(vec![(200, None), (200, None)]);
+
+    for url in [format!("{base}/a//"), format!("{base}///")] {
+        let status = healthz(&url, Duration::from_secs(5)).map(|s| s.as_u16());
+        assert_eq!(status.ok(), Some(200), "{url} answered");
+    }
+
+    let requests = server.join().expect("join the listener");
+    let lines: Vec<&str> = requests
+        .iter()
+        .map(|request| request.lines().next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        lines,
+        ["GET /a/healthz HTTP/1.1", "GET /healthz HTTP/1.1"],
+        "every trailing slash is removed before healthz is joined"
+    );
+}
+
+#[test]
 fn healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url() {
     const PROXY_VARS: [&str; 9] = [
         "HTTP_PROXY",
