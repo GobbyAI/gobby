@@ -7,8 +7,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
+use gobby_core::postgres::connect_readwrite;
 use gobby_core::schema::{SchemaError, SchemaIdentityContract, SchemaRunner, VerificationReport};
 
 /// Python's startup retry delays (`_POSTGRES_STARTUP_RETRY_DELAYS`): five attempts in all.
@@ -44,17 +45,15 @@ impl VerifyRefusal {
         &self.detail
     }
 
-    /// The text a pre-auth body may carry.
+    /// The text a pre-auth body may carry: [`VERIFY_REFUSED`], whatever the detail.
     pub fn public_reason(&self) -> &'static str {
-        // Stub: a `&'static str` cannot borrow the detail, so this answers empty text.
-        ""
+        VERIFY_REFUSED
     }
 }
 
 impl std::fmt::Display for VerifyRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Stub: today's text.
-        formatter.write_str(&self.detail)
+        formatter.write_str(self.public_reason())
     }
 }
 
@@ -103,9 +102,24 @@ impl HubConnector for PgHubConnector {
     type Client = postgres::Client;
 
     fn connect_and_apply(&self) -> Result<Self::Client, ConnectError> {
-        // Stub: no attempt is made.
-        let _ = &self.database_url;
-        Err(ConnectError::Exit(anyhow::anyhow!("unimplemented")))
+        let mut client = connect_readwrite(&self.database_url).map_err(connect_failure)?;
+        let schema = client
+            .query_one("SELECT current_schema()", &[])
+            .map_err(|error| apply_failure(SchemaError::Postgres(error)))?
+            .get::<_, Option<String>>(0)
+            .ok_or_else(|| {
+                ConnectError::Exit(anyhow!("PostgreSQL connection has no current schema"))
+            })?;
+        let mut runner = SchemaRunner::new(&mut client, &schema).map_err(apply_failure)?;
+        // Ruling F3: a hub at or above the embedded head owes no migration, so it is verified
+        // before apply, which would refuse a hub ahead as an apply-time error.
+        let embedded_version = SchemaIdentityContract::embedded().latest_version;
+        if runner.current_version().map_err(apply_failure)? >= embedded_version {
+            verify_database_identity(&mut runner, false).map_err(|e| verify_disposition(&e))?;
+        }
+        runner.apply().map_err(apply_failure)?;
+        verify_database_identity(&mut runner, false).map_err(|e| verify_disposition(&e))?;
+        Ok(client)
     }
 }
 
@@ -117,34 +131,127 @@ pub enum ErrorClass {
     Other,
 }
 
-/// Classifies a driver error by its SQLSTATE and whether the connection closed.
+/// Classifies a driver error by its SQLSTATE and whether the connection closed: the codes
+/// `transient_schema_failure` retries are transient, and class 28 is a credential refusal.
 pub fn classify(code: Option<&SqlState>, closed: bool) -> ErrorClass {
-    // Stub.
-    let _ = (code, closed);
-    ErrorClass::Other
+    let Some(code) = code.map(SqlState::code) else {
+        return ErrorClass::Transient;
+    };
+    if closed {
+        return ErrorClass::Transient;
+    }
+    if code.starts_with("28") {
+        ErrorClass::Credential
+    } else if code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03") {
+        ErrorClass::Transient
+    } else {
+        ErrorClass::Other
+    }
 }
 
-/// Classifies an apply error. Only a driver error can be anything but an exit.
+/// Classifies an apply error. Only a driver error can be anything but an exit (ruling D7).
 pub fn apply_error_class(error: &SchemaError) -> ErrorClass {
-    // Stub.
-    let _ = error;
-    ErrorClass::Transient
+    match error {
+        SchemaError::Postgres(error) => classify(error.code(), error.is_closed()),
+        SchemaError::InvalidSchema(_)
+        | SchemaError::UnterminatedSql(_)
+        | SchemaError::Unsupported(_)
+        | SchemaError::ApplyLock(_)
+        | SchemaError::Migration { .. }
+        | SchemaError::Verification(_)
+        | SchemaError::Json(_) => ErrorClass::Other,
+    }
 }
 
-/// Maps an error from [`verify_database_identity`] to how the attempt ends.
+/// Maps an error from [`verify_database_identity`] to how the attempt ends: a [`VerifyRefusal`]
+/// is a refusal, matched by type, and any other error, a driver error included, is an exit
+/// (DN-13; ruling E4).
 pub fn verify_disposition(error: &anyhow::Error) -> ConnectError {
-    // Stub.
-    ConnectError::Exit(anyhow::anyhow!("{error:#}"))
+    match error.downcast_ref::<VerifyRefusal>() {
+        Some(refusal) => ConnectError::Refused(refusal.clone()),
+        None => ConnectError::Exit(anyhow!("{error:#}")),
+    }
 }
 
-/// Runs `connector` until it is ready, refused or past the last delay.
+/// Psycopg's class name for a class 28 SQLSTATE, the only error text the admission line names.
+fn credential_class(code: Option<&SqlState>) -> String {
+    match code {
+        Some(code) if *code == SqlState::INVALID_PASSWORD => "InvalidPassword",
+        _ => "InvalidAuthorizationSpecification",
+    }
+    .to_owned()
+}
+
+/// A failed connect: a class 28 refusal is a credential refusal, and any other failure is
+/// transient (DN-1).
+fn connect_failure(error: anyhow::Error) -> ConnectError {
+    let driver = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<postgres::Error>());
+    match driver.map(|driver| (classify(driver.code(), driver.is_closed()), driver.code())) {
+        Some((ErrorClass::Credential, code)) => ConnectError::Credential(credential_class(code)),
+        _ => ConnectError::Transient(format!("{error:#}")),
+    }
+}
+
+/// A failed schema read or apply, by [`apply_error_class`] (DN-2).
+fn apply_failure(error: SchemaError) -> ConnectError {
+    match (apply_error_class(&error), &error) {
+        (ErrorClass::Transient, _) => ConnectError::Transient(error.to_string()),
+        (ErrorClass::Credential, SchemaError::Postgres(driver)) => {
+            ConnectError::Credential(credential_class(driver.code()))
+        }
+        _ => ConnectError::Exit(error.into()),
+    }
+}
+
+/// Python's admission line for a credential refusal (runner_init/helpers.py:95-100): the
+/// error's class, and no DSN or password material.
+fn admission_line(class: &str) -> String {
+    format!(
+        "PostgreSQL hub admission failed ({class}); credentials were not modified. \
+         If a password rotation was interrupted, resume it with \
+         `gobby datastores rotate-password postgres`."
+    )
+}
+
+/// Runs `connector` until it is ready, refused or past the last delay. Each attempt runs on a
+/// blocking thread; an unavailable hub is retried after each of `delays` in turn (DN-1, DN-2).
 pub async fn connect_with_retry<C: HubConnector>(
     connector: Arc<C>,
     delays: &[Duration],
 ) -> HubOutcome<C::Client> {
-    // Stub: no attempt is made.
-    let _ = (connector, delays);
-    HubOutcome::Exit(anyhow::anyhow!("unimplemented"))
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let worker = Arc::clone(&connector);
+        let result = match tokio::task::spawn_blocking(move || worker.connect_and_apply()).await {
+            Ok(result) => result,
+            Err(error) => return HubOutcome::Exit(anyhow!("hub step attempt failed: {error}")),
+        };
+        let text = match result {
+            Ok(client) => return HubOutcome::Ready(client),
+            Err(ConnectError::Refused(refusal)) => return HubOutcome::Refused(refusal),
+            Err(ConnectError::Exit(error)) => return HubOutcome::Exit(error),
+            Err(ConnectError::Credential(class)) => {
+                let line = admission_line(&class);
+                tracing::error!(target: "gobby.lifecycle", "{line}");
+                return HubOutcome::Exit(anyhow!(line));
+            }
+            Err(ConnectError::Transient(text)) => text,
+        };
+        let Some(delay) = delays.get(attempt - 1) else {
+            return HubOutcome::Exit(anyhow!(
+                "PostgreSQL hub unavailable during startup after {attempt} attempts: {text}"
+            ));
+        };
+        tracing::warn!(
+            target: "gobby.lifecycle",
+            "PostgreSQL hub unavailable during startup (attempt {attempt}); retrying in {:.2}s: {text}",
+            delay.as_secs_f64()
+        );
+        tokio::time::sleep(*delay).await;
+    }
 }
 
 /// Whether `gdaemon schema verify` failed for a reason a later start can clear (exit 75).
@@ -194,20 +301,26 @@ pub fn verify_database_identity(
     }
     let embedded_version = SchemaIdentityContract::embedded().latest_version;
     if database_version != embedded_version {
-        return Err(VerifyRefusal::version_mismatch(format!(
+        return Err(logged(VerifyRefusal::version_mismatch(format!(
             "binary-embedded schema identity v{embedded_version} does not match database schema v{database_version}"
-        ))
-        .into());
+        ))));
     }
     runner.verify().map(Some).map_err(|error| {
         let detail = format!(
             "binary-embedded schema identity v{embedded_version} does not match database schema v{database_version}: {error}"
         );
         match error {
-            SchemaError::Postgres(_) => anyhow::anyhow!(detail),
-            _ => VerifyRefusal::drift(detail).into(),
+            SchemaError::Postgres(_) => anyhow!(detail),
+            _ => logged(VerifyRefusal::drift(detail)),
         }
     })
+}
+
+/// Logs a refusal's detail, the only place its versions and drift appear (D-6; ruling H6).
+/// Before routing activates, the schema commands print it verbatim to stderr.
+fn logged(refusal: VerifyRefusal) -> anyhow::Error {
+    tracing::error!(target: "gobby.lifecycle", "{}", refusal.detail());
+    refusal.into()
 }
 
 #[cfg(test)]
