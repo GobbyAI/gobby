@@ -56,7 +56,7 @@ from tests.contracts.recorder_v3_delta import files_delta as files_delta
 from tests.contracts.recorder_v3_delta import snapshot_files as snapshot_files
 from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
 from tests.contracts.recorder_v3_delta import table_delta as table_delta
-from tests.contracts.recorder_v3_isolation import role_issuers_checked
+from tests.contracts.recorder_v3_isolation import role_issuer_block, role_issuers_checked
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -870,18 +870,23 @@ def record_template(
     edge: ProviderEdgeLog | None = None,
     registry: SecretRegistry | None = None,
     seed_registry: bool = False,
+    role_issuers: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Run one raw template and return the recorded case, keys in the frozen order.
 
     A capture that holds a provider request still in flight is refused, never recorded. With
-    ``seed_registry`` the registry first takes the run's secrets.
+    ``seed_registry`` the registry first takes the run's secrets. With ``role_issuers`` the
+    roles the case newly records in the run database must match that block.
     """
     if seed_registry and registry is not None:
         pilot_replay._seed_registry(registry, daemon, run)
     case = copy.deepcopy(dict(template))
-    observation, _window = _run_case(
-        run, daemon, case, operator=operator, scratch=scratch, edge=edge, registry=registry
-    )
+    with ExitStack() as roles:
+        if role_issuers is not None:
+            roles.enter_context(role_issuers_checked(run, str(case.get("name")), role_issuers))
+        observation, _window = _run_case(
+            run, daemon, case, operator=operator, scratch=scratch, edge=edge, registry=registry
+        )
     refuse_pending_captures(str(case.get("name", "")), observation.side_effects)
     if "waiver" in case and str(case["waiver"]).endswith(".native-extension"):
         case.pop("response", None)
@@ -930,7 +935,6 @@ def record_in_own_run(
         recorder_daemon(
             base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
         ) as daemon,
-        role_issuers_checked(run, str(template.get("name", ""))),
     ):
         return record_template(
             run,
@@ -941,6 +945,7 @@ def record_in_own_run(
             edge=edge,
             registry=registry,
             seed_registry=registry is not None,
+            role_issuers=role_issuer_block(),
         )
 
 

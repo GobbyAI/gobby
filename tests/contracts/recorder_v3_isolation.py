@@ -470,6 +470,14 @@ class RoleIssuerError(RuntimeError):
     """A case's issued roles differ from the role issuer block."""
 
 
+def role_issuer_block() -> dict[str, list[str]]:
+    """The send policy's role issuer block: each role class prefix and the cases that issue it."""
+    from tests.contracts.pilot_policy import load_policy
+
+    block: dict[str, list[str]] = load_policy()["role_issuers"]
+    return block
+
+
 def check_role_issuers(
     case_name: str, issued: Iterable[str], issuers: Mapping[str, Sequence[str]] | None = None
 ) -> tuple[str, ...]:
@@ -481,9 +489,7 @@ def check_role_issuers(
     Returns the classes issued. A refusal names the case and the classes, never a role name.
     """
     if issuers is None:
-        from tests.contracts.pilot_policy import load_policy
-
-        issuers = load_policy()["role_issuers"]
+        issuers = role_issuer_block()
     listed = {name: prefix for prefix, names in issuers.items() for name in names}
     names = list(issued)
     classes = tuple(

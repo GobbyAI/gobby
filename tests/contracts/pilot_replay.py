@@ -334,6 +334,7 @@ def record_family(
     plan = plan_groups(list(templates.values()), manifest)
     home = real_home if real_home is not None else recorder_v3_isolation.real_home()
     head = _recording_head()
+    issuers = recorder_v3_isolation.role_issuer_block()
     scratch.mkdir(parents=True, exist_ok=True)
     recorded: list[RecordedCase] = []
     in_process: list[str] = []
@@ -353,15 +354,15 @@ def record_family(
                     if hooks.on_started is not None:
                         hooks.on_started(daemon, registry)
                     for name in ordered:
-                        with recorder_v3_isolation.role_issuers_checked(run, name):
-                            case = recorder_v3.record_template(
-                                run,
-                                daemon,
-                                templates[name],
-                                operator=daemon.operator_headers(),
-                                scratch=scratch,
-                                registry=registry,
-                            )
+                        case = recorder_v3.record_template(
+                            run,
+                            daemon,
+                            templates[name],
+                            operator=daemon.operator_headers(),
+                            scratch=scratch,
+                            registry=registry,
+                            role_issuers=issuers,
+                        )
                         entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
                         recorded.append(entry)
                         if hooks.on_case is not None:
