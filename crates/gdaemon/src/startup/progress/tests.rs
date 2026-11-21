@@ -112,7 +112,8 @@ fn corpus() -> Value {
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
 }
 
-/// A recorded case's inputs, replayed through the trait as a start hook would record them.
+/// A recorded case's inputs, replayed through the trait as a start hook would record them: each
+/// recorded error is a `failed` outcome under its subsystem's name.
 fn rebuild(inputs: &Value) -> StartupProgress {
     let progress = fixed_clock(
         inputs["elapsed_raw"]
@@ -127,8 +128,8 @@ fn rebuild(inputs: &Value) -> StartupProgress {
     }
     for error in inputs["errors"].as_array().expect("errors is a list") {
         let subsystem = error["subsystem"].as_str().expect("subsystem is text");
-        let text = error["error"].as_str().expect("error is text");
-        progress.record_step("corpus", subsystem, text);
+        assert!(error["error"].is_string(), "error is text: {error}");
+        progress.record_step("corpus", subsystem, StepOutcome::Failed.as_str());
     }
     if inputs["done"] == json!(true) {
         progress.finish();

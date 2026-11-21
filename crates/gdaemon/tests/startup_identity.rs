@@ -251,6 +251,63 @@ fn personal_marker_written_only_in_local_mode_with_files_home() -> Result<()> {
     Ok(())
 }
 
+/// The marker bytes Python's `json.dumps(payload, indent=2) + "\n"` writes for `created_at`.
+fn python_marker_bytes(created_at: &str) -> Vec<u8> {
+    format!(
+        "{{\n  \"id\": \"{PERSONAL_PROJECT_ID}\",\n  \"name\": \"_personal\",\n  \
+         \"created_at\": \"{created_at}\"\n}}\n"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn personal_marker_created_at_is_pythons_isoformat() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let mut client = applied_client(&run)?;
+    let upserted = ensure_personal_project(&mut client, &remote_view());
+    assert!(upserted.is_ok(), "{upserted:?}");
+    let temp = tempfile::tempdir()?;
+    // isoformat() writes six fractional digits when the microsecond is not 0, and none when it is.
+    let cases = [
+        (
+            "micros",
+            "2026-01-02 03:04:05.000123+00",
+            "2026-01-02T03:04:05.000123+00:00",
+        ),
+        (
+            "whole",
+            "2026-01-02 03:04:05+00",
+            "2026-01-02T03:04:05+00:00",
+        ),
+    ];
+    for (label, stored, shown) in cases {
+        client.execute(
+            "UPDATE projects SET created_at = $1::text::timestamptz WHERE id = $2",
+            &[&stored, &personal_id()],
+        )?;
+        let home = temp.path().join(label);
+        std::fs::create_dir(&home)?;
+        let local = FilesHomeView {
+            datastore_mode: DatastoreMode::Local,
+            files_home: Some(home.clone()),
+            hub_daemon_url: None,
+        };
+
+        let written = ensure_personal_project(&mut client, &local);
+
+        assert!(written.is_ok(), "{label}: {written:?}");
+        let marker = std::fs::read(marker_path(&home))?;
+        assert_eq!(
+            String::from_utf8_lossy(&marker),
+            String::from_utf8_lossy(&python_marker_bytes(shown)),
+            "{label}: the marker is Python's bytes for created_at {stored}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn no_user_and_two_users_refuse_with_pythons_message() -> Result<()> {
     let Some(run) = run_database() else {

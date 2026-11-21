@@ -13,8 +13,9 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt;
 
 use super::{
-    ConnectError, ErrorClass, HubConnector, HubOutcome, STARTUP_RETRY_DELAYS, VERIFY_REFUSED,
-    VerifyRefusal, apply_error_class, classify, connect_with_retry, verify_disposition,
+    ConnectError, ErrorClass, HubConnector, HubOutcome, PgHubConnector, STARTUP_RETRY_DELAYS,
+    VERIFY_REFUSED, VerifyRefusal, apply_error_class, classify, connect_with_retry,
+    verify_disposition,
 };
 
 /// Plan §5a's path sentinel.
@@ -59,6 +60,34 @@ impl HubConnector for ScriptedConnector {
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()
             .unwrap_or_else(|| Err(ConnectError::Exit(anyhow::anyhow!("script exhausted"))))
+    }
+}
+
+/// Counts attempts and hands each one to the production connector.
+struct CountingPgConnector {
+    inner: PgHubConnector,
+    attempts: AtomicUsize,
+}
+
+impl CountingPgConnector {
+    fn for_url(database_url: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inner: PgHubConnector::new(database_url.to_owned()),
+            attempts: AtomicUsize::new(0),
+        })
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+}
+
+impl HubConnector for CountingPgConnector {
+    type Client = postgres::Client;
+
+    fn connect_and_apply(&self) -> Result<postgres::Client, ConnectError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.inner.connect_and_apply()
     }
 }
 
@@ -191,6 +220,59 @@ async fn credential_refusal_exits_at_once_without_retry() {
             assert!(!text.contains("postgresql://"), "no DSN: {text}");
         }
         other => panic!("expected Exit, got {other:?}"),
+    }
+}
+
+/// Database URLs that no retry can make connectable: psycopg refuses each before any network I/O
+/// with a `ProgrammingError`, and Python's plain login logs its admission line and exits.
+const MALFORMED_URLS: [&str; 3] = [
+    "mysql://u:sentinel-pass-91ab@h/db",
+    "not a url sentinel-pass-91ab",
+    "postgresql://u:sentinel-pass-91ab@h/db?nosuchoption=1",
+];
+
+/// What one hub step run did: its URL, attempts, clock time slept, retry warnings and how it
+/// ended.
+type Observed = (&'static str, usize, Duration, Vec<String>, String);
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_database_url_fails_at_once_with_pythons_admission_line() {
+    let mut observed: Vec<Observed> = Vec::new();
+    for url in MALFORMED_URLS {
+        let warnings = Warnings::default();
+        let _logs = tracing::subscriber::set_default(Registry::default().with(warnings.clone()));
+        let connector = CountingPgConnector::for_url(url);
+        let started = tokio::time::Instant::now();
+        let outcome = connect_with_retry(connector.clone(), &STARTUP_RETRY_DELAYS).await;
+        let elapsed = started.elapsed();
+        let ended = match outcome {
+            HubOutcome::Exit(error) => format!("Exit: {error}"),
+            HubOutcome::Refused(refusal) => format!("Refused: {refusal:?}"),
+            HubOutcome::Ready(_) => "Ready".to_owned(),
+        };
+        observed.push((
+            url,
+            connector.attempts(),
+            elapsed,
+            warnings.messages(),
+            ended,
+        ));
+    }
+
+    let expected: Vec<Observed> = MALFORMED_URLS
+        .iter()
+        .map(|url| {
+            let exit = format!("Exit: {}", admission_line("ProgrammingError"));
+            (*url, 1, Duration::ZERO, Vec::new(), exit)
+        })
+        .collect();
+    assert_eq!(
+        observed, expected,
+        "each URL makes one attempt, sleeps no delay, warns of no retry and exits with \
+         Python's admission line"
+    );
+    for (url, _, _, _, ended) in &observed {
+        assert!(!ended.contains("sentinel-pass-91ab"), "{url}: {ended}");
     }
 }
 
