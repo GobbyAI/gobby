@@ -361,14 +361,20 @@ def real_home_paths_outside_checkout(
     """Each path in ``value`` that starts with the ``watched`` text and lies outside ``checkout``.
 
     Every occurrence of the watched root's text counts; the path runs to the next separator
-    of a PATH list or a JSON list, and only a path inside the checkout by components is exempt.
+    of a PATH list or a JSON list. A path is exempt only when it is named inside the checkout
+    by components and also resolves, links followed, either inside the resolved checkout or
+    outside the resolved watched root: a checkout link into the watched home is flagged, while
+    a checkout link out of it (the ``.venv`` python) is not.
     """
     found: list[str] = []
     text = str(watched)
+    root, inside = watched.resolve(), checkout.resolve()
     start = value.find(text)
     while start != -1:
         token = _PATH_END.split(value[start:], maxsplit=1)[0]
-        if not _within(Path(token), checkout):
+        target = Path(token).resolve()
+        escapes = target.is_relative_to(root) and not target.is_relative_to(inside)
+        if escapes or not _within(Path(token), checkout):
             found.append(token)
         start = value.find(text, start + len(text))
     return found

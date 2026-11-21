@@ -181,6 +181,29 @@ def test_real_home_guard_exempts_the_checkout_by_path_components(tmp_path: Path)
         assert found == expected, f"{what} is judged wrongly"
 
 
+def test_real_home_guard_judges_a_checkout_link_where_it_resolves(tmp_path: Path) -> None:
+    watched = tmp_path / "home" / ".gobby"
+    checkout = watched / "worktrees" / "wt"
+    outside = tmp_path / "elsewhere" / "python"
+    for directory in (checkout, watched / "bin", outside.parent):
+        directory.mkdir(parents=True, exist_ok=True)
+    (watched / "bin" / "tool").write_text("control")
+    outside.write_text("control")
+    (checkout / "into-home").symlink_to(watched / "bin" / "tool")
+    (checkout / "out-of-home").symlink_to(outside)
+    (checkout / "in-checkout").symlink_to(checkout / "into-home")
+    values = {
+        "a checkout link into the watched home": (f"{checkout}/into-home", True),
+        "a checkout link chained into the watched home": (f"{checkout}/in-checkout", True),
+        "a checkout link out of the watched home": (f"{checkout}/out-of-home", False),
+    }
+    for what, (value, flagged) in values.items():
+        found = recorder_v3_isolation.real_home_paths_outside_checkout(
+            value, watched=watched, checkout=checkout
+        )
+        assert found == ([value] if flagged else []), f"{what} is judged wrongly"
+
+
 def test_operator_passphrase_absent_in_daemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
