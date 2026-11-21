@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
-use gobby_core::postgres::{InvalidDatabaseUrl, connect_readwrite_without_grant};
+use gobby_core::postgres::{
+    InvalidDatabaseUrl, TlsConnectorUnavailable, connect_readwrite_without_grant,
+};
 use gobby_core::schema::{SchemaError, SchemaIdentityContract, SchemaRunner, VerificationReport};
 
 /// Python's startup retry delays (`_POSTGRES_STARTUP_RETRY_DELAYS`): five attempts in all.
@@ -193,18 +195,25 @@ fn credential_class(code: Option<&SqlState>) -> String {
 /// Psycopg's class for a database URL it refuses before any network I/O.
 const MALFORMED_URL_CLASS: &str = "ProgrammingError";
 
-/// Psycopg's class for every refusal the server reports while a connection starts: its connect
-/// raises `OperationalError` whatever the SQLSTATE, so a wrong password and a missing database
-/// both name it.
+/// Psycopg's class for every refusal the server reports while a connection starts, and for a TLS
+/// setup that fails before any is sent: its connect raises `OperationalError` whatever the
+/// SQLSTATE, so a wrong password and a missing database both name it.
 const CONNECT_REFUSAL_CLASS: &str = "OperationalError";
 
-/// A failed connect. A URL that does not parse and any refusal the server reports with a SQLSTATE
-/// that [`classify`] does not call transient (a credential refusal, a missing database) end the
-/// step at once with Python's admission line, as its plain login does. Only an unavailable hub is
-/// retried: no SQLSTATE, a closed connection, class 08 or 57P01 to 57P03.
+/// A failed connect. Python's plain login, run before its retrying pool, exits with its admission
+/// line on any psycopg error, and the hub step does the same for every failure but an unavailable
+/// hub. A URL that does not parse ends the step at once with `ProgrammingError`. A TLS connector
+/// that cannot be built, and any refusal the server reports with a SQLSTATE that [`classify`]
+/// does not call transient (a credential refusal, a missing database, a role at its connection
+/// limit), end it at once with `OperationalError`. Only an unavailable hub is retried, where
+/// Python's plain login exits: a driver error with no SQLSTATE or a closed connection, class 08,
+/// 57P01 to 57P03, and any other error with no driver error in its chain (a timed-out connect).
 fn connect_failure(error: anyhow::Error) -> ConnectError {
     if error.downcast_ref::<InvalidDatabaseUrl>().is_some() {
         return ConnectError::Admission(MALFORMED_URL_CLASS.to_owned());
+    }
+    if error.downcast_ref::<TlsConnectorUnavailable>().is_some() {
+        return ConnectError::Admission(CONNECT_REFUSAL_CLASS.to_owned());
     }
     let driver = error
         .chain()

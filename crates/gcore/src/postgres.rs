@@ -557,7 +557,7 @@ struct TlsConnectorBuilder {
 }
 
 pub(crate) fn tls_connector(mode: TlsConnectorMode) -> anyhow::Result<MakeTlsConnector> {
-    let builder = tls_connector_builder(mode)?;
+    let builder = tls_connector_builder(mode).context(TlsConnectorUnavailable)?;
     let disables_hostname_verification = builder.disables_hostname_verification;
     let mut connector = MakeTlsConnector::new(builder.builder.build());
     if disables_hostname_verification {
@@ -570,8 +570,7 @@ pub(crate) fn tls_connector(mode: TlsConnectorMode) -> anyhow::Result<MakeTlsCon
 }
 
 fn tls_connector_builder(mode: TlsConnectorMode) -> anyhow::Result<TlsConnectorBuilder> {
-    let mut builder = SslConnector::builder(SslMethod::tls())
-        .context("failed to build PostgreSQL TLS connector")?;
+    let mut builder = SslConnector::builder(SslMethod::tls())?;
     if mode.uses_default_verify_paths() {
         builder
             .set_default_verify_paths()

@@ -166,6 +166,32 @@ fn a_symlinked_personal_directory_holding_a_valid_marker_is_refused_unchanged() 
     );
 }
 
+/// A `_personal` directory its owner cannot read is set to 0700 and gets its marker, as Python's
+/// chmod of the path repairs it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_personal_directory_is_set_to_0700_and_gets_its_marker() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().expect("a temp dir");
+    let home = temp.path().join("files");
+    let personal = home.join("_personal");
+    std::fs::create_dir_all(&personal).expect("create _personal");
+    std::fs::set_permissions(&personal, std::fs::Permissions::from_mode(0o000))
+        .expect("close _personal to 0000");
+
+    let result = ensure_personal_marker(&home, CREATED_AT);
+    let mode = mode_of(&personal);
+    std::fs::set_permissions(&personal, std::fs::Permissions::from_mode(0o700))
+        .expect("reopen _personal for cleanup");
+
+    assert_eq!(
+        (result.is_ok(), mode, entries(&personal.join(".gobby"))),
+        (true, 0o700, vec!["project.json".to_owned()]),
+        "repaired and published: {result:?}"
+    );
+}
+
 /// A files_home that is itself a symlink to a directory elsewhere.
 #[cfg(unix)]
 #[test]

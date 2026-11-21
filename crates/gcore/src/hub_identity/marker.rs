@@ -4,8 +4,6 @@
 use std::fs;
 #[cfg(unix)]
 use std::io::ErrorKind;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use serde::Serialize;
@@ -31,12 +29,7 @@ pub(super) fn ensure_personal_marker(
     require_files_home(files_home)?;
     let personal_dir = files_home.join(PERSONAL_PROJECT_NAME);
     #[cfg(unix)]
-    if let Err(error) = fs::set_permissions(&personal_dir, fs::Permissions::from_mode(0o700))
-        && error.kind() != ErrorKind::NotFound
-    {
-        let shown = personal_dir.display();
-        log::debug!("Failed to chmod personal project path {shown}: {error}");
-    }
+    restrict_personal_directory(files_home, &personal_dir)?;
     let marker = personal_dir.join(".gobby").join("project.json");
     let shown = marker.display();
     if marker.exists() {
@@ -107,11 +100,7 @@ fn publish_marker(_files_home: &Path, _content: &[u8]) -> Result<(), IdentityErr
 /// written and fsynced, renamed over `project.json` by `renameat`, and the directory fsynced.
 #[cfg(unix)]
 fn publish_marker(files_home: &Path, content: &[u8]) -> Result<(), IdentityError> {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let root = c_name(files_home.as_os_str().as_bytes())
-        .and_then(|path| open_at(libc::AT_FDCWD, &path, DIRECTORY_FLAGS, 0))
-        .map_err(|error| IdentityError::Other(format!("cannot open files_home: {error}")))?;
+    let root = open_files_home(files_home)?;
     let personal = open_or_create_directory(&root, PERSONAL_PROJECT_NAME)?;
     let directory = open_or_create_directory(&personal, ".gobby")?;
     durable_replace_at(&directory, "project.json", content)
@@ -121,6 +110,80 @@ fn publish_marker(files_home: &Path, content: &[u8]) -> Result<(), IdentityError
 #[cfg(unix)]
 const DIRECTORY_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+/// files_home itself, opened without following a symlink.
+#[cfg(unix)]
+fn open_files_home(files_home: &Path) -> Result<std::os::fd::OwnedFd, IdentityError> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    c_name(files_home.as_os_str().as_bytes())
+        .and_then(|path| open_at(libc::AT_FDCWD, &path, DIRECTORY_FLAGS, 0))
+        .map_err(|error| IdentityError::Other(format!("cannot open files_home: {error}")))
+}
+
+/// Sets an existing `_personal` to 0700 without following a symlink. It is looked up below the
+/// descriptor held for files_home, and one that is a symlink or not a directory is refused before
+/// anything is changed or read through it; the chmod itself does not follow a symlink either, so
+/// one swapped in after the lookup is not followed. Python chmods the path, which follows a
+/// symlink to its target; that is not ported. A `_personal` the owner cannot read is still
+/// repaired, as Python repairs it. An absent `_personal` is left for the publish to create, and a
+/// failed chmod is only logged, as Python logs it.
+#[cfg(unix)]
+fn restrict_personal_directory(
+    files_home: &Path,
+    personal_dir: &Path,
+) -> Result<(), IdentityError> {
+    use std::os::fd::AsRawFd as _;
+
+    let root = open_files_home(files_home)?;
+    let refused = |error: std::io::Error| {
+        IdentityError::Other(format!("cannot open files_home descendant: {error}"))
+    };
+    let name = c_name(PERSONAL_PROJECT_NAME.as_bytes()).map_err(refused)?;
+    let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `name` is NUL-terminated, `root` is an open directory descriptor, and `status` is
+    // writable storage for one `stat`.
+    if unsafe {
+        libc::fstatat(
+            root.as_raw_fd(),
+            name.as_ptr(),
+            status.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        return match error.kind() {
+            ErrorKind::NotFound => Ok(()),
+            _ => Err(refused(error)),
+        };
+    }
+    // SAFETY: `fstatat` returned 0, so it filled `status`.
+    let kind = unsafe { status.assume_init() }.st_mode & libc::S_IFMT;
+    if kind != libc::S_IFDIR {
+        let code = if kind == libc::S_IFLNK {
+            libc::ELOOP
+        } else {
+            libc::ENOTDIR
+        };
+        return Err(refused(std::io::Error::from_raw_os_error(code)));
+    }
+    // SAFETY: as for `fstatat` above.
+    let changed = unsafe {
+        libc::fchmodat(
+            root.as_raw_fd(),
+            name.as_ptr(),
+            0o700,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if changed != 0 {
+        let error = std::io::Error::last_os_error();
+        let shown = personal_dir.display();
+        log::debug!("Failed to chmod personal project path {shown}: {error}");
+    }
+    Ok(())
+}
 
 #[cfg(unix)]
 fn c_name(bytes: &[u8]) -> std::io::Result<std::ffi::CString> {
