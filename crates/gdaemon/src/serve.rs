@@ -413,7 +413,7 @@ where
         let native_ws = NativeWs::new(
             broker,
             secret.clone(),
-            Some(state.write_token.clone()),
+            (form == StartForm::Worker).then(|| state.write_token.clone()),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
         );
         let retire = tokio::spawn({

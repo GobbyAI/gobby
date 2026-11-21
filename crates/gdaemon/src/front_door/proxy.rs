@@ -1,5 +1,6 @@
 //! Streaming HTTP proxy to the Python backend.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -17,15 +18,18 @@ use super::health::{bad_gateway, unavailable_waiting};
 use crate::startup::StartForm;
 
 /// A listener's HTTP client to its backend target, built for the daemon's start form.
+/// The client sits behind an `Arc` so the door state stays small; clones share one pool.
 #[derive(Clone)]
 pub struct ProxyClient {
-    http: Client<HttpConnector, Body>,
+    http: Arc<Client<HttpConnector, Body>>,
+    form: StartForm,
 }
 
 impl ProxyClient {
-    /// Whether requests through this client may dial the backend target.
+    /// Whether requests through this client may dial the backend target: only a
+    /// daemon started with a worker has one to dial.
     pub fn forwards(&self) -> bool {
-        true
+        self.form == StartForm::Worker
     }
 }
 
@@ -48,13 +52,16 @@ pub fn client() -> ProxyClient {
     client_for(StartForm::Worker)
 }
 
-/// The proxy client for a listener of a daemon started in `_form`.
-pub fn client_for(_form: StartForm) -> ProxyClient {
+/// The proxy client for a listener of a daemon started in `form`.
+pub fn client_for(form: StartForm) -> ProxyClient {
     ProxyClient {
-        http: Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .pool_timer(TokioTimer::new())
-            .build_http(),
+        http: Arc::new(
+            Client::builder(TokioExecutor::new())
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                .pool_timer(TokioTimer::new())
+                .build_http(),
+        ),
+        form,
     }
 }
 
