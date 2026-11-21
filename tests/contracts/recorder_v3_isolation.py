@@ -4,13 +4,24 @@ The daemon gets an explicit child map built from an allowlist; the test process'
 is never written. Native members are built from this checkout into a run-owned directory. The
 recorder's own launcher starts the daemon with no pipe to either process. Removal is guarded by
 the run root, and the managed roles a run issued are dropped by their recorded provenance.
+
+Run layout: the run root is the e2e project directory; it holds the run home
+(``.gobby-home``), ``path-bin``, ``native-bin`` and the daemon's write-audit log.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,9 +33,24 @@ if TYPE_CHECKING:
     from tests.e2e import conftest as e2e
     from tests.fixtures import external_write_audit
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_PATH_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 NATIVE_MEMBERS = ("gdaemon", "gterm", "ghook", "gcode", "gmcp")
+NATIVE_PACKAGES = ("gobby-daemon", "gobby-terminal", "gobby-hooks", "gobby-code", "gobby-mcp")
+NATIVE_FEATURES = ("gobby-terminal/vt-engine",)
 DAEMON_WRITE_LOG_NAME = "daemon-write-audit.log"
+HOME_NAME = ".gobby-home"
+PATH_BIN_NAME = "path-bin"
+NATIVE_BIN_NAME = "native-bin"
+PATH_TOOLS = ("git", "printf")
+PROVIDER_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY")
+EDGE_KEYS = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE")
+CARGO_BUILD_TIMEOUT_SECONDS = 3600
+ROLE_PATTERN = re.compile(
+    r"(gobby_agent_[0-9a-f]{32}|gobby_ix_([0-9a-f]{16}|[A-Za-z0-9]{1,8}_[0-9a-f]{8}_[0-9a-f]{8})"
+    r"|gobby_mnt_[0-9a-f]{32})_[1-9][0-9]*"
+)
+PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 
 
 class RemovalRefusedError(ValueError):
@@ -39,9 +65,52 @@ class RoleProvenanceError(RuntimeError):
         self.names = names
 
 
+class NativeBuildError(RuntimeError):
+    """The checkout's native members could not be built."""
+
+
+def real_home() -> Path:
+    """The account's home directory, read from the password database, never from ``HOME``."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
 def daemon_write_log(run_root: Path) -> Path:
     """Where the daemon's write audit records its lines for this run."""
     return run_root / DAEMON_WRITE_LOG_NAME
+
+
+def launcher_backend_command(config_path: Path) -> list[str]:
+    """The Python backend command the launcher hands to the native front door."""
+    bootstrap = REPO_ROOT / "tests" / "e2e" / "readiness_bootstrap.py"
+    return [sys.executable, str(bootstrap), "gobby.runner", "--config", str(config_path)]
+
+
+def _path_bin(run_root: Path) -> Path:
+    """The run's own PATH directory: links to git, printf and this interpreter as python3."""
+    directory = run_root / PATH_BIN_NAME
+    directory.mkdir(parents=True, exist_ok=True)
+    targets = {
+        name: shutil.which(name, path=os.pathsep.join(SYSTEM_PATH_DIRS)) for name in PATH_TOOLS
+    }
+    targets["python3"] = sys.executable
+    for name, target in targets.items():
+        link = directory / name
+        if target and not link.is_symlink():
+            link.symlink_to(target)
+    return directory
+
+
+def _owner_pair() -> tuple[str, str]:
+    import psutil
+
+    owner = psutil.Process(os.getpid())
+    return str(owner.pid), str(owner.create_time())
+
+
+def _tmpdir() -> str:
+    gobby = real_home() / ".gobby"
+    value = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return tempfile.gettempdir() if Path(value).resolve().is_relative_to(gobby) else value
 
 
 def isolated_daemon_env(
@@ -49,29 +118,120 @@ def isolated_daemon_env(
     *,
     base_url: str | None = None,
     edge_variables: Mapping[str, str] | None = None,
+    audit_root: Path | None = None,
 ) -> dict[str, str]:
     """The daemon's whole child environment for the run whose home is ``run_home``."""
-    return dict(os.environ)
+    from tests.fixtures.e2e_run_cleanup import RUN_ID_ENV
+    from tests.fixtures.external_write_audit import LOG_ENV, ROOT_ENV
+    from tests.fixtures.hub_guard import guard_worktree_override
+
+    run_root = run_home.parent
+    owner_pid, owner_created = _owner_pair()
+    env = {
+        "PATH": os.pathsep.join([str(_path_bin(run_root)), *SYSTEM_PATH_DIRS]),
+        "LANG": os.environ.get("LANG") or "en_US.UTF-8",
+        "TMPDIR": _tmpdir(),
+        "GOBBY_TEST_PROTECT": "1",
+        "GOBBY_NATIVE_BIN_DIR": str(run_root / NATIVE_BIN_NAME),
+        "HOME": str(run_home),
+        "GOBBY_HOME": str(run_home),
+        "GOBBY_CONFIG": str(run_home / "config.yaml"),
+        "PYTHONPATH": str(REPO_ROOT / "src"),
+        "GOBBY_BACKEND_COMMAND": json.dumps(launcher_backend_command(run_home / "config.yaml")),
+        "GOBBY_E2E_OWNER_PID": owner_pid,
+        "GOBBY_E2E_OWNER_CREATE_TIME": owner_created,
+        ROOT_ENV: str(audit_root if audit_root is not None else real_home() / ".gobby"),
+        LOG_ENV: str(daemon_write_log(run_root)),
+        **dict.fromkeys(PROVIDER_KEYS, ""),
+    }
+    if run_id := os.environ.get(RUN_ID_ENV):
+        env[RUN_ID_ENV] = run_id
+    if base_url is not None:
+        probe = dict(os.environ)
+        if guard_worktree_override(probe, base_url, None):
+            from gobby.utils.dev import WORKTREE_DAEMON_OVERRIDE_ENV
+
+            env[WORKTREE_DAEMON_OVERRIDE_ENV] = probe[WORKTREE_DAEMON_OVERRIDE_ENV]
+    for key in EDGE_KEYS:
+        if edge_variables is not None and key in edge_variables:
+            env[key] = edge_variables[key]
+    return env
+
+
+def _debug_dir() -> Path:
+    from tests.fixtures.gdaemon_binary import checkout_debug_dir
+
+    return checkout_debug_dir(REPO_ROOT, os.environ)
+
+
+@cache
+def _build_native_members() -> tuple[Path, ...]:
+    """Build every member from this checkout once per process, in this process's environment.
+
+    gterm needs the ``vt-engine`` feature. Its Zig build resolves packages from Zig's global
+    package cache when one exists, so the build does not fetch over the network.
+    """
+    command = ["cargo", "build", "--locked"]
+    for package in NATIVE_PACKAGES:
+        command += ["-p", package]
+    for feature in NATIVE_FEATURES:
+        command += ["--features", feature]
+    env = dict(os.environ)
+    zig_packages = real_home() / ".cache" / "zig" / "p"
+    if "LIBGHOSTTY_VT_ZIG_SYSTEM_DIR" not in env and zig_packages.is_dir():
+        env["LIBGHOSTTY_VT_ZIG_SYSTEM_DIR"] = str(zig_packages)
+    result = subprocess.run(
+        command,
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=CARGO_BUILD_TIMEOUT_SECONDS,
+    )
+    if result.returncode != 0:
+        raise NativeBuildError(f"the native build failed: {result.stderr.strip()[-2000:]}")
+    artifacts = tuple(_debug_dir() / member for member in NATIVE_MEMBERS)
+    missing = [path.name for path in artifacts if not path.is_file()]
+    if missing:
+        raise NativeBuildError(f"the native build produced no {', '.join(missing)}")
+    return artifacts
 
 
 def prebuild_native_bin(run_root: Path) -> Path:
     """Build the native members from this checkout and copy them under ``run_root``."""
-    return Path()
+    from gobby.storage.schema_identity_pin import probe_identity, stamp_bytes
+    from gobby.utils.native_bin import IDENTITY_STAMP_NAME
+
+    bin_dir = run_root / NATIVE_BIN_NAME
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for artifact in _build_native_members():
+        shutil.copy2(artifact, bin_dir / artifact.name)
+    gdaemon = bin_dir / "gdaemon"
+    (bin_dir / IDENTITY_STAMP_NAME).write_bytes(stamp_bytes(probe_identity(gdaemon)))
+    return bin_dir
 
 
 def native_bin_sources(bin_dir: Path) -> dict[str, Path]:
     """The cargo artifact each member of ``bin_dir`` was copied from."""
-    return {}
-
-
-def launcher_backend_command(config_path: Path) -> list[str]:
-    """The Python backend command the launcher hands to the native front door."""
-    return []
+    debug = _debug_dir()
+    return {member: debug / member for member in NATIVE_MEMBERS if (bin_dir / member).is_file()}
 
 
 def popen_options() -> dict[str, Any]:
     """The keyword arguments the launcher passes to ``subprocess.Popen`` besides the command."""
-    return {}
+    return {
+        "stdin": subprocess.DEVNULL,
+        "pass_fds": (),
+        "close_fds": True,
+        "start_new_session": True,
+    }
+
+
+def launcher_capture_files(run_root: Path) -> tuple[Path, ...]:
+    """The only files the launcher owns: the daemon's stdout and stderr logs."""
+    logs = run_root / HOME_NAME / "logs"
+    return (logs / "daemon.log", logs / "daemon_error.log")
 
 
 @contextmanager
@@ -79,7 +239,47 @@ def start_isolated_daemon(
     project_dir: Path, config: tuple[Path, int, int], *, env: Mapping[str, str]
 ) -> Iterator[e2e.DaemonInstance | None]:
     """Start one daemon with exactly ``env`` and stop its process tree on exit."""
-    yield None
+    from tests.e2e import conftest as e2e
+
+    config_path, http_port, ws_port = config
+    home = config_path.parent
+    log_file, error_log_file = launcher_capture_files(home.parent)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    (log_file.parent / "startup-timings.jsonl").touch()
+    child = dict(env)
+    command = e2e.native_daemon_command(child, launcher_backend_command(config_path))
+    with log_file.open("w") as log_stream, error_log_file.open("w") as error_stream:
+        process = subprocess.Popen(
+            command,
+            stdout=log_stream,
+            stderr=error_stream,
+            cwd=str(project_dir),
+            env=child,
+            **popen_options(),
+        )
+    try:
+        instance = e2e.DaemonInstance(
+            process=process,
+            pid=process.pid,
+            http_port=http_port,
+            ws_port=ws_port,
+            project_dir=project_dir,
+            gobby_dir=project_dir / ".gobby",
+            log_file=log_file,
+            error_log_file=error_log_file,
+            db_path=home / "hub-postgres.db",
+            config_path=config_path,
+            command=command,
+            env=child,
+        )
+        e2e.wait_for_daemon_health(http_port, log_file=log_file, process=process)
+        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=10.0)
+        if failure is not None:
+            raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
+        yield instance
+    finally:
+        if process.poll() is None:
+            e2e.terminate_process_tree(process.pid)
 
 
 @contextmanager
@@ -89,45 +289,127 @@ def isolated_recorder_daemon(
     run_root: Path,
     startup: Mapping[str, Any] | None = None,
     audit_root: Path | None = None,
+    edge: Any = None,
+    hooks: Any = None,
 ) -> Iterator[RecorderDaemon | None]:
     """A recorder daemon on ``run`` with its home under ``run_root``, started by the launcher.
 
     ``audit_root`` aims the daemon's write audit; by default it watches the real ``~/.gobby``.
     """
-    yield None
+    from tests.contracts.recorder_daemon_v3 import isolated_daemon
 
-
-def launcher_capture_files(run_root: Path) -> tuple[Path, ...]:
-    """The only files the launcher owns: the daemon's stdout and stderr logs."""
-    return ()
+    with isolated_daemon(
+        run.url,
+        run.base_url,
+        startup,
+        edge,
+        run_root=run_root,
+        audit_root=audit_root,
+    ) as daemon:
+        yield daemon
 
 
 @contextmanager
 def observed_writes(real_home: Path, log: Path) -> Iterator[external_write_audit.WriteAudit | None]:
     """Record this interpreter's writes under ``real_home``/.gobby for the scope."""
-    yield None
+    from tests.fixtures.external_write_audit import observe_writes
+
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        with observe_writes(real_home / ".gobby", log) as audit:
+            yield audit
+    finally:
+        sys.dont_write_bytecode = previous
 
 
 def subtree_listing(root: Path) -> dict[str, tuple[str, int, int]]:
     """Every entry under ``root`` (no links followed): its type, size and mtime in ns."""
-    return {}
+    listing: dict[str, tuple[str, int, int]] = {}
+    if not root.is_dir():
+        return listing
+    for directory, names, files in os.walk(root, followlinks=False):
+        for name in [*names, *files]:
+            path = Path(directory) / name
+            stat = path.lstat()
+            kind = "link" if path.is_symlink() else "dir" if path.is_dir() else "file"
+            listing[str(path.relative_to(root))] = (kind, stat.st_size, stat.st_mtime_ns)
+    return listing
 
 
 def remove_under(path: Path, run_root: Path) -> None:
     """Remove ``path`` only when it lies strictly under ``run_root``."""
+    root = run_root.resolve()
+    if path.is_symlink():
+        raise RemovalRefusedError(f"{path.name} is a link; a link is never followed for removal")
+    target = path.resolve()
+    if target == root or not target.is_relative_to(root):
+        raise RemovalRefusedError(f"{path.name} does not lie strictly under the run root")
+    if target.is_dir():
+        shutil.rmtree(target)
+    elif target.exists():
+        target.unlink()
 
 
 def role_drop_statements(name: str) -> list[sql.Composed]:
     """The statements that drop one recorded role, each with the name as a quoted identifier."""
-    return []
+    return [
+        sql.SQL("DROP OWNED BY {}").format(sql.Identifier(name)),
+        sql.SQL("DROP ROLE {}").format(sql.Identifier(name)),
+    ]
+
+
+def _recorded_role_names(connection: Any) -> list[str]:
+    names: set[str] = set()
+    for table in PROVENANCE_TABLES:
+        exists = connection.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = 'gobby_agent_auth' "
+            "AND table_name = %s AND column_name = 'role_name'",
+            (table,),
+        ).fetchone()
+        if exists is None:
+            continue
+        rows = connection.execute(
+            sql.SQL("SELECT DISTINCT role_name FROM {} WHERE role_name IS NOT NULL").format(
+                sql.Identifier("gobby_agent_auth", table)
+            )
+        ).fetchall()
+        names.update(str(row[0]) for row in rows)
+    return sorted(names)
 
 
 def cleanup_recorded_roles(run: RunDatabase, *, run_token: str) -> list[str]:
-    """Drop every role the run database records; return the dropped names."""
-    return []
+    """Drop every role the run database records; return the dropped names.
+
+    Every recorded name is checked against the schema's role pattern first; each matching role
+    that exists is dropped, and then any name that matches no managed role class fails the run.
+    """
+    if run_token not in run.name:
+        raise RoleProvenanceError((run.name,))
+    dropped: list[str] = []
+    with run.connect() as connection:
+        names = _recorded_role_names(connection)
+        unmatched = tuple(name for name in names if not ROLE_PATTERN.fullmatch(name))
+        for name in names:
+            if name in unmatched:
+                continue
+            row = connection.execute(
+                "SELECT 1 FROM pg_roles WHERE rolname = %s", (name,)
+            ).fetchone()
+            if row is None:
+                continue
+            for statement in role_drop_statements(name):
+                connection.execute(statement)
+            dropped.append(name)
+    if unmatched:
+        raise RoleProvenanceError(unmatched)
+    return dropped
 
 
 @contextmanager
 def role_cleanup(run: RunDatabase, *, run_token: str) -> Iterator[None]:
     """Run the recorded-role cleanup when the scope ends, on success and on failure."""
-    yield
+    try:
+        yield
+    finally:
+        cleanup_recorded_roles(run, run_token=run_token)

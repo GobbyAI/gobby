@@ -23,7 +23,9 @@ from tests.contracts.http_corpus import (
     PARITY_VALUES,
     SCHEMA_VERSIONS,
     CorpusError,
+    is_known_credential,
 )
+from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
 V3_DIR = Path(__file__).resolve().parent / "v3"
@@ -31,10 +33,18 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
 CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
-FIELD_NORMALIZERS = frozenset({"uuid_ordinal", "monotonic", "timestamp", "bytes", "none"})
+FIELD_NORMALIZERS = frozenset(
+    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
+)
+AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
 MCP_TRANSPORTS = frozenset({"http", "stdio", "rest"})
+TARGETS = frozenset({"front_door", "backend"})
+GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
+TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded", "debt", "scope"})
+_HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
+_OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
 STARTUP_KEYS = frozenset({"config", "channels", "secrets"})
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
@@ -50,6 +60,10 @@ V3_KEY_ORDER = (
     "family",
     "backend",
     "credential",
+    "target",
+    "daemon",
+    "group",
+    "tags",
     "ledger_key",
     "request",
     "invocation",
@@ -108,6 +122,14 @@ def load_manifest(corpus_dir: Path) -> dict[str, Any]:
         ):
             raise CorpusError(f"family {name!r} needs a parity and an origin")
     label = f"{corpus_dir.name}/{MANIFEST_NAME}"
+    shared = manifest.get("shared_families", [])
+    if not isinstance(shared, list) or not all(name in families for name in shared):
+        raise CorpusError(f"{label}: shared_families must name manifest families")
+    groups = manifest.get("groups", {})
+    if not isinstance(groups, dict) or not all(
+        family in families and isinstance(declared, dict) for family, declared in groups.items()
+    ):
+        raise CorpusError(f"{label}: groups must map manifest families to named groups")
     if "startup" in manifest:
         if version != 3:
             raise CorpusError(f"{label}: startup is valid only in schema 3")
@@ -130,7 +152,10 @@ def load_cases(corpus_dir: Path) -> list[dict[str, Any]]:
     for file_name in manifest["cases"]:
         case = _read_object(corpus_dir / file_name)
         _validate_case(case, file_name=file_name, version=version, families=families)
+        if version == 3:
+            _check_pilot_keys(case, file_name, manifest.get("groups", {}))
         cases.append(case)
+    _check_backend_twins(cases)
     return cases
 
 
@@ -179,7 +204,12 @@ def _validate_case(
         raise CorpusError(
             f"{file_name}: backend {case.get('backend')!r} is neither 'up' nor 'down'"
         )
-    if case.get("credential") not in CREDENTIALS:
+    known = (
+        case.get("credential") in CREDENTIALS
+        if version == 2
+        else is_known_credential(case.get("credential"))
+    )
+    if not known:
         raise CorpusError(f"{file_name}: credential {case.get('credential')!r} is unknown")
     if version == 2:
         _validate_schema_2(case, file_name)
@@ -279,7 +309,58 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
 
 
 def _is_seed_step(step: Any) -> bool:
-    return isinstance(step, dict) and len(step) == 1 and next(iter(step)) in {"http", "sql"}
+    if not isinstance(step, dict):
+        return False
+    if "git" in step:
+        return set(step) <= GIT_STEP_KEYS
+    return len(step) == 1 and next(iter(step)) in SEED_KINDS
+
+
+def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[str, Any]) -> None:
+    """The recording keys of a pilot case: its target, daemon, group and tags."""
+    if case.get("target", "front_door") not in TARGETS:
+        raise CorpusError(f"{file_name}: target {case.get('target')!r} is unknown")
+    if "daemon" in case and case["daemon"] != "own":
+        raise CorpusError(f"{file_name}: daemon must be 'own'")
+    if "group" in case:
+        if "daemon" in case:
+            raise CorpusError(f"{file_name}: a case names a daemon or a group, not both")
+        declared = groups.get(str(case.get("family")), {})
+        if not isinstance(declared, Mapping) or case["group"] not in declared:
+            raise CorpusError(f"{file_name}: group {case['group']!r} is not declared")
+    if "tags" in case:
+        _check_tags(case["tags"], file_name)
+
+
+def _check_tags(tags: Any, file_name: str) -> None:
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise CorpusError(f"{file_name}: tags must be a list of strings")
+    heads = [tag for tag in tags if tag.startswith("head:")]
+    if len(heads) != 1 or _HEAD_TAG.fullmatch(heads[0]) is None:
+        raise CorpusError(f"{file_name}: tags need exactly one head:<40 hex> tag")
+    for tag in tags:
+        if tag in heads:
+            continue
+        if _OBSERVED_TAG.fullmatch(tag) is not None:
+            continue
+        prefix, separator, rest = tag.partition(":")
+        if not separator or prefix not in TAG_PREFIXES or not rest:
+            raise CorpusError(f"{file_name}: tag {tag!r} is not in the tag vocabulary")
+
+
+def _check_backend_twins(cases: list[dict[str, Any]]) -> None:
+    """Every backend-target case has a front-door twin with its ledger key and request."""
+    front = [
+        (case.get("ledger_key"), json.dumps(case.get("request"), sort_keys=True))
+        for case in cases
+        if case.get("target", "front_door") != "backend"
+    ]
+    for case in cases:
+        if case.get("target") != "backend":
+            continue
+        pair = (case.get("ledger_key"), json.dumps(case.get("request"), sort_keys=True))
+        if pair not in front:
+            raise CorpusError(f"{case['name']}.json: a backend case has no front-door twin")
 
 
 def _check_request(case: Mapping[str, Any], file_name: str) -> None:
@@ -481,8 +562,10 @@ def _normalizer_spec(spec: Any, file_name: str) -> tuple[str, str | None]:
         raise CorpusError(f"{file_name}: normalizer {spec!r} is not a field normalizer")
     if not isinstance(name, str) or name not in FIELD_NORMALIZERS:
         raise CorpusError(f"{file_name}: normalizer {name!r} is not a field normalizer")
-    if after is not None and name != "timestamp":
-        raise CorpusError(f"{file_name}: only the timestamp normalizer takes 'after'")
+    if after is not None and name not in AFTER_NORMALIZERS:
+        raise CorpusError(
+            f"{file_name}: only the timestamp normalizer takes 'after' (and its rank form ts_rank)"
+        )
     return name, after
 
 

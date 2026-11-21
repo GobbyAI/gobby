@@ -106,8 +106,7 @@
               "key": "code_index.enabled"
             },
             "column": "value",
-            "before": "false",
-            "after": "true"
+            "change": "changed"
           }
         ]
       }

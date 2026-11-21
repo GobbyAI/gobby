@@ -5,6 +5,46 @@ use serde_json::Value;
 
 use super::corpus::CorpusError;
 
+/// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
+pub const V3_KEY_ORDER: [&str; 21] = [
+    "schema_version",
+    "name",
+    "kind",
+    "family",
+    "backend",
+    "credential",
+    "target",
+    "daemon",
+    "group",
+    "tags",
+    "ledger_key",
+    "request",
+    "invocation",
+    "seed",
+    "response",
+    "db_delta",
+    "side_effects",
+    "normalizers",
+    "mask",
+    "waiver",
+    "native_response",
+];
+
+/// The field normalizers a pointer may name (Python `FIELD_NORMALIZERS`).
+pub const FIELD_NORMALIZERS: [&str; 8] = [
+    "uuid_ordinal",
+    "monotonic",
+    "timestamp",
+    "bytes",
+    "none",
+    "ts_rank",
+    "seq_rank",
+    "alias",
+];
+
+/// The normalizers that take an `after` bound (Python `AFTER_NORMALIZERS`).
+pub const AFTER_NORMALIZERS: [&str; 2] = ["timestamp", "ts_rank"];
+
 /// The credentials that name no principal.
 pub const BARE_CREDENTIALS: [&str; 4] = ["none", "operator", "grant", "break_glass"];
 
@@ -42,15 +82,138 @@ pub const INVALID_FORMS: [&str; 12] = [
     "signed_reused_nonce",
 ];
 
+/// The per-case seed step kinds (Python `SEED_KINDS`).
+pub const SEED_KINDS: [&str; 6] = ["http", "sql", "project", "principal", "git", "team"];
+
+const TARGETS: [&str; 2] = ["front_door", "backend"];
+const TAG_PREFIXES: [&str; 5] = [
+    "intent_review",
+    "known_bad_candidate",
+    "set_recorded",
+    "debt",
+    "scope",
+];
+
 /// Whether `name` is a bare credential, `<kind>:<label>` with a `[a-z][a-z0-9_]*` label, or
 /// `invalid:<form>`.
 pub fn is_known_credential(name: &str) -> bool {
-    let _ = name;
-    false
+    if BARE_CREDENTIALS.contains(&name) {
+        return true;
+    }
+    let Some((kind, rest)) = name.split_once(':') else {
+        return false;
+    };
+    if kind == "invalid" {
+        return INVALID_FORMS.contains(&rest);
+    }
+    CREDENTIAL_KINDS.contains(&kind) && is_label(rest)
+}
+
+fn is_label(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|first| first.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The keys a `git` seed step may carry beside `git`.
+const GIT_STEP_KEYS: [&str; 3] = ["git", "worktrees", "dirty"];
+
+/// Whether one seed step is a single object of a known seed kind, or a `git` step with its
+/// `worktrees` and `dirty` keys.
+pub fn is_seed_step(step: &Value) -> bool {
+    step.as_object().is_some_and(|map| {
+        let single = map.len() == 1 && map.keys().all(|key| SEED_KINDS.contains(&key.as_str()));
+        let git =
+            map.contains_key("git") && map.keys().all(|key| GIT_STEP_KEYS.contains(&key.as_str()));
+        single || git
+    })
+}
+
+/// The case's `target`, `front_door` when the key is omitted.
+pub fn target_of(case: &Value) -> String {
+    case.get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("front_door")
+        .to_owned()
+}
+
+fn refuse(case: &Value, detail: impl Into<String>) -> CorpusError {
+    let name = case
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("<unnamed>");
+    CorpusError::Shape {
+        case: name.to_owned(),
+        detail: detail.into(),
+    }
 }
 
 /// Refuse a pilot key or seed step the format does not allow.
 pub fn check_pilot_keys(case: &Value) -> Result<(), CorpusError> {
-    let _ = case;
+    if let Some(target) = case.get("target")
+        && !target
+            .as_str()
+            .is_some_and(|value| TARGETS.contains(&value))
+    {
+        return Err(refuse(case, format!("target {target} is unknown")));
+    }
+    if let Some(daemon) = case.get("daemon") {
+        if daemon.as_str() != Some("own") {
+            return Err(refuse(case, "daemon must be 'own'"));
+        }
+        if case.get("group").is_some() {
+            return Err(refuse(case, "a case names a daemon or a group, not both"));
+        }
+    }
+    if let Some(group) = case.get("group")
+        && group.as_str().is_none_or(str::is_empty)
+    {
+        return Err(refuse(case, "group must name a declared group"));
+    }
+    if let Some(tags) = case.get("tags") {
+        check_tags(case, tags)?;
+    }
     Ok(())
+}
+
+fn check_tags(case: &Value, tags: &Value) -> Result<(), CorpusError> {
+    let tags: Vec<&str> = tags
+        .as_array()
+        .and_then(|items| items.iter().map(Value::as_str).collect())
+        .ok_or_else(|| refuse(case, "tags must be a list of strings"))?;
+    let heads: Vec<&&str> = tags.iter().filter(|tag| tag.starts_with("head:")).collect();
+    let head_ok = |tag: &str| {
+        let hex = &tag["head:".len()..];
+        hex.len() == 40
+            && hex
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    };
+    if heads.len() != 1 || !head_ok(heads[0]) {
+        return Err(refuse(case, "tags need exactly one head:<40 hex> tag"));
+    }
+    for tag in tags {
+        if tag.starts_with("head:") || is_observed_tag(tag) {
+            continue;
+        }
+        let known = tag
+            .split_once(':')
+            .is_some_and(|(prefix, rest)| TAG_PREFIXES.contains(&prefix) && !rest.is_empty());
+        if !known {
+            return Err(refuse(
+                case,
+                format!("tag {tag:?} is not in the tag vocabulary"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_observed_tag(tag: &str) -> bool {
+    tag.strip_prefix("observed:after_tool_raised:")
+        .is_some_and(|class| {
+            let mut chars = class.chars();
+            chars.next().is_some_and(|first| first.is_ascii_uppercase())
+                && chars.all(|c| c.is_ascii_alphanumeric())
+        })
 }

@@ -8,11 +8,16 @@ client, with an empty cookie jar, is kept per credential.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+from tests.contracts import pilot_policy
+
+LOOPBACK = "127.0.0.1"
 
 
 class PolicyTransport(httpx.BaseTransport):
@@ -35,8 +40,42 @@ class PolicyTransport(httpx.BaseTransport):
 
     def bind(self, case: Mapping[str, Any]) -> None:
         """Check the following requests against ``case``."""
+        self._case = case
+
+    @contextmanager
+    def declaring(
+        self, step: Mapping[str, Any], *, credential: str | None = None
+    ) -> Iterator[None]:
+        """Check the requests inside the block against one step of the bound case.
+
+        A seed step or a recipe-minting request is declared under the owning case's name with
+        its own method, path and credential, so it passes the same checks as the case request.
+        """
+        owner = self._case
+        declared = {
+            "name": owner.get("name"),
+            "target": owner.get("target"),
+            "credential": credential if credential is not None else step.get("credential"),
+            "request": {
+                "method": step.get("method"),
+                "path": step.get("path"),
+                "headers": dict(step.get("headers") or {}),
+            },
+        }
+        self._case = declared
+        try:
+            yield
+        finally:
+            self._case = owner
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        pilot_policy.check_send(
+            request,
+            case=self._case,
+            run_root=self._run_root,
+            origin=self._origin,
+            policy=self._policy,
+        )
         return self._inner.handle_request(request)
 
     def close(self) -> None:
@@ -47,24 +86,59 @@ class ClientPool:
     """One policy client per credential on one origin."""
 
     def __init__(
-        self, origin: str, *, run_root: Path, transport: httpx.BaseTransport | None = None
+        self,
+        origin: str,
+        *,
+        run_root: Path,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 30.0,
+        policy: Mapping[str, Any] | None = None,
     ) -> None:
         self._origin = origin
         self._run_root = run_root
-        inner = transport if transport is not None else httpx.HTTPTransport()
-        self._shared = httpx.Client(
-            base_url=origin,
-            transport=PolicyTransport(inner, case={}, run_root=run_root, origin=origin),
-        )
+        self._inner = transport if transport is not None else httpx.HTTPTransport()
+        self._timeout = timeout
+        self._policy = policy
+        self._clients: dict[str, httpx.Client] = {}
 
     def client(self, case: Mapping[str, Any]) -> httpx.Client:
         """The client for the case's credential, bound to ``case``."""
-        return self._shared
+        credential = str(case.get("credential", "none"))
+        client = self._clients.get(credential)
+        if client is None:
+            transport = PolicyTransport(
+                self._inner,
+                case=case,
+                run_root=self._run_root,
+                origin=self._origin,
+                policy=self._policy,
+            )
+            client = httpx.Client(
+                base_url=self._origin,
+                transport=transport,
+                trust_env=False,
+                follow_redirects=False,
+                timeout=self._timeout,
+            )
+            self._clients[credential] = client
+        transport_of(client).bind(case)
+        return client
 
     def close(self) -> None:
-        self._shared.close()
+        for client in self._clients.values():
+            client.close()
+        self._clients.clear()
+        self._inner.close()
+
+
+def transport_of(client: httpx.Client) -> PolicyTransport:
+    """The policy transport a pool client sends through."""
+    transport = client._transport
+    if not isinstance(transport, PolicyTransport):
+        raise pilot_policy.SendRefusedError("the client does not send through the policy")
+    return transport
 
 
 def ws_connect_arguments(ws_port: int) -> tuple[str, dict[str, Any]]:
     """The URI and keyword arguments of every WebSocket connection the recorder opens."""
-    return "", {}
+    return f"ws://{LOOPBACK}:{ws_port}/", {"proxy": None}

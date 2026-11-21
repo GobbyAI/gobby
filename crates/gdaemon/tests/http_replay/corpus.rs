@@ -15,6 +15,8 @@ use std::path::Path;
 use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
+use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
+use super::corpus_pilot::{check_pilot_keys, is_known_credential, is_seed_step, target_of};
 use super::normalize::parse_unordered;
 
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
@@ -26,27 +28,6 @@ const MANIFEST_FILE: &str = "manifest.json";
 /// JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them
 /// (Python `V3_NON_CASE_FILES`).
 const V3_NON_CASE_FILES: [&str; 1] = ["grant_encoding.json"];
-
-/// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
-const V3_KEY_ORDER: [&str; 17] = [
-    "schema_version",
-    "name",
-    "kind",
-    "family",
-    "backend",
-    "credential",
-    "ledger_key",
-    "request",
-    "invocation",
-    "seed",
-    "response",
-    "db_delta",
-    "side_effects",
-    "normalizers",
-    "mask",
-    "waiver",
-    "native_response",
-];
 
 /// The schema 3 keys every case carries (Python `V3_REQUIRED_KEYS`).
 const V3_REQUIRED_KEYS: [&str; 8] = [
@@ -67,7 +48,6 @@ const CHANNELS: [&str; 4] = [
     "files_home_write",
     "provider_edge",
 ];
-const FIELD_NORMALIZERS: [&str; 5] = ["uuid_ordinal", "monotonic", "timestamp", "bytes", "none"];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
 const ORIGIN_VALUES: [&str; 2] = ["python", "gdaemon"];
@@ -90,6 +70,8 @@ pub struct Case {
     pub family: String,
     /// `up` or `down`.
     pub backend: String,
+    /// `front_door` (the default) or `backend`: the listener the case's request is sent to.
+    pub target: String,
     /// The exact ledger key. Present on every schema 3 case; absent on schema 2 cases.
     pub ledger_key: Option<String>,
     /// The request of an HTTP case, in the recorded request shape.
@@ -167,7 +149,11 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         ));
     }
     let credential = required_str(value, &name, "credential")?;
-    if !CREDENTIALS.contains(&credential.as_str()) {
+    let known = match schema_version {
+        2 => CREDENTIALS.contains(&credential.as_str()),
+        _ => is_known_credential(&credential),
+    };
+    if !known {
         return Err(shape(
             &name,
             format!("credential {credential:?} is unknown"),
@@ -242,6 +228,7 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         check_response(&name, kind, response)?;
     }
     if schema_version == 3 {
+        check_pilot_keys(value)?;
         check_v3_optional(value, &name)?;
         check_mask_resolves(value, &name)?;
     }
@@ -255,6 +242,7 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         kind,
         family,
         backend,
+        target: target_of(value),
         ledger_key,
         request,
         invocation,
@@ -316,11 +304,6 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         check_side_effect(case, &effect)?;
     }
     Ok(())
-}
-
-fn is_seed_step(step: &Value) -> bool {
-    step.as_object()
-        .is_some_and(|map| map.len() == 1 && map.keys().all(|key| key == "http" || key == "sql"))
 }
 
 /// The schema 3 order rules of one `db_delta` entry (Python `_check_db_delta`): the table, the
@@ -469,7 +452,7 @@ fn normalizer_spec(spec: &Value, case: &str) -> Result<(String, Option<String>),
             format!("normalizer {name:?} is not a field normalizer"),
         ));
     }
-    if after.is_some() && name != "timestamp" {
+    if after.is_some() && !AFTER_NORMALIZERS.contains(&name.as_str()) {
         return Err(shape(case, "only the timestamp normalizer takes 'after'"));
     }
     Ok((name, after))

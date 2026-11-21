@@ -23,6 +23,13 @@ Normalizers (names are exact):
   window ``[start, end]``. Any other value fails, including one outside the window. The optional
   ``after`` names a sibling column of the same row or capture item; the value must not be earlier
   than that sibling. ``after`` is only legal on db_delta normalizers.
+- ``ts_rank``: an in-window ISO-8601 timestamp becomes ``@ts:<r>@``, where ``r`` is its dense rank
+  among every ``ts_rank`` value of the unit (equal instants share a rank). It takes ``after`` like
+  ``timestamp``, and any unit may use it.
+- ``seq_rank``: an integer, a decimal or a decimal string becomes ``@seq:<r>@``, its dense rank
+  among every ``seq_rank`` value of the unit. Any other value fails as "is not a number".
+- ``alias``: a string that is not a UUID becomes ``@alias:<n>@``, ``n`` its first-appearance index
+  in unit order (one counter per unit, separate from ``uuid_ordinal``). A UUID fails.
 - ``bytes`` and ``none``: identity. ``bytes`` marks terminal, envelope and grant fields.
 - ``set`` is not a field normalizer. A db_delta table with ``order: "set"`` is sorted by its key
   (by the JSON text of each key value, in key order) before its unit is normalized.
@@ -47,7 +54,11 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-FIELD_NORMALIZERS = frozenset({"uuid_ordinal", "monotonic", "timestamp", "bytes", "none"})
+FIELD_NORMALIZERS = frozenset(
+    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
+)
+AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
+RANKED = frozenset({"ts_rank", "seq_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -137,8 +148,8 @@ def _spec(spec: Any) -> tuple[str, str | None]:
         raise NormalizationError(f"normalizer {spec!r} is not a field normalizer")
     if name not in FIELD_NORMALIZERS:
         raise NormalizationError(f"normalizer {name!r} is not a field normalizer")
-    if after is not None and name != "timestamp":
-        raise NormalizationError("only the timestamp normalizer takes 'after'")
+    if after is not None and name not in AFTER_NORMALIZERS:
+        raise NormalizationError("only the timestamp and ts_rank normalizers take 'after'")
     return name, after
 
 
@@ -166,15 +177,47 @@ def _sequence_value(value: Any, where: str) -> int:
     raise NormalizationError(f"monotonic needs an integer at {where}")
 
 
+def _number(value: Any, where: str) -> Decimal:
+    if isinstance(value, bool):
+        raise NormalizationError(f"seq_rank at {where}: {value!r} is not a number")
+    if isinstance(value, int | float | Decimal):
+        return Decimal(str(value))
+    if isinstance(value, str):
+        try:
+            parsed = Decimal(value)
+        except ArithmeticError:
+            parsed = None
+        if parsed is not None and parsed.is_finite():
+            return parsed
+    raise NormalizationError(f"seq_rank at {where}: {value!r} is not a number")
+
+
 class _Ordinals:
-    """First-appearance numbering of UUIDs within one normalization unit."""
+    """First-appearance numbering of UUIDs and aliases, and the rank sets, of one unit."""
 
     def __init__(self) -> None:
         self._seen: dict[str, int] = {}
+        self._aliases: dict[str, int] = {}
+        self.ranked: dict[str, list[tuple[Any, str, Any]]] = {name: [] for name in RANKED}
 
     def token(self, value: str) -> str:
         number = self._seen.setdefault(value, len(self._seen) + 1)
         return f"@uuid:{number}@"
+
+    def alias(self, value: str) -> str:
+        number = self._aliases.setdefault(value, len(self._aliases) + 1)
+        return f"@alias:{number}@"
+
+    def write_ranks(self) -> None:
+        """Replace every ranked value of the unit by its dense rank."""
+        prefixes = {"ts_rank": "ts", "seq_rank": "seq"}
+        for name, entries in self.ranked.items():
+            order = sorted({key for _container, _token, key in entries})
+            ranks = {key: index + 1 for index, key in enumerate(order)}
+            for container, token, key in entries:
+                index = int(token) if isinstance(container, list) else token
+                container[index] = f"@{prefixes[name]}:{ranks[key]}@"
+            entries.clear()
 
 
 def _replacement(
@@ -195,15 +238,23 @@ def _replacement(
         if not (isinstance(value, str) and _UUID.fullmatch(value)):
             raise NormalizationError(f"uuid_ordinal needs a canonical UUID at {where}")
         return value
-    if name == "timestamp":
-        parsed = _timestamp(value, f"timestamp at {where}", window)
+    if name in AFTER_NORMALIZERS:
+        parsed = _timestamp(value, f"{name} at {where}", window)
         if after is not None:
             if siblings is None or after not in siblings:
                 raise NormalizationError(f"after names no column {after!r} for {where}")
             earlier = _timestamp(siblings[after], f"after column {after!r}", window)
             if parsed < earlier:
                 raise NormalizationError(f"{where} is earlier than its after column {after!r}")
-        return "@ts@"
+        return "@ts@" if name == "timestamp" else parsed
+    if name == "seq_rank":
+        return _number(value, where)
+    if name == "alias":
+        if not isinstance(value, str):
+            raise NormalizationError(f"alias needs a string at {where}")
+        if _UUID.fullmatch(value.lower()):
+            raise NormalizationError(f"alias refuses a UUID at {where}")
+        return value
     return value
 
 
@@ -248,9 +299,14 @@ def _apply_rules(
         )
         if name == "uuid_ordinal":
             value = ordinals.token(value)
+        elif name == "alias":
+            value = ordinals.alias(value)
+        elif name in RANKED:
+            ordinals.ranked[name].append((container, token, value))
+            continue
         writes.append((container, token, value))
     for container, token, value in writes:
-        container[token] = value
+        container[int(token) if isinstance(container, list) else token] = value
     return monotonic
 
 
@@ -311,15 +367,17 @@ def normalize_document(document: Any, normalizers: Mapping[str, Any], *, window:
     for pointer, key in sorted(collections.items(), key=lambda item: item[0].count("/")):
         if key is not None:
             _sort_collection(out, pointer, key)
+    ordinals = _Ordinals()
     _apply_rules(
         out,
         {pointer: spec for pointer, spec in normalizers.items() if collections[pointer] is None},
         window=window,
-        ordinals=_Ordinals(),
+        ordinals=ordinals,
         sequence=False,
         allow_after=False,
         where_prefix="",
     )
+    ordinals.write_ranks()
     return out
 
 
@@ -350,6 +408,7 @@ def _normalize_items(
         )
     if monotonic:
         _check_monotonic(out, monotonic, where)
+    ordinals.write_ranks()
     return out
 
 

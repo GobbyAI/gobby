@@ -40,6 +40,21 @@ ORIGIN_VALUES = frozenset({"python", "gdaemon"})
 BACKEND_VALUES = frozenset({"up", "down"})
 CREDENTIALS = frozenset({"none", "operator", "grant"})
 SCHEMA_VERSIONS = frozenset({2, 3})
+
+
+def is_known_credential(credential: Any) -> bool:
+    """Whether ``credential`` names a recipe: a bare name, ``<kind>:<label>`` or an invalid form."""
+    from tests.contracts.recorder_v3_credentials import CredentialError, parse_credential
+
+    if not isinstance(credential, str):
+        return False
+    try:
+        parse_credential(credential)
+    except CredentialError:
+        return False
+    return True
+
+
 RESPONSE_HEADER_ALLOWLIST = (
     "cache-control",
     "content-type",

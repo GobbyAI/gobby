@@ -10,17 +10,28 @@ only a derived marker.
 
 from __future__ import annotations
 
+import json
+import re
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from tests.contracts.recorder_v3_redact import SecretRegistry
+from tests.contracts.normalizers_v3 import Window
+from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets
 
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 
 MCP_LOG_NAME = "mcp.log"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+OWN_PREFIX = "own:"
+_HEAD_LINE = re.compile(
+    rb"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[,.]\d+)? - [A-Z]+ +- \S+ - (?P<message>.*)$"
+)
+_RAISED = re.compile(rb"^(?P<name>[A-Za-z_][\w.]*): ")
 
 
 class ReplayMismatchError(AssertionError):
@@ -48,6 +59,7 @@ class Collected:
 
     response: Any
     tags: tuple[str, ...] = ()
+    window: Window | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -86,12 +98,31 @@ class GroupPlan:
 
 def group_key(case: Mapping[str, Any], manifest: Mapping[str, Any]) -> str:
     """The daemon group a case runs in: its family, a named group, or its own daemon."""
-    return ""
+    family = str(case.get("family", ""))
+    if case.get("daemon") == "own" or family not in manifest.get("shared_families", []):
+        return f"{OWN_PREFIX}{case['name']}"
+    if "group" in case:
+        return f"{family}/{case['group']}"
+    return family
 
 
 def plan_groups(cases: Sequence[Mapping[str, Any]], manifest: Mapping[str, Any]) -> GroupPlan:
     """Group a family's cases by daemon, keeping manifest order inside each group."""
-    return GroupPlan()
+    groups: dict[str, list[str]] = {}
+    for case in cases:
+        groups.setdefault(group_key(case, manifest), []).append(str(case["name"]))
+    return GroupPlan(groups=groups)
+
+
+def _group_startup(
+    group: str, family: str, manifest: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    startup: Mapping[str, Any] | None = manifest.get("startup", {}).get(family)
+    if "/" in group and not group.startswith(OWN_PREFIX):
+        named = manifest.get("groups", {}).get(family, {}).get(group.split("/", 1)[1], {})
+        merged = {**(startup or {}), **dict(named)}
+        return merged or None
+    return startup
 
 
 def after_tool_raise_marker(
@@ -102,7 +133,42 @@ def after_tool_raise_marker(
     Returns ``{"present": bool, "exception_class": str | None}`` and nothing else: no log text
     leaves this function.
     """
-    return {"present": False, "exception_class": None}
+    if end < start or start < 0:
+        raise MarkerWindowError("the log window ends before it starts")
+    size = log_path.stat().st_size if log_path.exists() else 0
+    if size < end:
+        raise MarkerWindowError("the log is shorter than the window; it was rotated")
+    with log_path.open("rb") as stream:
+        stream.seek(start)
+        window = stream.read(end - start)
+    wanted = f"Workflow after_tool evaluation failed for {server}/{tool}:".encode()
+    records: list[list[bytes]] = []
+    for line in window.splitlines():
+        head = _HEAD_LINE.match(line)
+        if head is not None:
+            records.append([head.group("message")])
+        elif records:
+            records[-1].append(line)
+    matching = [record for record in records if record[0].startswith(wanted)]
+    if len(matching) > 1:
+        raise MarkerWindowError(f"{len(matching)} matching records lie in the window")
+    if not matching:
+        return {"present": False, "exception_class": None}
+    raised: str | None = None
+    for line in reversed(matching[0][1:]):
+        found = _RAISED.match(line)
+        if found is not None:
+            raised = found.group("name").decode().rsplit(".", 1)[-1]
+            break
+    return {"present": True, "exception_class": raised}
+
+
+def _route(case: Mapping[str, Any]) -> str:
+    request = case.get("request")
+    if isinstance(request, Mapping):
+        return f"{request.get('method')} {request.get('path')}"
+    invocation = case.get("invocation") or {}
+    return f"POST /api/mcp/{invocation.get('server')}/tools/{invocation.get('tool')}"
 
 
 def collect_redact_normalize(
@@ -114,7 +180,55 @@ def collect_redact_normalize(
     log_size: Callable[[Path], int] | None = None,
 ) -> Collected:
     """Collect one case's raw answer from ``daemon``, redact it, normalize it."""
-    return Collected(response=daemon.send(case))
+    from tests.contracts.recorder_v3 import _normalize_response
+
+    observed = after_pass_observation is not None and case.get(
+        "name"
+    ) in after_pass_observation.get("cases", [])
+    log = daemon.run_home / "logs" / MCP_LOG_NAME
+    size = log_size or (lambda path: path.stat().st_size if path.exists() else 0)
+    tags: tuple[str, ...] = ()
+    started = datetime.now(UTC)
+    if observed:
+        assert after_pass_observation is not None
+        before = size(log)
+        raw = daemon.send(case)
+        after = size(log)
+        marker = after_tool_raise_marker(
+            log,
+            before,
+            after,
+            server=str(after_pass_observation["server"]),
+            tool=str(after_pass_observation["tool"]),
+        )
+        if marker["present"]:
+            tags = (f"observed:after_tool_raised:{marker['exception_class']}",)
+    else:
+        raw = daemon.send(case)
+    window = Window(start=started, end=datetime.now(UTC))
+    capture_response_secrets(
+        daemon.registry, raw, route=_route(case), fields=response_secret_fields or ()
+    )
+    redacted = daemon.registry.redact(raw)
+    return Collected(response=_normalize_response(case, redacted, window), tags=tags, window=window)
+
+
+def _differing_pointers(left: Any, right: Any, prefix: str = "") -> list[str]:
+    """The JSON pointers at which two documents differ; no value is named."""
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        found: list[str] = []
+        for key in sorted(set(left) | set(right), key=str):
+            if key not in left or key not in right:
+                found.append(f"{prefix}/{key}")
+            else:
+                found.extend(_differing_pointers(left[key], right[key], f"{prefix}/{key}"))
+        return found
+    if isinstance(left, list) and isinstance(right, list) and len(left) == len(right):
+        found = []
+        for index, (one, two) in enumerate(zip(left, right, strict=True)):
+            found.extend(_differing_pointers(one, two, f"{prefix}/{index}"))
+        return found
+    return [] if left == right else [prefix or "/"]
 
 
 def replay_case(
@@ -125,6 +239,76 @@ def replay_case(
     response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """Replay one committed case on ``daemon``; raise ReplayMismatchError on a difference."""
+    from tests.contracts import pilot_scan
+
+    collected = collect_redact_normalize(
+        case,
+        daemon=daemon,
+        after_pass_observation=after_pass_observation,
+        response_secret_fields=response_secret_fields,
+    )
+    text = json.dumps(collected.response, sort_keys=True)
+    hits = len(daemon.registry.remaining_hits(text)) + len(pilot_scan.find_shapes(text))
+    pointers = _differing_pointers(collected.response, case.get("response"))
+    if hits or pointers:
+        raise ReplayMismatchError(
+            f"{case.get('name')}: {hits} secret-shaped value(s) remain after redaction; "
+            f"the answer differs at {pointers[:20]}"
+        )
+
+
+def _recording_head() -> str:
+    result = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def _templates(family: str, corpus_dir: Path, manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    from tests.contracts.recorder_v3 import read_template
+
+    templates = [
+        read_template(corpus_dir / "templates" / str(name)) for name in manifest.get("cases", [])
+    ]
+    return [template for template in templates if template.get("family") == family]
+
+
+def _seed_registry(registry: SecretRegistry, daemon: RecorderDaemon, run: Any) -> None:
+    """Register every secret the run holds before its first case."""
+    from tests.contracts.recorder_v3_redact import seed_from_run_home
+
+    seed_from_run_home(registry, run_home=daemon.home, database_url=run.url)
+    with run.connect() as connection:
+        rows = connection.execute(
+            "SELECT deployment_token, grant_signing_secret FROM deployment_runtime"
+        ).fetchall()
+    for token, secret in rows:
+        if secret:
+            registry.register(str(secret), "grant_signing_secret")
+        if token:
+            registry.confine(str(token), "deployment_token")
+    registry.register(daemon.test_user_password, "test_user_password")
+    registry.register(daemon.test_user_password_hash, "test_user_password_hash")
+
+
+def _with_head(case: dict[str, Any], head: str) -> dict[str, Any]:
+    from tests.contracts.corpus_v3 import V3_KEY_ORDER
+
+    tags = [tag for tag in case.get("tags", []) if not str(tag).startswith("head:")]
+    merged = {**case, "tags": [f"head:{head}", *tags]}
+    return {key: merged[key] for key in V3_KEY_ORDER if key in merged}
+
+
+def _daemon_write_lines(run_root: Path) -> list[str]:
+    from tests.contracts.recorder_v3_isolation import daemon_write_log
+
+    log = daemon_write_log(run_root)
+    if not log.exists():
+        return []
+    return [str(json.loads(line)) for line in log.read_text().splitlines() if line.strip()]
 
 
 def record_family(
@@ -137,4 +321,56 @@ def record_family(
     hooks: RecordHooks | None = None,
 ) -> FamilyRecording:
     """Record every template of one family, group by group, in manifest or reverse order."""
-    return FamilyRecording()
+    from tests.contracts import recorder_v3, recorder_v3_isolation
+
+    hooks = hooks or RecordHooks()
+    manifest = json.loads((corpus_dir / "manifest.json").read_text())
+    templates = {str(t["name"]): t for t in _templates(family, corpus_dir, manifest)}
+    plan = plan_groups(list(templates.values()), manifest)
+    home = real_home if real_home is not None else recorder_v3_isolation.real_home()
+    head = _recording_head()
+    scratch.mkdir(parents=True, exist_ok=True)
+    recorded: list[RecordedCase] = []
+    in_process: list[str] = []
+    daemon_writes: list[str] = []
+    for index, (group, names) in enumerate(plan.groups.items()):
+        run_root = scratch / f"group-{index}"
+        ordered = list(reversed(names)) if reverse else list(names)
+        audit_log = scratch / f"group-{index}-in-process.log"
+        with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
+            with recorder_v3.open_run_database() as run:
+                token = run.name.rsplit("_", 1)[1][:8]
+                with (
+                    recorder_v3_isolation.role_cleanup(run, run_token=token),
+                    recorder_v3_isolation.isolated_recorder_daemon(
+                        run, run_root=run_root, startup=_group_startup(group, family, manifest)
+                    ) as daemon,
+                ):
+                    assert daemon is not None
+                    registry = SecretRegistry()
+                    _seed_registry(registry, daemon, run)
+                    if hooks.on_started is not None:
+                        hooks.on_started(daemon, registry)
+                    for name in ordered:
+                        case = recorder_v3.record_template(
+                            run,
+                            daemon,
+                            templates[name],
+                            operator=daemon.operator_headers(),
+                            scratch=scratch,
+                            registry=registry,
+                        )
+                        entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
+                        recorded.append(entry)
+                        if hooks.on_case is not None:
+                            hooks.on_case(entry, daemon)
+            if audit is not None:
+                in_process.extend(audit.writes)
+        daemon_writes.extend(_daemon_write_lines(run_root))
+    by_order = {name: position for position, name in enumerate(templates)}
+    recorded.sort(key=lambda entry: by_order[entry.name])
+    return FamilyRecording(
+        cases=tuple(recorded),
+        in_process_writes=tuple(in_process),
+        daemon_writes=tuple(daemon_writes),
+    )

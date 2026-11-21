@@ -8,11 +8,15 @@
 //! reported only when its normalized before and after values differ, and a changed entry's key is
 //! the normalized key. Rows are sorted by identity, so a permuted snapshot gives the same value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
 
-use super::normalize::{NormalizeError, Spec, Window, normalize_images, parse_order, parse_spec};
+use super::normalize::{
+    NormalizeError, Normalizer, Spec, Window, normalize_images, parse_order, parse_spec,
+};
 
 /// One table row, keyed by column name. Its columns keep the order the snapshot read them in,
 /// which the `uuid_ordinal` numbering follows.
@@ -189,23 +193,48 @@ pub fn table_delta(
     let rules = rules_of(entry)?;
     let before_by = index_rows(&key, before)?;
     let after_by = index_rows(&key, after)?;
+    let table = entry
+        .get("table")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let denied = denied_columns(table, before.iter().chain(after));
+    check_denied_keys(&key, &denied, &rules)?;
 
-    let mut added: Vec<Value> = Vec::new();
-    for (identity, row) in &after_by {
-        if !before_by.contains_key(identity) {
-            added.push(Value::Object(Row::clone(row)));
-        }
-    }
-    let mut removed: Vec<Value> = Vec::new();
-    for (identity, row) in &before_by {
-        if !after_by.contains_key(identity) {
-            removed.push(Value::Object(Row::clone(row)));
-        }
-    }
+    // `set` lists rows by identity; `as_recorded` keeps the snapshot's own order.
+    let as_recorded = order == super::normalize::Order::AsRecorded;
+    let only_in =
+        |rows: &[Row], by: &BTreeMap<Identity, &Row>, other: &BTreeMap<Identity, &Row>| {
+            let mut out: Vec<Value> = Vec::new();
+            if as_recorded {
+                for row in rows {
+                    if !other.contains_key(&identity_of(&key, row)) {
+                        out.push(Value::Object(row.clone()));
+                    }
+                }
+            } else {
+                for (identity, row) in by {
+                    if !other.contains_key(identity) {
+                        out.push(Value::Object(Row::clone(row)));
+                    }
+                }
+            }
+            out
+        };
+    let added = only_in(after, &after_by, &before_by);
+    let removed = only_in(before, &before_by, &after_by);
+    // Changed pairs follow the before snapshot under `as_recorded`, identity order under `set`.
+    let pair_order: Vec<Identity> = if as_recorded {
+        before.iter().map(|row| identity_of(&key, row)).collect()
+    } else {
+        before_by.keys().cloned().collect()
+    };
     let mut pairs: Vec<(&Row, &Row)> = Vec::new();
-    for (identity, old) in &before_by {
-        if let Some(new) = after_by.get(identity).copied().filter(|new| new != old) {
-            pairs.push((*old, new));
+    for identity in &pair_order {
+        let (Some(old), Some(new)) = (before_by.get(identity), after_by.get(identity)) else {
+            continue;
+        };
+        if new != old {
+            pairs.push((*old, *new));
         }
     }
 
@@ -221,7 +250,7 @@ pub fn table_delta(
     let (removed_out, rest) = rest.split_at(removed.len());
     let (old_out, new_out) = rest.split_at(pairs.len());
     let mut changed = Vec::new();
-    for (old_row, new_row) in old_out.iter().zip(new_out) {
+    for ((old_row, new_row), (raw_old, raw_new)) in old_out.iter().zip(new_out).zip(&pairs) {
         // Every image is an object: each one was built from a row above.
         let (Some(old_fields), Some(new_fields)) = (old_row.as_object(), new_row.as_object())
         else {
@@ -232,7 +261,16 @@ pub fn table_delta(
         for column in columns {
             let before_value = old_fields.get(column);
             let after_value = new_fields.get(column);
-            if before_value != after_value {
+            if denied.contains(column) && !key.contains(column) {
+                // A denied column's change is detected on the raw values and never shown.
+                if raw_old.get(column) != raw_new.get(column) {
+                    changed.push(json!({
+                        "key": key_map(old_fields, &key),
+                        "column": column,
+                        "change": "changed",
+                    }));
+                }
+            } else if before_value != after_value {
                 changed.push(json!({
                     "key": key_map(old_fields, &key),
                     "column": column,
@@ -242,7 +280,134 @@ pub fn table_delta(
             }
         }
     }
-    Ok(json!({"added": added_out, "removed": removed_out, "changed": changed}))
+    let deny = |images: &[Value]| -> Vec<Value> {
+        images
+            .iter()
+            .map(|image| match image {
+                Value::Object(fields) => Value::Object(
+                    fields
+                        .iter()
+                        .map(|(column, value)| {
+                            let hidden = denied.contains(column) && !key.contains(column);
+                            (
+                                column.clone(),
+                                if hidden { json!(DENIED) } else { value.clone() },
+                            )
+                        })
+                        .collect(),
+                ),
+                other => other.clone(),
+            })
+            .collect()
+    };
+    Ok(json!({"added": deny(added_out), "removed": deny(removed_out), "changed": changed}))
+}
+
+/// The value a denied column shows in an added or removed image.
+const DENIED: &str = "@denied@";
+/// The normalizers that turn a denied key column into a token.
+const KEY_TOKEN_NORMALIZERS: [Normalizer; 2] = [Normalizer::UuidOrdinal, Normalizer::Alias];
+
+fn identity_of(key: &[String], row: &Row) -> Identity {
+    key.iter()
+        .map(|column| row.get(column).map(identity_text).unwrap_or_default())
+        .collect()
+}
+
+/// The recorder's column denylist, built from the disposition table as Python builds it
+/// (`secret_dispositions.recorder_denylist`).
+struct Denylist {
+    regex: fancy_regex::Regex,
+    whole_tables: BTreeSet<String>,
+    denied: BTreeSet<String>,
+    shows: BTreeSet<String>,
+}
+
+fn denylist() -> &'static Denylist {
+    static TABLE: OnceLock<Denylist> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/contracts/secret_dispositions.json");
+        let file: Value = serde_json::from_slice(&std::fs::read(&path).expect("read dispositions"))
+            .expect("the disposition table is JSON");
+        let pattern = file["column_regex"].as_str().expect("column_regex");
+        let regex = fancy_regex::Regex::new(pattern).expect("the column regex compiles");
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let whole_tables = file["whole_tables"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|pair| format!("{}.{}", text(&pair[0]), text(&pair[1])))
+            .collect();
+        let mut denied = BTreeSet::new();
+        let mut shows = BTreeSet::new();
+        for entry in file["entries"].as_array().into_iter().flatten() {
+            let name = format!(
+                "{}.{}.{}",
+                text(&entry["schema"]),
+                text(&entry["table"]),
+                text(&entry["column"])
+            );
+            match entry["recorder"].as_str() {
+                Some("deny") => {
+                    denied.insert(name);
+                }
+                Some("show") if regex.is_match(&text(&entry["column"])).unwrap_or(false) => {
+                    shows.insert(name);
+                }
+                _ => {}
+            }
+        }
+        Denylist {
+            regex,
+            whole_tables,
+            denied,
+            shows,
+        }
+    })
+}
+
+/// Whether the recorder replaces `column` of `table` (schema-qualified, or `public`).
+fn column_denied(table: &str, column: &str) -> bool {
+    let list = denylist();
+    let qualified = match table.rsplit_once('.') {
+        Some((schema, name)) => format!("{schema}.{name}"),
+        None => format!("public.{table}"),
+    };
+    let full = format!("{qualified}.{column}");
+    if list.shows.contains(&full) {
+        return false;
+    }
+    if list.denied.contains(&full) || list.whole_tables.contains(&qualified) {
+        return true;
+    }
+    list.regex.is_match(column).unwrap_or(true)
+}
+
+fn denied_columns<'a>(table: &str, rows: impl Iterator<Item = &'a Row>) -> BTreeSet<String> {
+    rows.flat_map(|row| row.keys())
+        .filter(|column| column_denied(table, column))
+        .cloned()
+        .collect()
+}
+
+/// A denied key column must be replaced by a token, so its raw value never shows.
+fn check_denied_keys(
+    key: &[String],
+    denied: &BTreeSet<String>,
+    rules: &[(String, Spec)],
+) -> Result<(), DeltaError> {
+    for column in key.iter().filter(|column| denied.contains(*column)) {
+        let tokenized = rules
+            .iter()
+            .any(|(name, spec)| name == column && KEY_TOKEN_NORMALIZERS.contains(&spec.normalizer));
+        if !tokenized {
+            return Err(DeltaError::BadEntry {
+                field: "a denied key needs a uuid_ordinal or alias normalizer",
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -455,6 +620,7 @@ mod tests {
             schema_version: 3,
             kind: Kind::Http,
             family: "probe".to_owned(),
+            target: "front_door".to_owned(),
             backend: "up".to_owned(),
             ledger_key: Some("HTTP GET /api/probe/native".to_owned()),
             request: None,
@@ -722,8 +888,8 @@ mod tests {
     }
 
     // `as_recorded` pins: the images are monotonic-checked in the order `table_delta` gives them,
-    // which is identity order for added rows and before-then-after for each pair. Each golden is
-    // the Python result of the same entry and rows (`recorder_v3.table_delta`, parity golden).
+    // which is snapshot order for added rows and before-then-after for each pair. Each golden is
+    // the Python result of the same entry and rows (`recorder_v3_delta.table_delta`).
 
     /// An `as_recorded` entry with a monotonic `seq` and a `v` column.
     fn sequence_entry() -> Value {
@@ -732,17 +898,17 @@ mod tests {
     }
 
     #[test]
-    fn as_recorded_added_rows_are_checked_in_identity_order() {
-        // Golden: as_recorded_added_rows_follow_identity_order_for_monotonic_error. Identity "10"
-        // sorts before "9", so the sequence is 2 then 1: Python raises.
+    fn as_recorded_added_rows_are_checked_in_snapshot_order() {
+        // The snapshot reads seq 2 then 1, so Python raises, although identity order ("10"
+        // before "9") would read 1 then 2.
         let after = [
-            row(json!({"id": 9, "seq": 1})),
-            row(json!({"id": 10, "seq": 2})),
+            row(json!({"id": 9, "seq": 2})),
+            row(json!({"id": 10, "seq": 1})),
         ];
         let entry = json!({"table": "seqs", "key": ["id"], "columns": ["id", "seq"],
                            "normalizers": {"seq": "monotonic"}, "order": "as_recorded"});
         let error = table_delta(&[], &after, &entry, &golden_window())
-            .expect_err("not increasing in identity order");
+            .expect_err("not increasing in snapshot order");
         assert_eq!(
             error,
             DeltaError::Normalize(NormalizeError::NotMonotonic {
@@ -752,8 +918,8 @@ mod tests {
     }
 
     #[test]
-    fn as_recorded_sequence_in_identity_order_masks() {
-        // Golden: as_recorded_added_rows_in_identity_order_mask.
+    fn as_recorded_sequence_in_snapshot_order_masks() {
+        // The snapshot reads seq 1 then 2, and the added rows keep that order.
         let after = [
             row(json!({"id": 10, "seq": 1})),
             row(json!({"id": 9, "seq": 2})),

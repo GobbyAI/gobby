@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,7 +41,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
 from scripts.parity_waivers import Waiver
-from tests.contracts import corpus_v3, http_corpus
+from tests.contracts import corpus_v3, http_corpus, pilot_replay, pilot_send, pilot_writer
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -49,10 +49,12 @@ from tests.contracts.normalizers_v3 import (
     json_form,
     normalize_captures,
     normalize_document,
-    normalize_images,
     unordered_key,
 )
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
+from tests.contracts.recorder_v3_delta import table_delta as table_delta
+from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
     CAPTURE_QUIET_SECONDS,
@@ -83,6 +85,8 @@ TEMPLATE_DIR = V3_DIR / "templates"
 SEED_DIR = V3_DIR / "seeds"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GLOB_ALL = "*"
+# The front door proxies to its backend runner at its own port plus this offset.
+BACKEND_PORT_OFFSET = 100
 
 
 @dataclass(frozen=True)
@@ -161,102 +165,6 @@ def apply_seed(
             send_http(step["http"])
         else:
             raise RecorderError(f"seed step {index} is neither sql nor http")
-
-
-# DB deltas: a snapshot per entry, then a diff over normalized images.
-
-
-def _columns(connection: psycopg.Connection[Any], entry: Mapping[str, Any]) -> list[str]:
-    requested = entry["columns"]
-    if requested != "all":
-        return list(requested)
-    rows = connection.execute(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema = current_schema() AND table_name = %s ORDER BY ordinal_position",
-        (entry["table"],),
-    ).fetchall()
-    return [row[0] for row in rows]
-
-
-def snapshot_table(run: RunDatabase, entry: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Return the table's selected columns as JSON-form rows, in the entry's snapshot order."""
-    with run.connect() as connection:
-        columns = _columns(connection, entry)
-        order_by = list(entry.get("order_by") or entry["key"])
-        query = sql.SQL("SELECT {columns} FROM {table} ORDER BY {order}").format(
-            columns=sql.SQL(", ").join(sql.Identifier(column) for column in columns),
-            table=sql.Identifier(entry["table"]),
-            order=sql.SQL(", ").join(sql.Identifier(column) for column in order_by),
-        )
-        rows = connection.execute(query).fetchall()
-    return [json_form(dict(zip(columns, row, strict=True))) for row in rows]
-
-
-def _index(rows: Sequence[Mapping[str, Any]], key: Sequence[str]) -> dict[tuple[str, ...], Any]:
-    indexed: dict[tuple[str, ...], Any] = {}
-    for row in rows:
-        identity = tuple(json.dumps(row[column], sort_keys=True) for column in key)
-        if identity in indexed:
-            raise RecorderError(f"key {list(key)} is not unique in {identity}")
-        indexed[identity] = row
-    return indexed
-
-
-def table_delta(
-    before: Sequence[Mapping[str, Any]],
-    after: Sequence[Mapping[str, Any]],
-    entry: Mapping[str, Any],
-    *,
-    window: Window,
-) -> dict[str, Any]:
-    """Return the entry's normalized delta: added, removed and changed (column level).
-
-    The images of one entry are normalized as one unit, in the order added, removed, changed
-    before, changed after, so an identifier that recurs keeps one ordinal. A changed column is
-    reported only when its normalized values differ.
-    """
-    key = list(entry["key"])
-    before_by, after_by = _index(before, key), _index(after, key)
-    added = [after_by[identity] for identity in sorted(after_by.keys() - before_by.keys())]
-    removed = [before_by[identity] for identity in sorted(before_by.keys() - after_by.keys())]
-    pairs = [
-        (before_by[identity], after_by[identity])
-        for identity in sorted(before_by.keys() & after_by.keys())
-        if before_by[identity] != after_by[identity]
-    ]
-    images = [
-        *added,
-        *removed,
-        *(pair[0] for pair in pairs),
-        *(pair[1] for pair in pairs),
-    ]
-    normalized = normalize_images(
-        images,
-        order=entry["order"],
-        normalizers=entry.get("normalizers", {}),
-        window=window,
-    )
-    cut = len(added) + len(removed)
-    normalized_pairs = list(
-        zip(normalized[cut : cut + len(pairs)], normalized[cut + len(pairs) :], strict=True)
-    )
-    changed: list[dict[str, Any]] = []
-    for before_row, after_row in normalized_pairs:
-        for column in sorted(before_row):
-            if before_row[column] != after_row[column]:
-                changed.append(
-                    {
-                        "key": {name: before_row[name] for name in key},
-                        "column": column,
-                        "before": before_row[column],
-                        "after": after_row[column],
-                    }
-                )
-    return {
-        "added": normalized[: len(added)],
-        "removed": normalized[len(added) : cut],
-        "changed": changed,
-    }
 
 
 # Captures: every listener opens before the request and drains after it.
@@ -358,7 +266,7 @@ class WsPublishCapture:
         self._thread: threading.Thread | None = None
 
     def __enter__(self) -> WsPublishCapture:
-        self._socket = connect(self._url, additional_headers=self._headers)
+        self._socket = connect(self._url, additional_headers=self._headers, proxy=None)
         try:
             self._subscribe()
         except BaseException:
@@ -653,7 +561,9 @@ def _stdio_reply(lines: queue.Queue[str | None]) -> dict[int, dict[str, Any]]:
 def send_ws(ws_url: str, frames: Sequence[str], *, operator: Mapping[str, str]) -> list[str]:
     """Send the frames on one connection and collect the text replies until the stream is quiet."""
     replies: list[str] = []
-    with connect(ws_url, additional_headers=dict(operator)) as socket_:
+    port = int(ws_url.rsplit(":", 1)[1].strip("/"))
+    uri, options = pilot_send.ws_connect_arguments(port)
+    with connect(uri, additional_headers=dict(operator), **options) as socket_:
         for frame in frames:
             socket_.send(frame)
         started = time.monotonic()
@@ -770,11 +680,20 @@ def _run_case(
     operator: Mapping[str, str],
     scratch: Path,
     edge: ProviderEdgeLog | None = None,
+    registry: SecretRegistry | None = None,
 ) -> tuple[Observation, Window]:
     """Run one case end to end and return its raw-but-normalized observation and its window."""
     kind = corpus_v3.case_kind(case)
     seed = case.get("seed", [])
-    with httpx.Client(base_url=daemon.http_url, timeout=30.0) as client:
+    # The send policy pins the numeric loopback origin, so the daemon's port is addressed there.
+    # A backend case skips the front door and goes to the backend listener, 100 ports above it.
+    port = int(httpx.URL(daemon.http_url).port or 0)
+    if case.get("target") == "backend":
+        port += BACKEND_PORT_OFFSET
+    origin = f"http://127.0.0.1:{port}"
+    pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent)
+    with closing(pool):
+        client = pool.client(case)
         apply_seed(
             run,
             seed,
@@ -815,11 +734,20 @@ def _run_case(
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
                     )
-            started = datetime.now(UTC)
-            response = _send(kind, case, client, daemon, operator=operator, scratch=scratch)
+            sender = _CaseSender(
+                run_home=daemon.home,
+                registry=registry if registry is not None else SecretRegistry(),
+                deliver=lambda sent: _send(
+                    kind, sent, client, daemon, operator=operator, scratch=scratch
+                ),
+            )
+            collected = pilot_replay.collect_redact_normalize(
+                case, daemon=sender, after_pass_observation=None
+            )
             drained = {index: capture.drain() for index, capture in captures.items()}
         finished = datetime.now(UTC)
-        window = Window(start=started, end=finished)
+        assert collected.window is not None
+        window = Window(start=collected.window.start, end=finished)
         after = [snapshot_table(run, entry) for entry in entries]
     observed_db = [
         table_delta(b, a, e, window=window) for b, a, e in zip(before, after, entries, strict=True)
@@ -836,10 +764,21 @@ def _run_case(
         observed_effects.append(
             normalize_captures(items, effect.get("normalizers", {}), window=window)
         )
-    normalized = _normalize_response(case, response, window)
     return Observation(
-        response=normalized, db_delta=observed_db, side_effects=observed_effects
+        response=collected.response, db_delta=observed_db, side_effects=observed_effects
     ), window
+
+
+@dataclass
+class _CaseSender:
+    """The pipeline's view of a recorder daemon: its home, the run registry and one send."""
+
+    run_home: Path
+    registry: SecretRegistry
+    deliver: Callable[[Mapping[str, Any]], Any]
+
+    def send(self, case: Mapping[str, Any]) -> Any:
+        return self.deliver(case)
 
 
 def _send(
@@ -946,14 +885,19 @@ def record_template(
     operator: Mapping[str, str],
     scratch: Path,
     edge: ProviderEdgeLog | None = None,
+    registry: SecretRegistry | None = None,
+    seed_registry: bool = False,
 ) -> dict[str, Any]:
     """Run one raw template and return the recorded case, keys in the frozen order.
 
-    A capture that holds a provider request still in flight is refused, never recorded.
+    A capture that holds a provider request still in flight is refused, never recorded. With
+    ``seed_registry`` the registry first takes the run's secrets.
     """
+    if seed_registry and registry is not None:
+        pilot_replay._seed_registry(registry, daemon, run)
     case = copy.deepcopy(dict(template))
     observation, _window = _run_case(
-        run, daemon, case, operator=operator, scratch=scratch, edge=edge
+        run, daemon, case, operator=operator, scratch=scratch, edge=edge, registry=registry
     )
     refuse_pending_captures(str(case.get("name", "")), observation.side_effects)
     if "waiver" in case and str(case["waiver"]).endswith(".native-extension"):
@@ -989,11 +933,13 @@ def record_in_own_run(
     scratch: Path,
     startup: Mapping[str, Any] | None = None,
     edge: FakeEdge | None = None,
+    registry: SecretRegistry | None = None,
 ) -> dict[str, Any]:
     """Record one template in a run database and a daemon of its own.
 
     No case reads another case's writes, so every case starts from an empty run. The daemon
     starts from the case family's startup block, if it has one, and routes through the edge.
+    A passed registry is seeded with the run's secrets before the case runs.
     """
     with (
         open_run_database() as run,
@@ -1008,6 +954,8 @@ def record_in_own_run(
             operator=daemon.operator_headers(),
             scratch=scratch,
             edge=edge,
+            registry=registry,
+            seed_registry=registry is not None,
         )
 
 
@@ -1031,8 +979,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         for template in templates:
             document = read_template(template)
             startup = startup_for(str(document.get("family", "")), manifest)
-            case = record_in_own_run(document, scratch=scratch, startup=startup, edge=edge)
-            (args.out / f"{case['name']}.json").write_bytes(case_bytes(case))
+            registry = SecretRegistry()
+            case = record_in_own_run(
+                document, scratch=scratch, startup=startup, edge=edge, registry=registry
+            )
+            pilot_writer.write_committed(args.out / f"{case['name']}.json", case, registry=registry)
             print(f"recorded {case['name']}", file=sys.stderr)
     finally:
         edge.stop()

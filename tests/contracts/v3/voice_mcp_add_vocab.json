@@ -70,7 +70,7 @@
         "added": [
           {
             "key": "voice.whisper_vocabulary",
-            "value": "[\"Gobby\", \"MCP\", \"worktree\", \"Kubernetes\", \"PostgreSQL\", \"FastAPI\", \"Pydantic\", \"TypeScript\", \"GraphQL\", \"WebSocket\", \"Redis\", \"MongoDB\", \"OAuth\", \"JWT\", \"REST\", \"gRPC\", \"YAML\", \"JSON\", \"Docker\", \"Terraform\", \"GitHub\", \"GitLab\", \"Claude\", \"Anthropic\", \"Gemini\", \"Codex\", \"npm\", \"pip\", \"pytest\", \"ESLint\", \"webpack\", \"Vite\", \"corpus-term-one\", \"corpus-term-two\"]",
+            "value": "@denied@",
             "source": "user",
             "is_secret": false,
             "revision": 3

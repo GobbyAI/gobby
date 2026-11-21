@@ -5,18 +5,34 @@ response returns, captured by the declared response fields before normalization.
 replaced wherever it appears, in its raw, URL-encoded and base64 forms and, for a compound token,
 by each dot-separated component. A value that the code forces below the minimum length is never
 registered: it is confined to its listed fields and refused anywhere else.
+
+A compound token's leading scheme label (``<name>-v<n>``) is public and the same for every token
+of its kind, so it is not a component form.
 """
 
 from __future__ import annotations
 
+import base64
+import json
+import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
+
+import yaml
+
+from tests.contracts import secret_dispositions
 
 MIN_SECRET_CHARS = 24
+MIN_COMPONENT_CHARS = 8
 DENIED = "@denied@"
 RUN_PLACEHOLDER = "@run@"
+_SCHEME_LABEL = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)*-v[0-9]+")
+BOOTSTRAP_NAME = "bootstrap.yaml"
+CAPABILITY_KEY_NAME = "capability_signing_key"
+KEK_NAME = ".secret_kek"
 
 
 class SecretTooShortError(ValueError):
@@ -29,11 +45,46 @@ class RegisteredSecret:
 
     kind: str
     value: str
+    extra_forms: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
 
 def placeholder(kind: str) -> str:
     """The text that replaces every form of a registered value of this kind."""
     return f"@redacted:{kind}@"
+
+
+def _base64_forms(raw: bytes) -> list[str]:
+    standard = base64.b64encode(raw).decode()
+    urlsafe = base64.urlsafe_b64encode(raw).decode()
+    return [standard, standard.rstrip("="), urlsafe, urlsafe.rstrip("=")]
+
+
+def _components(value: str) -> list[str]:
+    if "." not in value or "://" in value or any(char.isspace() for char in value):
+        return []
+    parts = value.split(".")
+    return [
+        part
+        for part in parts
+        if len(part) >= MIN_COMPONENT_CHARS and not _SCHEME_LABEL.fullmatch(part)
+    ]
+
+
+def secret_forms(value: str) -> tuple[str, ...]:
+    """Every form of one value that redaction replaces: raw, URL-encoded, base64, components."""
+    forms = [
+        value,
+        quote(value, safe=""),
+        quote(value),
+        quote_plus(value),
+        *_base64_forms(value.encode()),
+        *_components(value),
+    ]
+    return tuple(dict.fromkeys(form for form in forms if form))
+
+
+def _bytes_forms(raw: bytes) -> tuple[str, ...]:
+    return tuple(dict.fromkeys([raw.hex(), *_base64_forms(raw)]))
 
 
 class SecretRegistry:
@@ -42,12 +93,30 @@ class SecretRegistry:
     def __init__(self) -> None:
         self._entries: list[RegisteredSecret] = []
         self._confined: list[RegisteredSecret] = []
+        self._ordered: list[tuple[str, str]] | None = None
 
     def register(self, value: str | bytes, kind: str) -> None:
         """Add one secret; raise SecretTooShortError for a value under the minimum length."""
+        if isinstance(value, bytes | bytearray):
+            raw = bytes(value)
+            if len(raw.hex()) < MIN_SECRET_CHARS:
+                raise SecretTooShortError(f"a {kind} value is shorter than the minimum")
+            entry = RegisteredSecret(kind, raw.hex(), _bytes_forms(raw))
+        else:
+            if len(value) < MIN_SECRET_CHARS:
+                raise SecretTooShortError(f"a {kind} value is shorter than the minimum")
+            entry = RegisteredSecret(kind, value, secret_forms(value))
+        if any(existing.value == entry.value for existing in self._entries):
+            return
+        self._entries.append(entry)
+        self._ordered = None
 
     def confine(self, value: str, kind: str) -> None:
         """Hold a short value the code forces: replaced by field, refused everywhere else."""
+        if not value:
+            return
+        forms = (value, *_base64_forms(value.encode()))
+        self._confined.append(RegisteredSecret(kind, value, tuple(dict.fromkeys(forms))))
 
     def entries(self) -> tuple[RegisteredSecret, ...]:
         """Every registered value, in registration order."""
@@ -57,18 +126,69 @@ class SecretRegistry:
         """Every confined value, in confinement order."""
         return tuple(self._confined)
 
+    def _forms(self) -> list[tuple[str, str]]:
+        if self._ordered is None:
+            pairs = [(form, entry.kind) for entry in self._entries for form in entry.extra_forms]
+            self._ordered = sorted(pairs, key=lambda pair: -len(pair[0]))
+        return self._ordered
+
+    def _redact_text(self, text: str) -> str:
+        for form, kind in self._forms():
+            if form in text:
+                text = text.replace(form, placeholder(kind))
+        return text
+
     def redact(self, value: Any) -> Any:
         """Return a copy of ``value`` with every form of every registered value replaced."""
+        if isinstance(value, str):
+            return self._redact_text(value)
+        if isinstance(value, Mapping):
+            return {key: self.redact(item) for key, item in value.items()}
+        if isinstance(value, list | tuple):
+            return [self.redact(item) for item in value]
         return value
 
     def remaining_hits(self, text: str) -> list[str]:
         """The kind of each registered or confined value still present in ``text``."""
-        return []
+        hits: list[str] = []
+        for entry in (*self._entries, *self._confined):
+            if any(form in text for form in entry.extra_forms):
+                hits.append(entry.kind)
+        return hits
 
 
-def secret_forms(value: str) -> tuple[str, ...]:
-    """Every form of one value that redaction replaces: raw, URL-encoded, base64, components."""
-    return ()
+def _pointer(document: Any, pointer: str) -> Any:
+    node = document
+    for raw in pointer.lstrip("/").split("/") if pointer else []:
+        token = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, Mapping) and token in node:
+            node = node[token]
+        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
+            node = node[int(token)]
+        else:
+            return None
+    return node
+
+
+def _register_field(registry: SecretRegistry, value: Any, kind: str) -> None:
+    """Register a present value; an absent, null or empty field carries no secret."""
+    if value is None or value == "":
+        return
+    if not isinstance(value, str):
+        value = json.dumps(value)
+    registry.register(value, kind)
+
+
+def _cookie_values(headers: Any) -> list[str]:
+    if hasattr(headers, "get_list"):
+        raw = headers.get_list("set-cookie")
+    else:
+        raw = [value for name, value in dict(headers or {}).items() if name.lower() == "set-cookie"]
+    values: list[str] = []
+    for header in raw:
+        first = str(header).split(";", 1)[0]
+        values.append(first.split("=", 1)[1] if "=" in first else "")
+    return values
 
 
 def capture_response_secrets(
@@ -78,20 +198,108 @@ def capture_response_secrets(
     route: str,
     fields: Sequence[Mapping[str, Any]],
 ) -> None:
-    """Register the secrets a raw response carries at its declared fields, before normalization."""
+    """Register the secrets a raw response carries at its declared fields, before normalization.
+
+    For an ``httpx.Response`` a pointer addresses its JSON body; for a collected answer
+    (``{status, headers, body}``) it addresses the answer.
+    """
+    selected = [spec for spec in fields if spec.get("route") == route]
+    if not selected:
+        return
+    if hasattr(response, "headers") and hasattr(response, "content"):
+        headers: Any = response.headers
+        try:
+            document: Any = response.json()
+        except (ValueError, UnicodeDecodeError):
+            document = None
+    else:
+        headers = response.get("headers", {}) if isinstance(response, Mapping) else {}
+        document = response
+    for spec in selected:
+        kind = str(spec["kind"])
+        if spec.get("cookies") is True or str(spec.get("header", "")).lower() == "set-cookie":
+            for cookie in _cookie_values(headers):
+                _register_field(registry, cookie, kind)
+            continue
+        value: Any = _pointer(document, str(spec["pointer"]))
+        if "query" in spec and isinstance(value, str):
+            found = parse_qs(urlsplit(value).query).get(str(spec["query"]), [])
+            value = found[0] if found else None
+        _register_field(registry, value, kind)
+
+
+def _leaf(document: Any, leaf: str) -> Any:
+    path, _, part = leaf.partition("#")
+    node = document
+    for token in path.split("."):
+        if not isinstance(node, Mapping) or token not in node:
+            return None
+        node = node[token]
+    if part == "password":
+        if not isinstance(node, str):
+            return None
+        password = urlsplit(node).password
+        return unquote(password) if password else None
+    return node
 
 
 def capture_grant_file(
     registry: SecretRegistry, path: Path, *, leaves: Sequence[str]
 ) -> dict[str, Any]:
     """Register a grant file's declared secret leaves and return its path-only capture."""
-    return {}
+    if not path.is_file():
+        return {"path": str(path), "present": False}
+    document = json.loads(path.read_text())
+    for leaf in leaves:
+        _register_field(registry, _leaf(document, leaf), f"grant_{leaf.split('#')[-1]}")
+    return {"path": str(path), "present": True}
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        data = path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return data or None
 
 
 def seed_from_run_home(registry: SecretRegistry, *, run_home: Path, database_url: str) -> None:
     """Register the run's database URL and every secret its run home holds before the start."""
+    from gobby.utils.local_token import derive_managed_signing_key
+
+    registry.register(database_url, "database_url")
+    bootstrap = run_home / BOOTSTRAP_NAME
+    if bootstrap.is_file():
+        loaded = yaml.safe_load(bootstrap.read_text()) or {}
+        key = loaded.get("api_key") if isinstance(loaded, Mapping) else None
+        if isinstance(key, str) and key:
+            registry.register(key, "bootstrap_key")
+            registry.register(derive_managed_signing_key(key), "managed_signing_key")
+    for name, kind in ((CAPABILITY_KEY_NAME, "capability_signing_key"), (KEK_NAME, "secret_kek")):
+        data = _read_bytes(run_home / name)
+        if data is not None:
+            text = _as_text(data)
+            registry.register(text if text is not None else data, kind)
+            if text is not None:
+                registry.register(data, kind)
+    from gobby.utils.break_glass import break_glass_path
+
+    value = _read_bytes(break_glass_path(run_home))
+    if value is not None and (text := _as_text(value)) is not None:
+        registry.register(text.strip(), "break_glass")
+
+
+def _as_text(data: bytes) -> str | None:
+    """The stripped text of a file that is printable text of at least the minimum length."""
+    try:
+        text = data.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    if len(text) < MIN_SECRET_CHARS or not text.isprintable():
+        return None
+    return text
 
 
 def denylist() -> dict[str, object]:
     """The column denylist the recorder applies, generated from the disposition table."""
-    return {}
+    return secret_dispositions.recorder_denylist()

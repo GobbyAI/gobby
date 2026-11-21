@@ -465,6 +465,7 @@ mod tests {
             schema_version: 3,
             kind: Kind::Http,
             family: family.to_owned(),
+            target: "front_door".to_owned(),
             backend: backend.to_owned(),
             ledger_key: Some(format!("HTTP GET {path}")),
             request: Some(
@@ -489,6 +490,7 @@ mod tests {
             schema_version: 2,
             kind: Kind::Http,
             family: document["family"].as_str().expect("family").to_owned(),
+            target: "front_door".to_owned(),
             backend: document["backend"].as_str().expect("backend").to_owned(),
             ledger_key: None,
             request: Some(document["request"].clone()),

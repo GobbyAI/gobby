@@ -305,6 +305,7 @@ mod tests {
             schema_version: 2,
             kind,
             family: "probe".to_owned(),
+            target: "front_door".to_owned(),
             backend: "up".to_owned(),
             ledger_key: None,
             request: None,

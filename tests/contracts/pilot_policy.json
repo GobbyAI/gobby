@@ -1,22 +1,1235 @@
 {
   "schema_version": 1,
-  "routes": {},
-  "tools": {},
-  "landed": {},
-  "pipelines": [],
-  "daemon_side": [],
-  "header_overrides": [],
-  "mcp_credentials": {},
-  "RESPONSE_SECRET_FIELDS": [],
-  "GRANT_FILE_SECRET_LEAVES": [],
-  "CONFINED_FIELDS": [],
-  "proof_shape_allowed": [],
-  "after_pass_observation": {},
-  "grant_status": [],
+  "routes": {
+    "tasks_http": [
+      {
+        "method": "GET",
+        "route": "/api/tasks"
+      },
+      {
+        "method": "GET",
+        "route": "/api/tasks/{task_id}"
+      },
+      {
+        "method": "GET",
+        "route": "/api/tasks/{task_id}/comments"
+      },
+      {
+        "method": "GET",
+        "route": "/api/tasks/{task_id}/dependencies"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks"
+      },
+      {
+        "method": "PATCH",
+        "route": "/api/tasks/{task_id}"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/tasks/{task_id}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks/{task_id}/comments"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/tasks/{task_id}/comments/{comment_id}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks/{task_id}/dependencies"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/tasks/{task_id}/dependencies/{depends_on_id}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks/{task_id}/claim"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks/{task_id}/release-claim"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks/{task_id}/escalate"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks/{task_id}/close"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks/{task_id}/reopen"
+      },
+      {
+        "method": "POST",
+        "route": "/api/tasks/{task_id}/de-escalate"
+      }
+    ],
+    "gateway": [
+      {
+        "method": "POST",
+        "route": "/mcp",
+        "reason": "the streamable MCP endpoint; operator only, by the mcp_credentials block"
+      },
+      {
+        "method": "GET",
+        "route": "/mcp",
+        "reason": "the streamable MCP endpoint; operator only, by the mcp_credentials block"
+      },
+      {
+        "method": "DELETE",
+        "route": "/mcp",
+        "reason": "the streamable MCP endpoint; operator only, by the mcp_credentials block"
+      },
+      {
+        "method": "GET",
+        "route": "/api/mcp/tools"
+      },
+      {
+        "method": "GET",
+        "route": "/api/mcp/{server_name}/tools"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/tools/schema"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/tools/call"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/{server_name}/tools/{tool_name}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/pipelines/run"
+      }
+    ],
+    "matrix_get": [
+      {
+        "method": "GET",
+        "route": "/api/mcp/servers"
+      },
+      {
+        "method": "GET",
+        "route": "/api/mcp/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/mcp/tools"
+      },
+      {
+        "method": "GET",
+        "route": "/api/mcp/*/tools"
+      },
+      {
+        "method": "GET",
+        "route": "/api/mcp/bridge/tool-timeouts"
+      },
+      {
+        "method": "GET",
+        "route": "/api/embeddings/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/embeddings/doctor"
+      },
+      {
+        "method": "GET",
+        "route": "/api/llm/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/llm/vision/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/voice/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/providers/models"
+      },
+      {
+        "method": "GET",
+        "route": "/api/runtime/config"
+      },
+      {
+        "method": "GET",
+        "route": "/api/comms/channels"
+      },
+      {
+        "method": "GET",
+        "route": "/api/pipelines/definitions"
+      },
+      {
+        "method": "GET",
+        "route": "/api/webhooks"
+      },
+      {
+        "method": "GET",
+        "route": "/api/embeddings/switch/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories/graph/counts"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories/graph/rebuild/status"
+      }
+    ],
+    "matrix_post_safe": [
+      {
+        "method": "POST",
+        "route": "/api/auth/sign-in-link"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/tools/schema"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/tools/call"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/*/tools/*"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/tools/recommend"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/tools/search"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/bridge/ready"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/*/variables/get"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/*/variables/set"
+      },
+      {
+        "method": "POST",
+        "route": "/api/hooks/execute"
+      },
+      {
+        "method": "POST",
+        "route": "/api/runtime/handshake"
+      }
+    ],
+    "matrix_post_refusal_only": [
+      {
+        "method": "POST",
+        "route": "/api/code-index/graph/clear"
+      },
+      {
+        "method": "POST",
+        "route": "/api/code-index/graph/rebuild"
+      },
+      {
+        "method": "POST",
+        "route": "/api/code-index/invalidate"
+      },
+      {
+        "method": "POST",
+        "route": "/api/embeddings"
+      },
+      {
+        "method": "POST",
+        "route": "/api/llm/generate"
+      },
+      {
+        "method": "POST",
+        "route": "/api/llm/chat/completions"
+      },
+      {
+        "method": "POST",
+        "route": "/api/llm/vision/extract"
+      },
+      {
+        "method": "POST",
+        "route": "/api/voice/transcribe"
+      }
+    ],
+    "activation": [
+      {
+        "method": "POST",
+        "route": "/api/admin/restart"
+      },
+      {
+        "method": "POST",
+        "route": "/api/admin/shutdown"
+      }
+    ],
+    "hooks": [
+      {
+        "method": "POST",
+        "route": "/api/hooks/execute"
+      }
+    ],
+    "recipes": [
+      {
+        "method": "POST",
+        "route": "/api/auth/sign-in-link"
+      },
+      {
+        "method": "GET",
+        "route": "/api/auth/sign-in"
+      }
+    ],
+    "a1_runtime": [
+      {
+        "method": "POST",
+        "route": "/api/runtime/handshake/challenge"
+      },
+      {
+        "method": "POST",
+        "route": "/api/runtime/handshake"
+      },
+      {
+        "method": "POST",
+        "route": "/api/runtime/signed-request/nonce"
+      },
+      {
+        "method": "GET",
+        "route": "/api/runtime/config"
+      }
+    ],
+    "caller_probes": [
+      {
+        "method": "GET",
+        "route": "/api/auth/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/files/user-md"
+      },
+      {
+        "method": "PUT",
+        "route": "/api/files/user-md"
+      },
+      {
+        "method": "GET",
+        "route": "/api/admin/cron/protected-runs"
+      },
+      {
+        "method": "GET",
+        "route": "/api/users/*",
+        "reason": "the browser-refusal probe of the users routes"
+      }
+    ],
+    "a1_config": [
+      {
+        "method": "GET",
+        "route": "/api/config/schema"
+      },
+      {
+        "method": "GET",
+        "route": "/api/config/values"
+      },
+      {
+        "method": "PATCH",
+        "route": "/api/config/values"
+      },
+      {
+        "method": "GET",
+        "route": "/api/config/template"
+      },
+      {
+        "method": "PUT",
+        "route": "/api/config/template"
+      },
+      {
+        "method": "GET",
+        "route": "/api/config/effective"
+      },
+      {
+        "method": "POST",
+        "route": "/api/config/import"
+      },
+      {
+        "method": "GET",
+        "route": "/api/config/ui-settings"
+      },
+      {
+        "method": "GET",
+        "route": "/api/config/tool-approvals/global"
+      },
+      {
+        "method": "GET",
+        "route": "/api/config/prompts"
+      },
+      {
+        "method": "GET",
+        "route": "/api/config/prompts/{path:path}"
+      },
+      {
+        "method": "PUT",
+        "route": "/api/config/prompts/{path:path}"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/config/prompts/{path:path}"
+      },
+      {
+        "method": "GET",
+        "route": "/api/config/secrets"
+      },
+      {
+        "method": "POST",
+        "route": "/api/config/secrets"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/config/secrets/{name}"
+      },
+      {
+        "method": "PUT",
+        "route": "/api/config/generation-endpoints/{endpoint_name}/activate"
+      },
+      {
+        "method": "POST",
+        "route": "/api/config/validation-detection/preview"
+      }
+    ]
+  },
+  "tools": {
+    "gobby": [
+      {
+        "server": "gobby",
+        "tool": "list_mcp_servers"
+      },
+      {
+        "server": "gobby",
+        "tool": "list_tools"
+      },
+      {
+        "server": "gobby",
+        "tool": "get_tool_schema"
+      },
+      {
+        "server": "gobby",
+        "tool": "call_tool"
+      }
+    ],
+    "gobby-tasks": [
+      {
+        "server": "gobby-tasks",
+        "tool": "create_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "get_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "update_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "list_tasks"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "search_tasks"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "close_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "repair_closed_candidate"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "reopen_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "delete_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "add_label"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "remove_label"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "claim_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "escalate_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "de_escalate_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "delegate_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "link_task_to_session"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "get_session_tasks"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "get_task_sessions"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "team_progress"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "get_team"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "add_dependency"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "remove_dependency"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "get_dependency_tree"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "check_dependency_cycles"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "list_ready_tasks"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "list_blocked_tasks"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "suggest_next_task"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "link_commit"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "unlink_commit"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "auto_link_commits"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "get_task_diff"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "update_observed_files"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "record_attestation"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "list_attestations"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "release_task_claim"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "hand_off_task_claim"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "backup_tasks"
+      }
+    ],
+    "gobby-tasks-ops": [
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "set_affected_files"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "get_affected_files"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "find_file_overlaps"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "wire_affected_files_from_run"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "reindex_tasks"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "set_landing_freeze"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "land_commit"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "set_artifact"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "set_artifacts_atomic"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "clear_isolation_pair"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "append_description_section"
+      },
+      {
+        "server": "gobby-tasks-ops",
+        "tool": "get_artifacts"
+      }
+    ],
+    "gobby-tasks-unknown": [
+      {
+        "server": "gobby-tasks",
+        "tool": "record_closing_step"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "record_implementation_step"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "record_review_step"
+      },
+      {
+        "server": "gobby-tasks",
+        "tool": "record_test_step"
+      }
+    ],
+    "gobby-hub": [
+      {
+        "server": "gobby-hub",
+        "tool": "list_cross_project_tasks"
+      },
+      {
+        "server": "gobby-hub",
+        "tool": "get_machine_id"
+      }
+    ],
+    "gobby-config": [
+      {
+        "server": "gobby-config",
+        "tool": "get_config_schema"
+      },
+      {
+        "server": "gobby-config",
+        "tool": "get_config_values"
+      },
+      {
+        "server": "gobby-config",
+        "tool": "patch_config_values"
+      }
+    ],
+    "gobby-results": [
+      {
+        "server": "gobby-results",
+        "tool": "get_tool_result"
+      }
+    ],
+    "gobby-sessions": [
+      {
+        "server": "gobby-sessions",
+        "tool": "wait_for_output"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "wait_for_pane_output"
+      }
+    ],
+    "corpus-stdio": [
+      {
+        "server": "corpus-stdio",
+        "tool": "echo"
+      },
+      {
+        "server": "corpus-stdio",
+        "tool": "big"
+      },
+      {
+        "server": "corpus-stdio",
+        "tool": "big_exempt"
+      },
+      {
+        "server": "corpus-stdio",
+        "tool": "fail_once"
+      },
+      {
+        "server": "corpus-stdio",
+        "tool": "always_fail"
+      },
+      {
+        "server": "corpus-stdio",
+        "tool": "blocked_tool"
+      },
+      {
+        "server": "corpus-stdio",
+        "tool": "rewrite_me"
+      },
+      {
+        "server": "corpus-stdio",
+        "tool": "after_fails"
+      }
+    ]
+  },
+  "landed": {
+    "cases": [
+      "cli_schema_help",
+      "comms_attachment",
+      "comms_channel_create",
+      "comms_channel_delete",
+      "comms_channel_status",
+      "comms_channel_update",
+      "comms_channels_list",
+      "comms_mcp_add_channel",
+      "comms_mcp_attach_conversation",
+      "comms_mcp_compose_status_report",
+      "comms_mcp_detach_conversation",
+      "comms_mcp_get_messages",
+      "comms_mcp_link_identity",
+      "comms_mcp_list_channels",
+      "comms_mcp_list_conversation_attachments",
+      "comms_mcp_list_identities",
+      "comms_mcp_remove_channel",
+      "comms_mcp_resolve_operator_conversation",
+      "comms_mcp_send_attachment",
+      "comms_mcp_send_message",
+      "comms_mcp_send_operator_attachment",
+      "comms_mcp_send_operator_message",
+      "comms_mcp_send_proactive_message",
+      "comms_mcp_set_channel_project",
+      "comms_mcp_unlink_identity",
+      "comms_messages",
+      "comms_send",
+      "comms_send_missing_channel",
+      "comms_webhook_receive",
+      "comms_webhook_verify",
+      "config_values_patch",
+      "mcp_http_gobby_list_tools",
+      "mcp_stdio_gobby_list_tools",
+      "voice_mcp_add_vocab",
+      "voice_mcp_clear_vocab",
+      "voice_mcp_list_vocab",
+      "voice_mcp_remove_vocab",
+      "voice_status",
+      "voice_status_want_tts",
+      "voice_transcribe_missing_file",
+      "ws_terminal_list"
+    ],
+    "routes": [
+      {
+        "method": "DELETE",
+        "route": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001"
+      },
+      {
+        "method": "GET",
+        "route": "/api/comms/channels"
+      },
+      {
+        "method": "GET",
+        "route": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/comms/messages"
+      },
+      {
+        "method": "GET",
+        "route": "/api/comms/webhooks/corpus-slack"
+      },
+      {
+        "method": "GET",
+        "route": "/api/voice/status"
+      },
+      {
+        "method": "PATCH",
+        "route": "/api/config/values"
+      },
+      {
+        "method": "POST",
+        "route": "/api/comms/attachment"
+      },
+      {
+        "method": "POST",
+        "route": "/api/comms/channels"
+      },
+      {
+        "method": "POST",
+        "route": "/api/comms/send"
+      },
+      {
+        "method": "POST",
+        "route": "/api/comms/webhooks/corpus-slack"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/add_channel"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/attach_conversation"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/compose_status_report"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/detach_conversation"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/get_messages"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/link_identity"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/list_channels"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/list_conversation_attachments"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/list_identities"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/remove_channel"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/resolve_operator_conversation"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/send_attachment"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/send_message"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/send_operator_attachment"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/send_operator_message"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/send_proactive_message"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/set_channel_project"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-communications/tools/unlink_identity"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-voice/tools/add_vocab"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-voice/tools/clear_vocab"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-voice/tools/list_vocab"
+      },
+      {
+        "method": "POST",
+        "route": "/api/mcp/gobby-voice/tools/remove_vocab"
+      },
+      {
+        "method": "POST",
+        "route": "/api/voice/transcribe"
+      },
+      {
+        "method": "POST",
+        "route": "/mcp"
+      },
+      {
+        "method": "PUT",
+        "route": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001"
+      }
+    ],
+    "tools": [
+      {
+        "server": "gobby",
+        "tool": "list_tools"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "add_channel"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "attach_conversation"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "compose_status_report"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "detach_conversation"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "get_messages"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "link_identity"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "list_channels"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "list_conversation_attachments"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "list_identities"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "remove_channel"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "resolve_operator_conversation"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "send_attachment"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "send_message"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "send_operator_attachment"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "send_operator_message"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "send_proactive_message"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "set_channel_project"
+      },
+      {
+        "server": "gobby-communications",
+        "tool": "unlink_identity"
+      },
+      {
+        "server": "gobby-voice",
+        "tool": "add_vocab"
+      },
+      {
+        "server": "gobby-voice",
+        "tool": "clear_vocab"
+      },
+      {
+        "server": "gobby-voice",
+        "tool": "list_vocab"
+      },
+      {
+        "server": "gobby-voice",
+        "tool": "remove_vocab"
+      }
+    ],
+    "ws_frame_types": [
+      "terminal_list"
+    ],
+    "cli_argv": [
+      [
+        "schema",
+        "--help"
+      ]
+    ],
+    "headers": [
+      "X-Slack-Request-Timestamp",
+      "X-Slack-Signature"
+    ]
+  },
+  "pipelines": [
+    "synthetic-big-step"
+  ],
+  "daemon_side": [
+    {
+      "kind": "mcp_call",
+      "server": "gobby-tasks",
+      "tool": "get_task"
+    },
+    {
+      "kind": "pipeline_mcp_step",
+      "server": "corpus-stdio",
+      "tool": "big"
+    },
+    {
+      "kind": "pipeline_mcp_step",
+      "pipeline": "synthetic-claim-flow",
+      "tool": "admit_team"
+    },
+    {
+      "kind": "run_command",
+      "argv": [
+        "printf",
+        "{}"
+      ]
+    }
+  ],
+  "header_overrides": [
+    "Origin",
+    "Content-Type",
+    "Accept",
+    "Access-Control-Request-Method",
+    "Access-Control-Request-Headers",
+    "Mcp-Session-Id",
+    "X-Gobby-CLI-Internal",
+    "X-Gobby-MCP-Wrapper-Protocol-Version",
+    "X-Gobby-Session-Id",
+    "X-Gobby-Agent-Run-Id",
+    "X-Gobby-Managed-Execution-Id",
+    "X-Gobby-Terminal-Context",
+    "X-Gobby-Project-Id",
+    "X-Forwarded-For"
+  ],
+  "mcp_credentials": {
+    "paths": [
+      "/mcp"
+    ],
+    "methods": [
+      "POST",
+      "GET",
+      "DELETE"
+    ],
+    "credentials": [
+      "operator"
+    ],
+    "selector_headers": false,
+    "exceptions": {
+      "gateway_mcp_agent_run_rejected": "agent_run"
+    }
+  },
+  "RESPONSE_SECRET_FIELDS": [
+    {
+      "route": "POST /api/auth/sign-in-link",
+      "pointer": "/body/url",
+      "kind": "sign_in_url"
+    },
+    {
+      "route": "POST /api/auth/sign-in-link",
+      "pointer": "/body/url",
+      "query": "token",
+      "kind": "sign_in_token"
+    },
+    {
+      "route": "GET /api/auth/sign-in",
+      "cookies": true,
+      "kind": "session_cookie"
+    },
+    {
+      "route": "POST /api/runtime/signed-request/nonce",
+      "pointer": "/body/nonce",
+      "kind": "signed_nonce"
+    },
+    {
+      "route": "POST /api/runtime/handshake/challenge",
+      "pointer": "/body/proof",
+      "kind": "challenge_proof"
+    }
+  ],
+  "GRANT_FILE_SECRET_LEAVES": [
+    "managed_api_token"
+  ],
+  "CONFINED_FIELDS": [
+    {
+      "kind": "deployment_token",
+      "places": [
+        "/body/deployment_token",
+        "/body/grant/deployment/token"
+      ]
+    }
+  ],
+  "proof_shape_allowed": [
+    {
+      "file": "tests/contracts/v3/grant_encoding.json",
+      "pointer": "/header",
+      "sha256": "5315d30e14e8b2c34c807f26146f912b5831fa06859da79671080b3414c4f3f2",
+      "reason": "the canonical encoding vector of a fixture grant: base64url of public JSON"
+    },
+    {
+      "file": "tests/contracts/comms/edge/teams.json",
+      "pointer": "/routes/0/body/keys/0/n",
+      "sha256": "65d77d62b015eec21694341a2da40b5b510482088e48d26209fca7e2db0263e3",
+      "reason": "the modulus of a fixture JWKS public key"
+    }
+  ],
+  "after_pass_observation": {
+    "cases": [
+      "gateway_rest_after_fails",
+      "gateway_mcp_after_fails"
+    ],
+    "server": "corpus-stdio",
+    "tool": "after_fails",
+    "exception_class": "SecurityError"
+  },
+  "grant_status": [
+    {
+      "method": "GET",
+      "route": "/api/embeddings/doctor",
+      "status": "admitted",
+      "reason": "the handler reads three config fields and answers them; no call leaves it",
+      "read": [
+        "src/gobby/servers/routes/embeddings.py:113-123",
+        "src/gobby/servers/routes/embeddings.py:246-249"
+      ]
+    },
+    {
+      "method": "GET",
+      "route": "/api/embeddings/status",
+      "status": "refusal_only",
+      "reason": "the call tree was not read to its leaves: build_daemon_ai_capability_registry and its status bindings",
+      "read": [
+        "src/gobby/servers/routes/embeddings.py:73-76",
+        "src/gobby/servers/routes/embeddings.py:180-205"
+      ]
+    },
+    {
+      "method": "GET",
+      "route": "/api/llm/status",
+      "status": "refusal_only",
+      "reason": "the call tree was not read to its leaves: build_daemon_ai_capability_registry.status_snapshot",
+      "read": [
+        "src/gobby/servers/routes/llm.py:231-235"
+      ]
+    },
+    {
+      "method": "GET",
+      "route": "/api/llm/vision/status",
+      "status": "refusal_only",
+      "reason": "the call tree was not read to its leaves: build_daemon_ai_capability_registry.status",
+      "read": [
+        "src/gobby/servers/routes/llm.py:397-401"
+      ]
+    },
+    {
+      "method": "GET",
+      "route": "/api/voice/status",
+      "status": "refusal_only",
+      "reason": "the call tree was not read to its leaves: the WebSocket server's get_voice_status",
+      "read": [
+        "src/gobby/servers/routes/voice.py:157-185"
+      ]
+    }
+  ],
   "role_issuers": {},
   "backend_twins": [],
   "global_state": [],
   "gateway_cases": [],
   "transport_pairs": [],
-  "cannot_record": []
+  "cannot_record": [],
+  "path_arguments": [
+    {
+      "server": "gobby-tasks",
+      "tool": "close_task",
+      "argument": "project_path"
+    },
+    {
+      "server": "gobby-tasks",
+      "tool": "link_commit",
+      "argument": "project_path"
+    },
+    {
+      "server": "gobby-tasks",
+      "tool": "auto_link_commits",
+      "argument": "project_path"
+    }
+  ],
+  "discovery_refusals": {
+    "servers": [
+      "corpus-unknown"
+    ],
+    "tools": [
+      [
+        "corpus-stdio",
+        "no_such_tool"
+      ],
+      [
+        "gobby-tasks",
+        "no_such_tool"
+      ]
+    ]
+  },
+  "sender_headers": [
+    "MCP-Protocol-Version",
+    "Mcp-Session-Id"
+  ]
 }

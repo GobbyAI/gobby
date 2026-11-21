@@ -14,13 +14,67 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Mapping, Sequence
-from pathlib import Path
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
+import yaml
 
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
+TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
+HOME_NAME = ".gobby-home"
+AGENT_PREFIX = "gobby-agent-v1."
+BROWSER_PREFIX = "browser-testing."
+GRANT_HEADER = "x-gobby-runtime-grant"
+BREAK_GLASS_HEADER = "x-gobby-break-glass"
+SIGNED_PREFIX = "x-gobby-signed-"
+RUN_HEADER = "x-gobby-agent-run-id"
+SELECTOR_HEADERS = (
+    "x-gobby-session-id",
+    "x-gobby-agent-run-id",
+    "x-gobby-managed-execution-id",
+    "x-gobby-terminal-context",
+)
+CLIENT_HEADERS = frozenset(
+    {"host", "accept", "accept-encoding", "connection", "user-agent", "content-length"}
+)
+CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", GRANT_HEADER, BREAK_GLASS_HEADER})
+PIPELINE_RUN_ROUTE = ("POST", "/api/pipelines/run")
+PIPELINE_BODY_KEYS = frozenset({"name", "project_id", "inputs", "background"})
+MCP_PROXY_SERVER = "gobby"
+REST_TOOL_ROUTE = "/api/mcp/{server_name}/tools/{tool_name}"
+BODY_TOOL_ROUTES = frozenset({"/api/mcp/tools/call", "/api/mcp/tools/schema"})
+SERVER_LISTING_ROUTE = "/api/mcp/{server_name}/tools"
+# Kinds a recipe builds to be refused; every other kind is an admitting credential.
+REFUSING_KINDS = frozenset(
+    {"none", "invalid", "session_unbound", "agent_run_unbound", "cookie_revoked"}
+)
+SESSION_KINDS = frozenset({"session"})
+# The effective class each declared kind's recipe produces on the wire.
+DECLARED_CLASS = {
+    "none": "none",
+    "operator": "operator",
+    "grant": "grant",
+    "break_glass": "break_glass",
+    "cookie": "cookie",
+    "cookie_revoked": "cookie",
+    "browser": "browser",
+    "api_key": "api_key",
+    "machine": "api_key",
+    "session": "agent_session",
+    "session_unbound": "agent_session",
+    "maintenance": "agent_session",
+    "tool": "agent_session",
+    "managed": "agent_session",
+    "agent_run": "agent_run",
+    "agent_run_unbound": "agent_run",
+    "signed": "signed",
+    "grant_for": "grant_for",
+}
+_SEGMENT = re.compile(r"\{[a-z_]+\}|\*")
 
 
 class SendRefusedError(RuntimeError):
@@ -39,6 +93,279 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
     return document
 
 
+def _refuse(case: Mapping[str, Any], why: str) -> SendRefusedError:
+    return SendRefusedError(f"{case.get('name', '?')}: {why}")
+
+
+def _declared_kind(credential: str) -> str:
+    return credential.split(":", 1)[0]
+
+
+def _operator_key(run_root: Path) -> str | None:
+    bootstrap = run_root / HOME_NAME / "bootstrap.yaml"
+    try:
+        loaded = yaml.safe_load(bootstrap.read_text()) or {}
+    except FileNotFoundError:
+        return None
+    key = loaded.get("api_key") if isinstance(loaded, Mapping) else None
+    return key if isinstance(key, str) and key else None
+
+
+def effective_credential(request: httpx.Request, *, run_root: Path) -> str:
+    """Classify the credential the request's headers present; refuse a mixed or doubled one."""
+    authorizations = request.headers.get_list("authorization")
+    if len(authorizations) > 1:
+        raise SendRefusedError("the request carries a second Authorization header")
+    names = {name.lower() for name in request.headers}
+    primary: list[str] = []
+    bearer: str | None = None
+    if authorizations:
+        scheme, _, value = authorizations[0].partition(" ")
+        if scheme.lower() != "bearer" or not value:
+            primary.append("invalid")
+        else:
+            bearer = value
+            if value == _operator_key(run_root):
+                primary.append("operator")
+            elif value.startswith(AGENT_PREFIX):
+                primary.append("agent_run" if RUN_HEADER in names else "agent_session")
+            elif value.startswith(BROWSER_PREFIX):
+                primary.append("browser")
+            elif value.startswith("gobby_"):
+                primary.append("api_key")
+            else:
+                primary.append("invalid")
+    if "gobby_session=" in request.headers.get("cookie", ""):
+        primary.append("cookie")
+    if BREAK_GLASS_HEADER in names:
+        primary.append("break_glass")
+    if any(name.startswith(SIGNED_PREFIX) for name in names):
+        primary.append("signed")
+    if len(primary) > 1:
+        raise SendRefusedError(f"the request carries two credentials: {sorted(primary)}")
+    found = primary[0] if primary else "none"
+    if GRANT_HEADER in names:
+        if found == "operator":
+            return "grant"
+        if found in ("agent_session", "agent_run") and bearer is not None:
+            return "grant_for"
+        return "grant_only"
+    return found
+
+
+def canonical_path(request: httpx.Request, *, origin: str) -> str:
+    """The request's path as it will be written on the wire, refused unless canonical."""
+    expected = httpx.URL(origin)
+    url = request.url
+    if url.scheme != "http" or url.host != "127.0.0.1" or url.port != expected.port:
+        raise SendRefusedError("the destination is not the fixed loopback origin")
+    if url.userinfo:
+        raise SendRefusedError("the request target carries userinfo")
+    raw = url.raw_path.decode("ascii", errors="replace").split("?", 1)[0]
+    if not raw.startswith("/") or raw.startswith("//"):
+        raise SendRefusedError("the request target is not origin-form")
+    if re.search(r"%(2f|5c)", raw, re.IGNORECASE) or "\\" in raw:
+        raise SendRefusedError("the path holds an encoded slash or a backslash")
+    decoded = unquote(raw)
+    if unquote(decoded) != decoded:
+        raise SendRefusedError("the path changes under a second decoding")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in decoded) or "@" in decoded:
+        raise SendRefusedError("the path holds a control character or an at-sign")
+    segments = decoded.split("/")[1:]
+    if decoded != "/" and any(segment in ("", ".", "..") for segment in segments):
+        raise SendRefusedError("the path holds an empty or dot segment")
+    return decoded
+
+
+def route_matches(template: str, path: str) -> bool:
+    """Whether ``path`` matches ``template``: ``{name}`` and ``*`` each stand for one segment."""
+    left, right = template.split("/"), path.split("/")
+    if len(left) != len(right):
+        return False
+    return all(
+        (_SEGMENT.fullmatch(part) is not None and value != "") or part == value
+        for part, value in zip(left, right, strict=True)
+    )
+
+
+def route_shape(path: str) -> str:
+    """Which tool-carrying shape a canonical path has, decided by the path alone."""
+    if path == "/mcp" or path in BODY_TOOL_ROUTES:
+        return path
+    if route_matches(REST_TOOL_ROUTE, path):
+        return REST_TOOL_ROUTE
+    if route_matches(SERVER_LISTING_ROUTE, path) and path not in BODY_TOOL_ROUTES:
+        return SERVER_LISTING_ROUTE
+    return path
+
+
+def _pairs(policy: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    for block, pairs in policy.get("routes", {}).items():
+        for pair in pairs:
+            yield block, pair
+
+
+def _matching_pairs(
+    policy: Mapping[str, Any], method: str, path: str
+) -> list[tuple[str, Mapping[str, Any]]]:
+    found: list[tuple[str, Mapping[str, Any]]] = []
+    for block, pair in _pairs(policy):
+        if not route_matches(str(pair["route"]), path):
+            continue
+        if pair["method"] == method or (method == "OPTIONS" and block != "activation"):
+            found.append((block, pair))
+    return found
+
+
+def _json_body(request: httpx.Request) -> Any:
+    content = request.content
+    if not content:
+        return None
+    try:
+        return json.loads(content)
+    except ValueError as error:
+        raise SendRefusedError("the request body is not JSON") from error
+
+
+def _tool_entries(policy: Mapping[str, Any]) -> set[tuple[str, str]]:
+    return {
+        (str(entry["server"]), str(entry["tool"]))
+        for entries in policy.get("tools", {}).values()
+        for entry in entries
+    }
+
+
+def _check_tool(policy: Mapping[str, Any], server: str, tool: str, case: Mapping[str, Any]) -> None:
+    if (server, tool) in _tool_entries(policy):
+        return
+    discovery = policy.get("discovery_refusals", {})
+    if server in discovery.get("servers", []):
+        return
+    if [server, tool] in discovery.get("tools", []):
+        return
+    raise _refuse(case, f"the tool {server}:{tool} is not in the inventory")
+
+
+def _inner_calls(path: str, route: str, body: Any) -> Iterator[tuple[str, str, Mapping[str, Any]]]:
+    """The (server, tool, arguments) a tool route or a /mcp request carries."""
+    if route == REST_TOOL_ROUTE:
+        parts = path.split("/")
+        yield parts[3], parts[5], body if isinstance(body, Mapping) else {}
+    elif route in BODY_TOOL_ROUTES and isinstance(body, Mapping):
+        arguments = body.get("arguments", {})
+        yield str(body.get("server_name")), str(body.get("tool_name")), arguments or {}
+    elif route == "/mcp" and isinstance(body, Mapping) and body.get("method") == "tools/call":
+        params = body.get("params", {})
+        name = str(params.get("name"))
+        arguments = params.get("arguments", {}) or {}
+        yield MCP_PROXY_SERVER, name, arguments
+        if name in ("call_tool", "get_tool_schema"):
+            inner = arguments.get("arguments", {}) if name == "call_tool" else {}
+            yield str(arguments.get("server_name")), str(arguments.get("tool_name")), inner or {}
+
+
+def _strings(node: Any) -> Iterator[str]:
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, Mapping):
+        for value in node.values():
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings(value)
+
+
+def _check_paths(arguments: Mapping[str, Any], run_root: Path, case: Mapping[str, Any]) -> None:
+    root = run_root.resolve()
+    for key, value in arguments.items():
+        candidates = list(_strings(value))
+        for text in candidates:
+            path_like = key.endswith("_path") or text.startswith("/")
+            if not path_like:
+                continue
+            if ".." in PurePosixPath(text).parts:
+                raise _refuse(case, f"the argument {key} has a parent segment")
+            if text.startswith("/") and not Path(text).resolve().is_relative_to(root):
+                raise _refuse(case, f"the argument {key} lies outside the run root")
+            if key.endswith("_path") and not text.startswith("/"):
+                raise _refuse(case, f"the argument {key} is not an absolute run path")
+
+
+def _check_headers(
+    request: httpx.Request, case: Mapping[str, Any], policy: Mapping[str, Any], landed: bool
+) -> None:
+    allowed = {str(name).lower() for name in policy.get("header_overrides", [])}
+    if landed:
+        allowed |= {str(name).lower() for name in policy.get("landed", {}).get("headers", [])}
+    if case.get("target") != "backend":
+        allowed.discard("x-forwarded-for")
+    template = (case.get("request") or {}).get("headers") or {}
+    for name in template:
+        if str(name).lower() not in allowed:
+            raise _refuse(case, f"the template header {name} is not a listed override")
+    for name in request.headers:
+        lower = name.lower()
+        if lower in CLIENT_HEADERS or lower in CREDENTIAL_HEADERS or lower in allowed:
+            continue
+        if lower.startswith(SIGNED_PREFIX) or lower in SELECTOR_HEADERS or lower == "content-type":
+            continue
+        if lower in {str(sent).lower() for sent in policy.get("sender_headers", [])}:
+            continue
+        raise _refuse(case, f"the header {name} is not a listed override")
+
+
+def _check_credential(declared: str, effective: str, case: Mapping[str, Any]) -> None:
+    kind = _declared_kind(declared)
+    if kind == "invalid":
+        if effective in ("operator", "grant"):
+            raise _refuse(case, "an invalid form presents the operator key")
+        return
+    expected = DECLARED_CLASS.get(kind)
+    if expected is None:
+        raise _refuse(case, f"the credential {declared} is not a known kind")
+    if effective != expected:
+        raise _refuse(case, f"the headers present {effective}, the case declares {declared}")
+
+
+def _check_mcp(
+    request: httpx.Request, case: Mapping[str, Any], policy: Mapping[str, Any], declared: str
+) -> None:
+    block = policy.get("mcp_credentials", {})
+    kind = _declared_kind(declared)
+    exception = block.get("exceptions", {}).get(str(case.get("name")))
+    if exception is not None and kind == exception:
+        return
+    if kind not in block.get("credentials", []):
+        raise _refuse(case, f"/mcp admits only {block.get('credentials')}")
+    if not block.get("selector_headers", False):
+        names = {name.lower() for name in request.headers}
+        if names & set(SELECTOR_HEADERS):
+            raise _refuse(case, "/mcp refuses the session selector headers")
+
+
+def _check_pipeline(body: Any, case: Mapping[str, Any], policy: Mapping[str, Any]) -> None:
+    from tests.contracts.recorder_v3_seeds import case_project_id
+
+    if not isinstance(body, Mapping) or not set(body) <= PIPELINE_BODY_KEYS:
+        raise _refuse(case, "the pipeline run body holds an unlisted key")
+    if body.get("name") not in policy.get("pipelines", []):
+        raise _refuse(case, "the pipeline run names no listed pipeline")
+    if body.get("project_id") != case_project_id(str(case.get("name"))):
+        raise _refuse(case, "the pipeline run names another project")
+
+
+def _grant_status(policy: Mapping[str, Any], method: str, path: str) -> str | None:
+    for row in policy.get("grant_status", []):
+        if row.get("method") == method and route_matches(str(row.get("route")), path):
+            return str(row.get("status"))
+    return None
+
+
+def _landed_pairs(policy: Mapping[str, Any], method: str, path: str) -> bool:
+    routes = policy.get("landed", {}).get("routes", [])
+    return any(pair["method"] == method and pair["route"] == path for pair in routes)
+
+
 def check_send(
     request: httpx.Request,
     *,
@@ -48,17 +375,117 @@ def check_send(
     policy: Mapping[str, Any] | None = None,
 ) -> None:
     """Refuse ``request`` with SendRefusedError unless the policy admits it for ``case``."""
+    policy = policy if policy is not None else load_policy()
+    method = request.method.upper()
+    path = canonical_path(request, origin=origin)
+    declared_request = case.get("request") or {}
+    declared_path = declared_request.get("path")
+    if declared_path is not None and declared_path != path:
+        raise _refuse(case, "the canonical path differs from the declared path")
+    declared = str(case.get("credential", "none"))
+    effective = effective_credential(request, run_root=run_root)
+    _check_credential(declared, effective, case)
+    landed = str(case.get("name")) in policy.get("landed", {}).get("cases", [])
+    _check_headers(request, case, policy, landed)
+    body = _json_body(request) if method in ("POST", "PUT", "PATCH", "DELETE") else None
+    if landed and _landed_pairs(policy, method, path):
+        tools = {(str(t["server"]), str(t["tool"])) for t in policy["landed"].get("tools", [])}
+        for server, tool, _arguments in _inner_calls(path, route_shape(path), body):
+            if (server, tool) not in tools:
+                raise _refuse(case, f"the landed tool {server}:{tool} is not in the landed block")
+        return
+    matches = _matching_pairs(policy, method, path)
+    if not matches:
+        raise _refuse(case, f"{method} {path} is not in the inventory")
+    blocks = {block for block, _pair in matches}
+    kind = _declared_kind(declared)
+    if "activation" in blocks and kind not in SESSION_KINDS:
+        raise _refuse(case, "an activation route admits only a session credential")
+    refusal_only = "matrix_post_refusal_only" in blocks or (
+        _grant_status(policy, method, path) == "refusal_only"
+    )
+    if refusal_only and kind not in REFUSING_KINDS:
+        raise _refuse(case, "a refusal-only row admits refusing credentials only")
+    if path in policy.get("mcp_credentials", {}).get("paths", []):
+        _check_mcp(request, case, policy, declared)
+    route = route_shape(path)
+    if route == "/mcp" and method == "POST" and not isinstance(body, Mapping):
+        raise _refuse(case, "a /mcp body that is not one JSON-RPC object is refused")
+    if (method, path) == PIPELINE_RUN_ROUTE:
+        _check_pipeline(body, case, policy)
+    if route == SERVER_LISTING_ROUTE:
+        server = path.split("/")[3]
+        servers = {server_name for server_name, _tool in _tool_entries(policy)}
+        if server not in servers and server not in policy.get("discovery_refusals", {}).get(
+            "servers", []
+        ):
+            raise _refuse(case, f"the server listing {server} is not in the inventory")
+    for server, tool, arguments in _inner_calls(path, route, body):
+        _check_tool(policy, server, tool, case)
+        if isinstance(arguments, Mapping):
+            _check_paths(arguments, run_root, case)
 
 
 def check_activation_liveness(
     *, expected_pid: int, pid: int, alive: bool, auth_status: int
 ) -> None:
     """Raise LivenessError unless the daemon kept its pid, is alive and answers auth status 200."""
+    if pid != expected_pid:
+        raise LivenessError(f"the daemon pid changed from {expected_pid} to {pid}")
+    if not alive:
+        raise LivenessError("the daemon process is not alive")
+    if auth_status != 200:
+        raise LivenessError(f"GET /api/auth/status answered {auth_status}")
+
+
+def _mcp_rest_route(invocation: Mapping[str, Any]) -> str:
+    return f"/api/mcp/{invocation['server']}/tools/{invocation['tool']}"
 
 
 def landed_block() -> dict[str, Any]:
     """The inventory block generated from the landed templates."""
-    return {}
+    cases: list[str] = []
+    routes: set[tuple[str, str]] = set()
+    tools: set[tuple[str, str]] = set()
+    frame_types: set[str] = set()
+    argv: list[list[str]] = []
+    headers: set[str] = set()
+    for path in sorted(TEMPLATE_DIR.glob("*.json")):
+        template = json.loads(path.read_text())
+        cases.append(str(template["name"]))
+        for step in template.get("seed", []) or []:
+            seed = step.get("http")
+            if seed is not None:
+                routes.add((seed["method"], seed["path"]))
+                headers.update(seed.get("headers", {}))
+        kind = template.get("kind")
+        if kind == "http":
+            request = template["request"]
+            routes.add((request["method"], request["path"]))
+            headers.update(request.get("headers", {}))
+        elif kind == "mcp":
+            invocation = template["invocation"]
+            tools.add((invocation["server"], invocation["tool"]))
+            if invocation.get("transport") == "rest":
+                routes.add(("POST", _mcp_rest_route(invocation)))
+            elif invocation.get("transport") == "http":
+                routes.add(("POST", "/mcp"))
+                tools.add((MCP_PROXY_SERVER, invocation["tool"]))
+        elif kind == "ws":
+            for frame in template["invocation"]["frames"]:
+                frame_types.add(str(json.loads(frame).get("type")))
+        elif kind == "cli":
+            entry = list(template["invocation"]["argv"])
+            if entry not in argv:
+                argv.append(entry)
+    return {
+        "cases": sorted(cases),
+        "routes": [{"method": method, "route": route} for method, route in sorted(routes)],
+        "tools": [{"server": server, "tool": tool} for server, tool in sorted(tools)],
+        "ws_frame_types": sorted(frame_types),
+        "cli_argv": sorted(argv),
+        "headers": sorted(headers),
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:

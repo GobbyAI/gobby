@@ -57,7 +57,7 @@ WINDOW = Window(
 FAMILY = "pilot_probe"
 PILOT_KEYS = ("target", "daemon", "group", "tags")
 HEAD_TAG = "head:" + "0" * 40
-RULE_BODY = {"event": "before_tool", "effect": {"type": "block", "reason": "synthetic"}}
+RULE_BODY = {"event": "before_tool", "effects": [{"type": "block", "reason": "synthetic"}]}
 
 
 def _case(name: str, **extra: Any) -> dict[str, Any]:
@@ -259,7 +259,11 @@ def _migrated(tmp_path: Path) -> Iterator[tuple[PostgresHubDatabase, str]]:
     home.mkdir(parents=True, exist_ok=True)
     with recorder_v3.open_run_database() as run:
         _apply_schema(run.url, home)
-        yield PostgresHubDatabase(run.url), run.name.rsplit("_", 1)[1][:8]
+        database = PostgresHubDatabase(run.url)
+        try:
+            yield database, run.name.rsplit("_", 1)[1][:8]
+        finally:
+            database.close()
 
 
 SEEDS = [
@@ -504,7 +508,7 @@ def test_startup_rule_source_and_daemon_side_calls() -> None:
     )
     effect = {"type": "mcp_call", "server": "synthetic-unlisted", "tool": "anything"}
     definitions = {
-        "rules": [{"name": "synthetic-call-rule", "definition": {**RULE_BODY, "effect": effect}}]
+        "rules": [{"name": "synthetic-call-rule", "definition": {**RULE_BODY, "effects": [effect]}}]
     }
     policy: dict[str, list[Any]] = {"daemon_side": []}
     assert recorder_v3_startup.check_daemon_side_calls(definitions, policy=policy), (

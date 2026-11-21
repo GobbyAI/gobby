@@ -282,8 +282,14 @@ async fn observe_request(
     } else {
         crate::common::refused_addr().await
     };
-    let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
-    let addr = start_listener(FAMILIES, &backends, target, home).await;
+    // A backend case is sent to the backend listener itself; every other case enters through
+    // the front door, which proxies its family to the backend.
+    let addr = if case.target == "backend" {
+        target
+    } else {
+        let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
+        start_listener(FAMILIES, &backends, target, home).await
+    };
     let (status, headers, body) = send_request(addr, request)
         .await
         .map_err(DriverError::Differential)?;
@@ -553,8 +559,15 @@ fn rows_of_recording(recorded: &Value) -> Result<(Vec<Row>, Vec<Row>), DriverErr
         let (left, right) = pairs
             .entry(identity)
             .or_insert_with(|| (key.clone(), key.clone()));
-        left.insert(column.to_owned(), change["before"].clone());
-        right.insert(column.to_owned(), change["after"].clone());
+        // A denied column's change carries no values: two distinct stand-ins re-derive it.
+        let changed_only = change.get("change").is_some();
+        let side = |name: &str| match change.get(name) {
+            Some(value) => value.clone(),
+            None if changed_only => json!(format!("@denied:{name}@")),
+            None => Value::Null,
+        };
+        left.insert(column.to_owned(), side("before"));
+        right.insert(column.to_owned(), side("after"));
     }
     for (left, right) in pairs.into_values() {
         before.push(left);
@@ -705,6 +718,31 @@ async fn v2_16_proxy_driver_replay() {
         }
         assert_eq!(replay, Replay::Match, "{} (proxy mode)", case.name);
     }
+}
+
+#[tokio::test]
+async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
+    let (mut value, _) = v3_case("comms_channel_status.json");
+    value["target"] = json!("backend");
+    let ordered: serde_json::Map<String, Value> = corpus_pilot::V3_KEY_ORDER
+        .iter()
+        .filter_map(|key| {
+            value
+                .get(*key)
+                .map(|item| ((*key).to_owned(), item.clone()))
+        })
+        .collect();
+    let case = parse_case(&Value::Object(ordered)).expect("a backend case loads");
+    assert_eq!(case.target, "backend");
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let observed = observe(&case, home.path(), &window, &Transports::recorded())
+        .await
+        .expect("observe");
+    assert_eq!(
+        classify(&case, &no_waivers(), &observed, &window).expect("classify"),
+        Replay::Match
+    );
 }
 
 #[tokio::test]

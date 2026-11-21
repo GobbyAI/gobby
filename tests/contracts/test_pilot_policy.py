@@ -159,8 +159,9 @@ def _send(
         counting, case=case, run_root=run_root, origin=ORIGIN, policy=policy
     )
     request = case["request"]
-    recipe = {**_headers(case["credential"], operator), **(extra_headers or {})}
-    merged: Any = headers if headers is not None else recipe
+    merged: Any = headers
+    if headers is None:
+        merged = {**_headers(case["credential"], operator), **(extra_headers or {})}
     target = url if url is not None else f"{ORIGIN}{request['path']}"
     with httpx.Client(transport=transport, trust_env=False) as client:
         try:
