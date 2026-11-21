@@ -92,6 +92,80 @@ fn a_symlinked_personal_or_gobby_directory_is_refused_and_not_written_through() 
     }
 }
 
+/// The permission bits of `path`, read without following a symlink at its last component.
+#[cfg(unix)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::symlink_metadata(path)
+        .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+/// A files_home whose `_personal` is a symlink to an open directory outside it, holding the files
+/// `plant` writes; returns the temp dir, files_home and the link target.
+#[cfg(unix)]
+fn linked_personal(
+    plant: impl FnOnce(&std::path::Path),
+) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().expect("a temp dir");
+    let home = temp.path().join("files");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&home).expect("create files_home");
+    std::fs::create_dir(&outside).expect("create the link target");
+    plant(&outside);
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755))
+        .expect("open the link target to 0755");
+    assert_eq!(mode_of(&outside), 0o755, "the link target starts at 0755");
+    std::os::unix::fs::symlink(&outside, home.join("_personal")).expect("plant the symlink");
+    (temp, home, outside)
+}
+
+/// An empty link target: the step is refused and the target keeps its mode.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_personal_directory_is_refused_before_its_target_mode_changes() {
+    let (_temp, home, outside) = linked_personal(|_| {});
+
+    let result = ensure_personal_marker(&home, CREATED_AT);
+
+    assert_eq!(
+        (result.is_err(), mode_of(&outside), entries(&outside)),
+        (true, 0o755, Vec::<String>::new()),
+        "refused, the target's mode unchanged and nothing written: {result:?}"
+    );
+}
+
+/// A link target that already holds a valid marker: reading it through the link is no reason to
+/// accept the link, so the step is still refused, and the target's mode and marker are unchanged.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_personal_directory_holding_a_valid_marker_is_refused_unchanged() {
+    let marker = format!(
+        "{{\n  \"id\": \"{}\",\n  \"name\": \"_personal\",\n  \"created_at\": \"{CREATED_AT}\"\n}}\n",
+        crate::project::PERSONAL_PROJECT_ID
+    );
+    let (_temp, home, outside) = linked_personal(|target| {
+        std::fs::create_dir(target.join(".gobby")).expect("create the target's .gobby");
+        std::fs::write(target.join(".gobby").join("project.json"), &marker)
+            .expect("write a valid marker in the target");
+    });
+
+    let result = ensure_personal_marker(&home, CREATED_AT);
+    let kept = std::fs::read_to_string(outside.join(".gobby").join("project.json"))
+        .expect("read the target's marker");
+
+    assert_eq!(
+        (result.is_err(), mode_of(&outside), kept),
+        (true, 0o755, marker),
+        "refused, the target's mode and marker unchanged: {result:?}"
+    );
+}
+
 /// A files_home that is itself a symlink to a directory elsewhere.
 #[cfg(unix)]
 #[test]

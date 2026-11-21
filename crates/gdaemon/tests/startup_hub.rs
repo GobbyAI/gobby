@@ -216,6 +216,67 @@ fn a_wrong_password_fails_at_once_with_pythons_admission_line() -> Result<()> {
     Ok(())
 }
 
+/// A login role on the test hub that the server refuses with SQLSTATE 53300 at connect time,
+/// dropped when the test ends.
+struct RoleAtConnectionLimit {
+    owner_url: String,
+    role: String,
+}
+
+impl RoleAtConnectionLimit {
+    fn create(owner_url: &str) -> Result<Self> {
+        let role = format!("gobby_hub_limit_{}", uuid::Uuid::new_v4().simple());
+        let mut owner = connect_readwrite(owner_url)?;
+        owner.batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD 'limit-pass-6b3f' CONNECTION LIMIT 0"
+        ))?;
+        Ok(Self {
+            owner_url: owner_url.to_owned(),
+            role,
+        })
+    }
+
+    /// `run_url` with this role's login in place of its userinfo.
+    fn url(&self, run_url: &str) -> Option<String> {
+        let (scheme, rest) = run_url.split_once("://")?;
+        let (_, host) = rest.split_once('@')?;
+        Some(format!("{scheme}://{}:limit-pass-6b3f@{host}", self.role))
+    }
+}
+
+impl Drop for RoleAtConnectionLimit {
+    fn drop(&mut self) {
+        let dropped = connect_readwrite(&self.owner_url)
+            .and_then(|mut owner| Ok(owner.batch_execute(&format!("DROP ROLE {}", self.role))?));
+        if let Err(error) = dropped {
+            eprintln!("could not drop test role {}: {error:#}", self.role);
+        }
+    }
+}
+
+/// Psycopg's connect raises `OperationalError` for a connection-limit refusal too (checked on the
+/// test hub), so Python's plain login logs its admission line and exits.
+#[test]
+fn a_connection_limit_refusal_fails_at_once_with_pythons_admission_line() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let role = RoleAtConnectionLimit::create(run.url())?;
+    let url = role.url(run.url()).context("the run URL names a host")?;
+    let refused = match url.parse::<postgres::Config>()?.connect(postgres::NoTls) {
+        Ok(_) => panic!("a role at its connection limit logged in"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        refused.code(),
+        Some(&postgres::error::SqlState::TOO_MANY_CONNECTIONS),
+        "the server refuses the login with SQLSTATE 53300: {refused}"
+    );
+
+    expect_refused_at_once(&url);
+    Ok(())
+}
+
 #[test]
 fn empty_hub_is_applied_and_verified() -> Result<()> {
     let Some(run) = run_database() else {

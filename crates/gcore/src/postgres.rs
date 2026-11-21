@@ -16,7 +16,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
 
-pub use crate::libpq::InvalidDatabaseUrl;
+pub use crate::libpq::{InvalidDatabaseUrl, TlsConnectorUnavailable};
 
 const GOBBY_APPLICATION_NAME: &str = "gobby-cli";
 const MANAGED_APPLICATION_NAME_PREFIX: &str = "gobby-agent-";

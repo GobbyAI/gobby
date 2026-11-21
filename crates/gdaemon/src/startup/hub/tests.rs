@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use deadpool_postgres::tokio_postgres::error::SqlState;
+use gobby_core::postgres::TlsConnectorUnavailable;
 use gobby_core::schema::SchemaError;
 use tracing::Level;
 use tracing_subscriber::Registry;
@@ -14,8 +15,8 @@ use tracing_subscriber::layer::SubscriberExt;
 
 use super::{
     ConnectError, ErrorClass, HubConnector, HubOutcome, PgHubConnector, STARTUP_RETRY_DELAYS,
-    VERIFY_REFUSED, VerifyRefusal, apply_error_class, classify, connect_with_retry,
-    verify_disposition,
+    VERIFY_REFUSED, VerifyRefusal, apply_error_class, classify, connect_failure,
+    connect_with_retry, verify_disposition,
 };
 
 /// Plan §5a's path sentinel.
@@ -274,6 +275,90 @@ async fn a_malformed_database_url_fails_at_once_with_pythons_admission_line() {
     for (url, _, _, _, ended) in &observed {
         assert!(!ended.contains("sentinel-pass-91ab"), "{url}: {ended}");
     }
+}
+
+/// Fails every attempt with a fresh connect error from `error`, classed by the production
+/// connector's own classifier, and counts attempts.
+struct FailingConnect {
+    error: fn() -> anyhow::Error,
+    attempts: AtomicUsize,
+}
+
+impl FailingConnect {
+    fn with(error: fn() -> anyhow::Error) -> Arc<Self> {
+        Arc::new(Self {
+            error,
+            attempts: AtomicUsize::new(0),
+        })
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+}
+
+impl HubConnector for FailingConnect {
+    type Client = ();
+
+    fn connect_and_apply(&self) -> Result<(), ConnectError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(connect_failure((self.error)()))
+    }
+}
+
+/// Runs the hub step over `connector` on the paused clock: its attempts, the time it slept and
+/// how it ended.
+async fn run_failing(connector: Arc<FailingConnect>) -> (usize, Duration, String) {
+    let started = tokio::time::Instant::now();
+    let outcome = connect_with_retry(connector.clone(), &STARTUP_RETRY_DELAYS).await;
+    let ended = match outcome {
+        HubOutcome::Exit(error) => format!("Exit: {error}"),
+        HubOutcome::Refused(refusal) => format!("Refused: {refusal:?}"),
+        HubOutcome::Ready(()) => "Ready".to_owned(),
+    };
+    (connector.attempts(), started.elapsed(), ended)
+}
+
+/// A TLS connector that cannot be built fails every attempt the same way. Psycopg's connect
+/// raises `OperationalError` for it, and Python's plain login logs its admission line and exits.
+#[tokio::test(start_paused = true)]
+async fn a_tls_connector_that_cannot_be_built_fails_at_once_with_pythons_admission_line() {
+    let connector = FailingConnect::with(|| {
+        anyhow::anyhow!("sentinel-openssl-stack-4d2a").context(TlsConnectorUnavailable)
+    });
+
+    let observed = run_failing(connector).await;
+
+    assert_eq!(
+        observed,
+        (
+            1,
+            Duration::ZERO,
+            format!("Exit: {}", admission_line("OperationalError"))
+        ),
+        "one attempt, no delay slept, and Python's admission line"
+    );
+}
+
+/// A connect that times out with no driver error in its chain is an unavailable hub, retried
+/// through every delay.
+#[tokio::test(start_paused = true)]
+async fn a_connect_timeout_with_no_driver_error_is_retried_through_every_delay() {
+    let connector = FailingConnect::with(|| {
+        anyhow::anyhow!("the connect to the Gobby PostgreSQL hub at 127.0.0.1:1 timed out")
+    });
+
+    let (attempts, slept, ended) = run_failing(connector).await;
+
+    assert_eq!(
+        (attempts, slept),
+        (5, Duration::from_millis(3750)),
+        "one attempt, then one per delay"
+    );
+    assert!(
+        ended.starts_with("Exit: PostgreSQL hub unavailable during startup after 5 attempts: "),
+        "{ended}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

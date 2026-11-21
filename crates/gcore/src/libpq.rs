@@ -10,6 +10,17 @@ impl std::fmt::Display for InvalidDatabaseUrl {
     }
 }
 
+/// The context a connect error carries when the TLS connector cannot be built, a failure no retry
+/// can clear. Its text is the one the error always showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsConnectorUnavailable;
+
+impl std::fmt::Display for TlsConnectorUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("failed to build PostgreSQL TLS connector")
+    }
+}
+
 pub(crate) fn split_keyword_dsn_tokens(database_url: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = None;
