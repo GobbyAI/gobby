@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_core::bootstrap::{RouteBackend, TlsBootstrap, TlsMode};
@@ -159,6 +160,65 @@ pub fn local_non_loopback_ipv4() -> Option<IpAddr> {
 /// listener, which then answers the proxied request instead of refusing it.
 pub async fn refused_addr() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 1))
+}
+
+/// The most request-head bytes [`recording_listener`] reads from one connection.
+const RECORDED_HEAD_LIMIT: usize = 64 * 1024;
+
+/// A backend stand-in bound at `addr` that counts every connection it accepts. For each one it
+/// reads the request head (at most [`RECORDED_HEAD_LIMIT`] bytes, for at most [`TIMEOUT`]), answers
+/// `200 recorded` with `connection: close` and closes, so every forwarded request opens its own
+/// connection and a forwarded answer is recognizable. Returns the bound address and the count.
+pub async fn recording_listener(addr: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = bind_addr(addr).await.expect("bind the recording listener");
+    let bound = local_addr(&listener).expect("the recording listener's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let read_head = async {
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n")
+                        && head.len() < RECORDED_HEAD_LIMIT
+                    {
+                        let mut chunk = [0_u8; 4096];
+                        match stream.read(&mut chunk).await {
+                            Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                            _ => break,
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(TIMEOUT, read_head).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 8\r\n\
+                          connection: close\r\n\r\nrecorded",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (bound, accepted)
+}
+
+/// Watches a [`recording_listener`]'s `count` for `window` and panics as soon as it is not zero:
+/// a connection that arrives late, after the answers were read, still fails the check.
+pub async fn assert_never_dialed(count: &AtomicUsize, window: Duration) {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "nothing dialed the backend target"
+        );
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The quiet window a WS backend waits for, after its reply, before it reports the client leg.

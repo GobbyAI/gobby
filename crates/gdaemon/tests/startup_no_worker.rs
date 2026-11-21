@@ -13,6 +13,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use gobby_core::bootstrap::read_hub_database_bootstrap_file;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{
@@ -29,6 +30,7 @@ use uuid::Uuid;
 use super::common::fixture_isolation::{
     ALLOWLIST, FixtureRoot, MACHINE_ID, TEST_HUB_PORT, assert_fixture_isolation, fixture_command,
 };
+use super::common::{assert_never_dialed, recording_listener};
 
 const USER: &str = "31000000-0000-4000-8000-0000000000c1";
 const NO_USER: &str =
@@ -910,5 +912,105 @@ fn pythons_poll_passes_against_the_live_native_row() -> Result<()> {
             "stdout has {line:?}: {stdout}"
         );
     }
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+}
+
+/// The header lines of a WebSocket upgrade, each ending in CRLF.
+const UPGRADE_HEADERS: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n";
+
+/// Sends `GET path` with the `extra` header lines (each ending in CRLF) over a fresh connection to
+/// `port` and reads one answer by its content length, without waiting for the connection to
+/// close: its status and body, the body as JSON when it parses and as text otherwise. `None` when
+/// nothing answered or the answer carries no content length.
+fn send_get(port: u16, path: &str, extra: &str) -> Option<(u16, Value)> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\n"
+    )
+    .ok()?;
+    let mut raw = Vec::new();
+    loop {
+        if let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))?
+                .trim()
+                .parse()
+                .ok()?;
+            let body_start = split + 4;
+            if raw.len() >= body_start + length {
+                let status = head.split_whitespace().nth(1)?.parse().ok()?;
+                let body = &raw[body_start..body_start + length];
+                let body = serde_json::from_slice(body)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
+                return Some((status, body));
+            }
+        }
+        let mut chunk = [0_u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(read) if read > 0 => raw.extend_from_slice(&chunk[..read]),
+            _ => return None,
+        }
+    }
+}
+
+#[test]
+fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut applied(&run)?, true)?;
+    let root = FixtureRoot::new(run.url());
+    // A multi-thread runtime keeps the recorder accepting while this thread blocks.
+    let runtime = tokio::runtime::Runtime::new()?;
+    let target = SocketAddr::from(([127, 0, 0, 1], root.ports.http_backend()));
+    let (_, dialed) = runtime.block_on(recording_listener(target));
+    let mut boot = boot(&root, "boot");
+    wait_accept(&mut boot, root.ports.http);
+
+    let row = match wait_for_row(&mut boot, root.ports.http, BOOT_WAIT) {
+        Ok(body) => body,
+        Err(seen) => panic!(
+            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+             fixture stderr:\n{}",
+            boot.stderr()
+        ),
+    };
+    assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
+    let key = read_hub_database_bootstrap_file(&root.bootstrap_path())?
+        .and_then(|bootstrap| bootstrap.api_key)
+        .expect("the boot adopted a local API key into the bootstrap");
+    let authorization = format!("Authorization: Bearer {key}\r\n");
+    let down = serde_json::json!({
+        "status": "unavailable",
+        "backend": {"state": "down", "target": target.to_string()},
+    });
+
+    assert_eq!(
+        send_get(root.ports.http, "/api/tasks", &authorization),
+        Some((503, down.clone())),
+        "an authenticated proxied row answers the down 503 without dialing\nfixture stderr:\n{}",
+        boot.stderr()
+    );
+    let upgrade = format!("{authorization}{UPGRADE_HEADERS}");
+    assert_eq!(
+        send_get(root.ports.http, "/api/upgrade-probe", &upgrade),
+        Some((503, down)),
+        "an authenticated upgrade answers the down 503 without dialing"
+    );
+    for port in [root.ports.http, root.ports.websocket] {
+        let _ = send_get(port, "/ws", &upgrade);
+    }
+    assert_eq!(
+        get(root.ports.http, "/api/admin/startup-progress").map(|(status, _)| status),
+        Some(200),
+        "the native row still answers"
+    );
+    runtime.block_on(assert_never_dialed(&dialed, Duration::from_secs(1)));
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }

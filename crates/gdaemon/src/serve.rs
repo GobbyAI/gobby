@@ -47,7 +47,6 @@ use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendConfig;
 use crate::nodes::NativeRoutes;
-#[cfg(unix)]
 use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::hub::PgHubConnector;
@@ -457,6 +456,7 @@ where
                 families,
                 native_ws: Some(native_ws),
                 context,
+                start_form: Some(form),
             },
             async {
                 tokio::select! {
@@ -725,6 +725,8 @@ struct ListenerShared {
     native_ws: Option<NativeWs>,
     /// The process's family context; without one each door keeps the unconfigured one.
     context: Option<Arc<FamilyContext>>,
+    /// The start form each listener's proxy client is built for; `None` keeps the worker's.
+    start_form: Option<StartForm>,
 }
 
 async fn serve_with_runtime(
@@ -755,6 +757,9 @@ async fn serve_with_runtime(
         }
         if let Some(context) = &shared.context {
             state.context = Arc::clone(context);
+        }
+        if let Some(form) = shared.start_form {
+            state.client = crate::front_door::proxy::client_for(form);
         }
         let table = RouteTable::new(shared.families, routes, &state);
         doors.push((listener, FrontDoor::new(state, table)));
