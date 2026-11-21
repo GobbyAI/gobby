@@ -184,7 +184,8 @@ fn failure(result: &Result<ReadinessConfig>) -> Option<String> {
     result.as_ref().err().map(ToString::to_string)
 }
 
-/// Every log record of the process, each its level, target and every field.
+/// Every log record of the process that the daemon's log can write (DEBUG and above; the daemon
+/// drops TRACE records), each its level, target and every field.
 fn logs() -> &'static Mutex<Vec<String>> {
     static LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     LOGS.get_or_init(|| {
@@ -226,9 +227,12 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
         event: &tracing::Event<'_>,
         _context: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        let metadata = event.metadata();
+        if *metadata.level() == tracing::Level::TRACE {
+            return;
+        }
         let mut fields = Fields::default();
         event.record(&mut fields);
-        let metadata = event.metadata();
         logs()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

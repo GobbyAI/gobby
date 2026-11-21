@@ -665,14 +665,56 @@ fn operation_method(operation: &str) -> &'static str {
 /// `GET {url}/healthz` with `timeout`, following no redirect, and returns the response status.
 /// The path is joined to the parsed URL's path and its query is kept; environment proxies are
 /// bypassed for an `http` URL that carries userinfo or a query.
-pub fn healthz(_url: &str, _timeout: Duration) -> anyhow::Result<StatusCode> {
-    anyhow::bail!("the Qdrant health probe sent no request")
+pub fn healthz(url: &str, timeout: Duration) -> anyhow::Result<StatusCode> {
+    let mut target = reqwest::Url::parse(url)?;
+    target.set_fragment(None);
+    target
+        .path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("the Qdrant URL cannot carry a path"))?
+        .pop_if_empty()
+        .push("healthz");
+    // reqwest sends userinfo as a Basic `Authorization` header, which a plain-HTTP forward proxy
+    // would receive, and a query can carry a key; such a URL is dialed directly.
+    let direct = target.scheme() == "http"
+        && (!target.username().is_empty()
+            || target.password().is_some()
+            || target.query().is_some());
+    let mut builder =
+        crate::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
+    if direct {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(reqwest::Error::without_url)?;
+    let response = client
+        .get(target)
+        .send()
+        .map_err(reqwest::Error::without_url)?;
+    Ok(response.status())
 }
 
 /// A Qdrant URL for a log line: scheme, host, port and path without userinfo, query or
 /// fragment, or `<redacted Qdrant URL>` when the value is not an `http` or `https` URL with a host.
 pub fn display_url(url: &str) -> String {
-    url.to_owned()
+    const REDACTED: &str = "<redacted Qdrant URL>";
+    // Without `://` the parser may read the value as an opaque URL whose path holds userinfo.
+    if !url.contains("://") {
+        return REDACTED.to_owned();
+    }
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return REDACTED.to_owned();
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || parsed.set_username("").is_err()
+        || parsed.set_password(None).is_err()
+    {
+        return REDACTED.to_owned();
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
 }
 
 #[cfg(test)]
