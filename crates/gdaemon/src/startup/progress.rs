@@ -8,10 +8,11 @@
 //! [`UNNAMED_STEP`], and an error entry's text is always [`HOOK_STEP_FAILED`] or
 //! [`WORKER_PHASE_FAILED`]. Every other detail goes to the daemon log.
 
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use gobby_core::family::StartupRecorder;
+use serde::Serialize;
 
 /// The only step and subsystem names the body may carry. A family that needs a name on the row
 /// adds it here in its own commit, where it is reviewed.
@@ -33,6 +34,11 @@ pub const HOOK_STEP_FAILED: &str = "failed; see the daemon log";
 /// The error text of a worker phase that failed.
 pub const WORKER_PHASE_FAILED: &str = "worker phase failed; see the daemon log";
 
+/// The hub step's name, the first entry of [`PUBLIC_STEP_NAMES`].
+const HUB_STEP: &str = "PostgreSQL hub initialized";
+
+const LOG_TARGET: &str = "gobby.lifecycle";
+
 static SHARED: LazyLock<Arc<StartupProgress>> = LazyLock::new(|| Arc::new(StartupProgress::new()));
 
 /// The process's one startup-progress state.
@@ -40,57 +46,185 @@ pub fn shared() -> &'static Arc<StartupProgress> {
     &SHARED
 }
 
-/// The steps, errors and flags the startup-progress row reports.
+/// The name the body shows for `name`: the matching public name, or [`UNNAMED_STEP`]. A name
+/// outside the set is logged at warn and never serialized.
+fn public_name(name: &str) -> &'static str {
+    match PUBLIC_STEP_NAMES.iter().find(|public| **public == name) {
+        Some(public) => public,
+        None => {
+            tracing::warn!(
+                target: LOG_TARGET,
+                "startup step name {name} is not public; the row shows {UNNAMED_STEP}"
+            );
+            UNNAMED_STEP
+        }
+    }
+}
+
+/// One error entry, in Python's key order.
+#[derive(Clone, Copy, Serialize)]
+struct ErrorEntry {
+    subsystem: &'static str,
+    error: &'static str,
+}
+
+/// The body, with Python's keys in Python's order.
+#[derive(Serialize)]
+struct Body<'a> {
+    steps_completed: &'a [&'static str],
+    steps_scheduled: &'a [&'static str],
+    errors: Vec<ErrorEntry>,
+    done: bool,
+    elapsed_seconds: f64,
+    restart_recovery_pending: bool,
+}
+
 #[derive(Default)]
+struct Records {
+    /// Process records: the hub step and hook-recorded completions.
+    completed: Vec<&'static str>,
+    /// Process records: hook-recorded scheduled steps.
+    scheduled: Vec<&'static str>,
+    /// Process records: hook-recorded failures.
+    hook_errors: Vec<ErrorEntry>,
+    /// Spawn records: worker-phase failures.
+    phase_errors: Vec<ErrorEntry>,
+    done: bool,
+    recovery_ready: bool,
+    install_dir: Option<String>,
+}
+
+type Clock = Box<dyn Fn() -> Duration + Send + Sync>;
+
+/// The steps, errors and flags the startup-progress row reports.
 pub struct StartupProgress {
-    _unimplemented: (),
+    clock: Clock,
+    records: Mutex<Records>,
+}
+
+impl Default for StartupProgress {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StartupProgress {
     /// A state whose elapsed time counts from now on the monotonic clock.
     pub fn new() -> Self {
-        Self::default()
+        let started = Instant::now();
+        Self::with_clock(move || started.elapsed())
     }
 
     /// A state whose elapsed time is what `clock` returns.
-    pub fn with_clock(_clock: impl Fn() -> Duration + Send + Sync + 'static) -> Self {
-        Self::default()
+    pub fn with_clock(clock: impl Fn() -> Duration + Send + Sync + 'static) -> Self {
+        Self {
+            clock: Box::new(clock),
+            records: Mutex::new(Records::default()),
+        }
+    }
+
+    fn records(&self) -> MutexGuard<'_, Records> {
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Clears the spawn records, sets `done` false and clears `install_dir`.
-    pub fn begin_spawn(&self) {}
+    pub fn begin_spawn(&self) {
+        let mut records = self.records();
+        records.phase_errors.clear();
+        records.done = false;
+        records.install_dir = None;
+    }
 
     /// Marks the start done.
-    pub fn finish(&self) {}
+    pub fn finish(&self) {
+        self.records().done = true;
+    }
 
     /// Marks restart recovery ready.
-    pub fn mark_recovery_ready(&self) {}
+    pub fn mark_recovery_ready(&self) {
+        self.records().recovery_ready = true;
+    }
 
     /// Marks restart recovery pending again.
-    pub fn mark_recovery_pending(&self) {}
+    pub fn mark_recovery_pending(&self) {
+        self.records().recovery_ready = false;
+    }
 
     /// Holds the worker-reported install directory, which the body never carries.
-    pub fn set_install_dir(&self, _dir: &str) {}
+    pub fn set_install_dir(&self, dir: &str) {
+        self.records().install_dir = Some(dir.to_owned());
+    }
 
     /// The install directory the first phase reported, if any.
     pub fn install_dir(&self) -> Option<String> {
-        None
+        self.records().install_dir.clone()
     }
 
     /// Records the hub step as completed.
-    pub fn record_hub_step(&self) {}
+    pub fn record_hub_step(&self) {
+        self.records().completed.push(HUB_STEP);
+    }
 
-    /// Records that the worker phase `phase` failed.
-    pub fn record_phase_failed(&self, _phase: &'static str) {}
+    /// Records that the worker phase `phase` failed. The worker's message and error type are the
+    /// caller's to log; the entry carries only the phase name and the fixed text.
+    pub fn record_phase_failed(&self, phase: &'static str) {
+        let entry = ErrorEntry {
+            subsystem: public_name(phase),
+            error: WORKER_PHASE_FAILED,
+        };
+        self.records().phase_errors.push(entry);
+    }
 
     /// The compact JSON body of the startup-progress row.
     pub fn body(&self) -> Vec<u8> {
-        b"{}".to_vec()
+        let elapsed = elapsed_seconds((self.clock)());
+        let records = self.records();
+        let body = Body {
+            steps_completed: &records.completed,
+            steps_scheduled: &records.scheduled,
+            errors: records
+                .hook_errors
+                .iter()
+                .chain(&records.phase_errors)
+                .copied()
+                .collect(),
+            done: records.done,
+            elapsed_seconds: elapsed,
+            restart_recovery_pending: !records.recovery_ready,
+        };
+        // Every field is a string, a bool or a finite f64, so serialization cannot fail.
+        serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec())
     }
 }
 
+/// `elapsed` in seconds rounded to one decimal half to even on the exact value, as Python's
+/// `round(x, 1)` rounds.
+fn elapsed_seconds(elapsed: Duration) -> f64 {
+    format!("{:.1}", elapsed.as_secs_f64())
+        .parse()
+        .unwrap_or_default()
+}
+
 impl StartupRecorder for StartupProgress {
-    fn record_step(&self, _family: &str, _step: &str, _outcome: &str) {}
+    fn record_step(&self, family: &str, step: &str, outcome: &str) {
+        tracing::debug!(target: LOG_TARGET, "startup step {step} recorded by {family}");
+        let name = public_name(step);
+        match outcome {
+            "completed" => self.records().completed.push(name),
+            "scheduled" => self.records().scheduled.push(name),
+            _ => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    "startup step {family}/{step} failed: {outcome}"
+                );
+                let entry = ErrorEntry {
+                    subsystem: name,
+                    error: HOOK_STEP_FAILED,
+                };
+                self.records().hook_errors.push(entry);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
