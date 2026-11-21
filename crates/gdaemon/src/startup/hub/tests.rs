@@ -203,7 +203,7 @@ async fn unavailable_through_every_delay_exits_nonzero() {
 #[tokio::test(start_paused = true)]
 async fn credential_refusal_exits_at_once_without_retry() {
     let connector = ScriptedConnector::answering([
-        Err(ConnectError::Admission("InvalidPassword".to_owned())),
+        Err(ConnectError::Admission("OperationalError".to_owned())),
         Ok(()),
     ]);
     let outcome = connect_with_retry(connector.clone(), &STARTUP_RETRY_DELAYS).await;
@@ -216,7 +216,7 @@ async fn credential_refusal_exits_at_once_without_retry() {
     match outcome {
         HubOutcome::Exit(error) => {
             let text = error.to_string();
-            assert_eq!(text, admission_line("InvalidPassword"));
+            assert_eq!(text, admission_line("OperationalError"));
             assert!(!text.contains("postgresql://"), "no DSN: {text}");
         }
         other => panic!("expected Exit, got {other:?}"),

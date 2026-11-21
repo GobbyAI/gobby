@@ -39,6 +39,12 @@ pub fn connect_readwrite(database_url: &str) -> anyhow::Result<Client> {
     connect(database_url)
 }
 
+/// [`connect_readwrite`] with the URL's own credentials only: a refused password is returned
+/// as it is, with no grant rehandshake against a running daemon.
+pub fn connect_readwrite_without_grant(database_url: &str) -> anyhow::Result<Client> {
+    connect_once(database_url)
+}
+
 /// Read a raw config value from the Gobby `config_store` table.
 ///
 /// Returns the raw stored value (which may be JSON-encoded). Callers should

@@ -117,8 +117,13 @@ impl HubConnector for Counting {
 
 /// Runs the hub step's loop over the production connector; returns its outcome and attempts.
 fn hub_step(run: &RunDatabase) -> (HubOutcome<postgres::Client>, usize) {
+    hub_step_at(run.url())
+}
+
+/// [`hub_step`] at any URL.
+fn hub_step_at(url: &str) -> (HubOutcome<postgres::Client>, usize) {
     let connector = Arc::new(Counting {
-        inner: PgHubConnector::new(run.url().to_owned()),
+        inner: PgHubConnector::new(url.to_owned()),
         attempts: AtomicUsize::new(0),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -153,6 +158,62 @@ fn expect_identity_refusal(run: &RunDatabase) -> Result<VerifyRefusal> {
         .downcast_ref::<VerifyRefusal>()
         .cloned()
         .with_context(|| format!("expected a VerifyRefusal, got {error:#}"))
+}
+
+/// Python's admission line for a connect the server refuses (runner_init/helpers.py:95-100):
+/// psycopg's connect raises `OperationalError` whatever the SQLSTATE.
+const CONNECT_REFUSED: &str = "PostgreSQL hub admission failed (OperationalError); credentials \
+     were not modified. If a password rotation was interrupted, resume it with \
+     `gobby datastores rotate-password postgres`.";
+
+/// `url` with its password replaced by one the test hub refuses.
+fn with_wrong_password(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (userinfo, host) = rest.split_once('@')?;
+    let user = userinfo.split(':').next()?;
+    Some(format!(
+        "{scheme}://{user}:not-the-hub-password-5c1e@{host}"
+    ))
+}
+
+/// The hub step at `url` makes one attempt, so it sleeps no retry delay, and exits with
+/// [`CONNECT_REFUSED`].
+fn expect_refused_at_once(url: &str) {
+    let (outcome, attempts) = hub_step_at(url);
+
+    assert_eq!(attempts, 1, "a refused connect is never retried");
+    match outcome {
+        HubOutcome::Exit(error) => assert_eq!(error.to_string(), CONNECT_REFUSED),
+        HubOutcome::Refused(refusal) => panic!("expected Exit, got Refused({})", refusal.detail()),
+        HubOutcome::Ready(_) => panic!("expected Exit, got Ready"),
+    }
+}
+
+#[test]
+fn a_missing_database_fails_at_once_with_pythons_admission_line() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    if run.name().is_none() {
+        eprintln!("skipped: a rehearsal run database is never dropped");
+        return Ok(());
+    }
+    let url = run.url().to_owned();
+    run.teardown()?;
+
+    expect_refused_at_once(&url);
+    Ok(())
+}
+
+#[test]
+fn a_wrong_password_fails_at_once_with_pythons_admission_line() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let url = with_wrong_password(run.url()).context("the run URL names a user and a host")?;
+
+    expect_refused_at_once(&url);
+    Ok(())
 }
 
 #[test]

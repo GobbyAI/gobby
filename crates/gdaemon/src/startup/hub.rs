@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
-use gobby_core::postgres::{InvalidDatabaseUrl, connect_readwrite};
+use gobby_core::postgres::{InvalidDatabaseUrl, connect_readwrite_without_grant};
 use gobby_core::schema::{SchemaError, SchemaIdentityContract, SchemaRunner, VerificationReport};
 
 /// Python's startup retry delays (`_POSTGRES_STARTUP_RETRY_DELAYS`): five attempts in all.
@@ -64,8 +64,9 @@ impl std::error::Error for VerifyRefusal {}
 pub enum ConnectError {
     /// The hub is unavailable for now; the next delay applies.
     Transient(String),
-    /// The login can never succeed on retry: PostgreSQL refused the credentials (SQLSTATE class
-    /// 28), or the database URL does not parse. It carries psycopg's class name for the error.
+    /// The login can never succeed on retry: PostgreSQL refused it with a SQLSTATE that is not
+    /// unavailability (wrong credentials, a missing database), or the database URL does not
+    /// parse. It carries psycopg's class name for the error.
     Admission(String),
     /// Verify refused the schema; its detail was logged where it was built.
     Refused(VerifyRefusal),
@@ -103,7 +104,9 @@ impl HubConnector for PgHubConnector {
     type Client = postgres::Client;
 
     fn connect_and_apply(&self) -> Result<Self::Client, ConnectError> {
-        let mut client = connect_readwrite(&self.database_url).map_err(connect_failure)?;
+        // Python's plain login uses the bootstrap URL's credentials and nothing else.
+        let mut client =
+            connect_readwrite_without_grant(&self.database_url).map_err(connect_failure)?;
         let schema = client
             .query_one("SELECT current_schema()", &[])
             .map_err(|error| apply_failure(SchemaError::Postgres(error)))?
@@ -177,7 +180,8 @@ pub fn verify_disposition(error: &anyhow::Error) -> ConnectError {
     }
 }
 
-/// Psycopg's class name for a class 28 SQLSTATE, the only error text the admission line names.
+/// Psycopg's class name for a class 28 SQLSTATE a statement reports after the connection is up,
+/// the only error text the admission line names.
 fn credential_class(code: Option<&SqlState>) -> String {
     match code {
         Some(code) if *code == SqlState::INVALID_PASSWORD => "InvalidPassword",
@@ -189,8 +193,15 @@ fn credential_class(code: Option<&SqlState>) -> String {
 /// Psycopg's class for a database URL it refuses before any network I/O.
 const MALFORMED_URL_CLASS: &str = "ProgrammingError";
 
-/// A failed connect: a URL that does not parse and a class 28 refusal end the step at once, as
-/// Python's plain login does, and any other failure is transient.
+/// Psycopg's class for every refusal the server reports while a connection starts: its connect
+/// raises `OperationalError` whatever the SQLSTATE, so a wrong password and a missing database
+/// both name it.
+const CONNECT_REFUSAL_CLASS: &str = "OperationalError";
+
+/// A failed connect. A URL that does not parse and any refusal the server reports with a SQLSTATE
+/// that [`classify`] does not call transient (a credential refusal, a missing database) end the
+/// step at once with Python's admission line, as its plain login does. Only an unavailable hub is
+/// retried: no SQLSTATE, a closed connection, class 08 or 57P01 to 57P03.
 fn connect_failure(error: anyhow::Error) -> ConnectError {
     if error.downcast_ref::<InvalidDatabaseUrl>().is_some() {
         return ConnectError::Admission(MALFORMED_URL_CLASS.to_owned());
@@ -198,8 +209,10 @@ fn connect_failure(error: anyhow::Error) -> ConnectError {
     let driver = error
         .chain()
         .find_map(|source| source.downcast_ref::<postgres::Error>());
-    match driver.map(|driver| (classify(driver.code(), driver.is_closed()), driver.code())) {
-        Some((ErrorClass::Credential, code)) => ConnectError::Admission(credential_class(code)),
+    match driver.map(|driver| classify(driver.code(), driver.is_closed())) {
+        Some(ErrorClass::Credential | ErrorClass::Other) => {
+            ConnectError::Admission(CONNECT_REFUSAL_CLASS.to_owned())
+        }
         _ => ConnectError::Transient(format!("{error:#}")),
     }
 }
