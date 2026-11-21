@@ -47,6 +47,9 @@ const QDRANT_INVALID: &str = "Qdrant configuration is invalid";
 const SENTINEL_KEY: &str = "qdrant-key-sentinel-7f3a";
 const SENTINEL_PASSWORD: &str = "sentinel-pass-91ab";
 const SENTINEL_QUERY: &str = "sentinel-query-3d";
+/// The name in a marker graph value. No configuration key contains it, so a log that names a key
+/// does not show it.
+const GRAPH_MARKER_NAME: &str = "graph-marker-sentinel-4e7c";
 
 /// A fresh run database on the test hub, or `None` after printing a skip line. The log capture is
 /// installed first, so every record a later read emits is captured.
@@ -517,15 +520,18 @@ fn missing_config_tables_fail_readiness_with_the_fixed_text() -> Result<()> {
     };
     let home = home(Kek::Vector);
     runtime_role_only(&run)?;
+    let schema_mark = log_mark();
     let schema_error = failure(&read(run.url(), home.path()));
+    let schema_logs = captured_since(schema_mark);
     let absent_name = format!("{}_absent", run.name().context("a named run database")?);
     let absent_url = run.url().replacen(
         &format!("/{}", run.name().context("a named run database")?),
         &format!("/{absent_name}"),
         1,
     );
+    let pool_mark = log_mark();
     let pool_error = failure(&read(&absent_url, home.path()));
-    let logs = captured();
+    let pool_logs = captured_since(pool_mark);
 
     assert_eq!(
         (schema_error.as_deref(), pool_error.as_deref()),
@@ -536,14 +542,15 @@ fn missing_config_tables_fail_readiness_with_the_fixed_text() -> Result<()> {
         "a missing table is the schema text; a refused database is the generic text"
     );
     assert!(
-        logs.contains("readiness: configuration read failed (SQLSTATE 42P01)")
-            && logs.contains("readiness: configuration read failed (pool unavailable)"),
-        "the log names each class: {logs}"
+        schema_logs.contains("readiness: configuration read failed (SQLSTATE 42P01)")
+            && pool_logs.contains("readiness: configuration read failed (pool unavailable)"),
+        "each read's own log records name its class: {schema_logs} / {pool_logs}"
     );
     let texts = [
         schema_error.unwrap_or_default(),
         pool_error.unwrap_or_default(),
-        logs,
+        schema_logs,
+        pool_logs,
     ];
     for driver_text in [
         "does not exist",
@@ -648,7 +655,10 @@ fn configured_blank_or_marker_falkor_graph_name_fails_before_unseal_and_probe() 
     let cases = [
         ("null".to_owned(), ""),
         (json_string("  "), ""),
-        (json_string("$secret:graph_name"), "graph_name"),
+        (
+            json_string(&format!("$secret:{GRAPH_MARKER_NAME}")),
+            GRAPH_MARKER_NAME,
+        ),
     ];
     let mut refusals = Vec::new();
     for (raw, value) in cases {
