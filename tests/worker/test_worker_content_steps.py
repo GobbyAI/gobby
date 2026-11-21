@@ -1,4 +1,4 @@
-"""Tests for the startup_content initialize members (C-2): sync_bundled and import_landed.
+"""Tests for the startup_content initialize members: sync_bundled and import_landed.
 
 Every test drives WorkerFacade.handle with bytes, as the Rust client does. The fake create
 runs the five phase scopes and, inside the startup_content scope, Python's own

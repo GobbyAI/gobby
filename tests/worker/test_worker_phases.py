@@ -550,12 +550,20 @@ def test_no_bundled_definition_names_in_added_lines() -> None:
     names = _bundled_definition_names()
     assert names, "no bundled definition names were collected"
     assert "default" not in names
-    # Whole words, case-sensitive: a name must not touch another identifier character.
+    # Whole tokens, case-sensitive: a name must not touch another identifier character. Bundled
+    # names are kebab-case, so a hyphen joins a token: a name inside a longer hyphenated word
+    # (a URL slug such as webhooks-<name>) is another token, not a mention of the definition.
     alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    matcher = re.compile(rf"(?<![A-Za-z0-9_])(?:{alternatives})(?![A-Za-z0-9_])")
-    # Self-check: the matcher flags a collected name placed in a line.
+    matcher = re.compile(rf"(?<![A-Za-z0-9_-])(?:{alternatives})(?![A-Za-z0-9_-])")
+    # Self-check: the matcher flags a collected name standing alone, and a hyphenated name in
+    # full, and does not flag a name embedded in a longer hyphenated token.
     sample = sorted(names)[0]
     assert matcher.search(f"x {sample} y") is not None
+    assert matcher.search(f"rules/{sample}.yaml") is not None
+    hyphenated = sorted(name for name in names if "-" in name)[0]
+    found = matcher.search(f'"{hyphenated}"')
+    assert found is not None and found.group(0) == hyphenated
+    assert matcher.search(f"x pre-{sample}-post y") is None
 
     base = _load_json(INVENTORY)["base"]["commit"]
     added = list(_added_lines(base))

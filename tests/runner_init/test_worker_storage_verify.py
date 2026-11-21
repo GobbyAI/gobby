@@ -1,4 +1,4 @@
-"""Tests for the worker form's schema verify after its storage apply (D-14, ruling F2).
+"""Tests for the worker form's schema verify after its storage apply.
 
 Each test runs the real open_storage_and_config on a bare runner with the storage seams
 patched. The apply, the verify and the identity write record into one list, and the system

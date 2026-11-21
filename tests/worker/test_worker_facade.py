@@ -143,7 +143,7 @@ def error_code(reply: Mapping[str, Any]) -> str:
 
 
 def install_dir_of(phase: str) -> dict[str, str]:
-    """The install_dir key the first phase's reply carries; other phases carry none (C-7)."""
+    """The install_dir key the first phase's reply carries; other phases carry none."""
     return {"install_dir": str(get_install_dir())} if phase == "storage_and_config" else {}
 
 
