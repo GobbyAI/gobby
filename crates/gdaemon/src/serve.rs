@@ -506,7 +506,10 @@ pub fn publish_start_outcome(
 
 /// The backend command whose handler rotates the log files it shares with gdaemon, if any.
 #[cfg(unix)]
-fn routed_backend_command(_form: StartForm, home: &Path) -> Result<Option<String>> {
+fn routed_backend_command(form: StartForm, home: &Path) -> Result<Option<String>> {
+    if form == StartForm::NoWorker {
+        return Ok(None);
+    }
     let command = BackendConfig::from_environment(home)?.command;
     let command: Vec<_> = command.iter().map(|part| part.to_string_lossy()).collect();
     Ok(Some(command.join(" ")))

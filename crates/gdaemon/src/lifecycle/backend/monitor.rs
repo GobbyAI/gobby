@@ -3,7 +3,7 @@
 //!
 //! This lives apart from `backend.rs` to keep that file under the 1,000-line ceiling.
 
-use super::{BackendSupervisor, SupervisorExit, shutdown_signal};
+use super::{BackendStatus, BackendSupervisor, SupervisorExit, shutdown_signal};
 use crate::lease::standby::RECOVERY_TIMEOUT;
 use crate::lifecycle::shutdown_intent::ExitReadHold;
 use anyhow::Result;
@@ -47,8 +47,30 @@ impl BackendSupervisor {
     }
 
     /// The supervisor for a start that runs no backend worker.
-    pub fn without_child(self) -> Self {
+    pub fn without_child(mut self) -> Self {
+        self.spawns = false;
         self
+    }
+
+    /// The lifetime of a supervisor without a child: it publishes `Stopped` once and then
+    /// only heartbeats the lease until a shutdown or a lost lease ends it.
+    pub(super) async fn hold_without_child(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+        pulse: &mut Pulse<'_>,
+    ) -> Result<SupervisorExit> {
+        self.state.send_replace(BackendStatus::Stopped);
+        loop {
+            tokio::select! { biased;
+                _ = shutdown_signal(shutdown) => return Ok(SupervisorExit::Stopped),
+                beaten = pulse.next() => {
+                    if let Err(error) = beaten {
+                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                        return Ok(SupervisorExit::LeaseLost);
+                    }
+                }
+            }
+        }
     }
 
     /// One supervised heartbeat. It waits for the lease lock for at most
