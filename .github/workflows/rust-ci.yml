@@ -126,7 +126,7 @@ jobs:
       - name: Test (gobby-daemon)
         run: |
           GOBBY_DATABASE_URL="$DATABASE_URL" cargo run -p gobby-daemon --bin gdaemon -- schema apply
-          cargo build -p gobby-daemon --example backend_supervisor_fixture
+          cargo build -p gobby-daemon --example backend_supervisor_fixture --example no_worker_serve_fixture
           cargo nextest run --profile ci -p gobby-daemon
 
       # gobby-terminal: Zig-free default-features gate, then vt-engine, then the
@@ -360,7 +360,7 @@ jobs:
           (
             eval "$(cargo llvm-cov show-env --sh)"
             cargo llvm-cov clean --workspace
-            cargo build -p gobby-daemon --example backend_supervisor_fixture
+            cargo build -p gobby-daemon --example backend_supervisor_fixture --example no_worker_serve_fixture
             cargo nextest run --workspace --profile ci -E 'not binary(catalog_manifest_freshness)'
             cargo llvm-cov report --lcov --output-path lcov.info
           )

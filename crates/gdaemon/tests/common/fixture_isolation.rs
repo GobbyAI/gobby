@@ -1,0 +1,220 @@
+//! Isolation of the no-worker fixture child: the one builder every child goes through, the
+//! temporary root it runs in, and the static check each test runs on the built command before it
+//! spawns the child.
+//!
+//! `Command::get_envs` lists only the entries the builder set, never what a child inherits, so the
+//! static check refuses an extra explicit entry and cannot prove isolation. The builder's
+//! `env_clear()` does, which a child that prints its environment shows.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use gobby_test_support::ports::{DaemonPorts, daemon_ports};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// The isolated test hub's host and port.
+pub const TEST_HUB_HOST: &str = "127.0.0.1";
+pub const TEST_HUB_PORT: u16 = 60892;
+
+/// The child's `PATH`: enough for the backend stand-in's `/bin/sh` and `/bin/sleep`.
+pub const CHILD_PATH: &str = "/usr/bin:/bin";
+
+/// A backend stand-in that leaves `backend-started` inside the root when it is spawned.
+pub const BACKEND_COMMAND: &str =
+    r#"["/bin/sh","-c","touch \"$GOBBY_HOME/backend-started\"; exec /bin/sleep 600"]"#;
+
+/// Every environment entry a fixture child gets, and nothing else.
+pub const ALLOWLIST: [&str; 6] = [
+    "GOBBY_BACKEND_COMMAND",
+    "GOBBY_HOME",
+    "GOBBY_TEST_PROTECT",
+    "HOME",
+    "PATH",
+    "TMPDIR",
+];
+
+/// The machine id the root's `machine_id` file holds.
+pub const MACHINE_ID: &str = "21000000-0000-4000-8000-0000000000a7";
+
+/// The command for `program` with the environment cleared, the allowlist set inside `root`, and
+/// `root` as its working directory.
+pub fn fixture_command(program: &Path, root: &Path) -> Command {
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp).expect("create the child's TMPDIR inside the root");
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("GOBBY_HOME", root)
+        .env("HOME", root)
+        .env("TMPDIR", &tmp)
+        .env("PATH", CHILD_PATH)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("GOBBY_BACKEND_COMMAND", BACKEND_COMMAND)
+        .current_dir(root);
+    command
+}
+
+/// A temporary Gobby home for one fixture child: its bootstrap, `machine_id` and free ports.
+pub struct FixtureRoot {
+    pub dir: TempDir,
+    pub ports: DaemonPorts,
+    /// The port the bootstrap's database URL must name.
+    pub database_port: u16,
+    /// The run database's name.
+    pub database_name: String,
+}
+
+impl FixtureRoot {
+    /// A root whose bootstrap names `run_url`, a run database on the isolated test hub.
+    pub fn new(run_url: &str) -> Self {
+        Self::through(run_url, TEST_HUB_PORT)
+    }
+
+    /// A root whose bootstrap names `run_url`'s database at `port` on loopback: the test hub's
+    /// own port, or a test-owned listener (a relay to the test hub, or a refused port).
+    pub fn through(run_url: &str, port: u16) -> Self {
+        let parsed: postgres::Config = run_url.parse().expect("the run URL parses");
+        assert_eq!(
+            parsed.get_ports(),
+            [TEST_HUB_PORT],
+            "the run database is on the isolated test hub"
+        );
+        assert!(
+            matches!(parsed.get_hosts(), [postgres::config::Host::Tcp(host)] if host == TEST_HUB_HOST),
+            "the run database is on loopback"
+        );
+        let database_name = parsed.get_dbname().expect("the run URL names a database");
+        let dir = TempDir::new().expect("a temporary root");
+        let ports = daemon_ports(20)
+            .expect("pick free ports")
+            .expect("a free port layout");
+        let root = Self {
+            dir,
+            ports,
+            database_port: port,
+            database_name: database_name.to_owned(),
+        };
+        std::fs::write(root.path().join("machine_id"), MACHINE_ID).expect("write machine_id");
+        let url = run_url.replacen(&format!(":{TEST_HUB_PORT}/"), &format!(":{port}/"), 1);
+        root.write_bootstrap(&url, &root.files_home());
+        root
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn files_home(&self) -> PathBuf {
+        self.path().join("files")
+    }
+
+    pub fn bootstrap_path(&self) -> PathBuf {
+        self.path().join("bootstrap.yaml")
+    }
+
+    /// Writes the bootstrap as JSON, which is YAML.
+    pub fn write_bootstrap(&self, database_url: &str, files_home: &Path) {
+        let bootstrap = json!({
+            "hub_backend": "postgres",
+            "database_url": database_url,
+            "daemon_port": self.ports.http,
+            "websocket_port": self.ports.websocket,
+            "bind_host": "127.0.0.1",
+            "files_home": files_home.display().to_string(),
+            "front_door": {"enabled": true, "routes": {"startup_progress": "native"}},
+            "datastore_mode": "local",
+        });
+        std::fs::write(self.bootstrap_path(), bootstrap.to_string()).expect("write the bootstrap");
+    }
+}
+
+fn explicit(command: &Command, key: &str) -> Option<PathBuf> {
+    command
+        .get_envs()
+        .find(|(name, _)| *name == OsStr::new(key))
+        .and_then(|(_, value)| value.map(PathBuf::from))
+}
+
+/// Panics unless `command` and the bootstrap it will read stay inside `root`: the explicit
+/// environment is exactly [`ALLOWLIST`] with every path under the root, the working directory is
+/// the root, the bootstrap's files_home is under the root, its database is the run database on
+/// loopback at the root's port, and its bind host and ports are the root's.
+pub fn assert_fixture_isolation(root: &FixtureRoot, command: &Command) {
+    let base = root.path();
+    let keys: BTreeSet<String> = command
+        .get_envs()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    let allowed: BTreeSet<String> = ALLOWLIST.iter().map(|key| (*key).to_owned()).collect();
+    assert_eq!(
+        keys, allowed,
+        "the child's explicit environment is the allowlist"
+    );
+    for key in ["GOBBY_HOME", "HOME"] {
+        assert_eq!(
+            explicit(command, key).as_deref(),
+            Some(base),
+            "{key} is the root"
+        );
+    }
+    let tmp = explicit(command, "TMPDIR").expect("TMPDIR is set");
+    assert!(tmp.starts_with(base), "TMPDIR is inside the root");
+    assert_eq!(
+        explicit(command, "PATH").as_deref(),
+        Some(Path::new(CHILD_PATH))
+    );
+    assert_eq!(
+        explicit(command, "GOBBY_TEST_PROTECT").as_deref(),
+        Some(Path::new("1"))
+    );
+    assert_eq!(
+        explicit(command, "GOBBY_BACKEND_COMMAND").as_deref(),
+        Some(Path::new(BACKEND_COMMAND)),
+        "the backend is the marker stand-in"
+    );
+    assert_eq!(
+        command.get_current_dir(),
+        Some(base),
+        "the child runs in the root"
+    );
+
+    let bootstrap_path = base.join("bootstrap.yaml");
+    assert!(
+        bootstrap_path.starts_with(base),
+        "the bootstrap is inside the root"
+    );
+    let text = std::fs::read_to_string(&bootstrap_path).expect("read the bootstrap");
+    let bootstrap: Value = serde_json::from_str(&text).expect("the bootstrap is JSON");
+    let files_home = bootstrap["files_home"].as_str().expect("files_home is set");
+    assert!(
+        Path::new(files_home).starts_with(base),
+        "files_home is inside the root"
+    );
+    let url = bootstrap["database_url"]
+        .as_str()
+        .expect("database_url is set");
+    let parsed: postgres::Config = url.parse().expect("the database URL parses");
+    assert!(
+        matches!(parsed.get_hosts(), [postgres::config::Host::Tcp(host)] if host == TEST_HUB_HOST),
+        "the database is on loopback"
+    );
+    assert_eq!(
+        parsed.get_ports(),
+        [root.database_port],
+        "the database is at the root's port"
+    );
+    assert_eq!(parsed.get_dbname(), Some(root.database_name.as_str()));
+    assert_eq!(bootstrap["bind_host"], json!("127.0.0.1"));
+    assert_eq!(bootstrap["daemon_port"], json!(root.ports.http));
+    assert_eq!(bootstrap["websocket_port"], json!(root.ports.websocket));
+    assert!(
+        bootstrap
+            .get("front_door")
+            .and_then(|door| door.get("tls"))
+            .is_none(),
+        "no TLS path is read"
+    );
+}

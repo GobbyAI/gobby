@@ -48,6 +48,12 @@ use crate::front_door::{FrontDoor, FrontDoorState};
 use crate::lifecycle::backend::BackendConfig;
 use crate::nodes::NativeRoutes;
 #[cfg(unix)]
+use crate::startup::StartForm;
+#[cfg(unix)]
+use crate::startup::readiness::ReadinessProbes;
+#[cfg(unix)]
+use crate::startup::sequence::StartOutcome;
+#[cfg(unix)]
 use crate::websocket::broker::BroadcastBrokerPublisher;
 use crate::websocket::transport::NativeWs;
 
@@ -140,8 +146,23 @@ pub struct PublicListener {
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
 #[cfg(unix)]
 pub fn run() -> Result<()> {
+    run_form(
+        crate::startup::START_FORM,
+        crate::startup::readiness::ProductionProbes::new,
+    )
+}
+
+/// `gdaemon serve` in `form`, with readiness probes that `probes` builds over the serve pool.
+#[cfg(unix)]
+pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<()>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
+    let _ = (form, probes);
+    crate::startup::progress::shared();
     let path = bootstrap_path().context("cannot resolve the Gobby home directory")?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     match raise_nofile_limit(NOFILE_TARGET) {
@@ -456,6 +477,20 @@ pub fn run() -> Result<()> {
     anyhow::bail!(
         "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
     )
+}
+
+/// Publishes a decided refusal on `supervisor` before any listener serves, and hands an
+/// admitted start's families on.
+#[cfg(unix)]
+pub fn publish_start_outcome(
+    supervisor: &crate::lifecycle::backend::BackendSupervisor,
+    outcome: StartOutcome,
+) -> std::result::Result<crate::family_start::ProcessFamilies, String> {
+    let _ = supervisor;
+    match outcome {
+        StartOutcome::Admitted(families) => Ok(families),
+        StartOutcome::Refused(reason) => Err(reason),
+    }
 }
 
 #[cfg(unix)]

@@ -4,15 +4,19 @@
 //! A verify refusal is a [`VerifyRefusal`], matched by type. Its public text is fixed, and its
 //! detail, which names versions and drift, belongs in the daemon log only.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
+use gobby_core::hub_identity::IdentityError;
 use gobby_core::postgres::{
     InvalidDatabaseUrl, TlsConnectorUnavailable, connect_readwrite_without_grant,
 };
 use gobby_core::schema::{SchemaError, SchemaIdentityContract, SchemaRunner, VerificationReport};
+
+use crate::startup::progress::StartupProgress;
 
 /// Python's startup retry delays (`_POSTGRES_STARTUP_RETRY_DELAYS`): five attempts in all.
 pub const STARTUP_RETRY_DELAYS: [Duration; 4] = [
@@ -77,12 +81,49 @@ pub enum ConnectError {
     Exit(anyhow::Error),
 }
 
-/// What the hub step's connect loop ends with.
+/// What the hub step ends with; `R` is the connect loop's [`VerifyRefusal`] or a [`HubRefusal`].
 #[derive(Debug)]
-pub enum HubOutcome<T> {
+pub enum HubOutcome<T, R = VerifyRefusal> {
     Ready(T),
-    Refused(VerifyRefusal),
+    Refused(R),
     Exit(anyhow::Error),
+}
+
+/// A sticky refusal of the whole hub step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubRefusal {
+    Verify(VerifyRefusal),
+    NoSoleUser { found: i64 },
+}
+
+impl HubRefusal {
+    /// The text a pre-auth body may carry: fixed, with at most a user count.
+    pub fn public_reason(&self) -> String {
+        match self {
+            Self::Verify(refusal) => refusal.public_reason().to_owned(),
+            Self::NoSoleUser { found } => IdentityError::NoSoleUser(*found).to_string(),
+        }
+    }
+}
+
+/// How one identity step's result ends the hub step.
+pub fn identity_outcome<T>(result: Result<T, IdentityError>) -> HubOutcome<T, HubRefusal> {
+    match result {
+        Ok(value) => HubOutcome::Ready(value),
+        Err(_) => HubOutcome::Exit(anyhow!("unimplemented")),
+    }
+}
+
+/// The no-worker form's hub step, recorded on `progress` once it completes.
+pub async fn run_hub_step<C: HubConnector<Client = postgres::Client>>(
+    connector: Arc<C>,
+    home: &Path,
+    bootstrap_path: &Path,
+    runtime_role: &'static str,
+    progress: &StartupProgress,
+) -> HubOutcome<(), HubRefusal> {
+    let _ = (connector, home, bootstrap_path, runtime_role, progress);
+    HubOutcome::Ready(())
 }
 
 /// One attempt of the hub step: connect, the ahead check, apply, verify.

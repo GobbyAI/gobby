@@ -104,8 +104,16 @@ mod startup_hub;
 #[path = "startup_identity.rs"]
 mod startup_identity;
 
+#[path = "startup_no_worker.rs"]
+#[cfg(unix)]
+mod startup_no_worker;
+
 #[path = "startup_readiness_config.rs"]
 mod startup_readiness_config;
+
+#[path = "startup_sequence.rs"]
+#[cfg(unix)]
+mod startup_sequence;
 
 #[path = "waivers.rs"]
 mod waivers;
