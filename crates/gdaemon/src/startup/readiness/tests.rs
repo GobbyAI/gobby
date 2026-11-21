@@ -11,12 +11,13 @@ use deadpool_postgres::HookError;
 use deadpool_postgres::tokio_postgres::error::SqlState;
 use deadpool_postgres::tokio_postgres::{self, NoTls};
 use gobby_core::postgres_pool::PoolError;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    ProbeError, ReadinessConfig, ReadinessProbes, RedactedSecret, database_error_class,
-    postgres_error_class, run_readiness, stored_test_mode,
+    ProbeError, ReadinessConfig, ReadinessProbes, RedactedSecret, postgres_error_class,
+    run_readiness, stored_test_mode,
 };
-use crate::startup::progress::StartupProgress;
+use crate::startup::progress;
 
 /// A credential no failure text may carry.
 const SENTINEL_PASSWORD: &str = "sentinel-pass-91ab";
@@ -276,13 +277,110 @@ async fn postgres_error_retries_to_the_deadline_with_its_message() {
     );
 }
 
+/// One backend message: its tag, its length and its body.
+fn backend_message(tag: u8, body: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(body.len() + 4).expect("a short message");
+    let mut message = vec![tag];
+    message.extend_from_slice(&length.to_be_bytes());
+    message.extend_from_slice(body);
+    message
+}
+
+/// A loopback server that reads one startup message, writes `reply`, and holds the connection
+/// open until the client closes it or 10 s pass.
+async fn scripted_server(reply: Vec<u8>) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the scripted server");
+    let port = listener.local_addr().expect("local addr").port();
+    tokio::spawn(async move {
+        let serve = async move {
+            let (mut stream, _) = listener.accept().await.ok()?;
+            let mut length = [0_u8; 4];
+            stream.read_exact(&mut length).await.ok()?;
+            let body = usize::try_from(u32::from_be_bytes(length)).ok()?;
+            let mut startup = vec![0_u8; body.saturating_sub(4)];
+            stream.read_exact(&mut startup).await.ok()?;
+            stream.write_all(&reply).await.ok()?;
+            let mut rest = [0_u8; 256];
+            while stream.read(&mut rest).await.ok()? > 0 {}
+            Some(())
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), serve).await;
+    });
+    port
+}
+
+/// Connects to a scripted server that writes `reply` after the startup message.
+async fn scripted_connect(
+    reply: Vec<u8>,
+) -> Result<
+    (
+        tokio_postgres::Client,
+        tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>,
+    ),
+    tokio_postgres::Error,
+> {
+    let port = scripted_server(reply).await;
+    let target = format!(
+        "host=127.0.0.1 port={port} user=nobody dbname=nothing sslmode=disable connect_timeout=5"
+    );
+    tokio_postgres::connect(&target, NoTls).await
+}
+
+/// A real server error with SQLSTATE `code`, whose message holds the sentinel URL.
+async fn server_error(code: &str) -> tokio_postgres::Error {
+    let mut fields = Vec::new();
+    for (field, value) in [(b'S', "FATAL"), (b'C', code), (b'M', SENTINEL_URL)] {
+        fields.push(field);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    match scripted_connect(backend_message(b'E', &fields)).await {
+        Ok(_) => panic!("an error response completed the startup"),
+        Err(error) => error,
+    }
+}
+
+/// A real closed-client error: the startup completes, the connection is dropped unpolled, and
+/// the next query fails.
+async fn closed_client_error() -> tokio_postgres::Error {
+    let mut reply = backend_message(b'R', &0_u32.to_be_bytes());
+    reply.extend(backend_message(b'Z', b"I"));
+    let (client, connection) = scripted_connect(reply)
+        .await
+        .expect("the scripted startup completes");
+    drop(connection);
+    match client.simple_query("SELECT 1").await {
+        Ok(_) => panic!("a client whose connection was dropped ran a query"),
+        Err(error) => error,
+    }
+}
+
 #[tokio::test]
 async fn postgres_error_text_is_a_fixed_class() {
     let refused = refused_connect_error().await;
+    let closed = closed_client_error().await;
+    let undefined_table = server_error(SqlState::UNDEFINED_TABLE.code()).await;
+    let too_many = server_error(SqlState::TOO_MANY_CONNECTIONS.code()).await;
+    assert_eq!(
+        (
+            closed.is_closed(),
+            undefined_table.code().cloned(),
+            too_many.code().cloned()
+        ),
+        (
+            true,
+            Some(SqlState::UNDEFINED_TABLE),
+            Some(SqlState::TOO_MANY_CONNECTIONS)
+        ),
+        "the driver errors are a closed client and two server errors with their SQLSTATE"
+    );
     let classes = [
-        database_error_class(None, true),
-        database_error_class(Some(&SqlState::UNDEFINED_TABLE), false),
-        database_error_class(Some(&SqlState::TOO_MANY_CONNECTIONS), false),
+        postgres_error_class(&ProbeError::Database(closed)),
+        postgres_error_class(&ProbeError::Database(undefined_table)),
+        postgres_error_class(&ProbeError::Database(too_many)),
         postgres_error_class(&ProbeError::Pool(PoolError::Unavailable {
             endpoint: SENTINEL_URL.to_owned(),
             source: refused,
@@ -327,7 +425,7 @@ async fn postgres_error_text_is_a_fixed_class() {
         ),
         "each class is fixed text, whatever the error's Display holds"
     );
-    let text = format!("{result:?}");
+    let text = format!("{result:?} {classes:?}");
     assert!(
         !text.contains(SENTINEL_PASSWORD) && !text.contains(SENTINEL_QUERY),
         "the message carries no part of the error's URL: {text}"
@@ -457,18 +555,26 @@ async fn run_readiness_with_one_attempt(probes: &FakeProbes) -> Result<(), Strin
     super::run_readiness_with_deadline(&config(), probes, Duration::ZERO).await
 }
 
+/// The process's startup-progress body without its elapsed time, which runs on the real clock.
+fn shared_progress_records() -> serde_json::Value {
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&progress::shared().body()).expect("the body is JSON");
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("elapsed_seconds");
+    }
+    body
+}
+
 #[tokio::test(start_paused = true)]
 async fn failure_records_nothing_on_the_progress_state() {
-    let progress = StartupProgress::with_clock(|| Duration::ZERO);
-    let body = || String::from_utf8_lossy(&progress.body()).into_owned();
-    let before = body();
+    let before = shared_progress_records();
     let probes = FakeProbes::healthy().with_falkor(|_| false);
     let (result, _) = timed(&config(), &probes).await;
 
     assert_eq!(
-        (result.is_err(), body()),
+        (result.is_err(), shared_progress_records()),
         (true, before),
-        "a readiness failure leaves the startup-progress body unchanged"
+        "a readiness failure records nothing on the process's startup-progress state"
     );
 }
 

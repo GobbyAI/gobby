@@ -11,7 +11,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use deadpool_postgres::tokio_postgres::error::SqlState;
 use gobby_core::postgres_pool::{Pool, PoolError};
 use gobby_runtime::secrets::SecretStore;
 
@@ -155,11 +154,6 @@ impl fmt::Debug for ProbeError {
 
 /// The fixed text for a probe or read error's class, never its Display chain.
 pub fn postgres_error_class(_error: &ProbeError) -> String {
-    String::new()
-}
-
-/// The fixed text for a database error with SQLSTATE `code`, or for a closed client.
-pub fn database_error_class(_code: Option<&SqlState>, _closed: bool) -> String {
     String::new()
 }
 

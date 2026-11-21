@@ -48,8 +48,10 @@ const SENTINEL_KEY: &str = "qdrant-key-sentinel-7f3a";
 const SENTINEL_PASSWORD: &str = "sentinel-pass-91ab";
 const SENTINEL_QUERY: &str = "sentinel-query-3d";
 
-/// A fresh run database on the test hub, or `None` after printing a skip line.
+/// A fresh run database on the test hub, or `None` after printing a skip line. The log capture is
+/// installed first, so every record a later read emits is captured.
 fn run_database() -> Option<RunDatabase> {
+    let _ = logs();
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => {
@@ -190,10 +192,18 @@ fn logs() -> &'static Mutex<Vec<String>> {
 }
 
 fn captured() -> String {
-    logs()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .join("\n")
+    captured_since(0)
+}
+
+/// How many records the capture holds, to window the records a later step emits.
+fn log_mark() -> usize {
+    logs().lock().unwrap_or_else(PoisonError::into_inner).len()
+}
+
+/// The records captured after `mark`.
+fn captured_since(mark: usize) -> String {
+    let records = logs().lock().unwrap_or_else(PoisonError::into_inner);
+    records.get(mark..).unwrap_or_default().join("\n")
 }
 
 struct Capture;
@@ -433,14 +443,19 @@ fn unseal_failure_fails_with_the_fixed_text() -> Result<()> {
     };
     let home = home(Kek::Wrong);
     seeded(&run, &[(PASSWORD_KEY, &json_string("$secret:fixture"))])?;
+    let mark = log_mark();
     let error = failure(&read(run.url(), home.path()));
+    let logs = captured_since(mark);
 
     assert_eq!(
-        error.as_deref(),
-        Some(UNSEAL_FAILED),
-        "an unseal failure is a fixed text, not a default and not an absent password"
+        (
+            error.as_deref(),
+            logs.contains("readiness: FalkorDB password reference could not be opened (")
+        ),
+        (Some(UNSEAL_FAILED), true),
+        "an unseal failure is a fixed text, not a default and not an absent password, and the \
+         log records it"
     );
-    let logs = captured();
     for secret in [text(&vector(), "encrypted_secret"), wrong_kek()] {
         assert!(
             !error.as_deref().unwrap_or_default().contains(&secret) && !logs.contains(&secret),
@@ -563,8 +578,9 @@ fn refusal_for(rows: &[(&str, String)], key: &str, value: &str) -> Option<Refusa
     let mut all = vec![(PASSWORD_KEY, reference.as_str())];
     all.extend(rows.iter().map(|(key, raw)| (*key, raw.as_str())));
     seeded(&run, &all).expect("seed the run database");
+    let mark = log_mark();
     let (error, probes) = read_then_readiness(run.url(), home.path());
-    let logs = captured();
+    let logs = captured_since(mark);
     let value_shown = !value.is_empty()
         && (error.as_deref().unwrap_or_default().contains(value) || logs.contains(value));
     Some(Refusal {
@@ -625,6 +641,59 @@ fn configured_unparseable_falkor_port_fails_before_unseal_and_probe() {
         refused(FALKOR_INVALID),
         "an unparseable port is refused before the unseal and before any host is contacted"
     );
+}
+
+#[test]
+fn configured_blank_or_marker_falkor_graph_name_fails_before_unseal_and_probe() {
+    let cases = [
+        ("null".to_owned(), ""),
+        (json_string("  "), ""),
+        (json_string("$secret:graph_name"), "graph_name"),
+    ];
+    let mut refusals = Vec::new();
+    for (raw, value) in cases {
+        let Some(refusal) = refusal_for(&[(GRAPH_KEY, raw)], GRAPH_KEY, value) else {
+            return;
+        };
+        refusals.push(refusal);
+    }
+
+    assert_eq!(
+        refusals,
+        [
+            refused(FALKOR_INVALID),
+            refused(FALKOR_INVALID),
+            refused(FALKOR_INVALID)
+        ],
+        "a null, blank or marker graph name is refused before the unseal and before any probe"
+    );
+}
+
+#[test]
+fn revision_outside_the_safe_domain_is_refused() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let home = home(Kek::Vector);
+    let mut client = seeded(&run, &[(URL_KEY, &json_string("http://stored:6333"))])?;
+    let mut errors = Vec::new();
+    for revision in [1_i64 << 53, -1] {
+        client.execute(
+            "UPDATE config_state SET revision = $1 WHERE id = true",
+            &[&revision],
+        )?;
+        errors.push(failure(&read(run.url(), home.path())));
+    }
+
+    assert_eq!(
+        errors,
+        [
+            Some("Configuration revision is outside the safe domain: 9007199254740992".to_owned()),
+            Some("Configuration revision is outside the safe domain: -1".to_owned())
+        ],
+        "a revision above 2^53 - 1 or below zero is refused with Python's text"
+    );
+    Ok(())
 }
 
 #[test]
@@ -784,7 +853,6 @@ fn readiness_never_shows_credentials_userinfo_or_query() -> Result<()> {
             (URL_KEY, &json_string(qdrant_url)),
         ],
     )?;
-    let _ = logs();
     let first = read(run.url(), home.path());
 
     assert_eq!(
@@ -872,7 +940,6 @@ fn production_probe_failures_carry_fixed_text() -> Result<()> {
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let _ = logs();
     let mut client = connect_readwrite_without_grant(run.url())?;
     SchemaRunner::new(&mut client, "public")?.apply()?;
     drop(client);
