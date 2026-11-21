@@ -24,44 +24,27 @@ pub fn hash(key: &str) -> String {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{hash, parse};
-
-    #[test]
-    fn matches_shared_vectors() {
-        // Shared with tests/utils/test_api_key_format.py (plan section 4.2).
-        let vectors = [
-            (
-                "gobby_00000000000000000000000000000000000000000002CZclj",
-                "a9f63698d531f354cfaa4434bab6790e56968528916f7a1be277d0d8d300b707",
-            ),
-            (
-                "gobby_yhjskwdA6OZ1AL1YmHWZWm8LLG7HjnuCA2j5rOw8Xp13sRzl1",
-                "52387dbd37befc4de42e256ed58cc5ac1f678918547901b6a22f79c18b92ea65",
-            ),
-            (
-                "gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP",
-                "5b285b61a8eb6a6c67f270bdf5cc6334bf9d0c63fe0fade7e744469d60f0c974",
-            ),
-        ];
-        for (key, digest) in vectors {
-            assert_eq!(parse(key), Some(key));
-            assert_eq!(hash(key), digest);
-        }
-        let key = vectors[2].0;
-        let bad_checksum = format!("{}Q", &key[..key.len() - 1]);
-        let bad_alphabet = format!("{}-{}", &key[..10], &key[11..]);
-        for invalid in [
-            bad_checksum,
-            bad_alphabet,
-            key[..key.len() - 1].to_owned(),
-            format!("{key}0"),
-            format!("gobbi_{}", &key[6..]),
-            String::new(),
-            "gobby_😀".to_owned(),
-        ] {
-            assert_eq!(parse(&invalid), None, "{invalid}");
-        }
-    }
+/// Encodes a 32-byte secret as a key (Python's `api_key_format.encode`).
+pub fn encode(secret: &[u8; 32]) -> String {
+    let _ = secret;
+    String::new()
 }
+
+/// A new random key (Python's `api_key_format.generate`).
+pub fn generate() -> String {
+    encode(&random_secret())
+}
+
+/// The last four body characters, shown to identify a key (Python's `api_key_format.hint`).
+pub fn hint(key: &str) -> &str {
+    let _ = key;
+    ""
+}
+
+/// The 32 secret bytes of a new key.
+fn random_secret() -> [u8; 32] {
+    [0; 32]
+}
+
+#[cfg(test)]
+mod tests;

@@ -20,12 +20,15 @@ pub mod ai_context;
 pub mod ai_types;
 pub mod config;
 pub mod degradation;
+pub mod durable_file;
 pub mod grant;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
 pub mod json;
 #[cfg(feature = "postgres")]
 mod libpq;
+#[cfg(feature = "postgres")]
+pub mod local_api_key;
 pub mod local_token;
 pub mod loopback;
 pub mod machine;

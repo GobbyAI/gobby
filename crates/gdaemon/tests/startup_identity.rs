@@ -467,3 +467,491 @@ fn system_session_without_personal_project_errors() -> Result<()> {
     assert_eq!(session_row(&mut client)?, None, "no session is written");
     Ok(())
 }
+
+/// Local API key adoption on a run database, over a bootstrap in a temp dir (ruling A10). The
+/// bootstraps are seeded as JSON, which is YAML; Python children read and write them with the
+/// checkout's interpreter under `env_clear()`.
+#[cfg(unix)]
+mod adoption {
+    use std::fs;
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use gobby_core::api_key_format::{hash, hint, parse};
+    use gobby_core::bootstrap::read_hub_database_bootstrap_file;
+    use gobby_core::local_api_key::{AdoptionError, LOCAL_DAEMON_KEY_LABEL, adopt_local_api_key};
+    use gobby_test_support::database::RunDatabase;
+    use gobby_test_support::full_daemon::checkout_python;
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use super::{MACHINE, USER_ONE, applied_client, id, insert_machine, insert_user, run_database};
+
+    const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    /// A well-formed key: the first shared vector of api_key_format, and its hint.
+    const VECTOR_KEY: &str = "gobby_00000000000000000000000000000000000000000002CZclj";
+    const VECTOR_HINT: &str = "0000";
+    const SEEDED_KEY_ID: &str = "41000000-0000-4000-8000-000000000001";
+    const FIXTURE_DATABASE_URL: &str = "postgresql://fixture@127.0.0.1:60892/fixture";
+
+    const READ_SCRIPT: &str = "import json, sys
+from pathlib import Path
+from gobby.config.bootstrap_io import read_bootstrap_yaml
+print(json.dumps(read_bootstrap_yaml(Path(sys.argv[1]))))
+";
+    const WRITE_SCRIPT: &str = "import json, sys
+from pathlib import Path
+from gobby.config.bootstrap_io import read_bootstrap_yaml, write_bootstrap_yaml
+path = Path(sys.argv[1])
+write_bootstrap_yaml(path, json.loads(sys.argv[2]))
+print(json.dumps(read_bootstrap_yaml(path)))
+";
+    const LOCK_SCRIPT: &str = "import sys, time
+from pathlib import Path
+from gobby.utils.durable_file import exclusive_file_lock
+with exclusive_file_lock(Path(sys.argv[1])):
+    print('held', flush=True)
+    time.sleep(1.0)
+    print(f'releasing {time.time():.6f}', flush=True)
+";
+
+    /// An `api_keys` row: id, key_hash, machine_id, label, key_hint and whether it is revoked.
+    type KeyRow = (Uuid, String, Uuid, String, String, bool);
+
+    /// The run database with the sole user and this machine, and a temp home for the bootstrap.
+    struct Adoption {
+        client: postgres::Client,
+        temp: tempfile::TempDir,
+        _run: RunDatabase,
+    }
+
+    fn adoption() -> Option<Adoption> {
+        let run = run_database()?;
+        let mut client = applied_client(&run).expect("apply the schema");
+        insert_user(&mut client, USER_ONE).expect("insert the sole user");
+        insert_machine(&mut client, MACHINE, USER_ONE).expect("insert this machine");
+        let temp = tempfile::tempdir().expect("temp home");
+        fs::create_dir(temp.path().join("files")).expect("create files_home");
+        Some(Adoption {
+            client,
+            temp,
+            _run: run,
+        })
+    }
+
+    /// The temp dir made read-only for the guard's lifetime; dropping it restores 0755.
+    struct ReadOnlyDir(PathBuf);
+
+    impl Drop for ReadOnlyDir {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    impl Adoption {
+        fn home(&self) -> &Path {
+            self.temp.path()
+        }
+
+        fn bootstrap(&self) -> PathBuf {
+            let path = self.home().join("bootstrap.yaml");
+            assert!(
+                path.starts_with(self.home()),
+                "the bootstrap is under the temp dir"
+            );
+            path
+        }
+
+        /// A local bootstrap with the keys adoption must keep.
+        fn seeded(&self) -> Value {
+            json!({
+                "datastore_mode": "local",
+                "files_home": self.home().join("files").display().to_string(),
+                "database_url": FIXTURE_DATABASE_URL,
+                "bind_host": "127.0.0.1",
+                "daemon_port": 61234,
+                "fixture_note": "kept by adoption",
+            })
+        }
+
+        fn write(&self, value: &Value) -> Vec<u8> {
+            let bytes = serde_json::to_vec_pretty(value).expect("serialize the fixture");
+            let path = self.bootstrap();
+            fs::write(&path, &bytes).expect("write the fixture bootstrap");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+            bytes
+        }
+
+        fn adopt(&mut self) -> Result<(), AdoptionError> {
+            let path = self.bootstrap();
+            adopt_local_api_key(&mut self.client, MACHINE, &path)
+        }
+
+        fn insert_key(&mut self, key_id: &str, key: &str, revoked: bool) {
+            self.client
+                .execute(
+                    "INSERT INTO api_keys \
+                     (id, user_id, machine_id, key_hash, key_hint, label, revoked_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7 THEN now() END)",
+                    &[
+                        &id(key_id),
+                        &id(USER_ONE),
+                        &id(MACHINE),
+                        &hash(key),
+                        &VECTOR_HINT,
+                        &LOCAL_DAEMON_KEY_LABEL,
+                        &revoked,
+                    ],
+                )
+                .expect("insert the fixture key");
+        }
+
+        fn rows(&mut self) -> Vec<KeyRow> {
+            self.client
+                .query(
+                    "SELECT id, key_hash, machine_id, label, key_hint, revoked_at IS NOT NULL \
+                     FROM api_keys ORDER BY created_at, id",
+                    &[],
+                )
+                .expect("read api_keys")
+                .iter()
+                .map(|row| {
+                    (
+                        row.get(0),
+                        row.get(1),
+                        row.get(2),
+                        row.get(3),
+                        row.get(4),
+                        row.get(5),
+                    )
+                })
+                .collect()
+        }
+
+        /// The bootstrap's `api_key`, read through gobby-core's parser.
+        fn file_key(&self) -> Option<String> {
+            read_hub_database_bootstrap_file(&self.bootstrap())
+                .ok()
+                .flatten()
+                .and_then(|bootstrap| bootstrap.api_key)
+        }
+
+        /// Whether the bootstrap's `api_key_id` line names `key_id`, quoted or not.
+        fn file_names_id(&self, key_id: Uuid) -> bool {
+            let text = fs::read_to_string(self.bootstrap()).unwrap_or_default();
+            text.lines().any(|line| {
+                line.strip_prefix("api_key_id:")
+                    .map(|value| value.trim().trim_matches(['"', '\'']))
+                    == Some(key_id.to_string().as_str())
+            })
+        }
+
+        /// Makes the temp dir read-only after creating the lock file the publish will reopen.
+        fn read_only(&self) -> ReadOnlyDir {
+            let lock = self.home().join(".bootstrap.yaml.lock");
+            fs::write(&lock, b"").expect("create the lock file");
+            fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+            fs::set_permissions(self.home(), fs::Permissions::from_mode(0o555))
+                .expect("chmod 0555");
+            ReadOnlyDir(self.home().to_owned())
+        }
+
+        /// The checkout's interpreter running `script` with only the allowlisted environment.
+        fn python(&self, script: &str) -> Command {
+            let python = checkout_python(Path::new(REPO_ROOT));
+            assert!(
+                python.is_file(),
+                "run uv sync first: {} is missing",
+                python.display()
+            );
+            let mut command = Command::new(python);
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", self.home())
+                .env("GOBBY_HOME", self.home())
+                .env("GOBBY_TEST_PROTECT", "1")
+                .current_dir(self.home())
+                .arg("-I")
+                .arg("-c")
+                .arg(script);
+            command
+        }
+
+        /// The bootstrap as Python's `read_bootstrap_yaml` loads it.
+        fn python_read(&self) -> Value {
+            let output = self
+                .python(READ_SCRIPT)
+                .arg(self.bootstrap())
+                .output()
+                .expect("run the Python reader");
+            json_stdout(&output)
+        }
+    }
+
+    fn json_stdout(output: &Output) -> Value {
+        assert!(
+            output.status.success(),
+            "the Python child exits 0: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("the Python child prints JSON")
+    }
+
+    #[test]
+    fn live_key_is_kept() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        fixture.insert_key(SEEDED_KEY_ID, VECTOR_KEY, false);
+        let mut seeded = fixture.seeded();
+        seeded["api_key"] = json!(VECTOR_KEY);
+        seeded["api_key_id"] = json!(SEEDED_KEY_ID);
+        let original = fixture.write(&seeded);
+
+        let result = fixture.adopt();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            fs::read(fixture.bootstrap()).ok(),
+            Some(original),
+            "the file is unchanged"
+        );
+        assert_eq!(
+            fixture.rows().len(),
+            1,
+            "the api_keys row count is unchanged"
+        );
+    }
+
+    #[test]
+    fn missing_key_is_minted_bound_to_machine() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        fixture.write(&fixture.seeded());
+
+        let result = fixture.adopt();
+
+        assert!(result.is_ok(), "{result:?}");
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), 1, "one new api_keys row: {rows:?}");
+        let (key_id, key_hash, machine_id, label, key_hint, revoked) = rows[0].clone();
+        let key = fixture.file_key().unwrap_or_default();
+        assert!(parse(&key).is_some(), "the bootstrap names a key");
+        assert_eq!(key_hash, hash(&key));
+        assert_eq!(machine_id, id(MACHINE));
+        assert_eq!(label, LOCAL_DAEMON_KEY_LABEL);
+        assert_eq!(key_hint, hint(&key));
+        assert!(!revoked, "the minted key is live");
+        assert!(
+            fixture.file_names_id(key_id),
+            "the bootstrap's api_key_id names the row"
+        );
+    }
+
+    #[test]
+    fn revoked_key_is_replaced() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        fixture.insert_key(SEEDED_KEY_ID, VECTOR_KEY, true);
+        let mut seeded = fixture.seeded();
+        seeded["api_key"] = json!(VECTOR_KEY);
+        seeded["api_key_id"] = json!(SEEDED_KEY_ID);
+        fixture.write(&seeded);
+
+        let result = fixture.adopt();
+
+        assert!(result.is_ok(), "{result:?}");
+        let rows = fixture.rows();
+        assert_eq!(
+            rows.len(),
+            2,
+            "a new key is minted beside the revoked one: {rows:?}"
+        );
+        let old = rows.iter().find(|row| row.0 == id(SEEDED_KEY_ID));
+        assert_eq!(
+            old.map(|row| row.5),
+            Some(true),
+            "the old row stays revoked"
+        );
+        let new = rows.iter().find(|row| row.0 != id(SEEDED_KEY_ID));
+        assert_eq!(new.map(|row| row.5), Some(false), "the new row is live");
+        let key = fixture.file_key().unwrap_or_default();
+        assert!(
+            parse(&key).is_some() && key != VECTOR_KEY,
+            "the bootstrap names a new key"
+        );
+        assert!(new.is_some_and(|row| fixture.file_names_id(row.0)));
+    }
+
+    #[test]
+    fn failed_publish_revokes_unless_committed() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        fixture.insert_key(SEEDED_KEY_ID, VECTOR_KEY, true);
+        let mut seeded = fixture.seeded();
+        seeded["api_key"] = json!(VECTOR_KEY);
+        seeded["api_key_id"] = json!(SEEDED_KEY_ID);
+        let original = fixture.write(&seeded);
+        let read_only = fixture.read_only();
+
+        let result = fixture.adopt();
+
+        drop(read_only);
+        assert!(
+            result.is_err(),
+            "a publish into a read-only dir fails: {result:?}"
+        );
+        let rows = fixture.rows();
+        let minted: Vec<&KeyRow> = rows
+            .iter()
+            .filter(|row| row.0 != id(SEEDED_KEY_ID))
+            .collect();
+        assert_eq!(minted.len(), 1, "one key was minted: {rows:?}");
+        assert!(minted[0].5, "the minted row has revoked_at set");
+        assert_eq!(fs::read(fixture.bootstrap()).ok(), Some(original));
+    }
+
+    #[test]
+    fn failed_publish_with_no_committed_id_revokes_the_minted_key() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        let original = fixture.write(&fixture.seeded());
+        let read_only = fixture.read_only();
+
+        let result = fixture.adopt();
+
+        drop(read_only);
+        assert!(
+            result.is_err(),
+            "a publish into a read-only dir fails: {result:?}"
+        );
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), 1, "one key was minted: {rows:?}");
+        assert!(rows[0].5, "the minted row has revoked_at set");
+        assert_eq!(
+            fs::read(fixture.bootstrap()).ok(),
+            Some(original),
+            "the readback names no id"
+        );
+    }
+
+    #[test]
+    fn second_boot_mints_nothing() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        fixture.write(&fixture.seeded());
+
+        let first = fixture.adopt();
+        let second = fixture.adopt();
+
+        assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+        let rows = fixture.rows();
+        assert_eq!(
+            rows.len(),
+            1,
+            "two adoptions leave one api_keys row: {rows:?}"
+        );
+        assert!(fixture.file_names_id(rows[0].0), "the bootstrap names it");
+    }
+
+    #[test]
+    fn rust_published_bootstrap_reads_back_equal_in_python() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        let seeded = fixture.seeded();
+        fixture.write(&seeded);
+        let result = fixture.adopt();
+        assert!(result.is_ok(), "{result:?}");
+
+        let read = fixture.python_read();
+
+        let mut expected = seeded;
+        expected["api_key"] = fixture.file_key().map_or(Value::Null, Value::String);
+        expected["api_key_id"] = fixture
+            .rows()
+            .first()
+            .map_or(Value::Null, |row| Value::String(row.0.to_string()));
+        assert_eq!(
+            read, expected,
+            "Python reads Rust's bootstrap as the expected mapping"
+        );
+    }
+
+    #[test]
+    fn python_published_bootstrap_parses_in_rust() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        let output = fixture
+            .python(WRITE_SCRIPT)
+            .arg(fixture.bootstrap())
+            .arg(fixture.seeded().to_string())
+            .output()
+            .expect("run the Python writer");
+        let written = json_stdout(&output);
+
+        let result = fixture.adopt();
+
+        assert!(result.is_ok(), "{result:?}");
+        let key = fixture.file_key().unwrap_or_default();
+        assert!(
+            parse(&key).is_some(),
+            "the adopted bootstrap holds a new parseable api_key"
+        );
+        let mut adopted = fixture.python_read();
+        if let Some(mapping) = adopted.as_object_mut() {
+            mapping.remove("api_key");
+            mapping.remove("api_key_id");
+        }
+        assert_eq!(adopted, written, "every other key of Python's file is kept");
+    }
+
+    #[test]
+    fn adoption_waits_for_a_python_held_lock() {
+        let Some(mut fixture) = adoption() else {
+            return;
+        };
+        fixture.write(&fixture.seeded());
+        let mut child = fixture
+            .python(LOCK_SCRIPT)
+            .arg(fixture.bootstrap())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the Python lock holder");
+        let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+        let held = lines.next().and_then(Result::ok);
+        assert_eq!(
+            held.as_deref(),
+            Some("held"),
+            "the Python child holds the lock"
+        );
+
+        let result = fixture.adopt();
+        let finished = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_secs_f64();
+
+        let released: f64 = lines
+            .next()
+            .and_then(Result::ok)
+            .and_then(|line| line.strip_prefix("releasing ")?.parse().ok())
+            .expect("the Python child prints its release time");
+        assert!(child.wait().expect("wait for the child").success());
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            finished >= released,
+            "adoption finished at {finished}, before the Python lock was released at {released}"
+        );
+    }
+}
