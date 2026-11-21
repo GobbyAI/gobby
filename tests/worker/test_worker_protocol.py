@@ -558,3 +558,35 @@ def test_canonical_response_bytes() -> None:
         texts += [vector["response_bytes"] for vector in version["responses"]]
         for text in texts:
             assert canonical(json.loads(text)) == text, text
+
+
+INVALID_REQUEST_ERROR = {"code": "invalid_request", "message": FIXED_MESSAGES["invalid_request"]}
+CONTENT_MEMBERS = ("sync_bundled", "import_landed")
+
+
+async def _bound_facade() -> WorkerFacade:
+    facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=fake_create())
+    bound = await send(facade, handshake_bytes())
+    assert "result" in bound, bound
+    return facade
+
+
+@pytest.mark.parametrize("member", CONTENT_MEMBERS)
+@pytest.mark.parametrize("phase", [phase for phase in PHASES if phase != "startup_content"])
+async def test_member_on_other_phase_is_invalid_request(phase: str, member: str) -> None:
+    facade = await _bound_facade()
+    reply = await send(facade, envelope("initialize", {"phase": phase, member: False}))
+
+    assert reply.get("error") == INVALID_REQUEST_ERROR, reply
+    assert "result" not in reply
+
+
+@pytest.mark.parametrize("member", CONTENT_MEMBERS)
+@pytest.mark.parametrize("value", [0, "false", None], ids=["zero", "string", "null"])
+async def test_members_must_be_strict_booleans(member: str, value: object) -> None:
+    facade = await _bound_facade()
+    body = {"phase": "startup_content", member: value}
+    reply = await send(facade, envelope("initialize", body))
+
+    assert reply.get("error") == INVALID_REQUEST_ERROR, reply
+    assert "result" not in reply

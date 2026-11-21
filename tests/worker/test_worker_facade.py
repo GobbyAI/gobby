@@ -18,6 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from gobby.hub.caller_scope import current_caller, require_machine_owned
+from gobby.paths import get_install_dir
 from gobby.runner_init import StartRefusal
 from gobby.utils.session_context import is_daemon_execution
 from gobby.worker.decode import Int, IsoDatetime, Str
@@ -141,6 +142,11 @@ def error_code(reply: Mapping[str, Any]) -> str:
     return str(reply["error"]["code"])
 
 
+def install_dir_of(phase: str) -> dict[str, str]:
+    """The install_dir key the first phase's reply carries; other phases carry none (C-7)."""
+    return {"install_dir": str(get_install_dir())} if phase == "storage_and_config" else {}
+
+
 async def bind(facade: WorkerFacade, generation: int = GENERATION) -> None:
     reply = await send(facade, handshake_bytes(generation))
     assert "result" in reply, reply
@@ -250,6 +256,7 @@ async def test_initialize_runs_phases_without_run_daemon() -> None:
             "next_phase": following,
             "message": None,
             "error_type": None,
+            **install_dir_of(phase),
         }
     # The create coroutine returns after the last phase; no serve step runs in between.
     assert trace.events == [*PHASES, "returned"]
@@ -705,6 +712,7 @@ async def test_create_that_skips_a_phase_scope_is_a_failed_initialize() -> None:
         "next_phase": None,
         "message": "create entered a phase out of order",
         "error_type": "PhaseOrderViolation",
+        "install_dir": str(get_install_dir()),
     }
     later = await asyncio.wait_for(send(facade, initialize_bytes("content_refusal")), timeout=5)
     assert error_code(later) == "worker_unusable"
@@ -745,3 +753,41 @@ async def test_datetime_param_decoded() -> None:
     assert isinstance(_RECEIVED[0], datetime)
     bad = await send(facade, invoke_bytes("when", {"at": "not-a-date"}))
     assert error_code(bad) == "invalid_request"
+
+
+async def refuse_storage() -> None:
+    raise StartRefusal("storage is refused")
+
+
+@pytest.mark.parametrize(
+    ("steps", "status", "following", "message"),
+    [
+        ({}, "ready", "content_refusal", None),
+        ({InitPhase.STORAGE_AND_CONFIG: refuse_storage}, "refused", None, "storage is refused"),
+    ],
+    ids=["ready", "refused"],
+)
+async def test_first_phase_reply_reports_install_dir(
+    steps: Mapping[InitPhase, Step], status: str, following: str | None, message: str | None
+) -> None:
+    facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=make_create(Trace(), steps=steps))
+    await bind(facade)
+    reply = await send(facade, initialize_bytes("storage_and_config"))
+
+    assert reply.get("result") == {
+        "phase": "storage_and_config",
+        "status": status,
+        "next_phase": following,
+        "message": message,
+        "error_type": None,
+        "install_dir": str(get_install_dir()),
+    }
+
+
+async def test_other_phase_replies_have_no_install_dir() -> None:
+    facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=make_create(Trace()))
+    await bind(facade)
+    await initialize_through(facade, ["storage_and_config"])
+    for phase in PHASES[1:]:
+        reply = await send(facade, initialize_bytes(phase))
+        assert set(reply["result"]) == {"phase", "status", "next_phase", "message", "error_type"}

@@ -169,11 +169,17 @@ class HandshakeBody(BaseModel):
 
 
 class InitializeBody(BaseModel):
-    """Body of ``initialize``: exactly one known phase value (design 5.6, step 10)."""
+    """Body of ``initialize``: one known phase value (design 5.6, step 10).
+
+    ``sync_bundled`` and ``import_landed`` select the optional startup_content steps; an
+    absent member runs its step.
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     phase: str
+    sync_bundled: bool = True
+    import_landed: bool = True
 
     @field_validator("phase")
     @classmethod

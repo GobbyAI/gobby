@@ -25,8 +25,9 @@ from gobby.app_context import clear_app_context
 from gobby.config.app import DaemonConfig
 from gobby.config.bootstrap import BootstrapConfig
 from gobby.runner import GobbyRunner
+from gobby.runner_init import StartRefusal
 from gobby.worker.gate import phase_scope
-from gobby.worker.phase_ids import InitPhase
+from gobby.worker.phase_ids import InitPhase, PhaseStatus
 from gobby.worker.phases import UNUSABLE, PhaseDriver, PhaseOutcome
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -208,6 +209,76 @@ async def test_create_passes_config_path_and_verbose(monkeypatch: pytest.MonkeyP
         assert isinstance(outcome, PhaseOutcome)
         assert outcome.status == "ready"
     assert seams.storage_args == [(config_path, True)]
+
+
+async def test_worker_storage_refusal_is_reported_refused() -> None:
+    async def refusing_create() -> object:
+        owner = object()
+        async with phase_scope(InitPhase.STORAGE_AND_CONFIG, owner):
+            raise StartRefusal("schema refused")
+        return owner
+
+    driver = PhaseDriver(refusing_create)
+    outcome = await asyncio.wait_for(driver.initialize(InitPhase.STORAGE_AND_CONFIG), timeout=5)
+
+    assert outcome == PhaseOutcome(PhaseStatus.REFUSED, None, "schema refused", None)
+    assert driver.unusable
+
+
+async def test_config_epoch_precedes_service_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seams = _Seams()
+    _patch_phase_seams(monkeypatch, seams)
+    driver = PhaseDriver(functools.partial(GobbyRunner.create, None, False))
+
+    for phase in InitPhase:
+        outcome = await driver.initialize(phase)
+        assert isinstance(outcome, PhaseOutcome)
+        assert outcome.status == "ready"
+
+    # The initial config epoch is read before any runtime service is constructed.
+    assert [event for event in seams.events if event in ("runtime.start", "services")] == [
+        "runtime.start",
+        "services",
+    ]
+
+
+async def test_invalid_build_root_refuses_in_config_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seams = _Seams()
+    _patch_phase_seams(monkeypatch, seams)
+
+    def refused_build_root(_value: object) -> None:
+        seams.events.append("build_root")
+        raise ValueError("build root refused by test")
+
+    monkeypatch.setattr("gobby.agents.build_root.configure_build_root", refused_build_root)
+    driver = PhaseDriver(functools.partial(GobbyRunner.create, None, False))
+    seams.probe = lambda: driver.unusable
+
+    first_three = [await driver.initialize(phase) for phase in list(InitPhase)[:3]]
+    refused = await driver.initialize(InitPhase.CONFIG_RUNTIME)
+
+    assert [outcome.next_phase for outcome in first_three if isinstance(outcome, PhaseOutcome)] == [
+        InitPhase.CONTENT_REFUSAL,
+        InitPhase.STARTUP_CONTENT,
+        InitPhase.CONFIG_RUNTIME,
+    ]
+    assert {outcome.status for outcome in first_three if isinstance(outcome, PhaseOutcome)} == {
+        PhaseStatus.READY
+    }
+    assert refused == PhaseOutcome(PhaseStatus.REFUSED, None, "build root refused by test", None)
+    assert seams.events == [
+        "storage",
+        "refusal",
+        "content",
+        "runtime.start",
+        "build_root",
+        "runtime.close",
+        "rollback",
+    ]
 
 
 async def test_create_that_skips_a_phase_scope_fails_without_waiting_forever() -> None:

@@ -267,6 +267,56 @@ async def test_serve_worker_answers_a_handshake_over_the_channel() -> None:
     assert envelope["result"]["protocol_version"] == 1
 
 
+class _FactoryResultRan(RuntimeError):
+    """Raised by the create a recording factory returns, so its reply names that create."""
+
+
+def _initialize_request(phase: str) -> bytes:
+    envelope = {
+        "protocol_version": 1,
+        "generation": 7,
+        "operation_id": "7:2",
+        "command": "initialize",
+        "body": {"phase": phase},
+    }
+    return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+
+
+async def test_serve_worker_builds_the_runner_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[tuple[Path | None, bool]] = []
+
+    async def recorded_create() -> object:
+        raise _FactoryResultRan("the recorded factory's create ran")
+
+    def recording_factory(
+        config_path: Path | None, verbose: bool
+    ) -> Callable[[], Coroutine[None, None, object]]:
+        built.append((config_path, verbose))
+        return recorded_create
+
+    monkeypatch.setattr("gobby.worker.facade.runner_create_factory", recording_factory)
+    parent, child = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=parent)
+    serve = asyncio.create_task(
+        serve_worker(WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL))
+    )
+    try:
+        bound = await _send_and_read_reply(reader, writer, _handshake_request(CREDENTIAL))
+        reply = await _send_and_read_reply(
+            reader, writer, _initialize_request("storage_and_config")
+        )
+    finally:
+        writer.close()
+        async with asyncio.timeout(REPLY_TIMEOUT_SECONDS):
+            await serve
+
+    assert bound is not None and reply is not None, "the channel closed before a reply frame"
+    assert built == [(None, False)]
+    result = json.loads(reply)["result"]
+    assert result["message"] == "the recorded factory's create ran"
+    assert result["error_type"] == "_FactoryResultRan"
+
+
 def _recording_integers(values: list[int]) -> Callable[[str], int]:
     """A json parse_int hook that records every integer literal it reads."""
 
