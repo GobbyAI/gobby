@@ -21,6 +21,8 @@ pub mod ai_types;
 pub mod config;
 pub mod degradation;
 pub mod grant;
+#[cfg(feature = "postgres")]
+pub mod hub_identity;
 pub mod json;
 #[cfg(feature = "postgres")]
 mod libpq;

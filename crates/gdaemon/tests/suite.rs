@@ -101,6 +101,9 @@ mod schema_cli;
 #[path = "startup_hub.rs"]
 mod startup_hub;
 
+#[path = "startup_identity.rs"]
+mod startup_identity;
+
 #[path = "waivers.rs"]
 mod waivers;
 
