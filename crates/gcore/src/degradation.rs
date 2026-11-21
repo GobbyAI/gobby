@@ -97,76 +97,42 @@ where
     serializer.serialize_str(&redact_database_url(database_url))
 }
 
-/// The one output for any database URL that is not a cleanly splittable PostgreSQL URI.
 const REDACTED_DATABASE_URL: &str = "<redacted database url>";
 
-/// Renders a database URL for display without credentials or connection options.
-///
-/// Only a `postgres://` or `postgresql://` URI (scheme compared case-insensitively)
-/// prints, and then only as its scheme, host part and path; the userinfo, query and
-/// fragment are always dropped. Every other input, keyword DSNs included, gives the
-/// fixed marker, as does a URI that holds whitespace, has an `@` after its authority
-/// (a raw `/`, `?` or `#` in the password ended the authority early) or whose host
-/// part is not `host` or `host:port`.
+/// Prints a `postgres`/`postgresql` URI as scheme, host part and path; anything else (keyword
+/// DSNs, whitespace, an `@` past the authority, a host part not `host[:port]`) is the marker.
 pub fn redact_database_url(database_url: &str) -> String {
-    redacted_postgres_uri(database_url.trim()).unwrap_or_else(|| REDACTED_DATABASE_URL.to_string())
+    printable_postgres_uri(database_url.trim()).unwrap_or_else(|| REDACTED_DATABASE_URL.into())
 }
 
-fn redacted_postgres_uri(database_url: &str) -> Option<String> {
-    if database_url.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let (scheme, rest) = database_url.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("postgres") && !scheme.eq_ignore_ascii_case("postgresql") {
-        return None;
-    }
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, after_authority) = rest.split_at(authority_end);
-    if after_authority.contains('@') {
-        return None;
-    }
-    let host_part = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host_part)| host_part);
-    if !is_host_or_host_port(host_part) {
-        return None;
-    }
-    let path_end = after_authority
-        .find(['?', '#'])
-        .unwrap_or(after_authority.len());
-    let path = &after_authority[..path_end];
-    Some(format!("{scheme}://{host_part}{path}"))
+fn printable_postgres_uri(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let postgres = ["postgres", "postgresql"].contains(&scheme.to_ascii_lowercase().as_str());
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host_part = authority.rsplit('@').next().unwrap_or_default();
+    let path = tail.split(['?', '#']).next().unwrap_or_default();
+    let clean = !uri.contains(char::is_whitespace) && !tail.contains('@');
+    let printable = postgres && clean && is_host_port(host_part);
+    printable.then(|| format!("{scheme}://{host_part}{path}"))
 }
 
-/// True for `host` or `host:port`, where `host` is a name or address run, or a
-/// bracketed IPv6 literal, and `port` is one or more ASCII digits.
-fn is_host_or_host_port(host_part: &str) -> bool {
-    let (host_ok, after_host) = match host_part.strip_prefix('[') {
-        Some(bracketed) => match bracketed.split_once(']') {
-            Some((literal, after)) => (
-                is_non_empty_run(literal, |c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
-                after,
-            ),
-            None => (false, ""),
-        },
+/// `host` or `host:digits`, where `host` is a name run or a bracketed IPv6 literal.
+fn is_host_port(host_part: &str) -> bool {
+    let host_end = host_part.find(':').unwrap_or(host_part.len());
+    let (host_ok, port) = match host_part.strip_prefix('[').and_then(|b| b.split_once(']')) {
+        Some((ip6, port)) => (is_run(ip6, char::is_ascii_hexdigit, ":."), port),
         None => {
-            let host_end = host_part.find(':').unwrap_or(host_part.len());
-            let (host, after) = host_part.split_at(host_end);
-            let host_ok = is_non_empty_run(host, |c| {
-                c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '%')
-            });
-            (host_ok, after)
+            let (host, port) = host_part.split_at(host_end);
+            (is_run(host, char::is_ascii_alphanumeric, "-._%"), port)
         }
     };
-    host_ok
-        && (after_host.is_empty()
-            || after_host
-                .strip_prefix(':')
-                .is_some_and(|port| is_non_empty_run(port, |c| c.is_ascii_digit())))
+    let is_port = |digits: &str| is_run(digits, char::is_ascii_digit, "");
+    host_ok && (port.is_empty() || port.strip_prefix(':').is_some_and(is_port))
 }
 
-fn is_non_empty_run(text: &str, allowed: impl Fn(char) -> bool) -> bool {
-    !text.is_empty() && text.chars().all(allowed)
+/// Non-empty, with every char matching `base` or listed in `extra`.
+fn is_run(text: &str, base: fn(&char) -> bool, extra: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| base(&c) || extra.contains(c))
 }
 
 /// Why a modality capability (transcription, translation, vision, or a daemon
