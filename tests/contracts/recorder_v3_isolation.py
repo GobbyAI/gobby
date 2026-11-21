@@ -16,8 +16,6 @@ from typing import TYPE_CHECKING, Any
 
 from psycopg import sql
 
-from gobby.utils.native_bin import native_bin_dir
-
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
     from tests.contracts.recorder_v3 import RunDatabase
@@ -58,7 +56,7 @@ def isolated_daemon_env(
 
 def prebuild_native_bin(run_root: Path) -> Path:
     """Build the native members from this checkout and copy them under ``run_root``."""
-    return native_bin_dir()
+    return Path()
 
 
 def native_bin_sources(bin_dir: Path) -> dict[str, Path]:

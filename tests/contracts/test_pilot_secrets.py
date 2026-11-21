@@ -14,8 +14,9 @@ import re
 import secrets
 import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from tests.contracts.pilot_replay import RecordedCase, RecordHooks
 from tests.contracts.pilot_writer import WriteRefusedError
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon, _apply_schema
 from tests.contracts.recorder_v3_credentials import (
+    BARE_CREDENTIALS,
     CREDENTIAL_KINDS,
     INVALID_FORMS,
     VALUELESS,
@@ -142,40 +144,271 @@ def test_scan_covers_exactly_writer_target_dirs() -> None:
     assert set(pilot_scan.scanned_dirs()) == targets, "the scan covers other directories"
 
 
-WRITE_METHODS = {"write_text", "write_bytes", "mkdir", "touch", "symlink_to", "rename", "replace"}
-TARGET_WORDS = re.compile(r"v3|corpus|comms|edge|gateway|realdata|target|contracts", re.I)
+WRITE_METHODS = {"write_text", "write_bytes", "mkdir", "touch", "symlink_to"}
+MOVE_METHODS = {"rename", "replace"}
+MODULE_DESTINATIONS = {"copy", "copy2", "copyfile", "copytree", "move", "rename", "replace"}
+WILD = "\0"  # a path segment the lint cannot resolve
+PACKAGE = "tests.contracts"
 
 
-def _writes_into_targets(source: str) -> list[str]:
-    hits: list[str] = []
-    for node in ast.walk(ast.parse(source)):
-        if not isinstance(node, ast.Call):
-            continue
+@dataclass(frozen=True)
+class _ModuleRef:
+    name: str
+
+
+@dataclass(frozen=True)
+class _Namespace:
+    """A parsed argparse result: each option's destination and its default's values."""
+
+    defaults: tuple[tuple[str, frozenset[Path | str]], ...]
+
+
+Value = Path | str | _ModuleRef | _Namespace
+Env = dict[str, set[Value]]
+
+
+def _touches_target(path: Path) -> bool:
+    """Whether ``path`` lies under a target, or reaches into one through an unresolved segment."""
+    parts = path.parts
+    cut = parts.index(WILD) if WILD in parts else len(parts)
+    prefix = Path(*parts[:cut])
+    return any(
+        prefix.is_relative_to(target) or (cut < len(parts) and target.is_relative_to(prefix))
+        for target in EXPECTED_TARGETS
+    )
+
+
+class _Resolver:
+    """Resolves path expressions of one module from ``__file__``, its constants and imports."""
+
+    def __init__(self, file: Path, modules: Mapping[str, Env]) -> None:
+        self.file = file
+        self.modules = modules
+
+    def paths(self, node: ast.expr, env: Env) -> set[Path]:
+        return {value for value in self.values(node, env) if isinstance(value, Path)}
+
+    def values(self, node: ast.expr, env: Env) -> set[Value]:
+        if isinstance(node, ast.Name):
+            return {self.file} if node.id == "__file__" else set(env.get(node.id, set()))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, ast.Attribute):
+            return self._attribute(node, env)
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute):
+            index = node.slice.value if isinstance(node.slice, ast.Constant) else None
+            if node.value.attr == "parents" and isinstance(index, int):
+                bases = self.paths(node.value.value, env)
+                return {base.parents[index] for base in bases if index < len(base.parents)}
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            right = node.right
+            leaf = right.value if isinstance(right, ast.Constant) else None
+            segment = leaf if isinstance(leaf, str) else WILD
+            return {left / segment for left in self.paths(node.left, env)}
+        if isinstance(node, ast.Call):
+            return self._call(node, env)
+        return set()
+
+    def _attribute(self, node: ast.Attribute, env: Env) -> set[Value]:
+        if node.attr == "parent":
+            return {path.parent for path in self.paths(node.value, env)}
+        found: set[Value] = set()
+        for base in self.values(node.value, env):
+            if isinstance(base, _ModuleRef):
+                found |= self.modules.get(base.name, {}).get(node.attr, set())
+            elif isinstance(base, _Namespace):
+                for dest, values in base.defaults:
+                    found |= values if dest == node.attr else set()
+        return found
+
+    def _call(self, node: ast.Call, env: Env) -> set[Value]:
         func = node.func
-        if isinstance(func, ast.Attribute) and func.attr in WRITE_METHODS:
-            receiver = ast.unparse(func.value)
-        elif isinstance(func, ast.Name) and func.id == "open" and len(node.args) > 1:
-            mode = ast.unparse(node.args[1])
-            if not re.search(r"[wax+]", mode):
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        if name in {"Path", "PurePath"} and node.args:
+            found: set[Value] = set()
+            for value in self.values(node.args[0], env):
+                if isinstance(value, Path) or (isinstance(value, str) and value.startswith("/")):
+                    found.add(Path(value))
+            return found
+        if not isinstance(func, ast.Attribute):
+            return set()
+        if name in {"resolve", "absolute", "expanduser"}:
+            return set(self.paths(func.value, env))
+        if name == "joinpath":
+            return {path / WILD for path in self.paths(func.value, env)}
+        if name in {"with_name", "with_suffix", "with_stem"}:
+            return {path.parent / WILD for path in self.paths(func.value, env)}
+        return set()
+
+
+def _bind_imports(tree: ast.Module, env: Env, modules: Mapping[str, Env]) -> None:
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if node.module == PACKAGE:
+                    env[local] = {_ModuleRef(alias.name)}
+                elif node.module.startswith(f"{PACKAGE}."):
+                    source = modules.get(node.module.removeprefix(f"{PACKAGE}."), {})
+                    env[local] = set(source.get(alias.name, set()))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname and alias.name.startswith(f"{PACKAGE}."):
+                    env[alias.asname] = {_ModuleRef(alias.name.removeprefix(f"{PACKAGE}."))}
+
+
+def _argparse_defaults(nodes: list[ast.stmt], env: Env, resolver: _Resolver) -> _Namespace:
+    defaults: list[tuple[str, frozenset[Path | str]]] = []
+    for root in nodes:
+        for call in ast.walk(root):
+            if not isinstance(call, ast.Call) or getattr(call.func, "attr", "") != "add_argument":
                 continue
-            receiver = ast.unparse(node.args[0])
-        else:
+            options = [str(arg.value) for arg in call.args if isinstance(arg, ast.Constant)]
+            first = options[0] if options else ""
+            dest = next((option for option in options if option.startswith("--")), first)
+            for keyword in call.keywords:
+                if keyword.arg == "dest" and isinstance(keyword.value, ast.Constant):
+                    dest = str(keyword.value.value)
+                if keyword.arg == "default":
+                    values = resolver.values(keyword.value, env)
+                    kept = frozenset(v for v in values if isinstance(v, Path | str))
+                    defaults.append((dest.lstrip("-").replace("-", "_"), kept))
+    return _Namespace(tuple(defaults))
+
+
+def _bind_scope(nodes: list[ast.stmt], env: Env, resolver: _Resolver) -> None:
+    """Bind every assignment of the scope in line order; a rebound name keeps every value."""
+    namespace = _argparse_defaults(nodes, env, resolver)
+    assigns = [
+        node
+        for root in nodes
+        for node in ast.walk(root)
+        if isinstance(node, ast.Assign | ast.AnnAssign)
+    ]
+    for node in sorted(assigns, key=lambda item: (item.lineno, item.col_offset)):
+        value = node.value
+        if value is None:
             continue
-        if TARGET_WORDS.search(receiver):
-            hits.append(f"line {node.lineno}: {receiver}")
-    return hits
+        parsed = isinstance(value, ast.Call) and getattr(value.func, "attr", "") == "parse_args"
+        values: set[Value] = {namespace} if parsed else resolver.values(value, env)
+        for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+            if isinstance(target, ast.Name):
+                env.setdefault(target.id, set()).update(values)
+
+
+def _module_env(tree: ast.Module, resolver: _Resolver, modules: Mapping[str, Env]) -> Env:
+    env: Env = {}
+    _bind_imports(tree, env, modules)
+    top = [node for node in tree.body if isinstance(node, ast.Assign | ast.AnnAssign)]
+    _bind_scope(list(top), env, resolver)
+    return env
+
+
+def _written(node: ast.Call) -> list[ast.expr]:
+    """The expressions naming the paths a call writes, creates or moves into."""
+    func = node.func
+    if isinstance(func, ast.Name):
+        mode = next((k.value for k in node.keywords if k.arg == "mode"), None)
+        mode = node.args[1] if len(node.args) > 1 else mode
+        writes = isinstance(mode, ast.Constant) and bool(set("wax+") & set(str(mode.value)))
+        return node.args[:1] if func.id == "open" and writes else []
+    if not isinstance(func, ast.Attribute):
+        return []
+    if isinstance(func.value, ast.Name) and func.value.id in {"os", "shutil"}:
+        if func.attr == "open":
+            return node.args[:1]
+        return node.args[1:2] if func.attr in MODULE_DESTINATIONS else []
+    if func.attr in MOVE_METHODS:
+        return [func.value, *node.args[:1]]
+    if func.attr in WRITE_METHODS:
+        return [func.value]
+    if func.attr == "open":
+        mode = node.args[0] if node.args else None
+        if isinstance(mode, ast.Constant) and set("wax+") & set(str(mode.value)):
+            return [func.value]
+    return []
+
+
+def _function_env(fn: ast.FunctionDef | ast.AsyncFunctionDef, base: Env, r: _Resolver) -> Env:
+    env: Env = {name: set(values) for name, values in base.items()}
+    positional = [*fn.args.posonlyargs, *fn.args.args]
+    defaulted = positional[len(positional) - len(fn.args.defaults) :]
+    pairs = [*zip(defaulted, fn.args.defaults, strict=True)]
+    keywords = zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True)
+    pairs += [(arg, default) for arg, default in keywords if default is not None]
+    for arg, default in pairs:
+        env[arg.arg] = r.values(default, base)
+    _bind_scope(fn.body, env, r)
+    return env
+
+
+def _writes_into_targets(
+    source: str, *, file: Path, modules: Mapping[str, Env] | None = None
+) -> list[str]:
+    """Lines of ``source`` that write a path resolving under a target directory."""
+    tree = ast.parse(source)
+    resolver = _Resolver(file, modules or {})
+    base = _module_env(tree, resolver, modules or {})
+    functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
+    scopes: list[tuple[ast.AST, Env]] = [
+        (fn, _function_env(fn, base, resolver)) for fn in functions
+    ]
+    scopes.append((tree, base))
+    hits: set[int] = set()
+    checked: set[int] = set()
+    for root, env in scopes:
+        for node in ast.walk(root):
+            if not isinstance(node, ast.Call) or id(node) in checked:
+                continue
+            checked.add(id(node))
+            for expression in _written(node):
+                if any(_touches_target(path) for path in resolver.paths(expression, env)):
+                    hits.add(node.lineno)
+    return [f"line {line}" for line in sorted(hits)]
+
+
+def _contract_modules() -> dict[str, Env]:
+    """Every contracts module's top-level bindings, iterated so imported constants resolve."""
+    files = sorted(CONTRACTS.rglob("*.py"))
+    trees = {".".join(path.relative_to(CONTRACTS).with_suffix("").parts): path for path in files}
+    modules: dict[str, Env] = {}
+    for _ in range(3):
+        for name, path in trees.items():
+            resolver = _Resolver(path, modules)
+            modules[name] = _module_env(ast.parse(path.read_text()), resolver, modules)
+    return modules
+
+
+LINT_FLAGGED = (
+    "from pathlib import Path\nCONTRACTS = Path(__file__).resolve().parent\n"
+    'path = CONTRACTS / "v3" / "case.json"\npath.write_text("{}")\n',
+    "import argparse\nfrom pathlib import Path\nfrom tests.contracts.corpus_v3 import V3_DIR\n"
+    "def main(argv):\n    parser = argparse.ArgumentParser()\n"
+    '    parser.add_argument("--out", type=Path, default=V3_DIR)\n'
+    '    args = parser.parse_args(argv)\n    (args.out / "c.json").write_bytes(b"")\n',
+)
+LINT_CLEAN = (
+    "import tempfile\nfrom pathlib import Path\n"
+    'scratch = Path(tempfile.mkdtemp())\n(scratch / "edge").mkdir()\n',
+    'def materialize(root):\n    target = root / "v3" / "x.json"\n    target.write_text("")\n',
+)
 
 
 def test_no_other_module_writes_into_target_dirs() -> None:
-    assert pilot_writer.TARGET_DIRS, "the writer names no target directory"
+    modules = _contract_modules()
+    synthetic = CONTRACTS / "synthetic_writer.py"
+    for source in LINT_FLAGGED:
+        assert _writes_into_targets(source, file=synthetic, modules=modules), "a write is missed"
+    for source in LINT_CLEAN:
+        assert not _writes_into_targets(source, file=synthetic, modules=modules), "a false hit"
     offenders: dict[str, list[str]] = {}
     for path in sorted(CONTRACTS.rglob("*.py")):
         if path.name == "pilot_writer.py" or path.name.startswith("test_"):
             continue
-        hits = _writes_into_targets(path.read_text())
+        hits = _writes_into_targets(path.read_text(), file=path, modules=modules)
         if hits:
             offenders[str(path.relative_to(CONTRACTS))] = hits
-    assert offenders == {}, "a module other than the writer writes into a target directory"
+    assert offenders == {}, f"a module other than the writer writes into a target: {offenders}"
 
 
 @contextmanager
@@ -369,8 +602,9 @@ def _context(tmp_path: Path) -> RecipeContext:
 
 def test_every_fixture_owned_secret_has_minimum_length(tmp_path: Path) -> None:
     owned = recorder_v3_credentials.fixture_owned_secrets(_context(tmp_path))
-    forms = {f"invalid:{form}" for form in INVALID_FORMS} - VALUELESS
-    expected = set(CREDENTIAL_KINDS) | forms | {"test_user_password", "config_secret_value"}
+    forms = {f"invalid:{form}" for form in INVALID_FORMS}
+    recipes = (set(BARE_CREDENTIALS) | set(CREDENTIAL_KINDS) | forms) - VALUELESS
+    expected = recipes | {"test_user_password", "config_secret_value"}
     assert set(owned) >= expected, "a value-bearing recipe kind or form is not enumerated"
     short = sorted(name for name, value in owned.items() if len(value) < MIN_SECRET_CHARS)
     assert short == [], "a fixture-owned secret is shorter than the minimum"
@@ -518,8 +752,6 @@ PRESENCE_ENTRY = {
 
 
 def test_disposition_loader_refuses_ident_rule_and_pattern_key(tmp_path: Path) -> None:
-    loaded = secret_dispositions.load_dispositions(_table_file(tmp_path, "control", PRESENCE_ENTRY))
-    assert len(loaded.entries) == 1, "the well-formed presence entry does not load"
     refused: dict[str, dict[str, Any]] = {
         "ident": {**PRESENCE_ENTRY, "realdata": "ident"},
         "other": {**PRESENCE_ENTRY, "realdata": "free_text"},
@@ -531,3 +763,5 @@ def test_disposition_loader_refuses_ident_rule_and_pattern_key(tmp_path: Path) -
     for name, entry in refused.items():
         with pytest.raises(DispositionError, match="closed_commit_sha"):
             secret_dispositions.load_dispositions(_table_file(tmp_path, name, entry))
+    loaded = secret_dispositions.load_dispositions(_table_file(tmp_path, "control", PRESENCE_ENTRY))
+    assert len(loaded.entries) == 1, "the well-formed presence entry does not load"

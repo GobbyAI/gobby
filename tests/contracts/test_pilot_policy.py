@@ -146,15 +146,21 @@ def _send(
     headers: Mapping[str, str] | list[tuple[str, str]] | None = None,
     body: Any = None,
     policy: Mapping[str, Any] | None = None,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[_Counting, BaseException | None]:
-    """Send ``case`` (or the given request parts) through a PolicyTransport over a counter."""
+    """Send ``case`` (or the given request parts) through a PolicyTransport over a counter.
+
+    Without ``headers`` the case's recipe headers for this run root are sent, with
+    ``extra_headers`` merged over them.
+    """
     run_root, operator = _run_root(tmp_path)
     counting = _Counting()
     transport = PolicyTransport(
         counting, case=case, run_root=run_root, origin=ORIGIN, policy=policy
     )
     request = case["request"]
-    merged: Any = headers if headers is not None else _headers(case["credential"], operator)
+    recipe = {**_headers(case["credential"], operator), **(extra_headers or {})}
+    merged: Any = headers if headers is not None else recipe
     target = url if url is not None else f"{ORIGIN}{request['path']}"
     with httpx.Client(transport=transport, trust_env=False) as client:
         try:
@@ -279,13 +285,14 @@ def test_fresh_cookie_jar_per_credential(tmp_path: Path) -> None:
 
 
 def test_unlisted_header_override_refused(tmp_path: Path) -> None:
-    case = _case("synthetic_tasks", "operator", "GET", "/api/tasks", headers={"X-Evil": "1"})
-    run_root, operator = _run_root(tmp_path)
-    headers = {**_headers("operator", operator), "X-Evil": "1"}
-    _assert_refused(*_send(tmp_path / "evil", case, headers=headers), "an unlisted header")
-    listed = _case("synthetic_tasks", "operator", "GET", "/api/tasks", headers={"Accept": "*/*"})
-    counting, error = _send(tmp_path / "listed", listed, headers={**headers, "Accept": "*/*"})
-    assert error is not None or len(counting.requests) <= 1, "the listed override check is lost"
+    evil = {"X-Evil": "1"}
+    case = _case("synthetic_tasks", "operator", "GET", "/api/tasks", headers=evil)
+    _assert_refused(*_send(tmp_path / "evil", case, extra_headers=evil), "an unlisted header")
+    accept = {"Accept": "application/json"}
+    listed = _case("synthetic_tasks", "operator", "GET", "/api/tasks", headers=accept)
+    counting, error = _send(tmp_path / "listed", listed, extra_headers=accept)
+    assert error is None and len(counting.requests) == 1, "a listed header override is refused"
+    assert counting.requests[0].headers["accept"] == "application/json", "the override is lost"
 
 
 def test_path_argument_outside_run_root_refused(tmp_path: Path) -> None:
@@ -408,7 +415,6 @@ def test_pilot_lint_refuses_ws_cli_and_stdio_kinds(kind: str, invocation: dict[s
 def test_pipeline_run_body_name_limited_to_inventory(tmp_path: Path) -> None:
     case = _case("synthetic_pipeline", "operator", "POST", "/api/pipelines/run")
     project = case_project_id("synthetic_pipeline")
-    assert project, "the case has no fixed project id"
     good = {"name": "synthetic-big-step", "project_id": project, "inputs": {}, "background": False}
     refused = {
         "another pipeline": {**good, "name": "synthetic-other"},
@@ -418,6 +424,7 @@ def test_pipeline_run_body_name_limited_to_inventory(tmp_path: Path) -> None:
     }
     for what, body in refused.items():
         _assert_refused(*_send(tmp_path / what.replace(" ", "-"), case, body=body), what)
+    assert project, "the case has no fixed project id"
     counting, error = _send(tmp_path / "good", case, body=good)
     assert error is None and len(counting.requests) == 1, "the listed pipeline is refused"
 

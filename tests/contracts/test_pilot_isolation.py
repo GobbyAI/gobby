@@ -25,6 +25,7 @@ import pytest
 from psycopg import sql
 
 from gobby.integrations.rtk import resolve_rtk, rtk_candidates
+from gobby.utils.dev import WORKTREE_DAEMON_OVERRIDE_ENV
 from tests.contracts import pilot_replay, pilot_scan, recorder_v3, recorder_v3_isolation
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.pilot_replay import RecordedCase, RecordHooks
@@ -38,6 +39,7 @@ from tests.contracts.recorder_v3_isolation import (
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_grant_file, placeholder
 from tests.fixtures.external_write_audit import LOG_ENV, ROOT_ENV
 from tests.fixtures.gdaemon_binary import checkout_debug_dir
+from tests.fixtures.hub_guard import hub_database_url
 
 CONTRACTS = Path(__file__).resolve().parent
 REPO_ROOT = CONTRACTS.parents[1]
@@ -54,6 +56,7 @@ REQUIRED_KEYS = frozenset(
         "GOBBY_HOME",
         "GOBBY_CONFIG",
         "PYTHONPATH",
+        "GOBBY_BACKEND_COMMAND",
         "GOBBY_E2E_OWNER_PID",
         "GOBBY_E2E_OWNER_CREATE_TIME",
         ROOT_ENV,
@@ -122,6 +125,8 @@ def test_daemon_env_equals_allowlist(tmp_path: Path) -> None:
     assert env["HOME"] == env["GOBBY_HOME"] == str(home), "the homes are not the run home"
     assert env["GOBBY_CONFIG"] == str(home / "config.yaml"), "the config is not the run's"
     assert env["PYTHONPATH"] == str(REPO_ROOT / "src"), "PYTHONPATH names more than src"
+    backend = recorder_v3_isolation.launcher_backend_command(home / "config.yaml")
+    assert env["GOBBY_BACKEND_COMMAND"] == json.dumps(backend), "the backend command differs"
     assert env["GOBBY_NATIVE_BIN_DIR"] == str(run_root / "native-bin"), "bin dir not run-owned"
     assert env["GOBBY_TEST_PROTECT"] == "1", "the protect guard is not set"
     assert env["GOBBY_E2E_OWNER_PID"] == str(os.getpid()), "the owner pid is not this process"
@@ -144,7 +149,9 @@ def test_daemon_env_names_no_real_home_path(tmp_path: Path) -> None:
     for key, value in env.items():
         if key == ROOT_ENV:
             continue  # names the tree the audit watches; nothing reads or writes through it
-        assert real_gobby not in value, f"{key} names a path under the real home's .gobby"
+        # A linked worktree can itself live under the real .gobby; its own paths are allowed.
+        outside_checkout = value.replace(str(REPO_ROOT), "")
+        assert real_gobby not in outside_checkout, f"{key} names a path under the real .gobby"
 
 
 def test_operator_passphrase_absent_in_daemon(
@@ -414,6 +421,14 @@ SIBLING = "import json, os; print(json.dumps(dict(os.environ)))"
 
 def test_recording_leaves_os_environ_unchanged_and_sibling_clean(tmp_path: Path) -> None:
     before = dict(os.environ)
+    edge = {key: f"value-{key}" for key in EDGE_KEYS}
+    env = recorder_v3_isolation.isolated_daemon_env(
+        _run_home(tmp_path), base_url=hub_database_url(), edge_variables=edge
+    )
+    carried = {key: env.get(key) for key in EDGE_KEYS}
+    assert carried == edge, "the edge variables are not carried in the child map"
+    assert env.get(WORKTREE_DAEMON_OVERRIDE_ENV) == "1", "the worktree override is not in the map"
+    assert _differing(dict(os.environ), before) == [], "building the map changed this environment"
     seen: list[tuple[dict[str, str], RecorderDaemon]] = []
 
     def spawn_sibling(case: RecordedCase, daemon: RecorderDaemon) -> None:
