@@ -390,9 +390,21 @@ pub async fn perform_handshake<C: WorkerChannel>(
     Ok(result)
 }
 
-/// The body of the initialize request for `phase`.
-fn initialize_body(phase: &str, _steps: ContentSteps) -> Value {
-    json!({ "phase": phase })
+/// The body of the initialize request for `phase`. Only `startup_content` carries members, each
+/// only when false, in the order `sync_bundled`, `import_landed`.
+fn initialize_body(phase: &str, steps: ContentSteps) -> Value {
+    let mut body = json!({ "phase": phase });
+    if phase == INIT_PHASES[2] {
+        for (member, on) in [
+            ("sync_bundled", steps.sync_bundled),
+            ("import_landed", steps.import_landed),
+        ] {
+            if !on {
+                body[member] = Value::Bool(false);
+            }
+        }
+    }
+    body
 }
 
 /// Sends the construction command for one initialize phase.
@@ -638,12 +650,15 @@ fn check_handshake(call: &Call, result: &HandshakeResult) -> Result<(), Protocol
     Ok(())
 }
 
-/// Decodes an initialize result. It must carry exactly the five keys, the optional ones included.
+/// Decodes an initialize result. It must carry exactly the five keys, the optional ones included,
+/// and the first phase's result may also carry a string `install_dir`.
 fn decode_phase_reply(value: Value) -> Result<PhaseReply, ProtocolViolation> {
     let Value::Object(fields) = &value else {
         return Err(ProtocolViolation::Malformed);
     };
-    let complete = fields.len() == PHASE_REPLY_KEYS.len()
+    let first_phase = fields.get("phase").and_then(Value::as_str) == Some(INIT_PHASES[0]);
+    let install_dir = first_phase && fields.get("install_dir").is_some_and(Value::is_string);
+    let complete = fields.len() == PHASE_REPLY_KEYS.len() + usize::from(install_dir)
         && PHASE_REPLY_KEYS.iter().all(|key| fields.contains_key(*key));
     if !complete {
         return Err(ProtocolViolation::Malformed);

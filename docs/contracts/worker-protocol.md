@@ -340,6 +340,14 @@ slashes on POSIX; a set or
 - An unknown outcome on `handshake` or `initialize` ends the worker child. The next spawn takes a
   new generation, and the ended generation is refused as stale. R1 registers no lifecycle phase,
   so R2 inherits this rule for the phases it registers.
+- R2's phase rule (Rust mode only). After a Ready handshake the supervisor sends `initialize` for
+  each phase in declaration order and sends nothing after the first reply that is not `ready`. An
+  unknown outcome on any phase ends the child, as above. A `failed` phase also ends the child, and
+  the startup-progress row records the phase with a fixed error text. A `refused` phase refuses
+  the supervisor for good with a fixed reason built from the phase id the supervisor sent, never
+  from the worker's message, which goes to the daemon log only. An error from initialize's own
+  set also refuses it for good, as `worker initialize failed: <class>`. A ready
+  `runtime_services` finishes the start.
 - Reconciliation belongs to the caller. Reconciling lifecycle phases belongs to R2. The
   caller chunk reconciles domain ops. An `op_failed` reply means the op ran and may have had a
   partial effect.
