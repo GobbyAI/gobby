@@ -47,7 +47,7 @@ pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
 pub fn exclusive_file_lock(_path: &Path) -> io::Result<FileLock> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "the bootstrap lock is unix-only until the post-port Windows pass",
+        "the bootstrap lock is not supported on this platform",
     ))
 }
 

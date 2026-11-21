@@ -1,8 +1,9 @@
-"""Record Python's startup-progress bodies (O-1) and startup content order (O-2) for R2.
+"""Record Python's startup-progress bodies and startup content order for the native port.
 
-O-1 renders GET /startup-progress through Python's route with a fixed tracker and clock,
-byte for byte, plus the front door's refusal body as refusal_gate serializes it. O-2 is
-init_startup_content's callee order with recording callees. No database, no daemon.
+The progress recording renders GET /startup-progress through Python's route with a fixed
+tracker and clock, byte for byte, plus the front door's refusal body as refusal_gate
+serializes it. The content recording is init_startup_content's callee order with recording
+callees. No database, no daemon.
 Run from the checkout root; `--check` prints a diff and writes nothing.
 """
 

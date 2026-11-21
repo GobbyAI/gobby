@@ -1,5 +1,5 @@
 //! Adoption against a run database on the isolated test hub, over a bootstrap in a temp dir.
-//! Each test asserts the bootstrap it writes is under its temp dir (ruling A10).
+//! Each test asserts the bootstrap it writes is under its temp dir, never the real home.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;

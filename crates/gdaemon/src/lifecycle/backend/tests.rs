@@ -359,7 +359,8 @@ fn handshake_sticky_failure_refuses_the_supervisor() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Plan §5a's sentinels: a path, a user id, a credential, a key and a URL with userinfo and query.
+/// Text no public body may carry: a path, a user id, a credential, a key and a URL with userinfo
+/// and query.
 const SENTINELS: [&str; 5] = [
     "/Users/sentinel-home/.gobby/x",
     "sentinel-user-6f1c",
@@ -587,7 +588,7 @@ fn handshake_refusal_text_is_unchanged() -> anyhow::Result<()> {
 }
 
 /// The Python default draws no generation and its child has no worker attachment, so no
-/// handshake and no phase runs (R1).
+/// handshake and no phase runs.
 #[tokio::test]
 async fn python_mode_runs_no_phase() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;

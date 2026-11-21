@@ -1,4 +1,4 @@
-"""Runner side of the in-frame phase gate (R0 design 5.7).
+"""Runner side of the in-frame phase gate (docs/contracts/worker-protocol.md, phases).
 
 Stdlib only, because the live runner imports this module from GobbyRunner.create. With no
 gate active in the current context, every phase_scope returns at once and changes nothing,
@@ -76,7 +76,8 @@ class _PhaseScope:
         if exc is None:
             gate.completed.append(self._phase)
         else:
-            # Set before the exception reaches create's rollback (ruling R5).
+            # Set before the exception reaches create's rollback, so the rollback sees the
+            # gate already unusable.
             gate.failure = (self._phase, exc)
             gate.unusable = True
         gate.changed.set()

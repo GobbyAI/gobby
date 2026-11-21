@@ -1,4 +1,4 @@
-"""Facade tests for initialize, invoke and the ordering rules (WP-2, R2a red).
+"""Facade tests for initialize, invoke and the ordering rules.
 
 Every test drives WorkerFacade.handle with bytes, as the Rust client does. The runner
 is a fake create coroutine that runs the five phase scopes of design section 5.7 and
@@ -482,7 +482,7 @@ async def test_unusable_is_set_before_rollback_starts() -> None:
     await initialize_through(facade, ["storage_and_config"])
     reply = await send(facade, initialize_bytes("content_refusal"))
     assert reply["result"]["status"] == "refused"
-    # The gate was already unusable when the rollback began (R5).
+    # The gate was already unusable when the rollback began.
     assert trace.unusable_at_rollback == [True]
     assert trace.rollback_done
 
@@ -675,7 +675,7 @@ async def test_base_exception_propagates() -> None:
 
 async def test_create_that_returns_early_is_a_failed_initialize() -> None:
     async def create() -> object:
-        # No phase scope runs, so the first phase has nothing to report as ready (R55).
+        # No phase scope runs, so the first phase has nothing to report as ready.
         return object()
 
     facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=create)
@@ -693,7 +693,7 @@ async def test_create_that_returns_early_is_a_failed_initialize() -> None:
 
 
 async def test_create_that_skips_a_phase_scope_is_a_failed_initialize() -> None:
-    # R63: a create that parks at a phase scope the order does not allow answers failed, and the
+    # A create that parks at a phase scope the order does not allow answers failed, and the
     # facade is unusable after it. The timeouts turn a regression into a failure, not a hang.
     async def create() -> object:
         owner = object()

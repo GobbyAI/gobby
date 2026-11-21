@@ -61,7 +61,7 @@ fn decoded_secret(key: &str) -> Option<[u8; 32]> {
 
 #[test]
 fn matches_shared_vectors() {
-    // Shared with tests/utils/test_api_key_format.py (plan section 4.2).
+    // The same vectors as tests/utils/test_api_key_format.py, so both parsers agree.
     let vectors = vectors();
     for vector in &vectors {
         assert_eq!(parse(vector.encoded), Some(vector.encoded));

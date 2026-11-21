@@ -161,7 +161,7 @@ pub enum ModalityDegradationReason {
     TranscriptionError,
     /// Translation was attempted and failed.
     TranslationError,
-    /// Translation support is not compiled in or configured.
+    /// Translation is not compiled in or configured.
     TranslationUnavailable,
     /// Vision extraction was attempted and failed.
     VisionError,

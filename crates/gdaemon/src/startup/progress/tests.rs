@@ -16,7 +16,8 @@ use crate::startup::{START_FORM, StartForm};
 
 const HUB_STEP: &str = "PostgreSQL hub initialized";
 
-/// Plan §5a's sentinels: a path, a user id, a credential, a key and a URL with userinfo and query.
+/// Text no public body may carry: a path, a user id, a credential, a key and a URL with userinfo
+/// and query.
 const SENTINELS: [&str; 5] = [
     "/Users/sentinel-home/.gobby/x",
     "sentinel-user-6f1c",
@@ -321,7 +322,7 @@ fn a_credential_shaped_name_is_not_in_the_public_set() {
 }
 
 #[test]
-fn public_step_names_are_exactly_r2s_six() {
+fn public_step_names_are_the_hub_step_then_the_five_init_phases() {
     // The hub step, then the five INIT_PHASES ids of lifecycle/worker_handshake.rs in order.
     assert_eq!(
         PUBLIC_STEP_NAMES,

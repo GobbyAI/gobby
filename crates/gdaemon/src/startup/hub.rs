@@ -84,7 +84,7 @@ pub enum HubOutcome<T> {
     Exit(anyhow::Error),
 }
 
-/// One attempt of the hub step: connect, the ahead check, apply, verify (C-5 steps 4.1.1-4.1.4).
+/// One attempt of the hub step: connect, the ahead check, apply, verify.
 pub trait HubConnector: Send + Sync + 'static {
     type Client: Send + 'static;
 
@@ -120,8 +120,8 @@ impl HubConnector for PgHubConnector {
                 ConnectError::Exit(anyhow!("PostgreSQL connection has no current schema"))
             })?;
         let mut runner = SchemaRunner::new(&mut client, &schema).map_err(apply_failure)?;
-        // Ruling F3: a hub at or above the embedded head owes no migration, so it is verified
-        // before apply, which would refuse a hub ahead as an apply-time error.
+        // A hub at or above the embedded head owes no migration, so it is verified before
+        // apply, which would refuse a hub ahead as an apply-time error.
         let embedded_version = SchemaIdentityContract::embedded().latest_version;
         if runner.current_version().map_err(apply_failure)? >= embedded_version {
             verify_database_identity(&mut runner, false).map_err(|e| verify_disposition(&e))?;
@@ -158,7 +158,7 @@ pub fn classify(code: Option<&SqlState>, closed: bool) -> ErrorClass {
     }
 }
 
-/// Classifies an apply error. Only a driver error can be anything but an exit (ruling D7).
+/// Classifies an apply error. Only a driver error can be anything but an exit.
 pub fn apply_error_class(error: &SchemaError) -> ErrorClass {
     match error {
         SchemaError::Postgres(error) => classify(error.code(), error.is_closed()),
@@ -173,8 +173,8 @@ pub fn apply_error_class(error: &SchemaError) -> ErrorClass {
 }
 
 /// Maps an error from [`verify_database_identity`] to how the attempt ends: a [`VerifyRefusal`]
-/// is a refusal, matched by type, and any other error, a driver error included, is an exit
-/// (DN-13; ruling E4).
+/// is a refusal, matched by type, and any other error, a driver error included, is an exit, so
+/// a connection dropped during verify is not a sticky refusal.
 pub fn verify_disposition(error: &anyhow::Error) -> ConnectError {
     match error.downcast_ref::<VerifyRefusal>() {
         Some(refusal) => ConnectError::Refused(refusal.clone()),
@@ -226,7 +226,8 @@ fn connect_failure(error: anyhow::Error) -> ConnectError {
     }
 }
 
-/// A failed schema read or apply, by [`apply_error_class`] (DN-2).
+/// A failed schema read or apply, by [`apply_error_class`]: an unavailable hub is retried, a
+/// class 28 refusal is an admission failure, and anything else is an exit.
 fn apply_failure(error: SchemaError) -> ConnectError {
     match (apply_error_class(&error), &error) {
         (ErrorClass::Transient, _) => ConnectError::Transient(error.to_string()),
@@ -248,7 +249,7 @@ fn admission_line(class: &str) -> String {
 }
 
 /// Runs `connector` until it is ready, refused or past the last delay. Each attempt runs on a
-/// blocking thread; an unavailable hub is retried after each of `delays` in turn (DN-1, DN-2).
+/// blocking thread; an unavailable hub is retried after each of `delays` in turn.
 pub async fn connect_with_retry<C: HubConnector>(
     connector: Arc<C>,
     delays: &[Duration],
@@ -348,7 +349,7 @@ pub fn verify_database_identity(
     })
 }
 
-/// Logs a refusal's detail, the only place its versions and drift appear (D-6; ruling H6).
+/// Logs a refusal's detail, the only place its versions and drift appear.
 /// Before routing activates, the schema commands print it verbatim to stderr.
 fn logged(refusal: VerifyRefusal) -> anyhow::Error {
     tracing::error!(target: "gobby.lifecycle", "{}", refusal.detail());

@@ -19,7 +19,7 @@ use super::{
     connect_with_retry, verify_disposition,
 };
 
-/// Plan §5a's path sentinel.
+/// A path no public text may carry.
 const SENTINEL_PATH: &str = "/Users/sentinel-home/.gobby/x";
 
 /// Python's admission line for a credential refusal (runner_init/helpers.py:93-100).

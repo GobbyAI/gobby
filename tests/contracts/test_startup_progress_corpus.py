@@ -1,4 +1,4 @@
-"""Guards for R2's Python recordings: the startup-progress bodies (O-1) and content order (O-2).
+"""Guards for Python's recordings of the startup-progress bodies and the content order.
 
 Each guard re-runs Python's own code with the recorder's fixed inputs, so a change to the
 route, the tracker or the content sync order fails here before a native port compares

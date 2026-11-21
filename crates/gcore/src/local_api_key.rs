@@ -179,7 +179,7 @@ fn validated_payload(existing: &Mapping, data: &Mapping) -> Result<Mapping, Adop
     let mut merged = merge_owner_fields(existing, data.clone());
     check_pending_rotation(&merged)?;
     let yaml = serde_yaml::to_string(&merged).map_err(|_| AdoptionError::InvalidBootstrap)?;
-    // A parser error can quote the file's values, so only the fixed text is kept (DN-18).
+    // A parser error can quote the file's values, so only the fixed text is kept.
     if !matches!(parse_hub_database_bootstrap(&yaml), Ok(Some(_))) {
         return Err(AdoptionError::InvalidBootstrap);
     }

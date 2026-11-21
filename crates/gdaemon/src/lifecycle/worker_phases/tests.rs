@@ -18,7 +18,8 @@ use crate::lifecycle::worker_handshake::{
 };
 use crate::startup::progress::{StartupProgress, WORKER_PHASE_FAILED};
 
-/// Plan §5a's sentinels: a path, a user id, a credential, a key and a URL with userinfo and query.
+/// Text no public body may carry: a path, a user id, a credential, a key and a URL with userinfo
+/// and query.
 const SENTINELS: [&str; 5] = [
     "/Users/sentinel-home/.gobby/x",
     "sentinel-user-6f1c",
