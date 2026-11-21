@@ -7,13 +7,17 @@ before or after. Change of a denied column is detected on the raw values. A deni
 keeps its normalized form (its ``uuid_ordinal`` or ``alias`` token), never the raw value.
 
 ``order: "set"`` sorts added and removed rows by key; ``as_recorded`` keeps snapshot order.
+
+The file snapshots and deltas behind a ``files`` capture live here too.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from functools import cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import psycopg
@@ -187,3 +191,32 @@ def table_delta(
         "removed": [_deny(image, denied, key) for image in normalized[len(added) : cut]],
         "changed": changed,
     }
+
+
+def snapshot_files(root: Path, glob: str) -> dict[str, str]:
+    """Map each regular file matching the glob (relative, posix) to its sha256; mtime is unused."""
+    found: dict[str, str] = {}
+    for path in sorted(root.glob(glob)):
+        if path.is_file():
+            found[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return found
+
+
+def files_delta(before: Mapping[str, str], after: Mapping[str, str]) -> dict[str, list[str]]:
+    """Return the created, modified and removed paths between two snapshots, sorted."""
+    return {
+        "created": sorted(set(after) - set(before)),
+        "modified": sorted(
+            path for path in set(before) & set(after) if before[path] != after[path]
+        ),
+        "removed": sorted(set(before) - set(after)),
+    }
+
+
+def files_captures(delta: Mapping[str, list[str]]) -> list[dict[str, str]]:
+    """One capture per changed path, in change order then path order."""
+    return [
+        {"change": change, "path": path}
+        for change in ("created", "modified", "removed")
+        for path in delta[change]
+    ]

@@ -134,11 +134,12 @@ def load_dispositions(path: Path = TABLE_PATH) -> DispositionTable:
         if name in seen:
             raise DispositionError(f"{'.'.join(name)}: listed twice")
         seen.add(name)
-    whole = _names(document.get("whole_tables", []), 2, "whole_tables")
-    pairs = _names(document.get("explicit_pairs", []), 3, "explicit_pairs")
+    whole = tuple((n[0], n[1]) for n in _names(document.get("whole_tables", []), 2, "whole_tables"))
+    pairs = tuple(
+        (n[0], n[1], n[2]) for n in _names(document.get("explicit_pairs", []), 3, "explicit_pairs")
+    )
     by_name = {(entry.schema, entry.table, entry.column): entry for entry in entries}
-    for listed in pairs:
-        pair = (listed[0], listed[1], listed[2])
+    for pair in pairs:
         if pair not in by_name or by_name[pair].recorder != "deny":
             raise DispositionError(f"{'.'.join(pair)}: an explicit pair has no deny entry")
     shows = {
@@ -148,9 +149,9 @@ def load_dispositions(path: Path = TABLE_PATH) -> DispositionTable:
     }
     return DispositionTable(
         entries=entries,
-        whole_tables=whole,  # type: ignore[arg-type]
+        whole_tables=whole,
         column_regex=regex,
-        explicit_pairs=pairs,  # type: ignore[arg-type]
+        explicit_pairs=pairs,
         shows=shows,
     )
 

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import os
 import queue
@@ -52,6 +51,7 @@ from tests.contracts.normalizers_v3 import (
     unordered_key,
 )
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_v3_delta import files_captures, files_delta, snapshot_files
 from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
 from tests.contracts.recorder_v3_delta import table_delta as table_delta
 from tests.contracts.recorder_v3_redact import SecretRegistry
@@ -112,7 +112,12 @@ def sweep_dead_runs(admin_base_url: str) -> list[str]:
 def open_run_database(
     *, base_url: str | None = None, env: Mapping[str, str] | None = None
 ) -> Iterator[RunDatabase]:
-    """Create this run's database after the guard accepts the base URL; drop it on exit."""
+    """Create this run's database after the guard accepts the base URL; drop it on exit.
+
+    On exit, success or failure, the managed roles the run database records are dropped first.
+    """
+    from tests.contracts.recorder_v3_isolation import cleanup_recorded_roles
+
     source: Mapping[str, str] = os.environ if env is None else env
     url = base_url if base_url is not None else source.get("DATABASE_URL")
     guard: HubGuard = check_test_hub(url, source)
@@ -122,21 +127,25 @@ def open_run_database(
         # has no rehearsal path, so it refuses before the sweep and before any connection.
         raise RecorderError("rehearsal profiles are not built on the Python recorder (H6)")
     sweep_dead_runs(url)
-    name = harness_database_name(os.getpid(), secrets.token_hex(6))
+    token = secrets.token_hex(6)
+    name = harness_database_name(os.getpid(), token)
     derived = derive_run_url(guard, name)
     check_derived_url(derived, name)
     admin = maintenance_url(url)
     with psycopg.connect(admin, autocommit=True) as connection:
         connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    run = RunDatabase(name=name, url=derived, base_url=url)
     try:
         with psycopg.connect(derived, autocommit=True) as connection:
             connection.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
-        yield RunDatabase(name=name, url=derived, base_url=url)
+        yield run
     finally:
-        with psycopg.connect(admin, autocommit=True) as connection:
-            connection.execute(
-                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
-            )
+        try:
+            cleanup_recorded_roles(run, run_token=token)
+        finally:
+            with psycopg.connect(admin, autocommit=True) as connection:
+                drop = sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)")
+                connection.execute(drop.format(sql.Identifier(name)))
 
 
 # Seeds: ordered, applied before the before-snapshot, results not asserted.
@@ -341,35 +350,6 @@ def ws_publish_capture(
     capture = WsPublishCapture(url, types, headers=headers)
     with capture:
         yield capture
-
-
-def snapshot_files(root: Path, glob: str) -> dict[str, str]:
-    """Map each regular file matching the glob (relative, posix) to its sha256; mtime is unused."""
-    found: dict[str, str] = {}
-    for path in sorted(root.glob(glob)):
-        if path.is_file():
-            found[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return found
-
-
-def files_delta(before: Mapping[str, str], after: Mapping[str, str]) -> dict[str, list[str]]:
-    """Return the created, modified and removed paths between two snapshots, sorted."""
-    return {
-        "created": sorted(set(after) - set(before)),
-        "modified": sorted(
-            path for path in set(before) & set(after) if before[path] != after[path]
-        ),
-        "removed": sorted(set(before) - set(after)),
-    }
-
-
-def files_captures(delta: Mapping[str, list[str]]) -> list[dict[str, str]]:
-    """One capture per changed path, in change order then path order."""
-    return [
-        {"change": change, "path": path}
-        for change in ("created", "modified", "removed")
-        for path in delta[change]
-    ]
 
 
 # Senders: one per kind. Each returns the raw answer for normalization.
@@ -963,14 +943,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Record every template in the templates directory into the corpus directory.
 
     One provider edge serves the whole run, built before the first daemon and stopped after the
-    last. Its test authority lives in the run's scratch directory.
+    last. Its test authority lives in the run's scratch directory. With ``--family`` the shared
+    family driver records that family's manifest cases group by group instead, in reverse
+    manifest order with ``--reverse``.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--templates", type=Path, default=TEMPLATE_DIR)
     parser.add_argument("--out", type=Path, default=V3_DIR)
+    parser.add_argument("--family")
+    parser.add_argument("--reverse", action="store_true")
     args = parser.parse_args(argv)
-    templates = sorted(args.templates.glob("*.json"))
+    if args.reverse and args.family is None:
+        parser.error("--reverse needs --family")
     scratch = Path(tempfile.mkdtemp(prefix="recorder-v3-"))
+    if args.family is not None:
+        pilot_replay.record_family_to(
+            args.family, out=args.out, corpus_dir=V3_DIR, scratch=scratch, reverse=args.reverse
+        )
+        return 0
+    templates = sorted(args.templates.glob("*.json"))
     manifest = corpus_v3.load_manifest(V3_DIR)
     edge = FakeEdge(scratch / "edge")
     (scratch / "edge").mkdir(parents=True, exist_ok=True)

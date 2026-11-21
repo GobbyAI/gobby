@@ -1155,47 +1155,1027 @@
     {
       "method": "GET",
       "route": "/api/embeddings/status",
-      "status": "refusal_only",
-      "reason": "the call tree was not read to its leaves: build_daemon_ai_capability_registry and its status bindings",
+      "status": "admitted",
+      "reason": "the answer is the embed capability alone, built from the embeddings config: its one binding has no availability probe, and the builder's other leaves (PATH lookups of provider CLIs, a stat of the agy path, the faster_whisper spec lookup) feed bindings this answer does not carry; no leaf opens a socket, runs a subprocess or calls a provider",
       "read": [
         "src/gobby/servers/routes/embeddings.py:73-76",
-        "src/gobby/servers/routes/embeddings.py:180-205"
+        "src/gobby/servers/routes/embeddings.py:180-249",
+        "src/gobby/ai/registry.py:224-245",
+        "src/gobby/ai/registry.py:289-337",
+        "src/gobby/ai/registry.py:364-382",
+        "src/gobby/ai/registry.py:485-506",
+        "src/gobby/ai/registry_builder.py:44-175",
+        "src/gobby/ai/registry_builder.py:196-215",
+        "src/gobby/ai/registry_builder.py:299-330",
+        "src/gobby/ai/registry_builder.py:370-400",
+        "src/gobby/ai/registry_builder.py:731-825",
+        "src/gobby/ai/embeddings.py:648-670",
+        "src/gobby/ai/embeddings.py:822-838",
+        "src/gobby/providers/registry.py:29-31",
+        "src/gobby/providers/registry.py:69-71",
+        "src/gobby/providers/version_gate.py:80-91",
+        "src/gobby/providers/version_gate.py:119-134",
+        "src/gobby/voice/stt.py:229-234"
       ]
     },
     {
       "method": "GET",
       "route": "/api/llm/status",
       "status": "refusal_only",
-      "reason": "the call tree was not read to its leaves: build_daemon_ai_capability_registry.status_snapshot",
+      "reason": "the answer carries every capability's bindings, and each provider binding's available field re-probes the provider CLI on the daemon PATH under a TTL, so it names host state",
       "read": [
-        "src/gobby/servers/routes/llm.py:231-235"
+        "src/gobby/servers/routes/llm.py:231-235",
+        "src/gobby/ai/registry.py:224-245",
+        "src/gobby/ai/registry.py:376-382",
+        "src/gobby/ai/registry_builder.py:370-400",
+        "src/gobby/ai/registry_builder.py:731-825",
+        "src/gobby/providers/registry.py:29-31",
+        "src/gobby/providers/version_gate.py:80-91",
+        "src/gobby/providers/version_gate.py:119-134"
       ]
     },
     {
       "method": "GET",
       "route": "/api/llm/vision/status",
       "status": "refusal_only",
-      "reason": "the call tree was not read to its leaves: build_daemon_ai_capability_registry.status",
+      "reason": "the vision bindings of the CLI providers carry an availability probe that looks the provider CLI up on the daemon PATH, so the answer names host state",
       "read": [
-        "src/gobby/servers/routes/llm.py:397-401"
+        "src/gobby/servers/routes/llm.py:397-401",
+        "src/gobby/ai/registry.py:224-245",
+        "src/gobby/ai/registry.py:364-374",
+        "src/gobby/ai/registry_builder.py:460-500",
+        "src/gobby/providers/registry.py:29-31"
       ]
     },
     {
       "method": "GET",
       "route": "/api/voice/status",
       "status": "refusal_only",
-      "reason": "the call tree was not read to its leaves: the WebSocket server's get_voice_status",
+      "reason": "the answer names the daemon-wide speech warm-up state, which changes during a run, the faster_whisper install state of the host and the TTS provider status",
       "read": [
-        "src/gobby/servers/routes/voice.py:157-185"
+        "src/gobby/servers/routes/voice.py:157-185",
+        "src/gobby/servers/routes/voice.py:353-370",
+        "src/gobby/servers/websocket/voice/warmup.py:89-110",
+        "src/gobby/servers/websocket/voice/warmup.py:237-301",
+        "src/gobby/voice/stt.py:229-234",
+        "src/gobby/voice/providers.py:87-100"
       ]
     }
   ],
-  "role_issuers": {},
-  "backend_twins": [],
-  "global_state": [],
-  "gateway_cases": [],
-  "transport_pairs": [],
-  "cannot_record": [],
+  "role_issuers": {
+    "gobby_agent_": [
+      "a1_runtime_handshake_agent_run_ok",
+      "a1_runtime_handshake_tool_ok",
+      "a1_runtime_principal_issuance_ok",
+      "a1_runtime_principal_rotation_ok",
+      "a1_runtime_handshake_renewal_ok"
+    ],
+    "gobby_ix_": [
+      "a1_runtime_handshake_operator_ok"
+    ],
+    "gobby_mnt_": [
+      "a1_runtime_handshake_maintenance_ok"
+    ]
+  },
+  "backend_twins": [
+    {
+      "shape": "bootstrap API key, resolved and injected",
+      "front_door": "operator",
+      "backend": "machine:bootstrap",
+      "classes": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F"
+      ]
+    },
+    {
+      "shape": "a minted API key",
+      "front_door": "api_key:minted",
+      "backend": "machine:minted",
+      "routes": [
+        "GET /api/tasks"
+      ]
+    },
+    {
+      "shape": "key plus a session selector",
+      "front_door": "operator",
+      "backend": "machine:bootstrap",
+      "selectors": true
+    },
+    {
+      "shape": "break-glass, and break-glass plus a selector",
+      "front_door": "break_glass",
+      "backend": "break_glass",
+      "classes": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F"
+      ],
+      "selectors": true
+    },
+    {
+      "shape": "unparseable bearer, answered by the front door",
+      "front_door": "invalid:bearer_garbage",
+      "backend": "invalid:bearer_garbage",
+      "routes": [
+        "GET /api/tasks",
+        "POST /api/mcp/tools/call"
+      ]
+    },
+    {
+      "shape": "empty bearer, answered by the front door",
+      "front_door": "invalid:bearer_empty",
+      "backend": "invalid:bearer_empty",
+      "routes": [
+        "GET /api/tasks"
+      ]
+    },
+    {
+      "shape": "unknown key, answered by the front door",
+      "front_door": "invalid:api_key_unknown",
+      "backend": "invalid:api_key_unknown",
+      "routes": [
+        "GET /api/tasks"
+      ]
+    },
+    {
+      "shape": "forged identity and proof headers, stripped by the front door",
+      "front_door": "invalid:front_door_forged",
+      "backend": "invalid:front_door_forged",
+      "routes": [
+        "GET /api/tasks"
+      ]
+    }
+  ],
+  "global_state": [
+    {
+      "state": "installed policy writers (rule rows with no project)",
+      "cases": [
+        "closure_project_policy_blocked",
+        "closure_project_policy_available_allowed",
+        "closure_project_policy_available_blocked"
+      ],
+      "handling": "isolated",
+      "groups": [
+        "policy_installed",
+        "policy_untrusted"
+      ]
+    },
+    {
+      "state": "all projects' tasks",
+      "cases": [
+        "tasks_mcp_list_cross_project_tasks_ok"
+      ],
+      "handling": "isolated",
+      "daemon": "own"
+    },
+    {
+      "state": "the search index across projects",
+      "cases": [
+        "tasks_ops_reindex_tasks_all_projects"
+      ],
+      "handling": "isolated",
+      "daemon": "own"
+    },
+    {
+      "state": "global config store and config revision",
+      "cases": [
+        "a1_config_patch_ok",
+        "a1_config_build_root_ok",
+        "a1_config_template_put_ok",
+        "a1_config_secret_create_ok",
+        "a1_config_secret_delete_ok",
+        "a1_config_secret_delete_referenced",
+        "a1_config_prompt_put_ok",
+        "a1_config_prompt_delete_ok",
+        "a1_config_generation_activate_ok",
+        "a1_config_yaml11_bool",
+        "a1_config_yaml11_octal",
+        "a1_config_yaml11_sexagesimal",
+        "config_values_patch"
+      ],
+      "handling": "isolated",
+      "daemon": "own"
+    },
+    {
+      "state": "the files home written by the user profile PUT",
+      "cases": [
+        "callers_files_home_put_ok"
+      ],
+      "handling": "isolated",
+      "daemon": "own"
+    },
+    {
+      "state": "publisher start state",
+      "cases": [
+        "a1_publisher_*"
+      ],
+      "handling": "isolated",
+      "daemon": "own"
+    },
+    {
+      "state": "a database trigger on tool result storage",
+      "cases": [
+        "gateway_*_store_failure_*"
+      ],
+      "handling": "isolated",
+      "groups": [
+        "store_failure"
+      ]
+    },
+    {
+      "state": "a database trigger on claim notification",
+      "cases": [
+        "tasks_http_claim_notification_failed_warning"
+      ],
+      "handling": "isolated",
+      "daemon": "own"
+    },
+    {
+      "state": "host and warm-up state behind the grant status reads",
+      "cases": [
+        "callers_*"
+      ],
+      "handling": "grant_status"
+    },
+    {
+      "state": "the proxied server's connection and tool registry",
+      "cases": [
+        "gateway_mcp_list_servers",
+        "gateway_mcp_list_tools_proxied",
+        "gateway_tools_all",
+        "gateway_server_tools_proxied"
+      ],
+      "handling": "scope",
+      "scope": "startup",
+      "tag": "scope:startup-registry"
+    },
+    {
+      "state": "the fixture server's fail_once memory",
+      "cases": [
+        "gateway_rest_fail_once_tracked",
+        "gateway_rest_fail_once_resolved",
+        "gateway_mcp_fail_once_tracked",
+        "gateway_mcp_fail_once_resolved",
+        "gateway_call_operator_untracked"
+      ],
+      "handling": "scope",
+      "scope": "case"
+    },
+    {
+      "state": "tool_metrics",
+      "cases": [
+        "gateway_call_proxied_ok",
+        "gateway_rest_echo_after_schema",
+        "gateway_mcp_call_proxied_ok"
+      ],
+      "handling": "scope",
+      "scope": "project"
+    },
+    {
+      "state": "session_variables",
+      "cases": [
+        "gateway_rest_invalid_arguments",
+        "gateway_rest_schema_gate_blocks",
+        "gateway_rest_schema_check_disabled",
+        "gateway_schema_proxied",
+        "gateway_mcp_schema_proxied",
+        "gateway_rest_echo_after_schema",
+        "gateway_rest_fail_once_tracked",
+        "gateway_rest_fail_once_resolved",
+        "gateway_rest_pre_dispatch_fails",
+        "gateway_rest_policy_denied",
+        "gateway_rest_after_fails",
+        "gateway_mcp_list_servers"
+      ],
+      "handling": "scope",
+      "scope": "session"
+    },
+    {
+      "state": "inter_session_messages, session_tasks and task_lifecycle_events",
+      "cases": [
+        "tasks_http_*",
+        "tasks_mcp_*",
+        "tasks_ops_*"
+      ],
+      "handling": "scope",
+      "scope": "project"
+    },
+    {
+      "state": "WebSocket broadcasts",
+      "cases": [
+        "tasks_http_*",
+        "tasks_mcp_*",
+        "tasks_ops_*"
+      ],
+      "handling": "scope",
+      "scope": "drained"
+    },
+    {
+      "state": "the host's ability to resolve a loopback peer's process",
+      "cases": [
+        "hooks_fence_operator_unpinned",
+        "hooks_fence_operator_mismatch"
+      ],
+      "handling": "scope",
+      "scope": "peer-resolvable",
+      "tag": "scope:peer-resolvable"
+    },
+    {
+      "state": "hook envelope markers and drained hook effects",
+      "cases": [
+        "hooks_*"
+      ],
+      "handling": "scope",
+      "scope": "envelope"
+    },
+    {
+      "state": "the landing-freeze file and git state",
+      "cases": [
+        "tasks_ops_set_landing_freeze_*",
+        "tasks_mcp_land_commit_*",
+        "closure_*"
+      ],
+      "handling": "scope",
+      "scope": "project"
+    },
+    {
+      "state": "the backup_tasks output file",
+      "cases": [
+        "tasks_mcp_backup_tasks_ok"
+      ],
+      "handling": "scope",
+      "scope": "project"
+    },
+    {
+      "state": "managed roles (cluster-wide)",
+      "cases": [
+        "a1_runtime_handshake_agent_run_ok",
+        "a1_runtime_handshake_maintenance_ok",
+        "a1_runtime_handshake_operator_ok",
+        "a1_runtime_handshake_renewal_ok",
+        "a1_runtime_handshake_tool_ok",
+        "a1_runtime_principal_issuance_ok",
+        "a1_runtime_principal_rotation_ok"
+      ],
+      "handling": "scope",
+      "scope": "run"
+    },
+    {
+      "state": "signed-request nonces, sign-in links, browser sessions and API keys",
+      "cases": [
+        "callers_*",
+        "a1_runtime_*"
+      ],
+      "handling": "scope",
+      "scope": "case"
+    },
+    {
+      "state": "the simulated break-glass peer",
+      "cases": [
+        "callers_backend_break_glass_simulated_peer"
+      ],
+      "handling": "scope",
+      "scope": "simulated-peer",
+      "tag": "scope:simulated-peer"
+    },
+    {
+      "state": "the case project of a tasks request: exempt cases",
+      "cases": [
+        "tasks_*_no_session_context*",
+        "tasks_http_*_unknown_project",
+        "tasks_*_foreign_project*",
+        "tasks_*_cross_project*",
+        "tasks_mcp_list_cross_project_tasks_ok",
+        "tasks_ops_reindex_tasks_all_projects"
+      ],
+      "handling": "case_project_exempt"
+    }
+  ],
+  "gateway_cases": [
+    {
+      "row": "M1-1",
+      "case": "gateway_mcp_initialize"
+    },
+    {
+      "row": "M1-2",
+      "case": "gateway_mcp_tools_list"
+    },
+    {
+      "row": "M1-3",
+      "case": "gateway_mcp_list_servers"
+    },
+    {
+      "row": "M1-4",
+      "case": "gateway_mcp_list_tools_native"
+    },
+    {
+      "row": "M1-4",
+      "case": "gateway_mcp_list_tools_proxied"
+    },
+    {
+      "row": "M1-5",
+      "case": "gateway_mcp_schema_native"
+    },
+    {
+      "row": "M1-5",
+      "case": "gateway_mcp_schema_proxied",
+      "also": [
+        "L2"
+      ]
+    },
+    {
+      "row": "M1-6",
+      "case": "gateway_mcp_unknown_server"
+    },
+    {
+      "row": "M1-7",
+      "case": "gateway_mcp_unknown_tool"
+    },
+    {
+      "row": "M1-8",
+      "case": "gateway_mcp_call_native_ok"
+    },
+    {
+      "row": "M1-8",
+      "case": "gateway_mcp_call_proxied_ok"
+    },
+    {
+      "row": "M1-9",
+      "case": "gateway_mcp_offload"
+    },
+    {
+      "row": "M1-10",
+      "case": "gateway_mcp_is_error"
+    },
+    {
+      "row": "M1-11",
+      "case": "gateway_mcp_offload_intent"
+    },
+    {
+      "row": "M1-12",
+      "case": "gateway_mcp_exempt"
+    },
+    {
+      "row": "M1-13",
+      "case": "gateway_mcp_too_large"
+    },
+    {
+      "row": "M1-14",
+      "case": "gateway_mcp_store_failure_inline"
+    },
+    {
+      "row": "M1-15",
+      "case": "gateway_mcp_fail_once_tracked",
+      "also": [
+        "E-7"
+      ]
+    },
+    {
+      "row": "M1-16",
+      "case": "gateway_mcp_fail_once_resolved"
+    },
+    {
+      "row": "M1-17",
+      "case": "gateway_mcp_policy_denied"
+    },
+    {
+      "row": "M1-18",
+      "case": "gateway_mcp_invalid_arguments"
+    },
+    {
+      "row": "M1-19",
+      "case": "gateway_mcp_pre_dispatch_fails"
+    },
+    {
+      "row": "M1-20",
+      "case": "gateway_mcp_after_fails"
+    },
+    {
+      "row": "M3-1",
+      "case": "gateway_mcp_agent_run_rejected"
+    },
+    {
+      "row": "M2-1",
+      "case": "gateway_mcp_get_no_session"
+    },
+    {
+      "row": "M2-2",
+      "case": "gateway_mcp_delete_no_session"
+    },
+    {
+      "row": "R3-1",
+      "case": "gateway_tools_all"
+    },
+    {
+      "row": "R3-2",
+      "case": "gateway_tools_no_credential"
+    },
+    {
+      "row": "R4-1",
+      "case": "gateway_server_tools_native"
+    },
+    {
+      "row": "R4-2",
+      "case": "gateway_server_tools_proxied"
+    },
+    {
+      "row": "R4-3",
+      "case": "gateway_server_tools_unknown"
+    },
+    {
+      "row": "R5-1",
+      "case": "gateway_schema_native"
+    },
+    {
+      "row": "R5-2",
+      "case": "gateway_schema_proxied",
+      "also": [
+        "L1"
+      ]
+    },
+    {
+      "row": "R5-3",
+      "case": "gateway_schema_unknown_server"
+    },
+    {
+      "row": "R5-4",
+      "case": "gateway_schema_unknown_tool"
+    },
+    {
+      "row": "R5-5",
+      "case": "gateway_schema_no_credential"
+    },
+    {
+      "row": "R6-1",
+      "case": "gateway_call_native_ok"
+    },
+    {
+      "row": "R6-2",
+      "case": "gateway_call_proxied_ok"
+    },
+    {
+      "row": "R6-3",
+      "case": "gateway_call_unknown_server"
+    },
+    {
+      "row": "R6-4",
+      "case": "gateway_call_unknown_tool"
+    },
+    {
+      "row": "R6-5",
+      "case": "gateway_call_invalid_arguments"
+    },
+    {
+      "row": "R6-6",
+      "case": "gateway_call_always_fail"
+    },
+    {
+      "row": "R6-7",
+      "case": "gateway_call_offload_false_inline"
+    },
+    {
+      "row": "R6-8",
+      "case": "gateway_call_offload_invalid"
+    },
+    {
+      "row": "R6-9",
+      "case": "gateway_call_wrapper_stale"
+    },
+    {
+      "row": "R6-10",
+      "case": "gateway_call_operator_untracked",
+      "also": [
+        "E-6"
+      ]
+    },
+    {
+      "row": "B-5",
+      "case": "gateway_call_cli_internal_passes"
+    },
+    {
+      "row": "R7-1",
+      "case": "gateway_rest_native_ok"
+    },
+    {
+      "row": "R7-2",
+      "case": "gateway_rest_echo_after_schema",
+      "also": [
+        "L3"
+      ]
+    },
+    {
+      "row": "R7-3",
+      "case": "gateway_rest_offload_intent"
+    },
+    {
+      "row": "R7-4",
+      "case": "gateway_rest_offload"
+    },
+    {
+      "row": "R7-5",
+      "case": "gateway_rest_exempt"
+    },
+    {
+      "row": "R7-6",
+      "case": "gateway_rest_cli_internal_inline"
+    },
+    {
+      "row": "R7-7",
+      "case": "gateway_rest_too_large"
+    },
+    {
+      "row": "R7-8",
+      "case": "gateway_rest_store_failure_inline"
+    },
+    {
+      "row": "R7-9",
+      "case": "gateway_rest_is_error",
+      "also": [
+        "B-4"
+      ]
+    },
+    {
+      "row": "R7-10",
+      "case": "gateway_rest_wrapper_stale"
+    },
+    {
+      "row": "R7-11",
+      "case": "gateway_rest_under_threshold"
+    },
+    {
+      "row": "R7-12",
+      "case": "gateway_rest_unknown_tool"
+    },
+    {
+      "row": "L4",
+      "case": "gateway_rest_invalid_arguments",
+      "also": [
+        "E-5"
+      ]
+    },
+    {
+      "row": "L5",
+      "case": "gateway_rest_schema_gate_blocks",
+      "also": [
+        "B-2"
+      ]
+    },
+    {
+      "row": "L6",
+      "case": "gateway_rest_schema_check_disabled"
+    },
+    {
+      "row": "E-1",
+      "case": "gateway_rest_fail_once_tracked"
+    },
+    {
+      "row": "E-2",
+      "case": "gateway_rest_fail_once_resolved"
+    },
+    {
+      "row": "E-3",
+      "case": "gateway_rest_pre_dispatch_fails"
+    },
+    {
+      "row": "E-4",
+      "case": "gateway_rest_policy_denied"
+    },
+    {
+      "row": "E-8",
+      "case": "gateway_rest_after_fails"
+    },
+    {
+      "row": "B-1a",
+      "case": "gateway_rest_cli_internal_skips_group"
+    },
+    {
+      "row": "B-1b",
+      "case": "gateway_rest_cli_internal_message_gate"
+    },
+    {
+      "row": "B-3",
+      "case": "gateway_rest_cli_internal_wrapper_blocks"
+    },
+    {
+      "row": "P-1",
+      "case": "gateway_pipeline_big_step"
+    }
+  ],
+  "transport_pairs": [
+    {
+      "effect": "exempt tool",
+      "mcp_row": "M1-12",
+      "mcp": "gateway_mcp_exempt",
+      "rest_row": "R7-5",
+      "rest": "gateway_rest_exempt"
+    },
+    {
+      "effect": "too-large envelope",
+      "mcp_row": "M1-13",
+      "mcp": "gateway_mcp_too_large",
+      "rest_row": "R7-7",
+      "rest": "gateway_rest_too_large"
+    },
+    {
+      "effect": "store failure, inline fallback",
+      "mcp_row": "M1-14",
+      "mcp": "gateway_mcp_store_failure_inline",
+      "rest_row": "R7-8",
+      "rest": "gateway_rest_store_failure_inline"
+    },
+    {
+      "effect": "failed (tracked)",
+      "mcp_row": "M1-15",
+      "mcp": "gateway_mcp_fail_once_tracked",
+      "rest_row": "E-1",
+      "rest": "gateway_rest_fail_once_tracked"
+    },
+    {
+      "effect": "failed then succeeded",
+      "mcp_row": "M1-16",
+      "mcp": "gateway_mcp_fail_once_resolved",
+      "rest_row": "E-2",
+      "rest": "gateway_rest_fail_once_resolved"
+    },
+    {
+      "effect": "policy denial",
+      "mcp_row": "M1-17",
+      "mcp": "gateway_mcp_policy_denied",
+      "rest_row": "E-4",
+      "rest": "gateway_rest_policy_denied"
+    },
+    {
+      "effect": "INVALID_ARGUMENTS lease",
+      "mcp_row": "M1-18",
+      "mcp": "gateway_mcp_invalid_arguments",
+      "rest_row": "L4",
+      "rest": "gateway_rest_invalid_arguments"
+    },
+    {
+      "effect": "offload with intent",
+      "mcp_row": "M1-11",
+      "mcp": "gateway_mcp_offload_intent",
+      "rest_row": "R7-3",
+      "rest": "gateway_rest_offload_intent"
+    },
+    {
+      "effect": "offload without intent",
+      "mcp_row": "M1-9",
+      "mcp": "gateway_mcp_offload",
+      "rest_row": "R7-4",
+      "rest": "gateway_rest_offload"
+    },
+    {
+      "effect": "isError result",
+      "mcp_row": "M1-10",
+      "mcp": "gateway_mcp_is_error",
+      "rest_row": "R7-9",
+      "rest": "gateway_rest_is_error"
+    },
+    {
+      "effect": "failed before dispatch",
+      "mcp_row": "M1-19",
+      "mcp": "gateway_mcp_pre_dispatch_fails",
+      "rest_row": "E-3",
+      "rest": "gateway_rest_pre_dispatch_fails",
+      "failure": "pre_dispatch"
+    },
+    {
+      "effect": "after-pass failure, still tracked",
+      "mcp_row": "M1-20",
+      "mcp": "gateway_mcp_after_fails",
+      "rest_row": "E-8",
+      "rest": "gateway_rest_after_fails",
+      "failure": "after_pass"
+    },
+    {
+      "effect": "operator-credential call",
+      "mcp_row": "M1-15",
+      "mcp": "gateway_mcp_fail_once_tracked",
+      "rest_row": "E-6",
+      "rest": "gateway_call_operator_untracked"
+    },
+    {
+      "effect": "unknown server",
+      "mcp_row": "M1-6",
+      "mcp": "gateway_mcp_unknown_server",
+      "rest_row": "R6-3",
+      "rest": "gateway_call_unknown_server"
+    },
+    {
+      "effect": "unknown tool",
+      "mcp_row": "M1-7",
+      "mcp": "gateway_mcp_unknown_tool",
+      "rest_row": "R6-4",
+      "rest": "gateway_call_unknown_tool"
+    },
+    {
+      "effect": "schema lease",
+      "mcp_row": "L2",
+      "mcp": "gateway_mcp_schema_proxied",
+      "rest_row": "L1",
+      "rest": "gateway_schema_proxied"
+    }
+  ],
+  "cannot_record": [
+    {
+      "item": "One injected exception per tool",
+      "reason": "Needs an injection point in the daemon source",
+      "owner": "B0 native tests (B0-READ, B0-WRITE)"
+    },
+    {
+      "item": "Pending-recovery refusal",
+      "reason": "Python has no reader",
+      "owner": "PROJ-1"
+    },
+    {
+      "item": "Cancel route and its orderings",
+      "reason": "No such route in Python or gdaemon",
+      "owner": "GW-1"
+    },
+    {
+      "item": "Managed-handshake retry delays and lost-race reuse",
+      "reason": "Launch-time paths; no route reaches them",
+      "owner": "A1-RUNTIME"
+    },
+    {
+      "item": "Compatibility endpoint",
+      "reason": "Not in the tree",
+      "owner": "GW-2"
+    },
+    {
+      "item": "openapi output_validation repair",
+      "reason": "The feature is ported and working; only its Python oracle is missing",
+      "owner": "GW-2 (unit vector tests/mcp_proxy/test_output_repair.py)"
+    },
+    {
+      "item": "Task broadcast-failure warnings field",
+      "reason": "The broadcaster cannot be made to fail without a source hook; the notification-failure warning is recorded",
+      "owner": "AG-3"
+    },
+    {
+      "item": "Wake delivery after a claim",
+      "reason": "No live seat in the harness; the queued row is recorded",
+      "owner": "AG-3"
+    },
+    {
+      "item": "proxy_hook applied rewrite",
+      "reason": "Needs a compatible RTK executable, which is not a chunk-built member; the fail-open answer is recorded",
+      "owner": "the hooks family's native tests"
+    },
+    {
+      "item": "Restart and shutdown with any credential other than a session-kind token",
+      "reason": "An admitting credential would stop the recording daemon, and the send policy bars every other credential from those routes client-side; recorded: the session-kind 403 only, with the daemon proven alive",
+      "owner": "SEAM-CALLERS"
+    },
+    {
+      "item": "Identity internals",
+      "reason": "Only the observable part is recordable (the pipeline case)",
+      "owner": "SEAM-CALLERS"
+    },
+    {
+      "item": "Operator tools doctor_tasks, get_task_stats, get_validation_history and restore_tasks",
+      "reason": "Not MCP tools at the head",
+      "owner": "B0-WRITE; the restore_tasks CLI to REC-CLI"
+    },
+    {
+      "item": "Tool-filter branches",
+      "reason": "No production setter exists, so no request reaches them",
+      "owner": "GW-1"
+    },
+    {
+      "item": "/mcp transport guards (Host, Origin, 4 MiB body, Content-Type, allowed and admitted hosts)",
+      "reason": "Consumer-side native assertions",
+      "owner": "GW-1"
+    },
+    {
+      "item": "Stdio fixture server through the gateway",
+      "reason": "Consumer-side native assertion over the fixture server this corpus commits",
+      "owner": "GW-2"
+    },
+    {
+      "item": "Per-tool Compare",
+      "reason": "Consumer-side native assertion over these cases",
+      "owner": "GW-2"
+    },
+    {
+      "item": "Stdio gateway ledger rows",
+      "reason": "The port record gives them to the MCP crate",
+      "owner": "MCP-CRATE"
+    },
+    {
+      "item": "The X-Gobby-CLI-Internal control on /mcp",
+      "reason": "The seam exists on REST only, on both REST routes; /mcp call_tool reads no such header",
+      "owner": "GW-1",
+      "rest_cases": [
+        "gateway_rest_cli_internal_inline",
+        "gateway_rest_cli_internal_skips_group",
+        "gateway_rest_cli_internal_message_gate",
+        "gateway_rest_cli_internal_wrapper_blocks",
+        "gateway_call_cli_internal_passes"
+      ]
+    },
+    {
+      "item": "Body offload flag on /mcp",
+      "reason": "/mcp call_tool has no offload argument; the flag is read on the body route only",
+      "owner": "GW-1",
+      "rest_cases": [
+        "gateway_call_offload_false_inline",
+        "gateway_call_offload_invalid"
+      ]
+    },
+    {
+      "item": "Wrapper-stale check on /mcp",
+      "reason": "The check is on the two REST routes only",
+      "owner": "GW-2",
+      "rest_cases": [
+        "gateway_call_wrapper_stale",
+        "gateway_rest_wrapper_stale"
+      ]
+    },
+    {
+      "item": "The failed_pre_dispatch branch reached by a rewrite whose arguments fail preparation",
+      "reason": "No request can reach it: on the proxy path a rewrite_input always leaves the arguments a dict; the other branch, an evaluation that raises, is recorded",
+      "owner": "GW-1 (tests/mcp_proxy/test_error_tracking_integration.py)"
+    },
+    {
+      "item": "Managed hook whose run row is not durable",
+      "reason": "sessions.agent_run_id has a foreign key to agent_runs, so no seed produces a linked session with no run row",
+      "owner": "HOOK-2"
+    },
+    {
+      "item": "Allowed vector of any hook shape the execute route refuses for a seeded run",
+      "reason": "Found by the first-envelope proof; the refusal is recorded, the allowed vector is not",
+      "owner": "HOOK-2 native tests"
+    },
+    {
+      "item": "A real remote (non-loopback) connection for break-glass",
+      "reason": "Only a simulated peer is recorded",
+      "owner": "SEAM-CALLERS smoke after the port"
+    },
+    {
+      "item": "Hook claim fence answering claimant_unverified",
+      "reason": "It needs a peer socket the daemon cannot resolve, or a parent process it cannot inspect while a live row exists; an answer that depends on host inspection is no golden",
+      "owner": "HOOK-2 native tests"
+    },
+    {
+      "item": "POST /api/code-index/prune",
+      "reason": "Its admitted answer prunes the index across projects, so it is not in the send inventory and is never sent",
+      "owner": "SEAM-CALLERS; the code-index family's recording chunk"
+    },
+    {
+      "item": "Stored values of config_store.value and comms_channels.config_json",
+      "reason": "Denied columns; cases show @denied@ or changed. The response bodies are recorded",
+      "owner": "A1-CONFIG and the communications family, in native tests"
+    },
+    {
+      "item": "Secret values in recorded state",
+      "reason": "Denied columns show @denied@ or changed and registry values show their placeholder; the value itself is never an oracle",
+      "owner": "the compare-time masking owner"
+    },
+    {
+      "item": "A tool result reached through /mcp with an agent-run or session-kind token",
+      "reason": "The server rejects either token before any tool runs; recorded: the agent-run rejection once; the session-kind request is refused client-side",
+      "owner": "GW-1 (the session-kind rejection on /mcp is a native assertion there)"
+    },
+    {
+      "item": "The secret-seal vector's plaintext through the config secret routes",
+      "reason": "It is 14 characters, and no short secret exists in a pilot run; the cases post a run-generated value",
+      "owner": "A1-CONFIG native tests"
+    },
+    {
+      "item": "A case whose answer carries the test hub's role password outside the run's registered database URL",
+      "reason": "The password is a fixed 10-character value that cannot be registered; the writer refuses it in its plain and known encoded forms",
+      "owner": "the consumer chunk of that case's route"
+    },
+    {
+      "item": "A case whose answer carries the deployment token outside its listed fields",
+      "reason": "The token is 16 hex characters and cannot be registered; it is replaced at its listed fields and refused anywhere else",
+      "owner": "A1-RUNTIME"
+    },
+    {
+      "item": "Real hub content in the real-data corpus",
+      "reason": "No free text leaves the live hub and no text leaves by matching an identifier pattern; the corpus carries shapes, counts, states and orderings",
+      "owner": "the Compare owner of the real-data corpus"
+    },
+    {
+      "item": "The admitted answer of a grant status row marked refusal_only",
+      "reason": "Its answer names host state, or warm-up state that changes during a run; recorded: its refusal forms",
+      "owner": "SEAM-CALLERS for the grant admission; the row's own family for the status body",
+      "rows": [
+        "GET /api/llm/status",
+        "GET /api/llm/vision/status",
+        "GET /api/voice/status"
+      ]
+    }
+  ],
   "path_arguments": [
     {
       "server": "gobby-tasks",

@@ -26,6 +26,7 @@ from tests.contracts import (
     normalizers_v3,
     pilot_replay,
     pilot_scan,
+    pilot_writer,
     recorder_v3,
     recorder_v3_credentials,
     recorder_v3_seeds,
@@ -250,6 +251,55 @@ def test_shared_family_order_independence(tmp_path: Path) -> None:
     by_name = {case.name: case.case for case in reverse.cases}
     assert {case.name: case.case for case in forward.cases} == by_name, "order changes a case"
     assert len({case.daemon_pid for case in forward.cases}) == 1, "the family is not shared"
+
+
+def test_family_flags_drive_the_shared_family_recorder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Path, Path, bool]] = []
+
+    def fake(family: str, *, out: Path, corpus_dir: Path, scratch: Path, reverse: bool) -> Any:
+        calls.append((family, out, corpus_dir, reverse))
+        return pilot_replay.FamilyRecording()
+
+    monkeypatch.setattr(pilot_replay, "record_family_to", fake)
+    assert recorder_v3.main(["--family", FAMILY, "--out", str(tmp_path / "a")]) == 0
+    assert recorder_v3.main(["--family", FAMILY, "--reverse", "--out", str(tmp_path / "b")]) == 0
+    assert calls == [
+        (FAMILY, tmp_path / "a", recorder_v3.V3_DIR, False),
+        (FAMILY, tmp_path / "b", recorder_v3.V3_DIR, True),
+    ], "the family flags do not reach the shared-family recorder"
+    with pytest.raises(SystemExit):
+        recorder_v3.main(["--reverse", "--out", str(tmp_path / "c")])
+    assert len(calls) == 2, "a reverse pass without a family was recorded"
+
+
+def test_family_writes_go_through_the_writer_with_the_group_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = secrets.token_hex(16)
+    leaky = {"status": 200, "headers": {}, "body": {"value": secret}}
+    cases = [_case("pilot_probe_clean"), _case("pilot_probe_leaky", response=leaky)]
+
+    def fake(family: str, *, hooks: RecordHooks, **_: Any) -> Any:
+        registry = SecretRegistry()
+        registry.register(secret, "probe_token")
+        daemon: Any = object()
+        assert hooks.on_started is not None and hooks.on_case is not None
+        hooks.on_started(daemon, registry)
+        for case in cases:
+            hooks.on_case(RecordedCase(str(case["name"]), family, 1, case), daemon)
+        return pilot_replay.FamilyRecording()
+
+    monkeypatch.setattr(pilot_replay, "record_family", fake)
+    out = tmp_path / "out"
+    with pytest.raises(pilot_writer.WriteRefusedError, match="registered probe_token"):
+        pilot_replay.record_family_to(FAMILY, out=out, corpus_dir=tmp_path, scratch=tmp_path)
+    written = json.loads((out / "pilot_probe_clean.json").read_text())
+    assert written == cases[0], "a clean case is not written as recorded"
+    assert not (out / "pilot_probe_leaky.json").exists(), (
+        "a case holding a group secret was written"
+    )
 
 
 @contextmanager

@@ -339,13 +339,9 @@ def record_family(
         audit_log = scratch / f"group-{index}-in-process.log"
         with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
             with recorder_v3.open_run_database() as run:
-                token = run.name.rsplit("_", 1)[1][:8]
-                with (
-                    recorder_v3_isolation.role_cleanup(run, run_token=token),
-                    recorder_v3_isolation.isolated_recorder_daemon(
-                        run, run_root=run_root, startup=_group_startup(group, family, manifest)
-                    ) as daemon,
-                ):
+                with recorder_v3_isolation.isolated_recorder_daemon(
+                    run, run_root=run_root, startup=_group_startup(group, family, manifest)
+                ) as daemon:
                     assert daemon is not None
                     registry = SecretRegistry()
                     _seed_registry(registry, daemon, run)
@@ -373,4 +369,32 @@ def record_family(
         cases=tuple(recorded),
         in_process_writes=tuple(in_process),
         daemon_writes=tuple(daemon_writes),
+    )
+
+
+def record_family_to(
+    family: str, *, out: Path, corpus_dir: Path, scratch: Path, reverse: bool = False
+) -> FamilyRecording:
+    """Record one family and write each case into ``out`` through the one writer.
+
+    Each case is checked against the registry of the group daemon that recorded it, so a value
+    that group minted or returned refuses the write.
+    """
+    from tests.contracts import pilot_writer
+
+    registries: list[SecretRegistry] = []
+
+    def started(daemon: RecorderDaemon, registry: SecretRegistry) -> None:
+        registries[:] = [registry]
+
+    def write(entry: RecordedCase, daemon: RecorderDaemon) -> None:
+        path = out / f"{entry.name}.json"
+        pilot_writer.write_committed(path, entry.case, registry=registries[0])
+
+    return record_family(
+        family,
+        corpus_dir=corpus_dir,
+        scratch=scratch,
+        reverse=reverse,
+        hooks=RecordHooks(on_started=started, on_case=write),
     )

@@ -552,3 +552,67 @@ def test_mcp_path_refuses_non_operator_credential_and_selector_headers(
     case = _case("synthetic_mcp", "operator", "POST", "/mcp", headers=template)
     headers = {**_headers("operator", operator), detail: str(uuid.uuid4())}
     _assert_refused(*_send(tmp_path, case, headers=headers, body=body), f"{detail} by {mode}")
+
+
+ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 1, "gobby_mnt_": 1}
+HANDSHAKES = {
+    "a1_runtime_handshake_operator_ok": "gobby_ix_",
+    "a1_runtime_handshake_agent_run_ok": "gobby_agent_",
+    "a1_runtime_handshake_tool_ok": "gobby_agent_",
+    "a1_runtime_handshake_maintenance_ok": "gobby_mnt_",
+}
+
+
+def test_closed_blocks_are_complete_and_agree() -> None:
+    policy = pilot_policy.load_policy()
+    gateway = [row["case"] for row in policy["gateway_cases"]]
+    assert len(gateway) == 71 and len(set(gateway)) == 71, "the gateway enumeration is not 71"
+    assert all(name.startswith("gateway_") for name in gateway), "a gateway case lacks its prefix"
+    pairs = policy["transport_pairs"]
+    assert len(pairs) == 16, "the transport pair table differs from its pin"
+    assert {name for pair in pairs for name in (pair["mcp"], pair["rest"])} <= set(gateway)
+    failures = {pair["failure"]: {pair["mcp"], pair["rest"]} for pair in pairs if "failure" in pair}
+    assert set(failures) == {"pre_dispatch", "after_pass"}, "a failure pair is not marked"
+    assert failures["after_pass"] == set(policy["after_pass_observation"]["cases"])
+    assert set(policy["mcp_credentials"]["exceptions"]) <= set(gateway)
+    issuers = policy["role_issuers"]
+    assert {kind: len(names) for kind, names in issuers.items()} == ROLE_CLASSES
+    for name, kind in HANDSHAKES.items():
+        assert name in issuers[kind], f"{name} is not a {kind} issuer"
+    assert len(policy["backend_twins"]) == 8, "the backend twin shapes differ from their pin"
+    cannot = policy["cannot_record"]
+    assert len(cannot) == 34 and all(row["item"] and row["owner"] for row in cannot)
+    seams = [row for row in cannot if "rest_cases" in row]
+    assert len(seams) == 3 and {n for row in seams for n in row["rest_cases"]} <= set(gateway)
+    grant_rows = next(row["rows"] for row in cannot if "rows" in row)
+    refusal_only = [
+        f"{row['method']} {row['route']}"
+        for row in policy["grant_status"]
+        if row["status"] == "refusal_only"
+    ]
+    assert grant_rows == refusal_only, "the grant status entry differs from the refusal-only rows"
+    for row in policy["global_state"]:
+        if row["handling"] == "isolated":
+            assert row.get("daemon") == "own" or row.get("groups"), f"{row['state']}: no isolation"
+
+
+def test_global_state_check_requires_isolation_and_tags() -> None:
+    def case(name: str, **extra: Any) -> dict[str, Any]:
+        return {"name": name, "tags": [], **extra}
+
+    cases = [
+        case("gateway_rest_store_failure_inline"),
+        case("gateway_mcp_store_failure_inline", group="store_failure"),
+        case("tasks_mcp_list_cross_project_tasks_ok"),
+        case("tasks_ops_reindex_tasks_all_projects", daemon="own"),
+        case("hooks_fence_operator_unpinned"),
+        case("hooks_fence_operator_mismatch", tags=["scope:peer-resolvable"]),
+        case("gateway_rest_native_ok"),
+    ]
+    problems = pilot_scan.check_global_state("synthetic", cases=cases)
+    flagged = sorted(line.split(":", 1)[0] for line in problems)
+    assert flagged == [
+        "gateway_rest_store_failure_inline",
+        "hooks_fence_operator_unpinned",
+        "tasks_mcp_list_cross_project_tasks_ok",
+    ], problems

@@ -15,6 +15,7 @@ characters, or a longer run holding an uppercase letter, is a hit unless a revie
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import json
 import re
@@ -334,13 +335,17 @@ def covered_ledger_keys(cases: Sequence[Mapping[str, Any]]) -> set[str]:
 def check_global_state(
     family: str, *, cases: Sequence[Mapping[str, Any]] | None = None
 ) -> list[str]:
-    """Each case of ``family`` that touches global state without its scope or isolated group."""
+    """Each case of ``family`` that touches global state without its isolated group or tag.
+
+    The ``global_state`` block lists case-name patterns per state. An ``isolated`` row requires a
+    matching case to carry ``daemon: own`` or one of the row's named groups. A ``scope`` row with a
+    ``tag`` requires the tag; the other scope rows are held by the per-case seeds and the
+    own-project row checks, so this helper has nothing to check for them.
+    """
     from tests.contracts import corpus_v3, pilot_policy
 
     policy = pilot_policy.load_policy()
-    scopes = {
-        str(row["route"]): row for row in policy.get("global_state", []) if isinstance(row, Mapping)
-    }
+    rows = [row for row in policy.get("global_state", []) if isinstance(row, Mapping)]
     if cases is None:
         manifest = corpus_v3.load_manifest(corpus_v3.V3_DIR)
         cases = [
@@ -350,13 +355,16 @@ def check_global_state(
         ]
     problems: list[str] = []
     for case in cases:
-        raw_request = case.get("request")
-        request: Mapping[str, Any] = raw_request if isinstance(raw_request, Mapping) else {}
-        route = f"{request.get('method')} {request.get('path')}"
-        row = scopes.get(route)
-        if row is None:
-            continue
-        isolated = case.get("daemon") == "own" or str(case.get("group", "")).startswith("isolated")
-        if not isolated and row.get("scope") not in (case.get("tags") or []):
-            problems.append(f"{case.get('name')}: {route} touches global state without its scope")
+        name = str(case.get("name", ""))
+        tags = case.get("tags") or []
+        for row in rows:
+            if not any(fnmatch.fnmatchcase(name, str(p)) for p in row.get("cases", [])):
+                continue
+            state = row.get("state")
+            if row.get("handling") == "isolated":
+                own = case.get("daemon") == "own"
+                if not own and case.get("group") not in row.get("groups", []):
+                    problems.append(f"{name}: touches {state} outside its isolated group")
+            elif row.get("tag") is not None and row["tag"] not in tags:
+                problems.append(f"{name}: touches {state} without the tag {row['tag']}")
     return problems

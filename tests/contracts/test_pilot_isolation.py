@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import psycopg
 import pytest
 from psycopg import sql
 
@@ -39,7 +40,7 @@ from tests.contracts.recorder_v3_isolation import (
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_grant_file, placeholder
 from tests.fixtures.external_write_audit import LOG_ENV, ROOT_ENV
 from tests.fixtures.gdaemon_binary import checkout_debug_dir
-from tests.fixtures.hub_guard import hub_database_url
+from tests.fixtures.hub_guard import hub_database_url, maintenance_url
 
 CONTRACTS = Path(__file__).resolve().parent
 REPO_ROOT = CONTRACTS.parents[1]
@@ -353,28 +354,54 @@ def _role_name(role_class: str, token: str) -> str:
     return f"gobby_{role_class}_{token}{secrets.token_hex(10)}_1"
 
 
+def _plant_provenance(connection: Any, recorded: tuple[str, ...], created: tuple[str, ...]) -> None:
+    """Record ``recorded`` in the run's provenance tables and create the ``created`` roles."""
+    connection.execute("CREATE SCHEMA gobby_agent_auth")
+    for table in ("principal_bindings", "principal_audit_events", "orphan_revocation_retries"):
+        connection.execute(
+            sql.SQL("CREATE TABLE gobby_agent_auth.{} (role_name text)").format(
+                sql.Identifier(table)
+            )
+        )
+    for name in recorded:
+        connection.execute(
+            "INSERT INTO gobby_agent_auth.principal_bindings (role_name) VALUES (%s)", (name,)
+        )
+    for name in created:
+        connection.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(name)))
+
+
+def _drop_roles(connection: Any, names: tuple[str, ...]) -> None:
+    for name in names:
+        connection.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
+
+
 @contextmanager
 def _provenance_run(recorded: tuple[str, ...], created: tuple[str, ...]) -> Iterator[Any]:
-    """A run database whose provenance tables record ``recorded``; ``created`` roles exist."""
+    """A run database whose provenance tables record ``recorded``; ``created`` roles exist.
+
+    On exit it empties the provenance it planted, so the run database's own exit cleanup finds
+    nothing left of what a test called the cleanup on directly.
+    """
     with recorder_v3.open_run_database() as run, run.connect() as connection:
-        connection.execute("CREATE SCHEMA gobby_agent_auth")
-        for table in ("principal_bindings", "principal_audit_events", "orphan_revocation_retries"):
-            connection.execute(
-                sql.SQL("CREATE TABLE gobby_agent_auth.{} (role_name text)").format(
-                    sql.Identifier(table)
-                )
-            )
-        for name in recorded:
-            connection.execute(
-                "INSERT INTO gobby_agent_auth.principal_bindings (role_name) VALUES (%s)", (name,)
-            )
         try:
-            for name in created:
-                connection.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(name)))
+            _plant_provenance(connection, recorded, created)
             yield run
         finally:
-            for name in created:
-                connection.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
+            connection.execute("DELETE FROM gobby_agent_auth.principal_bindings")
+            _drop_roles(connection, created)
+
+
+@contextmanager
+def _hub() -> Iterator[Any]:
+    with psycopg.connect(maintenance_url(hub_database_url()), autocommit=True) as connection:
+        yield connection
+
+
+def _hub_role_exists(name: str) -> bool:
+    with _hub() as connection:
+        row = connection.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (name,)).fetchone()
+    return row is not None
 
 
 def _role_exists(run: Any, name: str) -> bool:
@@ -490,6 +517,38 @@ def test_role_cleanup_runs_when_recording_raises() -> None:
                 raise RuntimeError("recording failed")
         assert not _role_exists(run, recorded), "cleanup did not run when the body raised"
         assert _role_exists(run, control), "cleanup dropped a role the run does not record"
+
+
+@pytest.mark.integration
+def test_run_database_exit_drops_recorded_roles_when_the_body_raises() -> None:
+    token = secrets.token_hex(6)
+    recorded, control = _role_name("mnt", token), _role_name("mnt", token)
+    try:
+        with pytest.raises(RuntimeError, match="recording failed"):
+            with recorder_v3.open_run_database() as run, run.connect() as connection:
+                _plant_provenance(connection, (recorded,), (recorded, control))
+                raise RuntimeError("recording failed")
+        assert not _hub_role_exists(recorded), "the run database exit left a recorded role"
+        assert _hub_role_exists(control), "the run database exit dropped a role it does not record"
+    finally:
+        with _hub() as connection:
+            _drop_roles(connection, (recorded, control))
+
+
+@pytest.mark.integration
+def test_run_database_exit_fails_on_unmatched_name_and_still_drops_database() -> None:
+    foreign = f"gobby_other_{secrets.token_hex(6)}_1"
+    names: list[str] = []
+    with pytest.raises(RoleProvenanceError) as failure:
+        with recorder_v3.open_run_database() as run, run.connect() as connection:
+            names.append(run.name)
+            _plant_provenance(connection, (foreign,), ())
+    assert failure.value.names == (foreign,), "the exit error does not name the unmatched role"
+    with _hub() as connection:
+        row = connection.execute(
+            "SELECT 1 FROM pg_database WHERE datname = %s", (names[0],)
+        ).fetchone()
+    assert row is None, "a failed role cleanup left the run database behind"
 
 
 def test_role_cleanup_quotes_identifiers() -> None:
