@@ -97,45 +97,76 @@ where
     serializer.serialize_str(&redact_database_url(database_url))
 }
 
+/// The one output for any database URL that is not a cleanly splittable PostgreSQL URI.
+const REDACTED_DATABASE_URL: &str = "<redacted database url>";
+
+/// Renders a database URL for display without credentials or connection options.
+///
+/// Only a `postgres://` or `postgresql://` URI (scheme compared case-insensitively)
+/// prints, and then only as its scheme, host part and path; the userinfo, query and
+/// fragment are always dropped. Every other input, keyword DSNs included, gives the
+/// fixed marker, as does a URI that holds whitespace, has an `@` after its authority
+/// (a raw `/`, `?` or `#` in the password ended the authority early) or whose host
+/// part is not `host` or `host:port`.
 pub fn redact_database_url(database_url: &str) -> String {
-    let without_fragment = database_url
-        .split_once('#')
-        .map_or(database_url, |(head, _)| head);
-    let without_query = without_fragment
-        .split_once('?')
-        .map_or(without_fragment, |(head, _)| head);
-    if let Some((scheme, rest)) = without_query.split_once("://") {
-        let host_and_path = rest
-            .rsplit_once('@')
-            .map_or(rest, |(_, host_and_path)| host_and_path);
-        format!("{scheme}://{host_and_path}")
-    } else {
-        redact_keyword_database_url(without_query)
+    redacted_postgres_uri(database_url.trim()).unwrap_or_else(|| REDACTED_DATABASE_URL.to_string())
+}
+
+fn redacted_postgres_uri(database_url: &str) -> Option<String> {
+    if database_url.chars().any(char::is_whitespace) {
+        return None;
     }
+    let (scheme, rest) = database_url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("postgres") && !scheme.eq_ignore_ascii_case("postgresql") {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, after_authority) = rest.split_at(authority_end);
+    if after_authority.contains('@') {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_part)| host_part);
+    if !is_host_or_host_port(host_part) {
+        return None;
+    }
+    let path_end = after_authority
+        .find(['?', '#'])
+        .unwrap_or(after_authority.len());
+    let path = &after_authority[..path_end];
+    Some(format!("{scheme}://{host_part}{path}"))
 }
 
-fn redact_keyword_database_url(database_url: &str) -> String {
-    crate::libpq::split_keyword_dsn_tokens(database_url)
-        .into_iter()
-        .map(|token| {
-            let Some((key, _value)) = token.split_once('=') else {
-                return token.to_string();
-            };
-            if is_sensitive_keyword_dsn_key(key) {
-                format!("{key}=<redacted>")
-            } else {
-                token.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// True for `host` or `host:port`, where `host` is a name or address run, or a
+/// bracketed IPv6 literal, and `port` is one or more ASCII digits.
+fn is_host_or_host_port(host_part: &str) -> bool {
+    let (host_ok, after_host) = match host_part.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((literal, after)) => (
+                is_non_empty_run(literal, |c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
+                after,
+            ),
+            None => (false, ""),
+        },
+        None => {
+            let host_end = host_part.find(':').unwrap_or(host_part.len());
+            let (host, after) = host_part.split_at(host_end);
+            let host_ok = is_non_empty_run(host, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '%')
+            });
+            (host_ok, after)
+        }
+    };
+    host_ok
+        && (after_host.is_empty()
+            || after_host
+                .strip_prefix(':')
+                .is_some_and(|port| is_non_empty_run(port, |c| c.is_ascii_digit())))
 }
 
-fn is_sensitive_keyword_dsn_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "password" | "passfile" | "sslpassword"
-    )
+fn is_non_empty_run(text: &str, allowed: impl Fn(char) -> bool) -> bool {
+    !text.is_empty() && text.chars().all(allowed)
 }
 
 /// Why a modality capability (transcription, translation, vision, or a daemon

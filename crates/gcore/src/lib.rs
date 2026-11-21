@@ -22,6 +22,7 @@ pub mod config;
 pub mod degradation;
 pub mod grant;
 pub mod json;
+#[cfg(feature = "postgres")]
 mod libpq;
 pub mod local_token;
 pub mod loopback;
