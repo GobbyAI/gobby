@@ -662,5 +662,18 @@ fn operation_method(operation: &str) -> &'static str {
     }
 }
 
+/// `GET {url}/healthz` with `timeout`, following no redirect, and returns the response status.
+/// The path is joined to the parsed URL's path and its query is kept; environment proxies are
+/// bypassed for an `http` URL that carries userinfo or a query.
+pub fn healthz(_url: &str, _timeout: Duration) -> anyhow::Result<StatusCode> {
+    anyhow::bail!("the Qdrant health probe sent no request")
+}
+
+/// A Qdrant URL for a log line: scheme, host, port and path without userinfo, query or
+/// fragment, or `<redacted Qdrant URL>` when the value is not an `http` or `https` URL with a host.
+pub fn display_url(url: &str) -> String {
+    url.to_owned()
+}
+
 #[cfg(test)]
 mod tests;

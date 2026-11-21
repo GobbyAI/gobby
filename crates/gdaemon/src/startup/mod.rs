@@ -8,6 +8,7 @@
 
 pub mod hub;
 pub mod progress;
+pub mod readiness;
 
 /// How `gdaemon serve` starts the daemon's runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

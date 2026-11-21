@@ -104,6 +104,9 @@ mod startup_hub;
 #[path = "startup_identity.rs"]
 mod startup_identity;
 
+#[path = "startup_readiness_config.rs"]
+mod startup_readiness_config;
+
 #[path = "waivers.rs"]
 mod waivers;
 

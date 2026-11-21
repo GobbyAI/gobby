@@ -28,7 +28,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["h
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres", "postgres-pool", "route-family"] }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["falkor", "postgres", "postgres-pool", "qdrant", "route-family"] }
 deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 # The hub step's blocking client type, the one gobby-core's `connect_readwrite` returns.
 postgres = "0.19"
