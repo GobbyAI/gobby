@@ -30,7 +30,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
 #[cfg(unix)]
-use crate::family_start::{ActiveConfigSource, Disposition, disposition};
+use crate::family_start::ActiveConfigSource;
 use crate::front_door::auth::AuthState;
 #[cfg(unix)]
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
@@ -50,12 +50,16 @@ use crate::nodes::NativeRoutes;
 #[cfg(unix)]
 use crate::startup::StartForm;
 #[cfg(unix)]
-use crate::startup::readiness::ReadinessProbes;
+use crate::startup::hub::PgHubConnector;
 #[cfg(unix)]
-use crate::startup::sequence::StartOutcome;
+use crate::startup::readiness::{ReadinessProbes, StoredConfigReader};
+#[cfg(unix)]
+use crate::startup::sequence::{BeforeBind, NativeContentSteps, PgHubStep, StartOutcome};
 #[cfg(unix)]
 use crate::websocket::broker::BroadcastBrokerPublisher;
 use crate::websocket::transport::NativeWs;
+#[cfg(unix)]
+use gobby_runtime::secrets::SecretStore;
 
 /// How long an accepted connection may take to send its first byte and, for
 /// TLS, finish the handshake before it is dropped.
@@ -161,7 +165,6 @@ where
 {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
-    let _ = (form, probes);
     crate::startup::progress::shared();
     let path = bootstrap_path().context("cannot resolve the Gobby home directory")?;
     let bootstrap = load_enabled_bootstrap(&path)?;
@@ -307,44 +310,52 @@ where
             return Ok(());
         };
         let pool = pool.context("backend requires database_url")?;
+        let database_url = bootstrap
+            .database_url
+            .clone()
+            .context("backend requires database_url")?;
         let broker = crate::websocket::broker::BroadcastBroker::default();
-        let started = crate::family_start::prepare(crate::family_start::PrepareInputs {
-            serve_pool: Some(Arc::clone(&pool)),
+        let hub = PgHubStep {
+            connector: Arc::new(PgHubConnector::new(database_url)),
             home: home.to_owned(),
-            routes: bootstrap.front_door.routes.clone(),
-            publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
-            backend: Some(state.backend.clone()),
-            lease: state.lease_state.clone(),
-            epoch_source: Arc::new(ActiveConfigSource {
-                pool: Arc::clone(&pool),
-                token: gobby_core::grant::deployment_token(home),
-            }),
-            cpu_count: std::thread::available_parallelism()
-                .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
-            families: families.to_vec(),
-            extensions: Extensions::new(),
-            startup: None,
-        })
-        .await;
-        let started = match started {
-            Ok(started) => Ok(started),
-            Err(failure) => match disposition(&failure) {
-                Disposition::Exit => anyhow::bail!(
-                    "family {} failed to start: {}",
-                    failure.family,
-                    failure.message
-                ),
-                Disposition::Refuse { reason } => {
-                    tracing::warn!(
-                        target: TARGET,
-                        "gdaemon serve: family {} refused the start: {}",
-                        failure.family,
-                        failure.message
-                    );
-                    Err(reason)
-                }
-            },
+            bootstrap_path: path.clone(),
+            runtime_role: PgHubStep::RUNTIME_ROLE,
         };
+        let secrets = SecretStore::new(Arc::clone(&pool), home.to_owned());
+        let reader = StoredConfigReader::new(Arc::clone(&pool), secrets);
+        let probes = probes(Arc::clone(&pool));
+        let outcome = crate::startup::sequence::before_bind(
+            form,
+            BeforeBind {
+                mode: supervisor.runner_mode(),
+                hub: &hub,
+                config: &reader,
+                probes: &probes,
+                content: &NativeContentSteps(Vec::new()),
+                prepare: crate::family_start::PrepareInputs {
+                    serve_pool: Some(Arc::clone(&pool)),
+                    home: home.to_owned(),
+                    routes: bootstrap.front_door.routes.clone(),
+                    publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
+                    backend: Some(state.backend.clone()),
+                    lease: state.lease_state.clone(),
+                    epoch_source: Arc::new(ActiveConfigSource {
+                        pool: Arc::clone(&pool),
+                        token: gobby_core::grant::deployment_token(home),
+                    }),
+                    cpu_count: std::thread::available_parallelism()
+                        .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
+                    families: families.to_vec(),
+                    extensions: Extensions::new(),
+                    startup: None,
+                },
+                progress: crate::startup::progress::shared(),
+                bootstrap_path: path.clone(),
+            },
+        )
+        .await?;
+        // A decided refusal is published before any listener serves.
+        let started = publish_start_outcome(&supervisor, outcome);
         let (applier, mut first_read) = match &started {
             Ok(started) => {
                 // The backend worker's handler rotates the files it shares with gdaemon.
@@ -428,11 +439,9 @@ where
                     started,
                 )),
             ),
-            Err(reason) => (
+            Err(_) => (
                 None,
-                tokio::spawn(crate::state::RuntimeState::hold_refused(
-                    supervisor, reason, shutdown,
-                )),
+                tokio::spawn(crate::state::RuntimeState::hold_refused(supervisor, shutdown)),
             ),
         };
         let mut owner_result = None;
@@ -486,10 +495,12 @@ pub fn publish_start_outcome(
     supervisor: &crate::lifecycle::backend::BackendSupervisor,
     outcome: StartOutcome,
 ) -> std::result::Result<crate::family_start::ProcessFamilies, String> {
-    let _ = supervisor;
     match outcome {
         StartOutcome::Admitted(families) => Ok(families),
-        StartOutcome::Refused(reason) => Err(reason),
+        StartOutcome::Refused(reason) => {
+            supervisor.refuse(reason.clone());
+            Err(reason)
+        }
     }
 }
 

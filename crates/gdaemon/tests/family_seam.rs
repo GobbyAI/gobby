@@ -1148,9 +1148,14 @@ fn production_text(source: &str) -> &str {
 fn serve_builds_families_through_the_registry_and_shares_the_pool() {
     let serve = production_text(include_str!("../src/serve.rs"));
 
-    for call in ["build_serve(", "family_start::prepare(", "selectable("] {
+    for call in ["build_serve(", "before_bind(", "selectable("] {
         assert!(serve.contains(call), "serve.rs does not call {call}");
     }
+    let sequence = production_text(include_str!("../src/startup/sequence.rs"));
+    assert!(
+        sequence.contains("family_start::prepare("),
+        "the start sequence does not run the family start hooks"
+    );
     assert_eq!(
         serve.matches("selectable(").count(),
         1,
@@ -1162,6 +1167,32 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
             "serve.rs still composes families with {gone}"
         );
     }
+}
+
+#[test]
+fn worker_form_binds_before_the_supervisor_runs_the_phases() {
+    let serve = production_text(include_str!("../src/serve.rs"));
+    let first = |needle: &str| {
+        serve
+            .find(needle)
+            .unwrap_or_else(|| panic!("serve.rs has no {needle}"))
+    };
+
+    let start = first("startup::sequence::before_bind(");
+    let publish = first("publish_start_outcome(&supervisor");
+    let listeners = first("let mut listeners = bind(");
+    let spawn = first("owner_run(");
+
+    assert!(
+        start < listeners && listeners < spawn,
+        "the start hooks and readiness run before bind, and bind before the supervisor's spawn: \
+         start {start}, bind {listeners}, spawn {spawn}"
+    );
+    assert!(
+        start < publish && publish < listeners,
+        "a decided refusal is published after the start and before bind: start {start}, \
+         publish {publish}, bind {listeners}"
+    );
 }
 
 #[test]

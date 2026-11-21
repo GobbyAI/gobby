@@ -11,8 +11,9 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gobby_core::bootstrap::{TlsMode, read_files_home_view_at, read_hub_database_bootstrap_file};
 use gobby_test_support::ports::{DaemonPorts, daemon_ports};
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
 
 /// The isolated test hub's host and port.
@@ -98,6 +99,8 @@ impl FixtureRoot {
             database_name: database_name.to_owned(),
         };
         std::fs::write(root.path().join("machine_id"), MACHINE_ID).expect("write machine_id");
+        // An installed local owner's files_home exists; the `_personal` step refuses a missing one.
+        std::fs::create_dir(root.files_home()).expect("create files_home inside the root");
         let url = run_url.replacen(&format!(":{TEST_HUB_PORT}/"), &format!(":{port}/"), 1);
         root.write_bootstrap(&url, &root.files_home());
         root
@@ -186,15 +189,19 @@ pub fn assert_fixture_isolation(root: &FixtureRoot, command: &Command) {
         bootstrap_path.starts_with(base),
         "the bootstrap is inside the root"
     );
-    let text = std::fs::read_to_string(&bootstrap_path).expect("read the bootstrap");
-    let bootstrap: Value = serde_json::from_str(&text).expect("the bootstrap is JSON");
-    let files_home = bootstrap["files_home"].as_str().expect("files_home is set");
+    // Read as the daemon reads it: a boot that adopted a local API key rewrote it as YAML.
+    let view = read_files_home_view_at(&bootstrap_path).expect("the bootstrap's files_home view");
+    let files_home = view.files_home.expect("files_home is set");
     assert!(
-        Path::new(files_home).starts_with(base),
+        files_home.starts_with(base),
         "files_home is inside the root"
     );
-    let url = bootstrap["database_url"]
-        .as_str()
+    let bootstrap = read_hub_database_bootstrap_file(&bootstrap_path)
+        .expect("the bootstrap parses")
+        .expect("the bootstrap exists");
+    let url = bootstrap
+        .database_url
+        .as_deref()
         .expect("database_url is set");
     let parsed: postgres::Config = url.parse().expect("the database URL parses");
     assert!(
@@ -207,14 +214,12 @@ pub fn assert_fixture_isolation(root: &FixtureRoot, command: &Command) {
         "the database is at the root's port"
     );
     assert_eq!(parsed.get_dbname(), Some(root.database_name.as_str()));
-    assert_eq!(bootstrap["bind_host"], json!("127.0.0.1"));
-    assert_eq!(bootstrap["daemon_port"], json!(root.ports.http));
-    assert_eq!(bootstrap["websocket_port"], json!(root.ports.websocket));
-    assert!(
-        bootstrap
-            .get("front_door")
-            .and_then(|door| door.get("tls"))
-            .is_none(),
+    assert_eq!(bootstrap.bind_host, "127.0.0.1");
+    assert_eq!(bootstrap.daemon_port, root.ports.http);
+    assert_eq!(bootstrap.websocket_port, root.ports.websocket);
+    assert_eq!(
+        bootstrap.front_door.tls.mode,
+        TlsMode::Off,
         "no TLS path is read"
     );
 }

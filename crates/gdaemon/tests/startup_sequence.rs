@@ -142,6 +142,8 @@ impl Home {
 
     fn write(&self) {
         std::fs::write(self.path().join("machine_id"), MACHINE).expect("write machine_id");
+        // An installed local owner's files_home exists; the `_personal` step refuses a missing one.
+        std::fs::create_dir_all(self.path().join("files")).expect("create files_home");
         let bootstrap = json!({
             "hub_backend": "postgres",
             "datastore_mode": "local",

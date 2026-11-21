@@ -10,11 +10,18 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
-use gobby_core::hub_identity::IdentityError;
+use gobby_core::bootstrap::read_files_home_view_at;
+use gobby_core::hub_identity::{
+    IdentityError, ensure_personal_project, ensure_system_session, require_sole_user,
+    upsert_machine_seen,
+};
+use gobby_core::local_api_key::adopt_local_api_key;
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres::{
     InvalidDatabaseUrl, TlsConnectorUnavailable, connect_readwrite_without_grant,
 };
 use gobby_core::schema::{SchemaError, SchemaIdentityContract, SchemaRunner, VerificationReport};
+use uuid::Uuid;
 
 use crate::startup::progress::StartupProgress;
 
@@ -106,15 +113,24 @@ impl HubRefusal {
     }
 }
 
-/// How one identity step's result ends the hub step.
+/// How one identity step's result ends the hub step: a hub without exactly one user is a sticky
+/// refusal, and every other identity error, an ownership conflict included, exits with its text.
 pub fn identity_outcome<T>(result: Result<T, IdentityError>) -> HubOutcome<T, HubRefusal> {
     match result {
         Ok(value) => HubOutcome::Ready(value),
-        Err(_) => HubOutcome::Exit(anyhow!("unimplemented")),
+        Err(IdentityError::NoSoleUser(found)) => {
+            HubOutcome::Refused(HubRefusal::NoSoleUser { found })
+        }
+        Err(error) => HubOutcome::Exit(anyhow!(error)),
     }
 }
 
-/// The no-worker form's hub step, recorded on `progress` once it completes.
+/// The text a start exits with when the runtime role cannot be taken; the driver error is
+/// logged.
+pub const ROLE_UNAVAILABLE: &str = "PostgreSQL runtime role is unavailable";
+
+/// The no-worker form's hub step: connect, apply and verify, take the runtime role, then write
+/// this machine's identity as that role. It is recorded on `progress` once it completes.
 pub async fn run_hub_step<C: HubConnector<Client = postgres::Client>>(
     connector: Arc<C>,
     home: &Path,
@@ -122,8 +138,75 @@ pub async fn run_hub_step<C: HubConnector<Client = postgres::Client>>(
     runtime_role: &'static str,
     progress: &StartupProgress,
 ) -> HubOutcome<(), HubRefusal> {
-    let _ = (connector, home, bootstrap_path, runtime_role, progress);
-    HubOutcome::Ready(())
+    let client = match connect_with_retry(connector, &STARTUP_RETRY_DELAYS).await {
+        HubOutcome::Ready(client) => client,
+        HubOutcome::Refused(refusal) => return HubOutcome::Refused(HubRefusal::Verify(refusal)),
+        HubOutcome::Exit(error) => return HubOutcome::Exit(error),
+    };
+    let (home, bootstrap_path) = (home.to_owned(), bootstrap_path.to_owned());
+    // The client is used and dropped on the blocking pool.
+    let identity = tokio::task::spawn_blocking(move || {
+        let mut client = client;
+        match identity_steps(&mut client, &home, &bootstrap_path, runtime_role) {
+            Ok(()) => HubOutcome::Ready(()),
+            Err(stop) => stop,
+        }
+    })
+    .await;
+    let outcome = identity
+        .unwrap_or_else(|error| HubOutcome::Exit(anyhow!("hub identity step failed: {error}")));
+    if matches!(outcome, HubOutcome::Ready(())) {
+        progress.record_hub_step();
+    }
+    outcome
+}
+
+/// The runtime role, then `_personal`, the sole user, this machine's row, the local API key and
+/// the system session, in that order. A key adoption failure is logged and the start continues.
+fn identity_steps(
+    client: &mut postgres::Client,
+    home: &Path,
+    bootstrap_path: &Path,
+    runtime_role: &str,
+) -> Result<(), HubOutcome<(), HubRefusal>> {
+    let exit = |error: anyhow::Error| HubOutcome::Exit(error);
+    take_runtime_role(client, runtime_role).map_err(|error| {
+        tracing::error!(
+            target: "gobby.lifecycle",
+            "PostgreSQL runtime role {runtime_role} could not be taken: {error:#}"
+        );
+        exit(anyhow!(ROLE_UNAVAILABLE))
+    })?;
+    let view = read_files_home_view_at(bootstrap_path).map_err(|error| exit(anyhow!(error)))?;
+    identity(ensure_personal_project(client, &view))?;
+    let machine = read_machine_id_from_home(home)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| Ok(Uuid::parse_str(text.trim())?))
+        .map_err(|error| exit(error.context("this machine's id is unreadable")))?;
+    let owner = identity(require_sole_user(client))?;
+    identity(upsert_machine_seen(client, machine, owner))?;
+    if let Err(error) = adopt_local_api_key(client, &machine.to_string(), bootstrap_path) {
+        tracing::warn!(target: "gobby.lifecycle", "Local API key adoption failed: {error}");
+    }
+    identity(ensure_system_session(client, machine))
+}
+
+/// One identity step's result, with any end of the hub step as its error.
+fn identity<T>(result: Result<T, IdentityError>) -> Result<T, HubOutcome<(), HubRefusal>> {
+    match identity_outcome(result) {
+        HubOutcome::Ready(value) => Ok(value),
+        HubOutcome::Refused(refusal) => Err(HubOutcome::Refused(refusal)),
+        HubOutcome::Exit(error) => Err(HubOutcome::Exit(error)),
+    }
+}
+
+/// `SET ROLE` on `client`, then proves `current_user` is that role.
+fn take_runtime_role(client: &mut postgres::Client, role: &str) -> Result<()> {
+    let quoted = role.replace('"', "\"\"");
+    client.batch_execute(&format!("SET ROLE \"{quoted}\""))?;
+    let current: String = client.query_one("SELECT current_user::text", &[])?.get(0);
+    anyhow::ensure!(current == role, "current_user is {current}");
+    Ok(())
 }
 
 /// One attempt of the hub step: connect, the ahead check, apply, verify.

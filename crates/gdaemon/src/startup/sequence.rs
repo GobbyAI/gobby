@@ -5,12 +5,14 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use gobby_core::family::StartupRecorder;
+
 use crate::family_start::{self, Disposition, PrepareInputs, ProcessFamilies, disposition};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::StartForm;
 use crate::startup::hub::{HubOutcome, HubRefusal, PgHubConnector, run_hub_step};
-use crate::startup::progress::StartupProgress;
-use crate::startup::readiness::{ReadinessConfigReader, ReadinessProbes};
+use crate::startup::progress::{StartupProgress, shared};
+use crate::startup::readiness::{ReadinessConfigReader, ReadinessProbes, run_readiness};
 
 /// The routed target of the start's records.
 const TARGET: &str = "gobby.daemon";
@@ -66,6 +68,9 @@ pub struct NativeContentSteps(pub Vec<ContentStep>);
 
 impl ContentPhase for NativeContentSteps {
     async fn run(&self) -> anyhow::Result<()> {
+        for step in &self.0 {
+            step().await?;
+        }
         Ok(())
     }
 }
@@ -91,6 +96,11 @@ pub enum StartOutcome {
 }
 
 /// Runs the start up to bind for `form`.
+///
+/// The worker form reads the configuration and runs readiness only in Rust mode, then runs the
+/// family start hooks. The no-worker form runs the hub step, the configuration read and
+/// readiness, the content phase and the family start hooks, then finishes the progress state. A
+/// hub refusal ends it before anything else runs.
 pub async fn before_bind<H, R, P, K>(
     form: StartForm,
     inputs: BeforeBind<'_, H, R, P, K>,
@@ -101,9 +111,43 @@ where
     P: ReadinessProbes,
     K: ContentPhase,
 {
-    let _ = form;
-    match family_start::prepare(inputs.prepare).await {
-        Ok(families) => Ok(StartOutcome::Admitted(families)),
+    let BeforeBind {
+        mode,
+        hub,
+        config,
+        probes,
+        content,
+        mut prepare,
+        progress,
+        bootstrap_path: _,
+    } = inputs;
+    match form {
+        StartForm::Worker => {
+            if mode == RunnerMode::Rust {
+                readiness(config, probes).await?;
+            }
+        }
+        StartForm::NoWorker => {
+            match hub.run(progress).await {
+                HubOutcome::Ready(()) => {}
+                HubOutcome::Refused(refusal) => {
+                    return Ok(StartOutcome::Refused(refusal.public_reason()));
+                }
+                HubOutcome::Exit(error) => return Err(error),
+            }
+            readiness(config, probes).await?;
+            content.run().await?;
+        }
+    }
+    let recorder: Arc<dyn StartupRecorder> = shared().clone();
+    prepare.startup = Some(recorder);
+    match family_start::prepare(prepare).await {
+        Ok(families) => {
+            if form == StartForm::NoWorker {
+                progress.finish();
+            }
+            Ok(StartOutcome::Admitted(families))
+        }
         Err(failure) => match disposition(&failure) {
             Disposition::Exit => anyhow::bail!(
                 "family {} failed to start: {}",
@@ -121,6 +165,17 @@ where
             }
         },
     }
+}
+
+/// Reads the stored configuration and runs readiness on it; the error is readiness's own text.
+async fn readiness(
+    config: &impl ReadinessConfigReader,
+    probes: &impl ReadinessProbes,
+) -> anyhow::Result<()> {
+    let stored = config.read().await?;
+    run_readiness(&stored, probes)
+        .await
+        .map_err(|message| anyhow::anyhow!(message))
 }
 
 #[cfg(test)]
