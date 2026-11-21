@@ -395,8 +395,11 @@ def _worker_imports(tree: ast.Module, package: str) -> Iterator[tuple[str, str]]
     yield from visit(tree, "<module>")
 
 
+STORAGE_MODULE = "src/gobby/runner_init/storage.py"
+
+
 def _may_import_worker(rel: str) -> bool:
-    return rel == "src/gobby/runner.py" or rel.startswith("src/gobby/worker/")
+    return rel in ("src/gobby/runner.py", STORAGE_MODULE) or rel.startswith("src/gobby/worker/")
 
 
 def test_only_runner_imports_worker() -> None:
@@ -422,6 +425,13 @@ def test_only_runner_imports_worker() -> None:
         # attributes these names are read from, so they stay out of module scope.
         ("gobby.worker.channel", "main"),
         ("gobby.worker.channel", "run_gobby"),
+    }
+    # The storage phase reads the stdlib-only gate at call time: the content steps of the
+    # initialize request, and whether a worker gate is active for the schema verify.
+    storage_hits = {(module, scope) for rel, module, scope in hits if rel == STORAGE_MODULE}
+    assert storage_hits == {
+        ("gobby.worker.gate", "run_startup_content_sync"),
+        ("gobby.worker.gate", "_verify_worker_schema"),
     }
 
 

@@ -89,10 +89,11 @@ def phase_scope(phase: InitPhase, owner: object) -> _PhaseScope:
 
 
 def current_content_steps() -> ContentSteps:
-    """The startup_content steps for the current context. Red-commit stub: the default."""
-    return ContentSteps()
+    """The startup_content steps of the active gate. With no gate, both steps run."""
+    gate = _ACTIVE.get()
+    return ContentSteps() if gate is None else gate.content_steps
 
 
 def worker_gate_active() -> bool:
-    """Whether a worker phase gate is active in the current context. Red-commit stub."""
-    return False
+    """Whether a worker phase gate is active in the current context."""
+    return _ACTIVE.get() is not None

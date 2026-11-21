@@ -166,7 +166,7 @@ The facade applies these steps in order. The first failing step decides the resp
 | 7 | No handshake bound (any other command, including unknown ones) | `not_handshaken` |
 | 8 | Generation differs from the bound generation | `stale_generation` |
 | 9 | Command is not `initialize` or `invoke` | `unknown_command` |
-| 10 | `initialize`: body is exactly `{"phase": <known phase>}`; then unusable; then phase order | `invalid_request`, `worker_unusable`, `phase_out_of_order` |
+| 10 | `initialize`: body is `{"phase": <known phase>}`, plus the optional booleans `sync_bundled` and `import_landed` on `startup_content` only; then unusable; then phase order | `invalid_request`, `worker_unusable`, `phase_out_of_order` |
 | 11 | `invoke`: body is exactly `{"op", "params"}`; then unusable; then not ready; then op lookup; then params; then the op runs, and an op that raises an `Exception` is `op_failed` | `invalid_request`, `worker_unusable`, `not_ready`, `unknown_command`, `op_failed` |
 
 `command` is a plain string at the envelope level, so an unknown command is `unknown_command`,
@@ -182,8 +182,15 @@ Phases run in declaration order. Each phase is one of the five steps of `GobbyRu
 4. `config_runtime` (includes `configure_build_root`)
 5. `runtime_services`
 
+An `initialize` body for `startup_content` may carry `sync_bundled` and `import_landed`,
+strict booleans that default to true. `false` skips that phase's bundled content sync or its
+landed workflow import; a non-boolean value (null included), or either member on another
+phase, is `invalid_request`.
+
 An `initialize` result has these keys, always present: `phase` (the requested phase),
-`status`, `next_phase`, `message` and `error_type`.
+`status`, `next_phase`, `message` and `error_type`. Under the additive rule of Versioning, a
+`storage_and_config` result also carries `install_dir`, a string, whatever its status; no
+other phase's result carries it.
 
 | Status | Meaning | `next_phase` | `message` | `error_type` |
 |---|---|---|---|---|

@@ -172,7 +172,7 @@ class InitializeBody(BaseModel):
     """Body of ``initialize``: one known phase value (design 5.6, step 10).
 
     ``sync_bundled`` and ``import_landed`` select the optional startup_content steps; an
-    absent member runs its step.
+    absent member runs its step. Either member on another phase is refused.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -187,6 +187,13 @@ class InitializeBody(BaseModel):
         if value not in _PHASE_VALUES:
             raise ValueError("not an init phase")
         return value
+
+    @model_validator(mode="after")
+    def _members_on_startup_content_only(self) -> InitializeBody:
+        members = self.model_fields_set & {"sync_bundled", "import_landed"}
+        if members and self.phase != InitPhase.STARTUP_CONTENT:
+            raise ValueError("a startup_content member on another phase")
+        return self
 
 
 class InvokeBody(BaseModel):

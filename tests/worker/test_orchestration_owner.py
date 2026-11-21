@@ -78,7 +78,7 @@ DRIVER = textwrap.dedent(
         raise StartRefusal("driver stopped the full runner before it started")
 
 
-    async def serve_worker_only(boot):
+    async def serve_worker_only(boot, **_kwargs):
         record("worker-serve")
 
 

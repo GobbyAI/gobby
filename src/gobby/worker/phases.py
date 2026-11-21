@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from gobby.worker.gate import _ACTIVE, PhaseGate
+from gobby.worker.gate import _ACTIVE, ContentSteps, PhaseGate
 from gobby.worker.phase_ids import PHASE_ORDER, InitPhase, PhaseStatus
 
 _MESSAGE_LIMIT: Final = 2048
@@ -91,8 +91,13 @@ class PhaseDriver:
     def owner(self) -> object | None:
         return self._gate.owner
 
-    async def initialize(self, phase: InitPhase) -> PhaseOutcome | _Sentinel:
-        """Run one phase. Returns a PhaseOutcome, or UNUSABLE, or OUT_OF_ORDER."""
+    async def initialize(
+        self, phase: InitPhase, steps: ContentSteps = ContentSteps()
+    ) -> PhaseOutcome | _Sentinel:
+        """Run one phase. Returns a PhaseOutcome, or UNUSABLE, or OUT_OF_ORDER.
+
+        ``steps`` selects the optional startup_content steps; it is read only by that phase.
+        """
         async with self._lock:
             if self._gate.unusable:
                 return UNUSABLE
@@ -101,6 +106,9 @@ class PhaseDriver:
             if self._task is None:
                 self._task = self._start_create()
             task = self._task
+            if phase is InitPhase.STARTUP_CONTENT:
+                # Set before the permit is released, so the phase body reads these steps.
+                self._gate.content_steps = steps
             permit = self._gate.permits[phase]
             if not permit.done():
                 permit.set_result(None)

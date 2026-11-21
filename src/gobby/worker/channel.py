@@ -17,6 +17,7 @@ import socket
 import stat
 import struct
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from gobby.runner_init import StartRefusal
 
@@ -134,15 +135,18 @@ def encode_frame(payload: bytes) -> bytes:
     return FRAME_PREFIX.pack(len(payload)) + payload
 
 
-async def serve_worker(boot: WorkerBoot) -> None:
+async def serve_worker(
+    boot: WorkerBoot, *, config_path: Path | None = None, verbose: bool = False
+) -> None:
     """Serve the worker facade over the channel until the peer closes it or breaks framing.
 
+    The facade's phases run the real GobbyRunner.create with ``config_path`` and ``verbose``.
     Each request frame gets exactly one reply frame. The channel is closed on return.
     """
     # Imported here so that a start which takes no worker boot never loads the facade chain.
     from gobby.worker.facade import WorkerFacade
 
-    facade = WorkerFacade(credential=boot.credential, create=_no_lifecycle_phase)
+    facade = WorkerFacade(credential=boot.credential, config_path=config_path, verbose=verbose)
     reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=boot.channel_fd))
     try:
         while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
@@ -154,8 +158,3 @@ async def serve_worker(boot: WorkerBoot) -> None:
         writer.close()
         with contextlib.suppress(OSError):
             await writer.wait_closed()
-
-
-async def _no_lifecycle_phase() -> object:
-    """The create phase of the worker-only boot. No lifecycle phase is registered yet."""
-    raise RuntimeError("the worker-only boot registers no lifecycle phase")
