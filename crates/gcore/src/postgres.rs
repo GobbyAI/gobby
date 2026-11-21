@@ -16,6 +16,8 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
 
+pub use crate::libpq::InvalidDatabaseUrl;
+
 const GOBBY_APPLICATION_NAME: &str = "gobby-cli";
 const MANAGED_APPLICATION_NAME_PREFIX: &str = "gobby-agent-";
 /// Bound for one whole connect attempt when the URL sets no `connect_timeout`.
@@ -122,7 +124,7 @@ fn connection_config(database_url: &str) -> anyhow::Result<postgres::Config> {
     let normalized_url = normalize_sslmode_for_parser(database_url);
     let mut config = normalized_url
         .parse::<postgres::Config>()
-        .context("failed to parse PostgreSQL connection URL")?;
+        .context(InvalidDatabaseUrl)?;
     let managed_name = config
         .get_application_name()
         .and_then(|name| name.strip_prefix(MANAGED_APPLICATION_NAME_PREFIX))

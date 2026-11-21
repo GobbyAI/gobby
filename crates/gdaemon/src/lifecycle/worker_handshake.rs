@@ -56,7 +56,7 @@ const ENVELOPE_KEYS: [&str; 5] = [
 /// The handshake result's `commands`, sorted (contract 5.5).
 const HANDSHAKE_COMMANDS: [&str; 3] = [HANDSHAKE, INITIALIZE, INVOKE];
 /// The initialize phases in declaration order (contract 5.4).
-pub const INIT_PHASES: [&str; 5] = [
+pub(crate) const INIT_PHASES: [&str; 5] = [
     "storage_and_config",
     "content_refusal",
     "startup_content",

@@ -203,7 +203,7 @@ async fn unavailable_through_every_delay_exits_nonzero() {
 #[tokio::test(start_paused = true)]
 async fn credential_refusal_exits_at_once_without_retry() {
     let connector = ScriptedConnector::answering([
-        Err(ConnectError::Credential("InvalidPassword".to_owned())),
+        Err(ConnectError::Admission("InvalidPassword".to_owned())),
         Ok(()),
     ]);
     let outcome = connect_with_retry(connector.clone(), &STARTUP_RETRY_DELAYS).await;

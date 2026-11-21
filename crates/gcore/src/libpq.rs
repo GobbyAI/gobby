@@ -1,3 +1,15 @@
+/// The context a connect error carries when its database URL does not parse, so a caller can
+/// tell a URL no retry can make connectable from an unreachable server. Its text is the one the
+/// error always showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidDatabaseUrl;
+
+impl std::fmt::Display for InvalidDatabaseUrl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("failed to parse PostgreSQL connection URL")
+    }
+}
+
 pub(crate) fn split_keyword_dsn_tokens(database_url: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = None;

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
-use gobby_core::postgres::connect_readwrite;
+use gobby_core::postgres::{InvalidDatabaseUrl, connect_readwrite};
 use gobby_core::schema::{SchemaError, SchemaIdentityContract, SchemaRunner, VerificationReport};
 
 /// Python's startup retry delays (`_POSTGRES_STARTUP_RETRY_DELAYS`): five attempts in all.
@@ -64,8 +64,9 @@ impl std::error::Error for VerifyRefusal {}
 pub enum ConnectError {
     /// The hub is unavailable for now; the next delay applies.
     Transient(String),
-    /// PostgreSQL refused the credentials (SQLSTATE class 28), carried as the error's class.
-    Credential(String),
+    /// The login can never succeed on retry: PostgreSQL refused the credentials (SQLSTATE class
+    /// 28), or the database URL does not parse. It carries psycopg's class name for the error.
+    Admission(String),
     /// Verify refused the schema; its detail was logged where it was built.
     Refused(VerifyRefusal),
     /// Any other failure: the start exits nonzero.
@@ -106,7 +107,10 @@ impl HubConnector for PgHubConnector {
         let schema = client
             .query_one("SELECT current_schema()", &[])
             .map_err(|error| apply_failure(SchemaError::Postgres(error)))?
-            .get::<_, Option<String>>(0)
+            .try_get::<_, Option<String>>(0)
+            .map_err(|error| {
+                ConnectError::Exit(anyhow!("PostgreSQL current schema is not text: {error}"))
+            })?
             .ok_or_else(|| {
                 ConnectError::Exit(anyhow!("PostgreSQL connection has no current schema"))
             })?;
@@ -182,14 +186,20 @@ fn credential_class(code: Option<&SqlState>) -> String {
     .to_owned()
 }
 
-/// A failed connect: a class 28 refusal is a credential refusal, and any other failure is
-/// transient (DN-1).
+/// Psycopg's class for a database URL it refuses before any network I/O.
+const MALFORMED_URL_CLASS: &str = "ProgrammingError";
+
+/// A failed connect: a URL that does not parse and a class 28 refusal end the step at once, as
+/// Python's plain login does, and any other failure is transient.
 fn connect_failure(error: anyhow::Error) -> ConnectError {
+    if error.downcast_ref::<InvalidDatabaseUrl>().is_some() {
+        return ConnectError::Admission(MALFORMED_URL_CLASS.to_owned());
+    }
     let driver = error
         .chain()
         .find_map(|source| source.downcast_ref::<postgres::Error>());
     match driver.map(|driver| (classify(driver.code(), driver.is_closed()), driver.code())) {
-        Some((ErrorClass::Credential, code)) => ConnectError::Credential(credential_class(code)),
+        Some((ErrorClass::Credential, code)) => ConnectError::Admission(credential_class(code)),
         _ => ConnectError::Transient(format!("{error:#}")),
     }
 }
@@ -199,14 +209,14 @@ fn apply_failure(error: SchemaError) -> ConnectError {
     match (apply_error_class(&error), &error) {
         (ErrorClass::Transient, _) => ConnectError::Transient(error.to_string()),
         (ErrorClass::Credential, SchemaError::Postgres(driver)) => {
-            ConnectError::Credential(credential_class(driver.code()))
+            ConnectError::Admission(credential_class(driver.code()))
         }
         _ => ConnectError::Exit(error.into()),
     }
 }
 
-/// Python's admission line for a credential refusal (runner_init/helpers.py:95-100): the
-/// error's class, and no DSN or password material.
+/// Python's admission line for a login that can never succeed (runner_init/helpers.py:95-100):
+/// the error's class, and no DSN or password material.
 fn admission_line(class: &str) -> String {
     format!(
         "PostgreSQL hub admission failed ({class}); credentials were not modified. \
@@ -233,7 +243,7 @@ pub async fn connect_with_retry<C: HubConnector>(
             Ok(client) => return HubOutcome::Ready(client),
             Err(ConnectError::Refused(refusal)) => return HubOutcome::Refused(refusal),
             Err(ConnectError::Exit(error)) => return HubOutcome::Exit(error),
-            Err(ConnectError::Credential(class)) => {
+            Err(ConnectError::Admission(class)) => {
                 let line = admission_line(&class);
                 tracing::error!(target: "gobby.lifecycle", "{line}");
                 return HubOutcome::Exit(anyhow!(line));
