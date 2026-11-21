@@ -1,7 +1,7 @@
 """Facade tests for initialize, invoke and the ordering rules.
 
 Every test drives WorkerFacade.handle with bytes, as the Rust client does. The runner
-is a fake create coroutine that runs the five phase scopes of design section 5.7 and
+is a fake create coroutine that runs one phase scope per InitPhase, in order, and
 records what happened, so no real GobbyRunner is started.
 """
 
@@ -77,7 +77,7 @@ def make_create(
     steps: Mapping[InitPhase, Step] | None = None,
     rollback: Step | None = None,
 ) -> Create:
-    """A stand-in for GobbyRunner.create with the same phase-scope shape as section 5.8."""
+    """A stand-in for GobbyRunner.create: one phase scope per InitPhase, in order."""
 
     async def create() -> object:
         owner = object()

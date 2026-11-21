@@ -67,8 +67,9 @@ pub enum ConnectError {
     /// The hub is unavailable for now; the next delay applies.
     Transient(String),
     /// The login can never succeed on retry: PostgreSQL refused it with a SQLSTATE that is not
-    /// unavailability (wrong credentials, a missing database), or the database URL does not
-    /// parse. It carries psycopg's class name for the error.
+    /// unavailability (wrong credentials, a missing database, a role at its connection limit),
+    /// the database URL does not parse, or the TLS connector cannot be built. It carries
+    /// psycopg's class name for the error.
     Admission(String),
     /// Verify refused the schema; its detail was logged where it was built.
     Refused(VerifyRefusal),

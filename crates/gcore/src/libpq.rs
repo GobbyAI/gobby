@@ -11,7 +11,8 @@ impl std::fmt::Display for InvalidDatabaseUrl {
 }
 
 /// The context a connect error carries when the TLS connector cannot be built, a failure no retry
-/// can clear. Its text is the one the error always showed.
+/// can clear: the OpenSSL connector builder fails, or its default verify paths cannot be loaded.
+/// Both display as this text, with the underlying error beneath it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsConnectorUnavailable;
 

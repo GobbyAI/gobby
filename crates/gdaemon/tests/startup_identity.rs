@@ -525,8 +525,8 @@ fn system_session_without_personal_project_errors() -> Result<()> {
     Ok(())
 }
 
-/// Local API key adoption on a run database, over a bootstrap in a temp dir, never the real home. The
-/// bootstraps are seeded as JSON, which is YAML; Python children read and write them with the
+/// Local API key adoption on a run database, over a bootstrap in a temp dir, never the real home.
+/// The bootstraps are seeded as JSON, which is YAML; Python children read and write them with the
 /// checkout's interpreter under `env_clear()`.
 #[cfg(unix)]
 mod adoption {

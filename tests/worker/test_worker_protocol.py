@@ -1,8 +1,8 @@
 """Protocol tests for the private worker wire format.
 
 Every request and response is bytes, as the Rust client sends and reads them.
-The corpus in tests/contracts/worker_protocol.json is the frozen contract
-(design section 5.13). The 16 MiB and 64 KiB bounds are built here, not stored.
+The corpus in tests/contracts/worker_protocol.json is the frozen contract for
+those bytes. The 16 MiB and 64 KiB bounds are built here, not stored.
 """
 
 from __future__ import annotations
@@ -180,7 +180,10 @@ def placeholder_text() -> str:
 
 
 def expected_bytes(response: str) -> bytes:
-    """Substitute the ``$schema_identity`` placeholder. A corpus with a literal identity object fails here."""
+    """Substitute the ``$schema_identity`` placeholder.
+
+    A corpus with a literal identity object fails here.
+    """
     assert '"schema_identity":{' not in response, "corpus carries a literal schema identity"
     return response.replace('"$schema_identity"', placeholder_text()).encode("utf-8")
 
