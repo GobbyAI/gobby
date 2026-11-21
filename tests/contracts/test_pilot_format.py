@@ -26,6 +26,7 @@ from tests.contracts import (
     normalizers_v3,
     pilot_replay,
     pilot_scan,
+    pilot_send,
     pilot_writer,
     recorder_v3,
     recorder_v3_credentials,
@@ -169,19 +170,24 @@ def _no_home(cls: type[Path]) -> Path:
 def test_recipe_headers_come_from_run_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, operator = _run_home(tmp_path)
     context = _context(home, operator)
+    # Each comparison is made before its assert, so a failure prints no run-generated value.
     headers = recorder_v3_credentials.credential_headers("operator", context=context)
-    assert headers == {"Authorization": f"Bearer {operator}"}, "the operator is not the run's key"
+    is_run_key = headers == {"Authorization": f"Bearer {operator}"}
+    assert is_run_key, "the operator is not the run's key"
     glass = secrets.token_urlsafe(32)
     path = break_glass_path(home)
     path.write_text(glass)
     path.chmod(0o600)
     monkeypatch.setattr(Path, "home", classmethod(_no_home))
     headers = recorder_v3_credentials.credential_headers("break_glass", context=context)
-    assert headers == {"X-Gobby-Break-Glass": glass}, "break-glass is not the run home's file"
+    is_home_file = headers == {"X-Gobby-Break-Glass": glass}
+    assert is_home_file, "break-glass is not the run home's file"
     garbage = recorder_v3_credentials.credential_headers("invalid:bearer_garbage", context=context)
     value = garbage["Authorization"].removeprefix("Bearer ")
-    assert len(value) >= MIN_SECRET_CHARS, "a built value is shorter than the minimum"
-    assert value in {entry.value for entry in context.registry.entries()}, "not registered"
+    long_enough = len(value) >= MIN_SECRET_CHARS
+    assert long_enough, "a built value is shorter than the minimum"
+    registered = value in {entry.value for entry in context.registry.entries()}
+    assert registered, "not registered"
 
 
 def test_mcp_case_sends_case_credential(tmp_path: Path) -> None:
@@ -201,11 +207,68 @@ def test_mcp_case_sends_case_credential(tmp_path: Path) -> None:
     }
     headers = recorder_v3_credentials.case_send_headers(rest, context=context)
     bearer = headers.get("Authorization", "")
-    assert bearer.startswith("Bearer ") and operator not in bearer, "the operator is sent"
+    session_bearer = bearer.startswith("Bearer ") and operator not in bearer
+    assert session_bearer, "the operator is sent"
     assert headers.get("X-Gobby-Session-Id") == caller.session_id, "the session is not bound"
     http = {**rest, "invocation": {**rest["invocation"], "transport": "http"}}
     assert pilot_scan.lint_pilot_case(http), "a non-operator /mcp case passes the lint"
     assert pilot_scan.lint_pilot_case({**http, "credential": "operator"}) == []
+    sent = _send_mcp_http_case({**http, "credential": "operator"}, home=home, context=context)
+    assert len(sent) == 3, "the initialize, notification and call were not all sent"
+    carries_operator = [
+        request.headers.get("authorization") == f"Bearer {operator}" for request in sent
+    ]
+    assert all(carries_operator), "an http /mcp request does not carry the operator mapping"
+    selectors = [name for request in sent for name in request.headers if name.lower() in SELECTORS]
+    assert selectors == [], "an http /mcp request carries a session selector header"
+
+
+SELECTORS = frozenset({"x-gobby-session-id", "x-gobby-agent-run-id"})
+
+
+def _mcp_answer(request: httpx.Request) -> httpx.Response:
+    message = json.loads(request.content)
+    if message.get("method") == "initialize":
+        result = {"protocolVersion": recorder_v3.MCP_PROTOCOL_VERSION}
+        body = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        return httpx.Response(200, headers={"mcp-session-id": "synthetic"}, json=body)
+    if "id" not in message:
+        return httpx.Response(202)
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {}})
+
+
+def _send_mcp_http_case(
+    case: Mapping[str, Any], *, home: Path, context: RecipeContext
+) -> list[httpx.Request]:
+    """Send an http /mcp case through the recorder's sender and the policy transport.
+
+    The case's proxy call is wrapped as the /mcp ``call_tool`` it is on the wire; every
+    request the policy admits reaches the answering transport and is returned.
+    """
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return _mcp_answer(request)
+
+    target = case["invocation"]
+    invocation = {
+        "tool": "call_tool",
+        "arguments": {
+            "server_name": target["server"],
+            "tool_name": target["tool"],
+            "arguments": target["arguments"],
+        },
+    }
+    mapping = recorder_v3_credentials.case_send_headers(case, context=context)
+    pool = pilot_send.ClientPool(
+        "http://127.0.0.1:1", run_root=home.parent, transport=httpx.MockTransport(answer)
+    )
+    try:
+        recorder_v3.send_mcp_http(pool.client(case), invocation, operator=mapping)
+    finally:
+        pool.close()
+    return sent
 
 
 def test_target_key_and_backend_twin_and_coverage_label(tmp_path: Path) -> None:

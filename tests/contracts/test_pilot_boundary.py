@@ -118,25 +118,23 @@ def test_registered_value_replaced_outside_its_field_and_in_encoded_copy() -> No
     marker = placeholder("session_token")
     first = {"status": 401, "body": {"error": f"token {token} is not valid"}}
     second = {"status": 200, "headers": {"x-echo": token}, "body": {}}
-    assert registry.redact(first)["body"]["error"] == f"token {marker} is not valid", (
-        "a registered value in an error text is not replaced"
-    )
-    assert registry.redact(second)["headers"]["x-echo"] == marker, (
-        "a registered value in a header of another case is not replaced"
-    )
+    # Each comparison is made before its assert, so a failure prints no registered value.
+    in_error = registry.redact(first)["body"]["error"] == f"token {marker} is not valid"
+    assert in_error, "a registered value in an error text is not replaced"
+    in_header = registry.redact(second)["headers"]["x-echo"] == marker
+    assert in_header, "a registered value in a header of another case is not replaced"
     for form in (quote(token), quote_plus(token), *_base64_forms(token)):
-        assert registry.redact({"copy": f"<{form}>"}) == {"copy": f"<{marker}>"}, (
-            "an encoded copy of a registered value survives redaction"
-        )
+        encoded = registry.redact({"copy": f"<{form}>"}) == {"copy": f"<{marker}>"}
+        assert encoded, "an encoded copy of a registered value survives redaction"
     url_marker = placeholder("database_url")
     for form in (database_url, quote(database_url), quote_plus(database_url)):
-        assert registry.redact({"dsn": form}) == {"dsn": url_marker}, (
-            "a URL-encoded copy of the run database URL is not replaced whole"
-        )
+        whole = registry.redact({"dsn": form}) == {"dsn": url_marker}
+        assert whole, "a URL-encoded copy of the run database URL is not replaced whole"
     for form in _base64_forms(database_url):
         redacted = registry.redact({"dsn": form})
-        assert redacted == {"dsn": url_marker}, "a base64 copy of the run URL is not replaced"
-        assert HUB_PASSWORD not in str(redacted), "the confined password survives in a copy"
+        replaced, survives = redacted == {"dsn": url_marker}, HUB_PASSWORD in str(redacted)
+        assert replaced, "a base64 copy of the run URL is not replaced"
+        assert not survives, "the confined password survives in a copy"
 
 
 def test_proof_shaped_value_in_unlabelled_capture_refused(tmp_path: Path) -> None:
@@ -148,7 +146,8 @@ def test_proof_shaped_value_in_unlabelled_capture_refused(tmp_path: Path) -> Non
         pilot_writer.write_committed(target, capture, registry=registry)
     assert not target.exists(), "a refused write left a file behind"
     for place, payload in _four_places(value).items():
-        assert _refused(payload, registry), f"a proof-shaped value in a {place} is not refused"
+        refused = _refused(payload, registry)
+        assert refused, f"a proof-shaped value in a {place} is not refused"
     policy = json.loads((CONTRACTS / "pilot_policy.json").read_text())
     entries = pilot_scan.load_proof_shape_allowed(policy)
     assert len(entries) == 2, "the proof-shape exemptions are not the two reviewed entries"
@@ -158,9 +157,10 @@ def test_proof_shaped_value_in_unlabelled_capture_refused(tmp_path: Path) -> Non
         assert not pilot_writer.refusals(
             file_path, _at_pointer(entry.pointer, reviewed), registry=registry
         ), f"the reviewed value at {entry.file}#{entry.pointer} is refused"
-        assert pilot_writer.refusals(
+        sentinel = pilot_writer.refusals(
             file_path, _at_pointer(entry.pointer, value), registry=registry
-        ), f"a secret-shaped sentinel at {entry.file}#{entry.pointer} is not refused"
+        )
+        assert sentinel, f"a secret-shaped sentinel at {entry.file}#{entry.pointer} is not refused"
         assert pilot_writer.refusals(
             file_path, _at_pointer("/elsewhere", reviewed), registry=registry
         ), "the reviewed value at an unlisted pointer is not refused"
@@ -170,15 +170,18 @@ def test_proof_shaped_value_in_unlabelled_capture_refused(tmp_path: Path) -> Non
             pilot_scan.load_proof_shape_allowed({"proof_shape_allowed": [{**bad, **broken}]})
     lower = value.lower().replace("-", "a").replace("_", "b")
     for neighboured in (f"name_{value}", f"{value}-2", f"gobby_{value}{'Q' * 6}"):
-        assert _refused({"field": neighboured}, registry), "a proof value with neighbours passes"
+        refused = _refused({"field": neighboured}, registry)
+        assert refused, "a proof value with neighbours passes"
     assert not _refused({"field": "a" * 5000}, registry), "a long lowercase run is refused"
     assert not _refused({"digest": secrets.token_hex(32)}, registry), "a hex digest is refused"
     assert _refused({"field": "a" * 4999 + "B"}, registry), "a long run with uppercase passes"
-    assert pilot_scan.lint_pilot_case({"name": lower[:43]}), "a 43-character fixture name passes"
+    linted = pilot_scan.lint_pilot_case({"name": lower[:43]})
+    assert linted, "a 43-character fixture name passes"
     echoed = httpx.Response(200, headers={"X-Gobby-Front-Door": value}, json={"echo": value})
     recorded = http_corpus.normalize_response({"mask": []}, echoed)
     assert "x-gobby-front-door" not in {name.lower() for name in recorded["headers"]}
-    assert _refused({"response": recorded}, registry), "an echoed proof value is not refused"
+    refused = _refused({"response": recorded}, registry)
+    assert refused, "an echoed proof value is not refused"
     credential_headers = {"authorization", "cookie", "set-cookie", "x-gobby-front-door"}
     allowlist = {name.lower() for name in http_corpus.RESPONSE_HEADER_ALLOWLIST}
     assert not allowlist & credential_headers, "the response header allowlist names a credential"
@@ -213,10 +216,11 @@ def test_replay_raw_token_yields_recorded_placeholder(tmp_path: Path) -> None:
     collected = pilot_replay.collect_redact_normalize(
         case, daemon=daemon, after_pass_observation=None, response_secret_fields=SIGN_IN_FIELDS
     )
-    assert collected == Collected(response=case["response"]), (
+    placed, survives = collected == Collected(response=case["response"]), fresh in str(collected)
+    assert placed, (
         "a server-minted token in the raw answer does not become the recorded placeholder"
     )
-    assert fresh not in str(collected), "the raw token survives the pipeline"
+    assert not survives, "the raw token survives the pipeline"
     pilot_replay.replay_case(case, daemon=daemon, response_secret_fields=SIGN_IN_FIELDS)
 
 
@@ -249,11 +253,13 @@ def test_replay_fails_only_on_hit_remaining_after_redaction_and_writes_nothing(
     with pytest.raises(ReplayMismatchError) as failure:
         replay_surviving_hit(home, registered, unregistered)
     message = str(failure.value)
-    assert registered not in message and unregistered not in message, "the message leaks a value"
+    leaks = registered in message or unregistered in message
+    assert not leaks, "the message leaks a value"
     for path in home.rglob("*"):
         if path.is_file():
             text = path.read_text(errors="replace")
-            assert registered not in text and unregistered not in text, f"{path.name} leaks"
+            leaks = registered in text or unregistered in text
+            assert not leaks, f"{path.name} leaks"
     module = tmp_path / "probe" / "test_probe.py"
     module.parent.mkdir()
     module.write_text(JUNIT_MODULE)
@@ -275,7 +281,8 @@ def test_replay_fails_only_on_hit_remaining_after_redaction_and_writes_nothing(
     )
     text = junit.read_text()
     assert "<failure" in text, "the replay in the junit run did not fail"
-    assert registered not in text and unregistered not in text, "the junit text leaks a value"
+    leaks = registered in text or unregistered in text
+    assert not leaks, "the junit text leaks a value"
 
 
 def _hub_base_url() -> str:
@@ -288,9 +295,8 @@ def test_run_database_url_registered_whole_and_bare_password_url_refused() -> No
     registry = SecretRegistry()
     run_url = _run_database_url()
     registry.register(run_url, "database_url")
-    assert [entry.value for entry in registry.entries()] == [run_url], (
-        "the run database URL is not registered whole"
-    )
+    whole = [entry.value for entry in registry.entries()] == [run_url]
+    assert whole, "the run database URL is not registered whole"
     other = f"postgresql://{TEST_HUB_USER}:{HUB_PASSWORD}@127.0.0.1:{TEST_HUB_PORT}/elsewhere"
     plain = (other, f"host=127.0.0.1 password={HUB_PASSWORD}", f"the {HUB_PASSWORD} role")
     base = _hub_base_url()
@@ -308,10 +314,13 @@ def test_run_database_url_registered_whole_and_bare_password_url_refused() -> No
     assert _base64_forms(base) <= built, "the base hub URL's base64 forms are not built"
     for value in (*plain, *sorted(encoded)):
         for place, payload in _four_places(value).items():
-            assert _refused(payload, registry), f"a password form in a {place} is not refused"
-            assert pilot_scan.find_shapes(pilot_writer.serialize(payload)), "the scan passes it"
+            refused = _refused(payload, registry)
+            shaped = pilot_scan.find_shapes(pilot_writer.serialize(payload))
+            assert refused, f"a password form in a {place} is not refused"
+            assert shaped, "the scan passes it"
     for passing in (RUN_DATABASE, f"{HUB_PASSWORD}_extra", *_base64_forms(RUN_DATABASE)):
-        assert not _refused({"value": passing}, registry), "a longer identifier is refused"
+        refused = _refused({"value": passing}, registry)
+        assert not refused, "a longer identifier is refused"
     for directory in pilot_writer.TARGET_DIRS:
         for path in directory.rglob("*"):
             if path.suffix in {".json", ".sql", ".csv", ".yaml", ".md"}:

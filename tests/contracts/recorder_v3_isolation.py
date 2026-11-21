@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
@@ -51,6 +51,8 @@ ROLE_PATTERN = re.compile(
     r"|gobby_mnt_[0-9a-f]{32})_[1-9][0-9]*"
 )
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
+AUDIT_PATH_MARKER = ": ~/.gobby/"
+_PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 
 class RemovalRefusedError(ValueError):
@@ -323,6 +325,55 @@ def observed_writes(real_home: Path, log: Path) -> Iterator[external_write_audit
         sys.dont_write_bytecode = previous
 
 
+def _within(path: Path, root: Path) -> bool:
+    """Whether ``path`` lies at or under ``root``, compared by path components.
+
+    Both are made absolute with their dot segments resolved and no link followed: a named
+    path is judged where it is named (the checkout's ``.venv`` python links outside it).
+    """
+    named = Path(os.path.normpath(path.absolute()))
+    return named.is_relative_to(Path(os.path.normpath(root.absolute())))
+
+
+def writes_outside_checkout(
+    lines: Iterable[str], *, watched: Path, checkout: Path = REPO_ROOT
+) -> tuple[str, ...]:
+    """The write-audit lines whose path does not lie inside ``checkout``.
+
+    A line names its path, already resolved by the audit, relative to the watched ``.gobby``
+    root; the path is rebuilt under the resolved root and compared by components, so a sibling
+    whose name only starts with the checkout's name is kept. A line whose path cannot be read
+    is kept.
+    """
+    root, inside = watched.resolve(), checkout.resolve()
+    kept: list[str] = []
+    for line in lines:
+        _head, separator, relative = line.partition(AUDIT_PATH_MARKER)
+        if separator and _within(root / relative, inside):
+            continue
+        kept.append(line)
+    return tuple(kept)
+
+
+def real_home_paths_outside_checkout(
+    value: str, *, watched: Path, checkout: Path = REPO_ROOT
+) -> list[str]:
+    """Each path in ``value`` that starts with the ``watched`` text and lies outside ``checkout``.
+
+    Every occurrence of the watched root's text counts; the path runs to the next separator
+    of a PATH list or a JSON list, and only a path inside the checkout by components is exempt.
+    """
+    found: list[str] = []
+    text = str(watched)
+    start = value.find(text)
+    while start != -1:
+        token = _PATH_END.split(value[start:], maxsplit=1)[0]
+        if not _within(Path(token), checkout):
+            found.append(token)
+        start = value.find(text, start + len(text))
+    return found
+
+
 def subtree_listing(root: Path) -> dict[str, tuple[str, int, int]]:
     """Every entry under ``root`` (no links followed): its type, size and mtime in ns."""
     listing: dict[str, tuple[str, int, int]] = {}
@@ -413,3 +464,53 @@ def role_cleanup(run: RunDatabase, *, run_token: str) -> Iterator[None]:
         yield
     finally:
         cleanup_recorded_roles(run, run_token=run_token)
+
+
+class RoleIssuerError(RuntimeError):
+    """A case's issued roles differ from the role issuer block."""
+
+
+def check_role_issuers(
+    case_name: str, issued: Iterable[str], issuers: Mapping[str, Sequence[str]] | None = None
+) -> tuple[str, ...]:
+    """Refuse a case whose newly issued role names differ from the role issuer block.
+
+    ``issuers`` maps a role class prefix to the cases that issue it (the policy's
+    ``role_issuers`` block by default). A case outside the block must issue nothing, a listed
+    case must issue at least one role, and every issued name must have the listed class.
+    Returns the classes issued. A refusal names the case and the classes, never a role name.
+    """
+    if issuers is None:
+        from tests.contracts.pilot_policy import load_policy
+
+        issuers = load_policy()["role_issuers"]
+    listed = {name: prefix for prefix, names in issuers.items() for name in names}
+    names = list(issued)
+    classes = tuple(
+        sorted({next((p for p in issuers if n.startswith(p)), "unclassified") for n in names})
+    )
+    expected = listed.get(case_name)
+    if expected is None and names:
+        raise RoleIssuerError(f"{case_name} issued roles of {classes} but is not a listed issuer")
+    if expected is not None and not names:
+        raise RoleIssuerError(f"{case_name} is a listed {expected} issuer and issued no role")
+    if expected is not None and classes != (expected,):
+        raise RoleIssuerError(f"{case_name} issued roles of {classes}, the block lists {expected}")
+    return classes
+
+
+@contextmanager
+def role_issuers_checked(
+    run: RunDatabase, case_name: str, issuers: Mapping[str, Sequence[str]] | None = None
+) -> Iterator[None]:
+    """Check the role names the scope newly records in the run database against the block.
+
+    The provenance tables are read before and after the scope; the names present only after
+    it are the case's issued roles. Nothing is checked when the scope raises.
+    """
+    with run.connect() as connection:
+        before = set(_recorded_role_names(connection))
+    yield
+    with run.connect() as connection:
+        after = _recorded_role_names(connection)
+    check_role_issuers(case_name, [name for name in after if name not in before], issuers)

@@ -281,7 +281,8 @@ def test_fresh_cookie_jar_per_credential(tmp_path: Path) -> None:
     pool.client(cookie_case).get("/api/auth/status", headers=_headers("cookie", operator))
     none_case = _case("synthetic_none", "none", "GET", "/api/auth/status")
     pool.client(none_case).get("/api/auth/status")
-    assert "cookie" not in counting.requests[-1].headers, "a cookie crossed to another credential"
+    crossed = "cookie" in counting.requests[-1].headers  # computed first: no value is printed
+    assert not crossed, "a cookie crossed to another credential"
     assert pool.client(cookie_case) is not pool.client(none_case), "credentials share a client"
 
 
@@ -293,7 +294,8 @@ def test_unlisted_header_override_refused(tmp_path: Path) -> None:
     listed = _case("synthetic_tasks", "operator", "GET", "/api/tasks", headers=accept)
     counting, error = _send(tmp_path / "listed", listed, extra_headers=accept)
     assert error is None and len(counting.requests) == 1, "a listed header override is refused"
-    assert counting.requests[0].headers["accept"] == "application/json", "the override is lost"
+    kept = counting.requests[0].headers["accept"] == "application/json"
+    assert kept, "the override is lost"
 
 
 def test_path_argument_outside_run_root_refused(tmp_path: Path) -> None:

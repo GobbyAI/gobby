@@ -320,7 +320,12 @@ def record_family(
     real_home: Path | None = None,
     hooks: RecordHooks | None = None,
 ) -> FamilyRecording:
-    """Record every template of one family, group by group, in manifest or reverse order."""
+    """Record every template of one family, group by group, in manifest or reverse order.
+
+    The roles each case newly records in the run database must match the role issuer block.
+    The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
+    worktree places under it, is not counted.
+    """
     from tests.contracts import recorder_v3, recorder_v3_isolation
 
     hooks = hooks or RecordHooks()
@@ -348,14 +353,15 @@ def record_family(
                     if hooks.on_started is not None:
                         hooks.on_started(daemon, registry)
                     for name in ordered:
-                        case = recorder_v3.record_template(
-                            run,
-                            daemon,
-                            templates[name],
-                            operator=daemon.operator_headers(),
-                            scratch=scratch,
-                            registry=registry,
-                        )
+                        with recorder_v3_isolation.role_issuers_checked(run, name):
+                            case = recorder_v3.record_template(
+                                run,
+                                daemon,
+                                templates[name],
+                                operator=daemon.operator_headers(),
+                                scratch=scratch,
+                                registry=registry,
+                            )
                         entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
                         recorded.append(entry)
                         if hooks.on_case is not None:
@@ -363,12 +369,15 @@ def record_family(
             if audit is not None:
                 in_process.extend(audit.writes)
         daemon_writes.extend(_daemon_write_lines(run_root))
+    watched = home / ".gobby"
     by_order = {name: position for position, name in enumerate(templates)}
     recorded.sort(key=lambda entry: by_order[entry.name])
     return FamilyRecording(
         cases=tuple(recorded),
-        in_process_writes=tuple(in_process),
-        daemon_writes=tuple(daemon_writes),
+        in_process_writes=recorder_v3_isolation.writes_outside_checkout(
+            in_process, watched=watched
+        ),
+        daemon_writes=recorder_v3_isolation.writes_outside_checkout(daemon_writes, watched=watched),
     )
 
 

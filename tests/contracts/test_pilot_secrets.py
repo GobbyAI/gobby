@@ -119,10 +119,12 @@ def test_response_secret_fields_enter_registry_before_normalization() -> None:
     recorder_v3_redact.capture_response_secrets(
         registry, response, route="POST /api/auth/sign-in-link", fields=fields
     )
-    assert token in _values(registry), "a declared response field is not registered"
-    assert cookie in _values(registry), "a Set-Cookie value is not registered"
-    redacted = registry.redact(response.json())
-    assert token not in json.dumps(redacted), "the captured value survives redaction"
+    # Each check is computed before its assert, so a failure prints no generated value.
+    token_registered, cookie_registered = token in _values(registry), cookie in _values(registry)
+    assert token_registered, "a declared response field is not registered"
+    assert cookie_registered, "a Set-Cookie value is not registered"
+    survives = token in json.dumps(registry.redact(response.json()))
+    assert not survives, "the captured value survives redaction"
 
 
 def test_writer_refuses_registry_value_and_leaves_no_file(tmp_path: Path) -> None:
@@ -513,7 +515,8 @@ def test_compound_token_components_and_encodings_replaced() -> None:
         "base64": f"seen {base64.b64encode(token.encode()).decode()} here",
     }
     for what, text in texts.items():
-        assert registry.redact(text) == f"seen {marker} here", f"the {what} form survives"
+        replaced = registry.redact(text) == f"seen {marker} here"
+        assert replaced, f"the {what} form survives"
     assert registry.redact("gobby-agent-v1 prefix") == "gobby-agent-v1 prefix", "a short part"
 
 
@@ -586,9 +589,8 @@ def test_denied_primary_key_regression() -> None:
     }
     row = {"id": "0e9d8c7b-6a59-4f3e-8d2c-1b0a9f8e7d6c", "key_hash": secrets.token_hex(32)}
     delta = recorder_v3.table_delta([], [row], entry, window=WINDOW)
-    assert delta["added"] == [{"id": "@uuid:1@", "key_hash": "@denied@"}], (
-        "a denied table's row shows a raw value or a raw key"
-    )
+    denied = delta["added"] == [{"id": "@uuid:1@", "key_hash": "@denied@"}]
+    assert denied, "a denied table's row shows a raw value or a raw key"
 
 
 def _context(tmp_path: Path) -> RecipeContext:
@@ -688,8 +690,10 @@ def test_registry_seeded_from_run_home_before_first_case(tmp_path: Path) -> None
     url = _run_url()
     registry = SecretRegistry()
     recorder_v3_redact.seed_from_run_home(registry, run_home=home, database_url=url)
-    assert {key, url} <= _values(registry), "the run home's key or the run URL is not registered"
-    assert TEST_HUB_USER not in _values(registry), "the hub password is registered alone"
+    values = _values(registry)
+    seeded, alone = {key, url} <= values, TEST_HUB_USER in values
+    assert seeded, "the run home's key or the run URL is not registered"
+    assert not alone, "the hub password is registered alone"
     started: list[set[str]] = []
     keys: list[bytes] = []
 
@@ -707,7 +711,8 @@ def test_registry_seeded_from_run_home_before_first_case(tmp_path: Path) -> None
         hooks=RecordHooks(on_started=on_started, on_case=on_case),
     )
     assert started and KINDS_BEFORE_FIRST_CASE <= started[0], "a secret is missing at start"
-    assert len(keys) >= 2 and len(set(keys)) == 1, "the capability signing key changed"
+    unchanged = len(keys) >= 2 and len(set(keys)) == 1
+    assert unchanged, "the capability signing key changed"
 
 
 def test_realdata_rules_admit_no_text_as_typed_and_name_their_provenance(tmp_path: Path) -> None:

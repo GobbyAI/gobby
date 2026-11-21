@@ -27,7 +27,13 @@ from psycopg import sql
 
 from gobby.integrations.rtk import resolve_rtk, rtk_candidates
 from gobby.utils.dev import WORKTREE_DAEMON_OVERRIDE_ENV
-from tests.contracts import pilot_replay, pilot_scan, recorder_v3, recorder_v3_isolation
+from tests.contracts import (
+    pilot_policy,
+    pilot_replay,
+    pilot_scan,
+    recorder_v3,
+    recorder_v3_isolation,
+)
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.pilot_replay import RecordedCase, RecordHooks
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
@@ -146,13 +152,33 @@ def test_daemon_env_names_no_real_home_path(tmp_path: Path) -> None:
     env = recorder_v3_isolation.isolated_daemon_env(home)
     for entry in env.get("PATH", "").split(":"):
         assert entry in SYSTEM_PATH_DIRS or _under(entry, run_root), "a PATH entry is foreign"
-    real_gobby = str(REAL_HOME / ".gobby")
+    real_gobby = REAL_HOME / ".gobby"
     for key, value in env.items():
         if key == ROOT_ENV:
             continue  # names the tree the audit watches; nothing reads or writes through it
         # A linked worktree can itself live under the real .gobby; its own paths are allowed.
-        outside_checkout = value.replace(str(REPO_ROOT), "")
-        assert real_gobby not in outside_checkout, f"{key} names a path under the real .gobby"
+        foreign = recorder_v3_isolation.real_home_paths_outside_checkout(value, watched=real_gobby)
+        assert foreign == [], f"{key} names a path under the real .gobby"
+
+
+def test_real_home_guard_exempts_the_checkout_by_path_components(tmp_path: Path) -> None:
+    watched = tmp_path / "home" / ".gobby"
+    checkout = watched / "worktrees" / "wt"
+    sibling = f"{checkout}-evil/bin"
+    inside = f"{checkout}/src"
+    command = json.dumps([f"{checkout}/.venv/bin/python", f"{checkout}-evil/boot.py"])
+    values = {
+        "a bare sibling": (sibling, [sibling]),
+        "a PATH list": (f"/usr/bin:{inside}:{sibling}", [sibling]),
+        "a JSON list": (command, [f"{checkout}-evil/boot.py"]),
+        "a checkout path": (inside, []),
+        "another home path": (f"{watched}/bin", [f"{watched}/bin"]),
+    }
+    for what, (value, expected) in values.items():
+        found = recorder_v3_isolation.real_home_paths_outside_checkout(
+            value, watched=watched, checkout=checkout
+        )
+        assert found == expected, f"{what} is judged wrongly"
 
 
 def test_operator_passphrase_absent_in_daemon(
@@ -206,6 +232,32 @@ def test_recording_writes_nothing_under_real_gobby_home(tmp_path: Path) -> None:
     added, removed = sorted(set(after) - set(before)), sorted(set(before) - set(after))
     changed = sorted(key for key in set(after) & set(before) if after[key] != before[key])
     assert after == before, f"e2e subtree changed: +{added} -{removed} ~{changed}"
+
+
+def test_write_audit_exempts_the_checkout_by_path_components(tmp_path: Path) -> None:
+    fake_home = tmp_path / "fake-home"
+    watched = fake_home / ".gobby"
+    checkout = watched / "worktrees" / "wt"
+    sibling = watched / "worktrees" / "wt-evil"
+    for directory in (checkout, sibling):
+        directory.mkdir(parents=True)
+    with recorder_v3_isolation.observed_writes(fake_home, tmp_path / "audit.log") as audit:
+        (checkout / "inside.txt").write_text("control")
+        (sibling / "outside.txt").write_text("control")
+    assert audit is not None and len(audit.writes) == 2, "the observer misses a write"
+    kept = recorder_v3_isolation.writes_outside_checkout(
+        audit.writes, watched=watched, checkout=checkout
+    )
+    assert [line.rsplit("/", 1)[1] for line in kept] == ["outside.txt"], "the exemption is wrong"
+    daemon_lines = [
+        "pid=1 open: ~/.gobby/worktrees/wt/.venv/x.pyc",
+        "pid=1 open: ~/.gobby/worktrees/wt-evil/x.pyc",
+        "pid=1 os.mkdir: ~/.gobby/bin",
+    ]
+    kept = recorder_v3_isolation.writes_outside_checkout(
+        daemon_lines, watched=watched, checkout=checkout
+    )
+    assert kept == tuple(daemon_lines[1:]), "a daemon line outside the checkout is dropped"
 
 
 def test_denied_column_never_shown_under_all_columns() -> None:
@@ -279,9 +331,11 @@ def test_grant_file_capture_is_path_only_and_declared_leaves_registered(tmp_path
     )
     capture = capture_grant_file(registry, path, leaves=leaves)
     assert capture == {"path": str(path), "present": True}, "the grant file is not path-only"
-    values = {entry.value for entry in registry.entries()}
-    assert {token, signature, checksum, password} <= values, "a declared secret leaf is missing"
-    assert not {"rw", "127.0.0.1", deployment} & values, "a non-secret leaf is registered"
+    values = {entry.value for entry in registry.entries()}  # compared first: no value is printed
+    declared = {token, signature, checksum, password} <= values
+    public = bool({"rw", "127.0.0.1", deployment} & values)
+    assert declared, "a declared secret leaf is missing"
+    assert not public, "a non-secret leaf is registered"
 
 
 def _seal_values() -> list[str]:
@@ -572,6 +626,76 @@ def test_role_cleanup_fails_run_on_unmatched_recorded_name() -> None:
         assert failure.value.names == (foreign,), "the error does not name the unmatched role"
         assert not _role_exists(run, matching), "the matching role was not dropped first"
         assert _role_exists(run, foreign), "an unmatched recorded name was dropped"
+
+
+ISSUERS = {"gobby_agent_": ["synthetic_agent_ok"], "gobby_ix_": ["synthetic_ix_ok"]}
+
+
+@pytest.mark.parametrize(
+    ("case_name", "classes"),
+    [
+        pytest.param("synthetic_other", ("agent",), id="unlisted-issuer"),
+        pytest.param("synthetic_agent_ok", (), id="listed-case-issued-none"),
+        pytest.param("synthetic_agent_ok", ("ix",), id="class-mismatch"),
+        pytest.param("synthetic_ix_ok", ("ix", "agent"), id="second-class-beside-listed"),
+    ],
+)
+def test_role_issuer_check_refuses_unlisted_silent_and_mismatched_cases(
+    case_name: str, classes: tuple[str, ...]
+) -> None:
+    token = secrets.token_hex(6)
+    issued = [_role_name(role_class, token) for role_class in classes]
+    with pytest.raises(recorder_v3_isolation.RoleIssuerError, match=case_name):
+        recorder_v3_isolation.check_role_issuers(case_name, issued, ISSUERS)
+
+
+def test_role_issuer_check_admits_listed_class_and_silent_unlisted_case() -> None:
+    token = secrets.token_hex(6)
+    agent, interactive = _role_name("agent", token), _role_name("ix", token)
+    check = recorder_v3_isolation.check_role_issuers
+    assert check("synthetic_agent_ok", [agent], ISSUERS) == ("gobby_agent_",), "agent refused"
+    assert check("synthetic_other", [], ISSUERS) == (), "a case that issued nothing is refused"
+    assert check("synthetic_ix_ok", [interactive], ISSUERS) == ("gobby_ix_",), "ix refused"
+
+
+def _record_role(run: Any, name: str) -> None:
+    with run.connect() as connection:
+        connection.execute(
+            "INSERT INTO gobby_agent_auth.principal_bindings (role_name) VALUES (%s)", (name,)
+        )
+
+
+@pytest.mark.integration
+def test_role_issuer_scope_reads_only_names_recorded_inside_it() -> None:
+    token = secrets.token_hex(6)
+    earlier, agent = _role_name("ix", token), _role_name("agent", token)
+    with _provenance_run((earlier,), ()) as run:
+        with recorder_v3_isolation.role_issuers_checked(run, "synthetic_agent_ok", ISSUERS):
+            _record_role(run, agent)
+        with pytest.raises(recorder_v3_isolation.RoleIssuerError):
+            with recorder_v3_isolation.role_issuers_checked(run, "synthetic_other", ISSUERS):
+                _record_role(run, _role_name("agent", token))
+        with pytest.raises(recorder_v3_isolation.RoleIssuerError):
+            with recorder_v3_isolation.role_issuers_checked(run, "synthetic_ix_ok", ISSUERS):
+                pass
+        with recorder_v3_isolation.role_issuers_checked(run, "synthetic_other", ISSUERS):
+            pass
+
+
+def test_recording_fails_when_a_listed_issuer_issues_no_role(tmp_path: Path) -> None:
+    # A status probe under a name the policy's block lists as an issuer issues no role.
+    listed = pilot_policy.load_policy()["role_issuers"]["gobby_ix_"][0]
+    with pytest.raises(recorder_v3_isolation.RoleIssuerError) as failure:
+        pilot_replay.record_family(
+            FAMILY,
+            corpus_dir=_probe_corpus(tmp_path / "corpus", names=(listed,)),
+            scratch=tmp_path / "scratch",
+        )
+    assert listed in str(failure.value), "the refusal does not name the case"
+    recording = pilot_replay.record_family(
+        FAMILY, corpus_dir=_probe_corpus(tmp_path / "again"), scratch=tmp_path / "scratch-2"
+    )
+    assert [case.name for case in recording.cases] == ["pilot_probe_status"], "nothing recorded"
 
 
 def test_launcher_passes_no_pipe_and_captures_hold_no_proof_shaped_value(tmp_path: Path) -> None:

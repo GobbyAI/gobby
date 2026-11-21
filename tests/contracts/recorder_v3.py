@@ -51,9 +51,12 @@ from tests.contracts.normalizers_v3 import (
     unordered_key,
 )
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
-from tests.contracts.recorder_v3_delta import files_captures, files_delta, snapshot_files
+from tests.contracts.recorder_v3_delta import files_captures as files_captures
+from tests.contracts.recorder_v3_delta import files_delta as files_delta
+from tests.contracts.recorder_v3_delta import snapshot_files as snapshot_files
 from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
 from tests.contracts.recorder_v3_delta import table_delta as table_delta
+from tests.contracts.recorder_v3_isolation import role_issuers_checked
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -919,13 +922,15 @@ def record_in_own_run(
 
     No case reads another case's writes, so every case starts from an empty run. The daemon
     starts from the case family's startup block, if it has one, and routes through the edge.
-    A passed registry is seeded with the run's secrets before the case runs.
+    A passed registry is seeded with the run's secrets before the case runs. The roles the case
+    newly records in the run database must match the role issuer block.
     """
     with (
         open_run_database() as run,
         recorder_daemon(
             base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
         ) as daemon,
+        role_issuers_checked(run, str(template.get("name", ""))),
     ):
         return record_template(
             run,
