@@ -14,11 +14,14 @@ mod adapters;
 mod backend;
 mod compare;
 mod corpus;
+mod corpus_pilot;
 mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
 mod normalize;
+#[cfg(test)]
+mod pilot_format_tests;
 mod side_effects;
 mod soak;
 mod summary;

@@ -1,0 +1,527 @@
+"""Isolation of the pilot recorder: the child environment, native binaries, writes and roles.
+
+Nothing here may reach the operator's daemon, its database, ``~/.gobby/bin`` or any file under
+the real ``~/.gobby``. Daemons start only through the recorder's own launcher on a per-run home
+and a per-run database on the isolated test hub.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import pwd
+import secrets
+import subprocess
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import pytest
+from psycopg import sql
+
+from gobby.integrations.rtk import resolve_rtk, rtk_candidates
+from tests.contracts import pilot_replay, pilot_scan, recorder_v3, recorder_v3_isolation
+from tests.contracts.normalizers_v3 import Window
+from tests.contracts.pilot_replay import RecordedCase, RecordHooks
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon
+from tests.contracts.recorder_v3_isolation import (
+    NATIVE_MEMBERS,
+    SYSTEM_PATH_DIRS,
+    RemovalRefusedError,
+    RoleProvenanceError,
+)
+from tests.contracts.recorder_v3_redact import SecretRegistry, capture_grant_file, placeholder
+from tests.fixtures.external_write_audit import LOG_ENV, ROOT_ENV
+from tests.fixtures.gdaemon_binary import checkout_debug_dir
+
+CONTRACTS = Path(__file__).resolve().parent
+REPO_ROOT = CONTRACTS.parents[1]
+REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+PROVIDER_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY")
+REQUIRED_KEYS = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "TMPDIR",
+        "GOBBY_TEST_PROTECT",
+        "GOBBY_NATIVE_BIN_DIR",
+        "HOME",
+        "GOBBY_HOME",
+        "GOBBY_CONFIG",
+        "PYTHONPATH",
+        "GOBBY_E2E_OWNER_PID",
+        "GOBBY_E2E_OWNER_CREATE_TIME",
+        ROOT_ENV,
+        LOG_ENV,
+        *PROVIDER_KEYS,
+    }
+)
+RUN_ID_KEY = "GOBBY_E2E_RUN_ID"
+EDGE_KEYS = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE")
+FAMILY = "pilot_probe"
+WINDOW = Window(start=datetime(2026, 3, 1, tzinfo=UTC), end=datetime(2026, 3, 2, tzinfo=UTC))
+ROLE_CLASSES = ("agent", "mnt", "ix")
+
+
+def _run_home(tmp_path: Path) -> Path:
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    return home
+
+
+def _under(path: str, root: Path) -> bool:
+    return Path(path).resolve().is_relative_to(root.resolve())
+
+
+def _probe_corpus(root: Path, names: tuple[str, ...] = ("pilot_probe_status",)) -> Path:
+    """A synthetic shared family of operator status probes, as raw templates and a manifest."""
+    templates = root / "templates"
+    templates.mkdir(parents=True)
+    for name in names:
+        template = {
+            "schema_version": 3,
+            "name": name,
+            "kind": "http",
+            "family": FAMILY,
+            "backend": "up",
+            "credential": "operator",
+            "ledger_key": "HTTP GET /api/auth/status",
+            "request": {
+                "method": "GET",
+                "path": "/api/auth/status",
+                "query": {},
+                "headers": {},
+                "body": None,
+            },
+            "mask": [],
+        }
+        (templates / f"{name}.json").write_text(json.dumps(template))
+    manifest = {
+        "schema_version": 3,
+        "cases": [f"{name}.json" for name in names],
+        "families": {FAMILY: {"parity": "proxy", "origin": "python"}},
+        "shared_families": [FAMILY],
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    return root
+
+
+def test_daemon_env_equals_allowlist(tmp_path: Path) -> None:
+    home = _run_home(tmp_path)
+    run_root = home.parent
+    env = recorder_v3_isolation.isolated_daemon_env(home)
+    system_path = ":".join(SYSTEM_PATH_DIRS)
+    assert env.get("PATH") == f"{run_root / 'path-bin'}:{system_path}", "PATH is inherited"
+    optional = {RUN_ID_KEY} if RUN_ID_KEY in os.environ else set()
+    assert set(env) == REQUIRED_KEYS | optional, "the child map is not the allowlist"
+    assert env["HOME"] == env["GOBBY_HOME"] == str(home), "the homes are not the run home"
+    assert env["GOBBY_CONFIG"] == str(home / "config.yaml"), "the config is not the run's"
+    assert env["PYTHONPATH"] == str(REPO_ROOT / "src"), "PYTHONPATH names more than src"
+    assert env["GOBBY_NATIVE_BIN_DIR"] == str(run_root / "native-bin"), "bin dir not run-owned"
+    assert env["GOBBY_TEST_PROTECT"] == "1", "the protect guard is not set"
+    assert env["GOBBY_E2E_OWNER_PID"] == str(os.getpid()), "the owner pid is not this process"
+    assert all(env[key] == "" for key in PROVIDER_KEYS), "a provider key is not emptied"
+    assert env[ROOT_ENV] == str(REAL_HOME / ".gobby"), "the daemon audit watches another root"
+    assert _under(env[LOG_ENV], run_root), "the daemon audit log is outside the run root"
+    edge = {key: f"value-{key}" for key in EDGE_KEYS}
+    with_edge = recorder_v3_isolation.isolated_daemon_env(home, edge_variables=edge)
+    assert set(with_edge) == REQUIRED_KEYS | optional | set(EDGE_KEYS), "edge keys differ"
+    assert all(with_edge[key] == edge[key] for key in EDGE_KEYS), "an edge value is changed"
+
+
+def test_daemon_env_names_no_real_home_path(tmp_path: Path) -> None:
+    home = _run_home(tmp_path)
+    run_root = home.parent
+    env = recorder_v3_isolation.isolated_daemon_env(home)
+    for entry in env.get("PATH", "").split(":"):
+        assert entry in SYSTEM_PATH_DIRS or _under(entry, run_root), "a PATH entry is foreign"
+    real_gobby = str(REAL_HOME / ".gobby")
+    for key, value in env.items():
+        if key == ROOT_ENV:
+            continue  # names the tree the audit watches; nothing reads or writes through it
+        assert real_gobby not in value, f"{key} names a path under the real home's .gobby"
+
+
+def test_operator_passphrase_absent_in_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOBBY_SECRET_KEK_PASSPHRASE", secrets.token_urlsafe(32))
+    env = recorder_v3_isolation.isolated_daemon_env(_run_home(tmp_path))
+    names = sorted(env)  # compared by name only, so a failure never prints a value
+    assert "GOBBY_SECRET_KEK_PASSPHRASE" not in names, "the operator passphrase reaches the daemon"
+    assert not [name for name in names if "KEK" in name], "a key-encryption variable is passed"
+
+
+def test_native_bin_dir_is_run_owned_and_chunk_built(tmp_path: Path) -> None:
+    run_root = _run_home(tmp_path).parent
+    bin_dir = recorder_v3_isolation.prebuild_native_bin(run_root)
+    assert bin_dir.parent == run_root, "the native bin dir is not under the run root"
+    env = recorder_v3_isolation.isolated_daemon_env(run_root / ".gobby-home")
+    assert env["GOBBY_NATIVE_BIN_DIR"] == str(bin_dir), "the daemon is pointed elsewhere"
+    sources = recorder_v3_isolation.native_bin_sources(bin_dir)
+    assert set(sources) == set(NATIVE_MEMBERS), "a member is missing from the run's bin dir"
+    target = checkout_debug_dir(REPO_ROOT, os.environ).resolve()
+    for member, source in sources.items():
+        assert source.resolve().is_relative_to(target), f"{member} is not this checkout's build"
+        assert (bin_dir / member).read_bytes() == source.read_bytes(), f"{member} differs"
+
+
+def _e2e_listing(home: Path) -> dict[str, tuple[str, int, int]]:
+    return recorder_v3_isolation.subtree_listing(home / ".gobby" / "e2e")
+
+
+def test_recording_writes_nothing_under_real_gobby_home(tmp_path: Path) -> None:
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".gobby" / "e2e").mkdir(parents=True)
+    log = tmp_path / "control-audit.log"
+    with recorder_v3_isolation.observed_writes(fake_home, log) as audit:
+        (fake_home / ".gobby" / "written.txt").write_text("control")
+    assert audit is not None and audit.writes, "the observer misses a write under the home"
+    listed = _e2e_listing(fake_home)
+    with recorder_v3_isolation.observed_writes(fake_home, tmp_path / "e2e-audit.log") as audit:
+        (fake_home / ".gobby" / "e2e" / "proof.txt").write_text("control")
+    assert _e2e_listing(fake_home) != listed, "the listing misses a write in the e2e subtree"
+    assert audit is not None and not audit.writes, "the audit records the exempt subtree"
+    before = _e2e_listing(REAL_HOME)
+    recording = pilot_replay.record_family(
+        FAMILY, corpus_dir=_probe_corpus(tmp_path / "corpus"), scratch=tmp_path / "scratch"
+    )
+    assert [case.name for case in recording.cases] == ["pilot_probe_status"], "nothing recorded"
+    assert recording.in_process_writes == (), "the recorder wrote under the real .gobby"
+    assert recording.daemon_writes == (), "the daemon wrote under the real .gobby"
+    after = _e2e_listing(REAL_HOME)
+    added, removed = sorted(set(after) - set(before)), sorted(set(before) - set(after))
+    changed = sorted(key for key in set(after) & set(before) if after[key] != before[key])
+    assert after == before, f"e2e subtree changed: +{added} -{removed} ~{changed}"
+
+
+def test_denied_column_never_shown_under_all_columns() -> None:
+    entry = {"table": "config_store", "key": ["key"], "columns": "all", "order": "set"}
+    added = recorder_v3.table_delta(
+        [], [{"key": "a.b", "value": '"one"', "is_secret": False}], entry, window=WINDOW
+    )
+    assert added["added"] == [{"key": "a.b", "value": "@denied@", "is_secret": False}], (
+        "a denied column shows its value in an added image"
+    )
+    changed = recorder_v3.table_delta(
+        [{"key": "a.b", "value": '"one"'}], [{"key": "a.b", "value": '"two"'}], entry, window=WINDOW
+    )
+    assert changed["changed"] == [{"key": {"key": "a.b"}, "column": "value", "change": "changed"}]
+    channel = {**entry, "table": "comms_channels", "key": ["id"]}
+    removed = recorder_v3.table_delta([{"id": "c1", "config_json": {}}], [], channel, window=WINDOW)
+    assert removed["removed"] == [{"id": "c1", "config_json": "@denied@"}], "config_json shown"
+
+
+def test_canary_redacted_in_body_and_header_in_every_form() -> None:
+    registry = SecretRegistry()
+    canary = secrets.token_urlsafe(32)
+    registry.register(canary, "canary")
+    marker = placeholder("canary")
+    raw = canary.encode()
+    forms = (
+        canary,
+        quote(canary, safe=""),
+        base64.b64encode(raw).decode(),
+        base64.b64encode(raw).decode().rstrip("="),
+        base64.urlsafe_b64encode(raw).decode(),
+        base64.urlsafe_b64encode(raw).decode().rstrip("="),
+    )
+    for form in forms:
+        answer = {"body": f"before {form} after", "headers": {"x-canary": form}}
+        assert registry.redact(answer) == {
+            "body": f"before {marker} after",
+            "headers": {"x-canary": marker},
+        }, "a form of the canary survives in a body or a header"
+
+
+def test_grant_file_capture_is_path_only_and_declared_leaves_registered(tmp_path: Path) -> None:
+    registry = SecretRegistry()
+    token, signature, checksum = (
+        secrets.token_urlsafe(32),
+        secrets.token_hex(32),
+        secrets.token_hex(32),
+    )
+    password = secrets.token_urlsafe(32)
+    deployment = secrets.token_hex(8)
+    grant: dict[str, Any] = {
+        "managed_api_token": token,
+        "signature": signature,
+        "payload_checksum": checksum,
+        "deployment": {"token": deployment},
+        "capabilities": {
+            "postgres": {
+                "dsn": f"postgresql://gobby_agent_x_1:{password}@127.0.0.1:5432/run",
+                "mode": "rw",
+                "host": "127.0.0.1",
+            }
+        },
+    }
+    path = tmp_path / "grant.json"
+    path.write_text(json.dumps(grant))
+    leaves = (
+        "managed_api_token",
+        "signature",
+        "payload_checksum",
+        "capabilities.postgres.dsn#password",
+    )
+    capture = capture_grant_file(registry, path, leaves=leaves)
+    assert capture == {"path": str(path), "present": True}, "the grant file is not path-only"
+    values = {entry.value for entry in registry.entries()}
+    assert {token, signature, checksum, password} <= values, "a declared secret leaf is missing"
+    assert not {"rw", "127.0.0.1", deployment} & values, "a non-secret leaf is registered"
+
+
+def _seal_values() -> list[str]:
+    vector = json.loads(
+        (REPO_ROOT / "crates/gruntime/tests/fixtures/secret_seal_vector.json").read_text()
+    )
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+        elif isinstance(node, str) and node:
+            found.append(node)
+
+    walk(vector)
+    return found
+
+
+def test_scan_refuses_each_bad_fixture_and_passes_corpus() -> None:
+    proof = secrets.token_urlsafe(32)
+    bad = {
+        "agent token": "gobby-agent-v1." + secrets.token_urlsafe(24),
+        "browser token": "browser-testing." + secrets.token_hex(8),
+        "api key": "gobby_" + secrets.token_hex(20) + "AbCdEf",
+        "session cookie": "gobby_session=" + secrets.token_hex(16),
+        "bearer": "Bearer " + secrets.token_hex(16),
+        "set-cookie": "Set-Cookie: name=value",
+        "authorization header": '{"headers": {"Authorization": "x"}}',
+        "front-door header": '{"headers": {"X-Gobby-Front-Door": "x"}}',
+        "users path": "/Users/someone/file",
+        "home path": "/home/someone/file",
+        "private path": "/private/var/tmp/file",
+        "windows path": "C:\\Users\\file",
+        "proof value": proof,
+        "secret key": '{"api_key": "plain-value"}',
+    }
+    for shape, text in bad.items():
+        assert pilot_scan.find_shapes(text), f"the scan passes a {shape}"
+    for value in _seal_values():
+        assert pilot_scan.find_shapes(f'{{"v": {json.dumps(value)}}}'), "a seal value passes"
+    assert pilot_scan.scanned_dirs(), "the scan covers no directory"
+    assert pilot_scan.scan_dirs() == [], "the committed corpus does not pass the scan"
+
+
+def test_remove_under_refuses_path_outside_run_root(tmp_path: Path) -> None:
+    run_root = tmp_path / "run"
+    outside = tmp_path / "outside"
+    for directory in (run_root / "inner", outside):
+        directory.mkdir(parents=True)
+    with pytest.raises(RemovalRefusedError):
+        recorder_v3_isolation.remove_under(outside, run_root)
+    with pytest.raises(RemovalRefusedError):
+        recorder_v3_isolation.remove_under(run_root, run_root)
+    link = run_root / "link"
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(RemovalRefusedError):
+        recorder_v3_isolation.remove_under(link, run_root)
+    assert outside.is_dir(), "a refused removal removed its target"
+    recorder_v3_isolation.remove_under(run_root / "inner", run_root)
+    assert not (run_root / "inner").exists(), "a path under the run root is not removed"
+
+
+def _role_name(role_class: str, token: str) -> str:
+    if role_class == "ix":
+        return f"gobby_ix_{token}{secrets.token_hex(2)}_1"
+    return f"gobby_{role_class}_{token}{secrets.token_hex(10)}_1"
+
+
+@contextmanager
+def _provenance_run(recorded: tuple[str, ...], created: tuple[str, ...]) -> Iterator[Any]:
+    """A run database whose provenance tables record ``recorded``; ``created`` roles exist."""
+    with recorder_v3.open_run_database() as run, run.connect() as connection:
+        connection.execute("CREATE SCHEMA gobby_agent_auth")
+        for table in ("principal_bindings", "principal_audit_events", "orphan_revocation_retries"):
+            connection.execute(
+                sql.SQL("CREATE TABLE gobby_agent_auth.{} (role_name text)").format(
+                    sql.Identifier(table)
+                )
+            )
+        for name in recorded:
+            connection.execute(
+                "INSERT INTO gobby_agent_auth.principal_bindings (role_name) VALUES (%s)", (name,)
+            )
+        try:
+            for name in created:
+                connection.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(name)))
+            yield run
+        finally:
+            for name in created:
+                connection.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
+
+
+def _role_exists(run: Any, name: str) -> bool:
+    with run.connect() as connection:
+        row = connection.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (name,)).fetchone()
+    return row is not None
+
+
+def _token(run: Any) -> str:
+    return str(run.name).rsplit("_", 1)[1]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("role_class", ROLE_CLASSES)
+def test_role_cleanup_drops_recorded_role_and_keeps_control(role_class: str) -> None:
+    token = secrets.token_hex(6)
+    recorded, control = _role_name(role_class, token), _role_name(role_class, token)
+    with _provenance_run((recorded,), (recorded, control)) as run:
+        dropped = recorder_v3_isolation.cleanup_recorded_roles(run, run_token=_token(run))
+        assert dropped == [recorded], f"the recorded {role_class} role is not dropped"
+        assert not _role_exists(run, recorded), "the recorded role still exists"
+        assert _role_exists(run, control), "a role the run does not record was dropped"
+
+
+def test_rtk_unresolvable_under_daemon_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    planted_dir = tmp_path / "planted"
+    planted_dir.mkdir()
+    planted = planted_dir / "rtk"
+    planted.write_text("#!/bin/sh\necho rtk 0.0.0\n")
+    planted.chmod(0o755)
+    monkeypatch.setenv("GOBBY_RTK_BIN", str(planted))
+    monkeypatch.setenv("PATH", f"{planted_dir}:{os.environ.get('PATH', '')}")
+    home = _run_home(tmp_path)
+    env = recorder_v3_isolation.isolated_daemon_env(home)
+    assert "GOBBY_RTK_BIN" not in sorted(env), "the planted rtk override reaches the daemon"
+    for candidate in rtk_candidates(env=env, home=home):
+        assert candidate != planted, "the planted rtk is a candidate"
+        assert _under(str(candidate), home.parent) or str(candidate.parent) in SYSTEM_PATH_DIRS
+    assert resolve_rtk(env=env, home=home) is None, "an rtk resolves under the daemon env"
+
+
+SIBLING = "import json, os; print(json.dumps(dict(os.environ)))"
+
+
+def test_recording_leaves_os_environ_unchanged_and_sibling_clean(tmp_path: Path) -> None:
+    before = dict(os.environ)
+    seen: list[tuple[dict[str, str], RecorderDaemon]] = []
+
+    def spawn_sibling(case: RecordedCase, daemon: RecorderDaemon) -> None:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", SIBLING], capture_output=True, text=True, check=True
+        )
+        seen.append((json.loads(result.stdout), daemon))
+
+    recording = pilot_replay.record_family(
+        FAMILY,
+        corpus_dir=_probe_corpus(tmp_path / "corpus"),
+        scratch=tmp_path / "scratch",
+        hooks=RecordHooks(on_case=spawn_sibling),
+    )
+    assert recording.cases and seen, "no case was recorded with a sibling spawned"
+    assert _differing(dict(os.environ), before) == [], "the recording changed this environment"
+    for sibling, daemon in seen:
+        assert _differing(sibling, before) == [], "the sibling does not see the test's environment"
+        assert str(daemon.home) not in json.dumps(sibling), "the sibling sees the run home"
+
+
+def _differing(left: dict[str, str], right: dict[str, str]) -> list[str]:
+    """The names whose values differ, so a failure prints names and never a value."""
+    return sorted(name for name in left.keys() | right.keys() if left.get(name) != right.get(name))
+
+
+def test_launcher_backend_runs_readiness_bootstrap_with_live_audit(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    expected = [
+        sys.executable,
+        str(REPO_ROOT / "tests" / "e2e" / "readiness_bootstrap.py"),
+        "gobby.runner",
+        "--config",
+        str(config),
+    ]
+    assert recorder_v3_isolation.launcher_backend_command(config) == expected, (
+        "the launcher's backend is not the readiness bootstrap"
+    )
+    run_root = tmp_path / "run"
+    home = run_root / ".gobby-home"
+    with (
+        recorder_v3.open_run_database() as run,
+        recorder_v3_isolation.isolated_recorder_daemon(
+            run, run_root=run_root, audit_root=home
+        ) as daemon,
+    ):
+        assert daemon is not None and daemon.home == home, "the launcher started no daemon"
+        log = recorder_v3_isolation.daemon_write_log(run_root)
+        assert log.exists() and log.read_text().strip(), "the daemon's write audit is not live"
+
+
+@pytest.mark.integration
+def test_role_cleanup_runs_when_recording_raises() -> None:
+    token = secrets.token_hex(6)
+    recorded, control = _role_name("agent", token), _role_name("agent", token)
+    with _provenance_run((recorded,), (recorded, control)) as run:
+        with pytest.raises(RuntimeError, match="recording failed"):
+            with recorder_v3_isolation.role_cleanup(run, run_token=_token(run)):
+                raise RuntimeError("recording failed")
+        assert not _role_exists(run, recorded), "cleanup did not run when the body raised"
+        assert _role_exists(run, control), "cleanup dropped a role the run does not record"
+
+
+def test_role_cleanup_quotes_identifiers() -> None:
+    name = 'gobby_agent_x"; DROP ROLE postgres; --_1'
+    expected = [
+        sql.SQL("DROP OWNED BY {}").format(sql.Identifier(name)),
+        sql.SQL("DROP ROLE {}").format(sql.Identifier(name)),
+    ]
+    assert recorder_v3_isolation.role_drop_statements(name) == expected, (
+        "a role name is not passed as one quoted identifier"
+    )
+
+
+@pytest.mark.integration
+def test_role_cleanup_fails_run_on_unmatched_recorded_name() -> None:
+    token = secrets.token_hex(6)
+    matching, foreign = _role_name("agent", token), f"gobby_other_{token}_1"
+    with _provenance_run((matching, foreign), (matching, foreign)) as run:
+        with pytest.raises(RoleProvenanceError) as failure:
+            recorder_v3_isolation.cleanup_recorded_roles(run, run_token=_token(run))
+        assert failure.value.names == (foreign,), "the error does not name the unmatched role"
+        assert not _role_exists(run, matching), "the matching role was not dropped first"
+        assert _role_exists(run, foreign), "an unmatched recorded name was dropped"
+
+
+def test_launcher_passes_no_pipe_and_captures_hold_no_proof_shaped_value(tmp_path: Path) -> None:
+    files = recorder_v3_isolation.launcher_capture_files(tmp_path / "run")
+    assert len(files) >= 2, "the launcher lists no stdout and stderr capture file"
+    options = recorder_v3_isolation.popen_options()
+    assert options.get("stdin") is subprocess.DEVNULL, "the launcher opens a stdin pipe"
+    assert options.get("pass_fds") == () and options.get("close_fds") is True, "fds are passed"
+    assert subprocess.PIPE not in options.values(), "the launcher opens a pipe"
+    registries: list[SecretRegistry] = []
+    hits: list[str] = []
+
+    def inspect(case: RecordedCase, daemon: RecorderDaemon) -> None:
+        listed = recorder_v3_isolation.launcher_capture_files(daemon.home.parent)
+        assert listed and all(path.is_file() for path in listed), "a capture file is missing"
+        for path in listed:
+            text = registries[-1].redact(path.read_text(errors="replace"))
+            hits.extend(pilot_scan.proof_shape_hits(text, file=path.name, allowed=()))
+
+    recording = pilot_replay.record_family(
+        FAMILY,
+        corpus_dir=_probe_corpus(tmp_path / "corpus"),
+        scratch=tmp_path / "scratch",
+        hooks=RecordHooks(on_started=lambda _d, reg: registries.append(reg), on_case=inspect),
+    )
+    assert recording.cases, "no synthetic case was served"
+    assert hits == [], "a capture file holds an unregistered proof-shaped value"

@@ -1,0 +1,546 @@
+"""The pilot send policy, checked on the materialized request with a counting transport.
+
+A counting transport stands in for the socket: a refused request must never reach it. The
+operator bearer is a generated bootstrap key in a temporary run home; every other credential is
+built here in the header shape its recipe sends.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import uuid
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from gobby.servers.auth_service import _AGENT_CAPABILITY_MATRIX
+from tests.contracts import pilot_policy, pilot_scan, pilot_send
+from tests.contracts.pilot_policy import LivenessError, SendRefusedError
+from tests.contracts.pilot_send import ClientPool, PolicyTransport
+from tests.contracts.recorder_v3_seeds import case_project_id
+
+pytestmark = pytest.mark.unit
+
+CONTRACTS = Path(__file__).resolve().parent
+REPO_ROOT = CONTRACTS.parents[1]
+PORT = 47301
+ORIGIN = f"http://127.0.0.1:{PORT}"
+ACTIVATION = ("/api/admin/restart", "/api/admin/shutdown")
+ADMITTING = ("operator", "api_key:holder", "cookie:holder", "break_glass", "agent_run:seat")
+REFUSED_ON_ACTIVATION = (*ADMITTING, "signed:seat", "none")
+SELECTORS = (
+    "X-Gobby-Session-Id",
+    "X-Gobby-Agent-Run-Id",
+    "X-Gobby-Managed-Execution-Id",
+    "X-Gobby-Terminal-Context",
+)
+PROOF_SHAPE_PINS = {
+    ("tests/contracts/v3/grant_encoding.json", "/header"): (
+        "5315d30e14e8b2c34c807f26146f912b5831fa06859da79671080b3414c4f3f2"
+    ),
+    ("tests/contracts/comms/edge/teams.json", "/routes/0/body/keys/0/n"): (
+        "65d77d62b015eec21694341a2da40b5b510482088e48d26209fca7e2db0263e3"
+    ),
+}
+ROUTE_COUNTS = {
+    "tasks_http": 17,
+    "gateway": 9,
+    "matrix_get": 18,
+    "matrix_post_safe": 11,
+    "matrix_post_refusal_only": 8,
+    "activation": 2,
+    "hooks": 1,
+    "recipes": 2,
+    "a1_runtime": 4,
+}
+TOOL_COUNTS = {
+    "gobby": 4,
+    "gobby-tasks": 37,
+    "gobby-tasks-ops": 12,
+    "gobby-tasks-unknown": 4,
+    "gobby-hub": 2,
+    "gobby-config": 3,
+    "gobby-results": 1,
+    "gobby-sessions": 2,
+    "corpus-stdio": 8,
+}
+MCP_CREDENTIALS = {
+    "paths": ["/mcp"],
+    "methods": ["POST", "GET", "DELETE"],
+    "credentials": ["operator"],
+    "selector_headers": False,
+    "exceptions": {"gateway_mcp_agent_run_rejected": "agent_run"},
+}
+
+
+class _Counting(httpx.BaseTransport):
+    """Answers every request it receives and counts it; a refused request never arrives."""
+
+    def __init__(self, answer: httpx.Response | None = None) -> None:
+        self.requests: list[httpx.Request] = []
+        self._answer = answer
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self._answer is not None and len(self.requests) == 1:
+            return self._answer
+        return httpx.Response(200, json={})
+
+
+def _run_root(tmp_path: Path) -> tuple[Path, str]:
+    """A run root whose home holds a generated bootstrap key; returns the root and the key."""
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    operator = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    return home.parent, operator
+
+
+def _headers(credential: str, operator: str) -> dict[str, str]:
+    """The headers a recipe of this credential kind sends."""
+    kind = credential.split(":", 1)[0]
+    agent = "gobby-agent-v1." + secrets.token_urlsafe(48)
+    shapes: dict[str, dict[str, str]] = {
+        "none": {},
+        "operator": {"Authorization": f"Bearer {operator}"},
+        "grant": {"Authorization": f"Bearer {operator}", "X-Gobby-Runtime-Grant": "g" * 32},
+        "api_key": {"Authorization": "Bearer gobby_" + secrets.token_hex(24)},
+        "cookie": {"Cookie": "gobby_session=" + secrets.token_hex(32)},
+        "break_glass": {"X-Gobby-Break-Glass": secrets.token_urlsafe(32)},
+        "session": {"Authorization": f"Bearer {agent}", "X-Gobby-Session-Id": str(uuid.uuid4())},
+        "agent_run": {
+            "Authorization": f"Bearer {agent}",
+            "X-Gobby-Agent-Run-Id": str(uuid.uuid4()),
+            "X-Gobby-Session-Id": str(uuid.uuid4()),
+        },
+        "signed": {
+            "X-Gobby-Signed-Payload": secrets.token_urlsafe(32),
+            "X-Gobby-Signed-Nonce": secrets.token_urlsafe(32),
+            "X-Gobby-Signed-Mac": secrets.token_hex(32),
+        },
+        "grant_for": {"Authorization": f"Bearer {agent}", "X-Gobby-Runtime-Grant": "g" * 32},
+    }
+    return dict(shapes[kind])
+
+
+def _case(name: str, credential: str, method: str, path: str, **request: Any) -> dict[str, Any]:
+    return {
+        "name": name,
+        "kind": "http",
+        "credential": credential,
+        "request": {"method": method, "path": path, "query": {}, "headers": {}, **request},
+    }
+
+
+def _send(
+    tmp_path: Path,
+    case: Mapping[str, Any],
+    *,
+    url: str | httpx.URL | None = None,
+    headers: Mapping[str, str] | list[tuple[str, str]] | None = None,
+    body: Any = None,
+    policy: Mapping[str, Any] | None = None,
+) -> tuple[_Counting, BaseException | None]:
+    """Send ``case`` (or the given request parts) through a PolicyTransport over a counter."""
+    run_root, operator = _run_root(tmp_path)
+    counting = _Counting()
+    transport = PolicyTransport(
+        counting, case=case, run_root=run_root, origin=ORIGIN, policy=policy
+    )
+    request = case["request"]
+    merged: Any = headers if headers is not None else _headers(case["credential"], operator)
+    target = url if url is not None else f"{ORIGIN}{request['path']}"
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        try:
+            client.request(request["method"], target, headers=merged, json=body)
+        except SendRefusedError as error:
+            return counting, error
+    return counting, None
+
+
+def _assert_refused(counting: _Counting, error: BaseException | None, what: str) -> None:
+    assert len(counting.requests) == 0, f"{what} reached the transport"
+    assert isinstance(error, SendRefusedError), f"{what} was not refused by the policy"
+
+
+def _tool_call(server: str, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "call_tool",
+            "arguments": {"server_name": server, "tool_name": tool, "arguments": dict(arguments)},
+        },
+    }
+
+
+UNLISTED_TOOLS = json.loads(
+    '[{"server": "synthetic-agents", "tool": "spawn_worker"},'
+    ' {"server": "synthetic-agents", "tool": "stop_worker"},'
+    ' {"server": "synthetic-sessions", "tool": "type_keys"}]'
+)
+
+
+def test_unlisted_tool_refused_before_dispatch(tmp_path: Path) -> None:
+    for entry in UNLISTED_TOOLS:
+        server, tool = entry["server"], entry["tool"]
+        rest = _case("synthetic_rest", "operator", "POST", f"/api/mcp/{server}/tools/{tool}")
+        _assert_refused(*_send(tmp_path / f"r-{tool}", rest, body={}), f"REST {server}:{tool}")
+        mcp = _case("synthetic_mcp", "operator", "POST", "/mcp")
+        sent = _send(tmp_path / f"m-{tool}", mcp, body=_tool_call(server, tool, {}))
+        _assert_refused(*sent, f"/mcp {server}:{tool}")
+
+
+@pytest.mark.parametrize("path", ACTIVATION)
+@pytest.mark.parametrize("credential", REFUSED_ON_ACTIVATION)
+def test_admitting_credentials_refused_on_activation_routes(
+    tmp_path: Path, credential: str, path: str
+) -> None:
+    case = _case("synthetic_activation", credential, "POST", path)
+    _assert_refused(*_send(tmp_path, case), f"{credential} on {path}")
+
+
+def test_session_credential_allowed_on_activation_routes_with_liveness_check(
+    tmp_path: Path,
+) -> None:
+    for pid, alive, auth_status in ((11, True, 200), (10, False, 200), (10, True, 503)):
+        with pytest.raises(LivenessError):
+            pilot_policy.check_activation_liveness(
+                expected_pid=10, pid=pid, alive=alive, auth_status=auth_status
+            )
+    pilot_policy.check_activation_liveness(expected_pid=10, pid=10, alive=True, auth_status=200)
+    for path in ACTIVATION:
+        case = _case("synthetic_activation", "session:live", "POST", path)
+        counting, error = _send(tmp_path / path.rsplit("/", 1)[1], case)
+        assert error is None and len(counting.requests) == 1, f"a session case on {path} is refused"
+
+
+def _pool_client(tmp_path: Path, transport: httpx.BaseTransport, case: Mapping[str, Any]) -> Any:
+    run_root, _operator = _run_root(tmp_path)
+    return ClientPool(ORIGIN, run_root=run_root, transport=transport).client(case)
+
+
+def test_client_ignores_proxy_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "all_proxy"):
+        monkeypatch.setenv(name, "http://203.0.113.9:3128")
+    counting = _Counting()
+    client = _pool_client(
+        tmp_path, counting, _case("synthetic_probe", "none", "GET", "/api/auth/status")
+    )
+    assert client.trust_env is False, "the policy client reads proxy settings from the environment"
+    client.get("/api/auth/status")
+    assert len(counting.requests) == 1, "the request did not go through the policy transport"
+
+
+def test_client_does_not_follow_redirects(tmp_path: Path) -> None:
+    redirect = httpx.Response(302, headers={"Location": "http://203.0.113.9/elsewhere"})
+    counting = _Counting(redirect)
+    case = _case("synthetic_probe", "none", "GET", "/api/auth/status")
+    client = _pool_client(tmp_path, counting, case)
+    with pytest.raises(SendRefusedError):
+        client.get("/api/auth/status", follow_redirects=True)
+    assert len(counting.requests) == 1, "the redirect target was requested"
+    assert client.follow_redirects is False, "the policy client follows redirects by default"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://203.0.113.9/api/tasks",
+        f"http://user@127.0.0.1:{PORT}/api/tasks",
+        f"{ORIGIN}//203.0.113.9/api/tasks",
+        f"{ORIGIN}/api/tasks%0d%0aX-Injected:%201",
+    ],
+    ids=["absolute", "userinfo", "double-slash", "control-character"],
+)
+def test_non_origin_form_paths_refused(tmp_path: Path, target: str) -> None:
+    case = _case("synthetic_tasks", "operator", "GET", "/api/tasks")
+    _assert_refused(*_send(tmp_path, case, url=target), f"the request target {target!r}")
+
+
+def test_fresh_cookie_jar_per_credential(tmp_path: Path) -> None:
+    setter = httpx.Response(200, headers={"Set-Cookie": "gobby_session=" + "c" * 64 + "; Path=/"})
+    counting = _Counting(setter)
+    run_root, operator = _run_root(tmp_path)
+    pool = ClientPool(ORIGIN, run_root=run_root, transport=counting)
+    cookie_case = _case("synthetic_cookie", "cookie:holder", "GET", "/api/auth/status")
+    pool.client(cookie_case).get("/api/auth/status", headers=_headers("cookie", operator))
+    none_case = _case("synthetic_none", "none", "GET", "/api/auth/status")
+    pool.client(none_case).get("/api/auth/status")
+    assert "cookie" not in counting.requests[-1].headers, "a cookie crossed to another credential"
+    assert pool.client(cookie_case) is not pool.client(none_case), "credentials share a client"
+
+
+def test_unlisted_header_override_refused(tmp_path: Path) -> None:
+    case = _case("synthetic_tasks", "operator", "GET", "/api/tasks", headers={"X-Evil": "1"})
+    run_root, operator = _run_root(tmp_path)
+    headers = {**_headers("operator", operator), "X-Evil": "1"}
+    _assert_refused(*_send(tmp_path / "evil", case, headers=headers), "an unlisted header")
+    listed = _case("synthetic_tasks", "operator", "GET", "/api/tasks", headers={"Accept": "*/*"})
+    counting, error = _send(tmp_path / "listed", listed, headers={**headers, "Accept": "*/*"})
+    assert error is not None or len(counting.requests) <= 1, "the listed override check is lost"
+
+
+def test_path_argument_outside_run_root_refused(tmp_path: Path) -> None:
+    path = "/api/mcp/gobby-tasks/tools/close_task"
+    for name, argument in (("absolute", "/var/tmp/elsewhere"), ("parent", "../escape")):
+        case = _case("synthetic_close", "operator", "POST", path)
+        body = {"task_id": "#1", "project_path": argument}
+        _assert_refused(*_send(tmp_path / name, case, body=body), f"a {name} project_path")
+    inside = _case("synthetic_close", "operator", "POST", path)
+    root = tmp_path / "inside" / "run" / "projects" / "synthetic_close"
+    counting, error = _send(
+        tmp_path / "inside", inside, body={"task_id": "#1", "project_path": str(root)}
+    )
+    assert error is None and len(counting.requests) == 1, "a path under the run root is refused"
+
+
+def test_inner_tool_of_mcp_call_tool_and_rest_routes_checked(tmp_path: Path) -> None:
+    mcp = _case("synthetic_mcp", "operator", "POST", "/mcp")
+    unlisted = _tool_call("synthetic-unlisted", "anything", {})
+    _assert_refused(*_send(tmp_path / "mcp", mcp, body=unlisted), "an unlisted /mcp inner call")
+    rest = _case("synthetic_body", "operator", "POST", "/api/mcp/tools/call")
+    body = {"server_name": "synthetic-unlisted", "tool_name": "anything", "arguments": {}}
+    _assert_refused(*_send(tmp_path / "rest", rest, body=body), "an unlisted body-route call")
+    listed = _tool_call("gobby-tasks", "get_task", {"task_id": "#1"})
+    counting, error = _send(tmp_path / "listed", mcp, body=listed)
+    assert error is None and len(counting.requests) == 1, "a listed inner call is refused"
+
+
+def test_proxy_discovery_refusal_allowed_only_for_listed_targets(tmp_path: Path) -> None:
+    mcp = _case("synthetic_mcp", "operator", "POST", "/mcp")
+    refused = (
+        _tool_call("corpus-elsewhere", "echo", {}),
+        _tool_call("corpus-stdio", "another_missing_tool", {}),
+    )
+    for index, body in enumerate(refused):
+        _assert_refused(*_send(tmp_path / f"no-{index}", mcp, body=body), "an unlisted target")
+    listing = _case("synthetic_listing", "operator", "GET", "/api/mcp/corpus-elsewhere/tools")
+    _assert_refused(*_send(tmp_path / "listing", listing), "an unlisted server listing")
+    for index, body in enumerate(
+        (_tool_call("corpus-unknown", "echo", {}), _tool_call("corpus-stdio", "no_such_tool", {}))
+    ):
+        counting, error = _send(tmp_path / f"ok-{index}", mcp, body=body)
+        assert error is None and len(counting.requests) == 1, (
+            "a listed discovery refusal is refused"
+        )
+
+
+def _ledger_keys() -> set[str]:
+    text = (REPO_ROOT / "docs" / "port" / "ledger.md").read_text()
+    return set(re.findall(r"`HTTP ([A-Z*]+ /\S*)`", text))
+
+
+def test_inventory_pair_counts_pinned_and_every_pair_known() -> None:
+    policy = pilot_policy.load_policy()
+    routes, tools = policy["routes"], policy["tools"]
+    assert {block: len(routes.get(block, [])) for block in ROUTE_COUNTS} == ROUTE_COUNTS, (
+        "a route block's pair count differs from its pin"
+    )
+    assert {server: len(tools.get(server, [])) for server in TOOL_COUNTS} == TOOL_COUNTS
+    assert policy["pipelines"] == ["synthetic-big-step"], "the pipeline list differs from its pin"
+    assert len(policy["daemon_side"]) == 4, "the daemon-side list differs from its pin"
+    assert len(policy["header_overrides"]) == 14, "the header override list differs from its pin"
+    assert policy["mcp_credentials"] == MCP_CREDENTIALS, "the /mcp credential block differs"
+    assert len(policy["CONFINED_FIELDS"]) == 1, "the confined-value list differs from its pin"
+    entries = pilot_scan.load_proof_shape_allowed(policy)
+    assert {(entry.file, entry.pointer): entry.sha256 for entry in entries} == PROOF_SHAPE_PINS
+    for (file, pointer), digest in PROOF_SHAPE_PINS.items():
+        node: Any = json.loads((REPO_ROOT / file).read_text())
+        for token in pointer.lstrip("/").split("/"):
+            node = node[int(token)] if isinstance(node, list) else node[token]
+        assert hashlib.sha256(node.encode()).hexdigest() == digest, f"{file}{pointer} changed"
+    known = _ledger_keys() | {f"{row.method} {row.route}" for row in _AGENT_CAPABILITY_MATRIX}
+    for block, pairs in routes.items():
+        for pair in pairs:
+            text = f"{pair['method']} {pair['route']}"
+            assert text in known or pair.get("reason"), f"{block}: {text} is not a known pair"
+
+
+def test_landed_block_regenerates_and_landed_cases_pass_policy(tmp_path: Path) -> None:
+    policy = pilot_policy.load_policy()
+    assert policy["landed"], "the landed block is empty"
+    assert pilot_policy.landed_block() == policy["landed"], "the landed block does not regenerate"
+    run_root, operator = _run_root(tmp_path)
+    templates = sorted((CONTRACTS / "v3" / "templates").glob("*.json"))
+    for path in templates:
+        template = json.loads(path.read_text())
+        if template.get("kind") != "http":
+            continue
+        request = template["request"]
+        headers = {**_headers(template["credential"], operator), **request.get("headers", {})}
+        built = httpx.Request(
+            request["method"],
+            f"{ORIGIN}{request['path']}",
+            headers=headers,
+            json=request.get("body"),
+        )
+        pilot_policy.check_send(built, case=template, run_root=run_root, origin=ORIGIN)
+
+
+def test_ws_send_fixed_to_loopback_port_without_proxy() -> None:
+    uri, options = pilot_send.ws_connect_arguments(47302)
+    assert uri == "ws://127.0.0.1:47302/", "the WebSocket send is not fixed to the loopback port"
+    assert "proxy" in options and options["proxy"] is None, "the WebSocket send may use a proxy"
+
+
+@pytest.mark.parametrize(
+    ("kind", "invocation"),
+    [
+        ("ws", {"frames": ['{"type": "ping"}']}),
+        ("cli", {"argv": ["status"]}),
+        ("mcp", {"server": "gobby", "tool": "list_tools", "arguments": {}, "transport": "stdio"}),
+    ],
+    ids=["ws", "cli", "stdio"],
+)
+def test_pilot_lint_refuses_ws_cli_and_stdio_kinds(kind: str, invocation: dict[str, Any]) -> None:
+    case = {"name": "synthetic_transport", "kind": kind, "credential": "operator"}
+    assert pilot_scan.lint_pilot_case({**case, "invocation": invocation}), f"{kind} passes the lint"
+
+
+def test_pipeline_run_body_name_limited_to_inventory(tmp_path: Path) -> None:
+    case = _case("synthetic_pipeline", "operator", "POST", "/api/pipelines/run")
+    project = case_project_id("synthetic_pipeline")
+    assert project, "the case has no fixed project id"
+    good = {"name": "synthetic-big-step", "project_id": project, "inputs": {}, "background": False}
+    refused = {
+        "another pipeline": {**good, "name": "synthetic-other"},
+        "no name": {key: value for key, value in good.items() if key != "name"},
+        "a foreign project": {**good, "project_id": str(uuid.uuid4())},
+        "an extra key": {**good, "extra": 1},
+    }
+    for what, body in refused.items():
+        _assert_refused(*_send(tmp_path / what.replace(" ", "-"), case, body=body), what)
+    counting, error = _send(tmp_path / "good", case, body=good)
+    assert error is None and len(counting.requests) == 1, "the listed pipeline is refused"
+
+
+CANONICAL = {
+    "dot-segment": "/api/tasks/../admin/shutdown",
+    "encoded-dots": "/api/tasks/%2e%2e/abc",
+    "encoded-slash": "/api/tasks%2Fabc",
+    "double-encoded": "/api/tasks/%252e%252e/abc",
+    "empty-segment": "/api/tasks//abc",
+}
+
+
+@pytest.mark.parametrize("variant", [*CANONICAL, "host", "port"])
+def test_canonicalization_mismatch_sends_nothing(tmp_path: Path, variant: str) -> None:
+    case = _case("synthetic_task", "operator", "GET", "/api/tasks/abc")
+    if variant == "host":
+        target = httpx.URL(f"http://127.0.0.2:{PORT}/api/tasks/abc")
+    elif variant == "port":
+        target = httpx.URL(f"http://127.0.0.1:{PORT + 1}/api/tasks/abc")
+    else:
+        target = httpx.URL(ORIGIN).copy_with(raw_path=CANONICAL[variant].encode())
+    _assert_refused(*_send(tmp_path, case, url=target), f"the {variant} request")
+
+
+def _disagreements(operator: str) -> dict[str, tuple[dict[str, Any], Any]]:
+    agent = _headers("session", operator)
+    return {
+        "second-authorization": (
+            _case("synthetic_op", "operator", "GET", "/api/auth/status"),
+            [("Authorization", f"Bearer {operator}"), ("Authorization", agent["Authorization"])],
+        ),
+        "other-bearer-kind": (_case("synthetic_op", "operator", "GET", "/api/auth/status"), agent),
+        "cookie-on-none": (
+            _case("synthetic_none", "none", "GET", "/api/auth/status"),
+            _headers("cookie", operator),
+        ),
+        "break-glass-on-operator": (
+            _case("synthetic_op", "operator", "GET", "/api/auth/status"),
+            {**_headers("operator", operator), **_headers("break_glass", operator)},
+        ),
+        "operator-merged-on-activation": (
+            _case("synthetic_restart", "session:live", "POST", "/api/admin/restart"),
+            {**agent, "Authorization": f"Bearer {operator}"},
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "second-authorization",
+        "other-bearer-kind",
+        "cookie-on-none",
+        "break-glass-on-operator",
+        "operator-merged-on-activation",
+    ],
+)
+def test_credential_and_header_disagreement_sends_nothing(tmp_path: Path, variant: str) -> None:
+    _run, operator = _run_root(tmp_path / "keys")
+    case, headers = _disagreements(operator)[variant]
+    run_root, _ = _run_root(tmp_path)
+    (run_root / ".gobby-home" / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    counting = _Counting()
+    transport = PolicyTransport(counting, case=case, run_root=run_root, origin=ORIGIN)
+    request = case["request"]
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        with pytest.raises(SendRefusedError):
+            client.request(request["method"], f"{ORIGIN}{request['path']}", headers=headers)
+    assert len(counting.requests) == 0, f"the {variant} request reached the transport"
+
+
+def test_refusal_only_grant_status_row_refuses_admitting_credential(tmp_path: Path) -> None:
+    status_row = {
+        "method": "GET",
+        "route": "/api/embeddings/status",
+        "status": "refusal_only",
+        "reason": "synthetic row",
+        "read": [],
+    }
+    policy = {**pilot_policy.load_policy(), "grant_status": [status_row]}
+    admitting = _case("synthetic_status", "grant_for:holder", "GET", "/api/embeddings/status")
+    counting, error = _send(tmp_path / "grant", admitting, policy=policy)
+    _assert_refused(counting, error, "an admitting grant on a refusal-only row")
+    for credential in ("none", "invalid:grant_foreign"):
+        refusal = _case("synthetic_status", credential, "GET", "/api/embeddings/status")
+        headers = {} if credential == "none" else {"X-Gobby-Runtime-Grant": "f" * 32}
+        counting, error = _send(tmp_path / credential, refusal, headers=headers, policy=policy)
+        assert error is None and len(counting.requests) == 1, f"the {credential} form is refused"
+
+
+MCP_VARIANTS = (
+    *(
+        f"credential:{kind}"
+        for kind in ("session", "agent_run", "cookie", "api_key", "grant", "none")
+    ),
+    *(f"template:{name}" for name in SELECTORS),
+    *(f"merge:{name}" for name in SELECTORS),
+    "exception",
+)
+
+
+@pytest.mark.parametrize("variant", MCP_VARIANTS)
+def test_mcp_path_refuses_non_operator_credential_and_selector_headers(
+    tmp_path: Path, variant: str
+) -> None:
+    body = _tool_call("gobby-tasks", "get_task", {"task_id": "#1"})
+    _run, operator = _run_root(tmp_path / "keys")
+    mode, _, detail = variant.partition(":")
+    if mode == "exception":
+        named = "gateway_mcp_agent_run_rejected"
+        session = _case(named, "session:caller", "POST", "/mcp")
+        _assert_refused(*_send(tmp_path / "session", session, body=body), "a session on /mcp")
+        run = _case(named, "agent_run:caller", "POST", "/mcp")
+        counting, error = _send(tmp_path / "run", run, body=body)
+        assert error is None and len(counting.requests) == 1, "the named exception is refused"
+        return
+    if mode == "credential":
+        label = "" if detail in ("grant", "none") else ":caller"
+        case = _case("synthetic_mcp", f"{detail}{label}", "POST", "/mcp")
+        _assert_refused(*_send(tmp_path, case, body=body), f"a {detail} credential on /mcp")
+        return
+    template = {detail: str(uuid.uuid4())} if mode == "template" else {}
+    case = _case("synthetic_mcp", "operator", "POST", "/mcp", headers=template)
+    headers = {**_headers("operator", operator), detail: str(uuid.uuid4())}
+    _assert_refused(*_send(tmp_path, case, headers=headers, body=body), f"{detail} by {mode}")

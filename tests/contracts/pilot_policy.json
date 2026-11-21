@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "routes": {},
+  "tools": {},
+  "landed": {},
+  "pipelines": [],
+  "daemon_side": [],
+  "header_overrides": [],
+  "mcp_credentials": {},
+  "RESPONSE_SECRET_FIELDS": [],
+  "GRANT_FILE_SECRET_LEAVES": [],
+  "CONFINED_FIELDS": [],
+  "proof_shape_allowed": [],
+  "after_pass_observation": {},
+  "grant_status": [],
+  "role_issuers": {},
+  "backend_twins": [],
+  "global_state": [],
+  "gateway_cases": [],
+  "transport_pairs": [],
+  "cannot_record": []
+}

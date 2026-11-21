@@ -1,0 +1,533 @@
+"""The secret registry and its seeding, secret lengths, the writer, the scan scope, and the
+disposition table with its loader's refusals.
+
+Every secret here is generated at run time. Schema checks read ``information_schema`` of a
+per-run database on the isolated test hub, migrated by the checkout's own schema build.
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import json
+import re
+import secrets
+import shutil
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, quote_plus
+
+import httpx
+import pytest
+
+from tests.contracts import (
+    pilot_replay,
+    pilot_scan,
+    pilot_writer,
+    recorder_v3,
+    recorder_v3_credentials,
+    recorder_v3_redact,
+    secret_dispositions,
+)
+from tests.contracts.normalizers_v3 import Window
+from tests.contracts.pilot_replay import RecordedCase, RecordHooks
+from tests.contracts.pilot_writer import WriteRefusedError
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon, _apply_schema
+from tests.contracts.recorder_v3_credentials import (
+    CREDENTIAL_KINDS,
+    INVALID_FORMS,
+    VALUELESS,
+    RecipeContext,
+)
+from tests.contracts.recorder_v3_redact import (
+    MIN_SECRET_CHARS,
+    SecretRegistry,
+    SecretTooShortError,
+    placeholder,
+)
+from tests.contracts.secret_dispositions import RULES, SELECTING_RULES, DispositionError
+from tests.fixtures.hub_guard import TEST_HUB_PORT, TEST_HUB_USER
+
+CONTRACTS = Path(__file__).resolve().parent
+REPO_ROOT = CONTRACTS.parents[1]
+MIGRATION = REPO_ROOT / "crates/gcore/assets/schema/migrations/482_query_readonly_role.sql"
+SEAL_VECTOR = REPO_ROOT / "crates/gruntime/tests/fixtures/secret_seal_vector.json"
+WINDOW = Window(start=datetime(2026, 3, 1, tzinfo=UTC), end=datetime(2026, 3, 2, tzinfo=UTC))
+EXPECTED_TARGETS = {
+    CONTRACTS / "v3",
+    CONTRACTS / "gateway",
+    CONTRACTS / "comms" / "edge",
+    CONTRACTS / "realdata",
+    CONTRACTS / "secret_dispositions.json",
+    CONTRACTS / "pilot_policy.json",
+    CONTRACTS / "pilot_normalizer_vectors.json",
+}
+EXPLICIT_SHOWS = {
+    ("public", "config_store", "is_secret"),
+    ("gobby_agent_auth", "principal_bindings", "credential_generation"),
+    ("gobby_agent_auth", "principal_audit_events", "credential_generation"),
+}
+PRESENCE_COLUMNS = {
+    ("public", "tasks", "closed_commit_sha"),
+    ("public", "task_comments", "author"),
+    ("public", "task_lifecycle_events", "by_actor"),
+}
+NON_TEXT_TYPES = (
+    "uuid",
+    "smallint",
+    "integer",
+    "bigint",
+    "boolean",
+    "date",
+    "numeric",
+    "timestamp with time zone",
+    "timestamp without time zone",
+)
+
+
+def _run_url() -> str:
+    """A run database URL on the isolated hub, built from the guard's constants."""
+    return (
+        f"postgresql://{TEST_HUB_USER}:{TEST_HUB_USER}@127.0.0.1:{TEST_HUB_PORT}/"
+        f"gobby_harness_1_{secrets.token_hex(6)}"
+    )
+
+
+def _values(registry: SecretRegistry) -> set[str]:
+    return {entry.value for entry in registry.entries()}
+
+
+def test_response_secret_fields_enter_registry_before_normalization() -> None:
+    token = secrets.token_urlsafe(32)
+    cookie = secrets.token_hex(32)
+    response = httpx.Response(
+        200,
+        headers={"Set-Cookie": f"gobby_session={cookie}; Path=/"},
+        json={"url": f"http://127.0.0.1:1/sign-in?token={token}", "token": token},
+    )
+    fields = [
+        {"route": "POST /api/auth/sign-in-link", "pointer": "/token", "kind": "sign_in_token"},
+        {"route": "POST /api/auth/sign-in-link", "header": "set-cookie", "kind": "cookie"},
+    ]
+    registry = SecretRegistry()
+    recorder_v3_redact.capture_response_secrets(
+        registry, response, route="POST /api/auth/sign-in-link", fields=fields
+    )
+    assert token in _values(registry), "a declared response field is not registered"
+    assert cookie in _values(registry), "a Set-Cookie value is not registered"
+    redacted = registry.redact(response.json())
+    assert token not in json.dumps(redacted), "the captured value survives redaction"
+
+
+def test_writer_refuses_registry_value_and_leaves_no_file(tmp_path: Path) -> None:
+    registry = SecretRegistry()
+    value = secrets.token_urlsafe(32)
+    registry.register(value, "probe")
+    path = tmp_path / "case.json"
+    with pytest.raises(WriteRefusedError):
+        pilot_writer.write_committed(path, {"body": {"note": value}}, registry=registry)
+    assert list(tmp_path.iterdir()) == [], "a refused write left a file behind"
+    pilot_writer.write_committed(path, {"body": {"note": placeholder("probe")}}, registry=registry)
+    assert path.read_text() == pilot_writer.serialize({"body": {"note": placeholder("probe")}})
+
+
+def test_scan_covers_exactly_writer_target_dirs() -> None:
+    targets = set(pilot_writer.TARGET_DIRS)
+    assert CONTRACTS / "v3" in targets, "the writer's targets miss the v3 corpus"
+    assert targets == EXPECTED_TARGETS, "the writer's targets differ from the corpus dirs"
+    assert set(pilot_scan.scanned_dirs()) == targets, "the scan covers other directories"
+
+
+WRITE_METHODS = {"write_text", "write_bytes", "mkdir", "touch", "symlink_to", "rename", "replace"}
+TARGET_WORDS = re.compile(r"v3|corpus|comms|edge|gateway|realdata|target|contracts", re.I)
+
+
+def _writes_into_targets(source: str) -> list[str]:
+    hits: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in WRITE_METHODS:
+            receiver = ast.unparse(func.value)
+        elif isinstance(func, ast.Name) and func.id == "open" and len(node.args) > 1:
+            mode = ast.unparse(node.args[1])
+            if not re.search(r"[wax+]", mode):
+                continue
+            receiver = ast.unparse(node.args[0])
+        else:
+            continue
+        if TARGET_WORDS.search(receiver):
+            hits.append(f"line {node.lineno}: {receiver}")
+    return hits
+
+
+def test_no_other_module_writes_into_target_dirs() -> None:
+    assert pilot_writer.TARGET_DIRS, "the writer names no target directory"
+    offenders: dict[str, list[str]] = {}
+    for path in sorted(CONTRACTS.rglob("*.py")):
+        if path.name == "pilot_writer.py" or path.name.startswith("test_"):
+            continue
+        hits = _writes_into_targets(path.read_text())
+        if hits:
+            offenders[str(path.relative_to(CONTRACTS))] = hits
+    assert offenders == {}, "a module other than the writer writes into a target directory"
+
+
+@contextmanager
+def _schema_columns(tmp_path: Path) -> Iterator[dict[tuple[str, str], dict[str, str]]]:
+    """The migrated schema's columns and types, ``{(schema, table): {column: data_type}}``."""
+    home = tmp_path / "schema-home"
+    home.mkdir(parents=True, exist_ok=True)
+    with recorder_v3.open_run_database() as run:
+        _apply_schema(run.url, home)
+        with run.connect() as connection:
+            rows = connection.execute(
+                "SELECT table_schema, table_name, column_name, data_type"
+                " FROM information_schema.columns"
+                " WHERE table_schema IN ('public', 'gobby_agent_auth')"
+            ).fetchall()
+        columns: dict[tuple[str, str], dict[str, str]] = {}
+        for schema, table, column, data_type in rows:
+            columns.setdefault((schema, table), {})[column] = data_type
+        yield columns
+
+
+WHOLE_TABLES = {
+    ("public", "secrets"),
+    ("public", "secret_key_material"),
+    ("public", "api_keys"),
+    ("public", "auth_sessions"),
+}
+
+
+def test_disposition_names_exist_in_migrated_schema(tmp_path: Path) -> None:
+    table = secret_dispositions.load_dispositions()
+    assert table.entries, "the disposition table is empty"
+    assert set(table.whole_tables) >= WHOLE_TABLES, "the four whole tables are not held"
+    with _schema_columns(tmp_path) as columns:
+        missing = sorted(
+            f"{entry.schema}.{entry.table}.{entry.column}"
+            for entry in table.entries
+            if entry.column not in columns.get((entry.schema, entry.table), {})
+        )
+        assert missing == [], "an entry names a column the migrated schema lacks"
+        assert all(pair in columns for pair in table.whole_tables), "a whole table is absent"
+
+
+def test_every_column_of_exported_tables_has_disposition(tmp_path: Path) -> None:
+    table = secret_dispositions.load_dispositions()
+    selected = [entry for entry in table.entries if entry.realdata in SELECTING_RULES]
+    assert selected, "no table has a selected column"
+    exported = {(entry.schema, entry.table) for entry in selected}
+    with _schema_columns(tmp_path) as columns:
+        for schema_table in sorted(exported):
+            named = {
+                entry.column
+                for entry in table.entries
+                if (entry.schema, entry.table) == schema_table
+            }
+            assert named == set(columns[schema_table]), f"{schema_table} entries differ"
+
+
+def test_recorder_denylist_regenerates_from_table() -> None:
+    generated = secret_dispositions.recorder_denylist()
+    assert generated, "the generated recorder denylist is empty"
+    assert generated == recorder_v3_redact.denylist(), "the recorder's denylist is not generated"
+
+
+def _parse_482() -> tuple[set[tuple[str, str]], str, set[tuple[str, str]]]:
+    text = MIGRATION.read_text()
+    listed = re.search(r"relname NOT IN \(([^)]*)\)", text)
+    regex = re.search(r"attname !~ '([^']*)'", text)
+    pair_block = text.split("a.attname) NOT IN (", 1)[-1].split(");", 1)[0]
+    pairs = re.findall(r"\('([a-z_]+)', '([a-z_]+)'\)", pair_block)
+    assert listed and regex and len(pairs) == 10, "the migration no longer parses"
+    tables = {("public", name) for name in re.findall(r"'([a-z_]+)'", listed.group(1))}
+    return tables, regex.group(1), set(pairs)
+
+
+def test_table_matches_migration_482() -> None:
+    tables, regex, pairs = _parse_482()
+    table = secret_dispositions.load_dispositions()
+    assert set(table.whole_tables) == tables, "the whole tables differ from the migration"
+    assert table.column_regex == regex, "the column regex differs from the migration"
+    denied = {
+        (entry.table, entry.column)
+        for entry in table.entries
+        if entry.schema == "public" and entry.recorder == "deny"
+    }
+    assert pairs <= denied, "a pair of the migration is not denied"
+    explicit = {(table_name, column) for _schema, table_name, column in table.explicit_pairs}
+    assert explicit == pairs, "the explicit pairs differ from the migration"
+
+
+def test_compound_token_components_and_encodings_replaced() -> None:
+    first, second = secrets.token_urlsafe(16), secrets.token_hex(12)
+    token = f"gobby-agent-v1.{first}.{second}"
+    registry = SecretRegistry()
+    registry.register(token, "agent_token")
+    marker = placeholder("agent_token")
+    texts = {
+        "component one": f"seen {first} here",
+        "component two": f"seen {second} here",
+        "quote_plus": f"seen {quote_plus(token)} here",
+        "quote": f"seen {quote(token, safe='')} here",
+        "base64": f"seen {base64.b64encode(token.encode()).decode()} here",
+    }
+    for what, text in texts.items():
+        assert registry.redact(text) == f"seen {marker} here", f"the {what} form survives"
+    assert registry.redact("gobby-agent-v1 prefix") == "gobby-agent-v1 prefix", "a short part"
+
+
+def test_request_template_with_secret_refused(tmp_path: Path) -> None:
+    registry = SecretRegistry()
+    value = secrets.token_urlsafe(32)
+    registry.register(value, "probe")
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    template = {
+        "request": {"method": "GET", "path": "/api/auth/status", "headers": {"X-Note": value}}
+    }
+    with pytest.raises(WriteRefusedError):
+        pilot_writer.write_committed(templates / "probe.json", template, registry=registry)
+    header = {"request": {"headers": {"Authorization": placeholder("probe")}}}
+    with pytest.raises(WriteRefusedError):
+        pilot_writer.write_committed(templates / "header.json", header, registry=registry)
+    assert list(templates.iterdir()) == [], "a refused template was written"
+
+
+def _seal_values() -> list[tuple[str, str]]:
+    vector = json.loads(SEAL_VECTOR.read_text())
+    found: list[tuple[str, str]] = []
+
+    def walk(node: Any, where: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                walk(value, f"{where}/{key}")
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                walk(value, f"{where}/{index}")
+        elif isinstance(node, str) and node:
+            found.append((where, node))
+
+    walk(vector, "")
+    return found
+
+
+def test_seal_plaintext_only_in_source_fixture(tmp_path: Path) -> None:
+    values = dict(_seal_values())
+    plaintext = values["/secret_plaintext"]
+    target = tmp_path / "v3"
+    target.mkdir()
+    copy = target / "comms_webhook_verify.json"
+    shutil.copy(CONTRACTS / "v3" / "comms_webhook_verify.json", copy)
+    case = json.loads(copy.read_text())
+    copy.write_text(json.dumps({**case, "response": {**case["response"], "body": plaintext}}))
+    hits = pilot_scan.scan_dirs([target])
+    assert hits, "the scan passes a planted seal plaintext"
+    assert any("secret_seal_vector" in hit for hit in hits), "the hit does not name the vector"
+    for where, value in values.items():
+        (target / "comms_webhook_verify.json").write_text(json.dumps({**case, "mask": [value]}))
+        assert pilot_scan.scan_dirs([target]), f"the scan passes the seal value at {where}"
+    listed = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "grep", "-l", "-F", "-e", plaintext],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    assert listed == [str(SEAL_VECTOR.relative_to(REPO_ROOT))], "the plaintext is elsewhere"
+
+
+def test_denied_primary_key_regression() -> None:
+    entry = {
+        "table": "api_keys",
+        "key": ["id"],
+        "columns": "all",
+        "order": "set",
+        "normalizers": {"id": "uuid_ordinal"},
+    }
+    row = {"id": "0e9d8c7b-6a59-4f3e-8d2c-1b0a9f8e7d6c", "key_hash": secrets.token_hex(32)}
+    delta = recorder_v3.table_delta([], [row], entry, window=WINDOW)
+    assert delta["added"] == [{"id": "@uuid:1@", "key_hash": "@denied@"}], (
+        "a denied table's row shows a raw value or a raw key"
+    )
+
+
+def _context(tmp_path: Path) -> RecipeContext:
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    operator = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    client = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})))
+    return RecipeContext(run_home=home, client=client, operator=operator, registry=SecretRegistry())
+
+
+def test_every_fixture_owned_secret_has_minimum_length(tmp_path: Path) -> None:
+    owned = recorder_v3_credentials.fixture_owned_secrets(_context(tmp_path))
+    forms = {f"invalid:{form}" for form in INVALID_FORMS} - VALUELESS
+    expected = set(CREDENTIAL_KINDS) | forms | {"test_user_password", "config_secret_value"}
+    assert set(owned) >= expected, "a value-bearing recipe kind or form is not enumerated"
+    short = sorted(name for name, value in owned.items() if len(value) < MIN_SECRET_CHARS)
+    assert short == [], "a fixture-owned secret is shorter than the minimum"
+    registry = SecretRegistry()
+    with pytest.raises(SecretTooShortError):
+        registry.register(secrets.token_hex(12)[:23], "probe")
+    registry.register(secrets.token_hex(12), "probe")
+
+
+def _regex_hits_accounted(regex: str, shows: set[tuple[str, str, str]]) -> list[str]:
+    unaccounted: list[str] = []
+    for path in sorted((CONTRACTS / "v3").glob("*.json")):
+        case = json.loads(path.read_text())
+        for entry in case.get("db_delta", []) if isinstance(case, dict) else []:
+            schema, _, table = entry["table"].rpartition(".")
+            images = [*entry.get("added", []), *entry.get("removed", [])]
+            columns = {column for image in images for column in image}
+            for column in sorted(columns):
+                if not re.search(regex, column) or (schema or "public", table, column) in shows:
+                    continue
+                if any(image.get(column, "@denied@") != "@denied@" for image in images):
+                    unaccounted.append(f"{path.name}: {entry['table']}.{column}")
+    return unaccounted
+
+
+def test_explicit_show_entries_pinned_and_regex_hits_accounted() -> None:
+    table = secret_dispositions.load_dispositions()
+    assert set(table.shows) == EXPLICIT_SHOWS, "the explicit show entries differ from the pin"
+    assert all(table.shows.values()), "a show entry has no reason"
+    assert _regex_hits_accounted(table.column_regex, EXPLICIT_SHOWS) == [], (
+        "a recorded column matches the regex without a show entry or the denied form"
+    )
+
+
+KINDS_BEFORE_FIRST_CASE = {
+    "bootstrap_key",
+    "managed_signing_key",
+    "grant_signing_secret",
+    "database_url",
+    "test_user_password",
+    "test_user_password_hash",
+}
+
+
+def _probe_corpus(root: Path) -> Path:
+    templates = root / "templates"
+    templates.mkdir(parents=True)
+    template = {
+        "schema_version": 3,
+        "name": "pilot_probe_status",
+        "kind": "http",
+        "family": "pilot_probe",
+        "backend": "up",
+        "credential": "operator",
+        "ledger_key": "HTTP GET /api/auth/status",
+        "request": {
+            "method": "GET",
+            "path": "/api/auth/status",
+            "query": {},
+            "headers": {},
+            "body": None,
+        },
+        "mask": [],
+    }
+    (templates / "pilot_probe_status.json").write_text(json.dumps(template))
+    manifest = {
+        "schema_version": 3,
+        "cases": ["pilot_probe_status.json"],
+        "families": {"pilot_probe": {"parity": "proxy", "origin": "python"}},
+        "shared_families": ["pilot_probe"],
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    return root
+
+
+def test_registry_seeded_from_run_home_before_first_case(tmp_path: Path) -> None:
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    key = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {key}\n")
+    url = _run_url()
+    registry = SecretRegistry()
+    recorder_v3_redact.seed_from_run_home(registry, run_home=home, database_url=url)
+    assert {key, url} <= _values(registry), "the run home's key or the run URL is not registered"
+    assert TEST_HUB_USER not in _values(registry), "the hub password is registered alone"
+    started: list[set[str]] = []
+    keys: list[bytes] = []
+
+    def on_started(daemon: RecorderDaemon, seeded: SecretRegistry) -> None:
+        started.append({entry.kind for entry in seeded.entries()})
+        keys.append((daemon.home / "capability_signing_key").read_bytes())
+
+    def on_case(case: RecordedCase, daemon: RecorderDaemon) -> None:
+        keys.append((daemon.home / "capability_signing_key").read_bytes())
+
+    pilot_replay.record_family(
+        "pilot_probe",
+        corpus_dir=_probe_corpus(tmp_path / "corpus"),
+        scratch=tmp_path / "scratch",
+        hooks=RecordHooks(on_started=on_started, on_case=on_case),
+    )
+    assert started and KINDS_BEFORE_FIRST_CASE <= started[0], "a secret is missing at start"
+    assert len(keys) >= 2 and len(set(keys)) == 1, "the capability signing key changed"
+
+
+def test_realdata_rules_admit_no_text_as_typed_and_name_their_provenance(tmp_path: Path) -> None:
+    table = secret_dispositions.load_dispositions()
+    selected = [entry for entry in table.entries if entry.realdata in SELECTING_RULES]
+    assert selected, "the table selects no column"
+    assert {entry.realdata for entry in table.entries} == set(RULES), "the rule set differs"
+    by_name = {(entry.schema, entry.table, entry.column): entry for entry in table.entries}
+    assert all(by_name[name].realdata == "presence" for name in PRESENCE_COLUMNS)
+    for entry in selected:
+        assert entry.provenance and entry.reason, f"{entry.table}.{entry.column} lacks provenance"
+        if entry.realdata == "vocab":
+            assert entry.vocabulary, f"{entry.table}.{entry.column} has an empty vocabulary"
+    with _schema_columns(tmp_path) as columns:
+        for entry in selected:
+            if entry.realdata == "typed":
+                data_type = columns[(entry.schema, entry.table)][entry.column]
+                assert data_type in NON_TEXT_TYPES, f"{entry.table}.{entry.column} is text"
+
+
+def _table_file(tmp_path: Path, name: str, entry: dict[str, Any]) -> Path:
+    path = tmp_path / f"{name}.json"
+    document = {
+        "schema_version": 1,
+        "column_regex": "secret",
+        "whole_tables": [],
+        "entries": [entry],
+    }
+    path.write_text(json.dumps(document))
+    return path
+
+
+PRESENCE_ENTRY = {
+    "schema": "public",
+    "table": "tasks",
+    "column": "closed_commit_sha",
+    "recorder": "show",
+    "realdata": "presence",
+    "provenance": "text column",
+    "reason": "synthetic control",
+}
+
+
+def test_disposition_loader_refuses_ident_rule_and_pattern_key(tmp_path: Path) -> None:
+    loaded = secret_dispositions.load_dispositions(_table_file(tmp_path, "control", PRESENCE_ENTRY))
+    assert len(loaded.entries) == 1, "the well-formed presence entry does not load"
+    refused: dict[str, dict[str, Any]] = {
+        "ident": {**PRESENCE_ENTRY, "realdata": "ident"},
+        "other": {**PRESENCE_ENTRY, "realdata": "free_text"},
+        **{
+            f"pattern-{rule}": {**PRESENCE_ENTRY, "realdata": rule, "pattern": "^[0-9a-f]{40}$"}
+            for rule in RULES
+        },
+    }
+    for name, entry in refused.items():
+        with pytest.raises(DispositionError, match="closed_commit_sha"):
+            secret_dispositions.load_dispositions(_table_file(tmp_path, name, entry))

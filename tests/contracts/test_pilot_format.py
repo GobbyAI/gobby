@@ -1,0 +1,532 @@
+"""The pilot case format: credential recipes, case keys, seeds, startup keys and rank normalizers.
+
+Loader tests write synthetic corpora into a temporary directory. Tests that need a database use
+a per-run database on the isolated test hub; tests that need a daemon start it only through the
+recorder's family mode.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.utils.break_glass import break_glass_path
+from tests.contracts import (
+    corpus_v3,
+    normalizers_v3,
+    pilot_replay,
+    pilot_scan,
+    recorder_v3,
+    recorder_v3_credentials,
+    recorder_v3_seeds,
+    recorder_v3_startup,
+)
+from tests.contracts.http_corpus import CorpusError
+from tests.contracts.normalizers_v3 import NormalizationError, Window
+from tests.contracts.pilot_replay import RecordedCase, RecordHooks
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon, _apply_schema
+from tests.contracts.recorder_v3_credentials import (
+    CREDENTIAL_KINDS,
+    INVALID_FORMS,
+    VALUELESS,
+    Credential,
+    CredentialError,
+    RecipeContext,
+)
+from tests.contracts.recorder_v3_redact import MIN_SECRET_CHARS, SecretRegistry
+from tests.contracts.recorder_v3_seeds import PILOT_NS, Principal, SeededCase, SeedError
+from tests.contracts.recorder_v3_startup import StartupError
+from tests.contracts.recorder_v3_support import RecorderError, send_seed_http
+
+CONTRACTS = Path(__file__).resolve().parent
+VECTORS: dict[str, Any] = json.loads((CONTRACTS / "pilot_normalizer_vectors.json").read_text())
+WINDOW = Window(
+    start=datetime.fromisoformat(VECTORS["window"]["start"]),
+    end=datetime.fromisoformat(VECTORS["window"]["end"]),
+)
+FAMILY = "pilot_probe"
+PILOT_KEYS = ("target", "daemon", "group", "tags")
+HEAD_TAG = "head:" + "0" * 40
+RULE_BODY = {"event": "before_tool", "effect": {"type": "block", "reason": "synthetic"}}
+
+
+def _case(name: str, **extra: Any) -> dict[str, Any]:
+    """A minimal valid http case; pilot keys go right after ``credential``."""
+    case: dict[str, Any] = {
+        "schema_version": 3,
+        "name": name,
+        "kind": "http",
+        "family": FAMILY,
+        "backend": "up",
+        "credential": extra.pop("credential", "operator"),
+    }
+    for key in PILOT_KEYS:
+        if key in extra:
+            case[key] = extra.pop(key)
+    case.update(
+        {
+            "ledger_key": "HTTP GET /api/auth/status",
+            "request": {
+                "method": "GET",
+                "path": "/api/auth/status",
+                "query": {},
+                "headers": {},
+                "body": None,
+            },
+            "response": {
+                "status": 200,
+                "headers": {"content-type": "application/json"},
+                "body": {},
+            },
+            **extra,
+            "mask": [],
+        }
+    )
+    return case
+
+
+def _load(root: Path, cases: list[dict[str, Any]], **manifest: Any) -> list[dict[str, Any]] | str:
+    """Write a corpus and load it; a refusal is returned as its message."""
+    root.mkdir(parents=True, exist_ok=True)
+    for case in cases:
+        (root / f"{case['name']}.json").write_text(json.dumps(case))
+    document = {
+        "schema_version": 3,
+        "cases": [f"{case['name']}.json" for case in cases],
+        "families": {FAMILY: {"parity": "proxy", "origin": "python"}},
+        **manifest,
+    }
+    (root / "manifest.json").write_text(json.dumps(document))
+    try:
+        return corpus_v3.load_cases(root)
+    except CorpusError as error:
+        return str(error)
+
+
+def _loads(root: Path, cases: list[dict[str, Any]], what: str, **manifest: Any) -> None:
+    loaded = _load(root, cases, **manifest)
+    assert isinstance(loaded, list), f"{what} is refused: {loaded}"
+
+
+def _refused(root: Path, cases: list[dict[str, Any]], what: str, **manifest: Any) -> None:
+    assert isinstance(_load(root, cases, **manifest), str), f"{what} is accepted"
+
+
+def _run_home(tmp_path: Path) -> tuple[Path, str]:
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    operator = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    return home, operator
+
+
+def _context(home: Path, operator: str, **principals: Principal) -> RecipeContext:
+    client = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})))
+    return RecipeContext(
+        run_home=home,
+        client=client,
+        operator=operator,
+        registry=SecretRegistry(),
+        principals=principals,
+    )
+
+
+def _principal(label: str, kind: str = "session") -> Principal:
+    return Principal(label=label, kind=kind, session_id=str(uuid.uuid4()), session_ref="#1")
+
+
+def test_credential_recipes_parse_and_refuse_unknown(tmp_path: Path) -> None:
+    for kind in sorted(CREDENTIAL_KINDS):
+        parsed = recorder_v3_credentials.parse_credential(f"{kind}:holder")
+        assert parsed == Credential(kind=kind, label="holder"), f"{kind}:holder does not parse"
+    for form in sorted(INVALID_FORMS):
+        parsed = recorder_v3_credentials.parse_credential(f"invalid:{form}")
+        assert parsed == Credential(kind="invalid", form=form), f"invalid:{form} does not parse"
+    for bare in ("none", "operator", "grant", "break_glass"):
+        assert recorder_v3_credentials.parse_credential(bare) == Credential(kind=bare)
+    for bad in ("wizard:holder", "session:Holder", "session:", "invalid:unknown_form", "root"):
+        with pytest.raises(CredentialError):
+            recorder_v3_credentials.parse_credential(bad)
+    _loads(tmp_path / "ok", [_case("pilot_probe_session", credential="session:holder")], "a kind")
+    _refused(tmp_path / "bad", [_case("pilot_probe_bad", credential="wizard:holder")], "a kind")
+
+
+def _no_home(cls: type[Path]) -> Path:
+    raise AssertionError("a recipe read Path.home()")
+
+
+def test_recipe_headers_come_from_run_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, operator = _run_home(tmp_path)
+    context = _context(home, operator)
+    headers = recorder_v3_credentials.credential_headers("operator", context=context)
+    assert headers == {"Authorization": f"Bearer {operator}"}, "the operator is not the run's key"
+    glass = secrets.token_urlsafe(32)
+    path = break_glass_path(home)
+    path.write_text(glass)
+    path.chmod(0o600)
+    monkeypatch.setattr(Path, "home", classmethod(_no_home))
+    headers = recorder_v3_credentials.credential_headers("break_glass", context=context)
+    assert headers == {"X-Gobby-Break-Glass": glass}, "break-glass is not the run home's file"
+    garbage = recorder_v3_credentials.credential_headers("invalid:bearer_garbage", context=context)
+    value = garbage["Authorization"].removeprefix("Bearer ")
+    assert len(value) >= MIN_SECRET_CHARS, "a built value is shorter than the minimum"
+    assert value in {entry.value for entry in context.registry.entries()}, "not registered"
+
+
+def test_mcp_case_sends_case_credential(tmp_path: Path) -> None:
+    home, operator = _run_home(tmp_path)
+    caller = _principal("caller")
+    context = _context(home, operator, caller=caller)
+    rest: dict[str, Any] = {
+        "name": "pilot_probe_rest",
+        "kind": "mcp",
+        "credential": "session:caller",
+        "invocation": {
+            "server": "gobby-tasks",
+            "tool": "get_task",
+            "arguments": {},
+            "transport": "rest",
+        },
+    }
+    headers = recorder_v3_credentials.case_send_headers(rest, context=context)
+    bearer = headers.get("Authorization", "")
+    assert bearer.startswith("Bearer ") and operator not in bearer, "the operator is sent"
+    assert headers.get("X-Gobby-Session-Id") == caller.session_id, "the session is not bound"
+    http = {**rest, "invocation": {**rest["invocation"], "transport": "http"}}
+    assert pilot_scan.lint_pilot_case(http), "a non-operator /mcp case passes the lint"
+    assert pilot_scan.lint_pilot_case({**http, "credential": "operator"}) == []
+
+
+def test_target_key_and_backend_twin_and_coverage_label(tmp_path: Path) -> None:
+    twin = _case("pilot_probe_status")
+    backend = _case("pilot_probe_backend_status", target="backend")
+    _loads(tmp_path / "pair", [twin, backend], "a backend case with its twin")
+    _refused(tmp_path / "value", [_case("pilot_probe_x", target="sideways")], "a bad target")
+    _refused(tmp_path / "alone", [backend], "a backend case without a twin")
+    covered = pilot_scan.covered_ledger_keys([backend])
+    assert "HTTP GET /api/auth/status" not in covered, "a backend case counts as coverage"
+    assert pilot_scan.covered_ledger_keys([twin, backend]) == {"HTTP GET /api/auth/status"}
+
+
+def _probe_corpus(root: Path, names: tuple[str, ...], **manifest: Any) -> Path:
+    templates = root / "templates"
+    templates.mkdir(parents=True)
+    for name in names:
+        template = _case(name)
+        template.pop("response")
+        (templates / f"{name}.json").write_text(json.dumps(template))
+    document = {
+        "schema_version": 3,
+        "cases": [f"{name}.json" for name in names],
+        "families": {FAMILY: {"parity": "proxy", "origin": "python"}},
+        "shared_families": [FAMILY],
+        **manifest,
+    }
+    (root / "manifest.json").write_text(json.dumps(document))
+    return root
+
+
+SHARED = ("pilot_probe_a", "pilot_probe_b", "pilot_probe_c")
+
+
+@pytest.mark.integration
+def test_shared_family_order_independence(tmp_path: Path) -> None:
+    corpus = _probe_corpus(tmp_path / "corpus", SHARED)
+    forward = pilot_replay.record_family(FAMILY, corpus_dir=corpus, scratch=tmp_path / "a")
+    assert [case.name for case in forward.cases] == list(SHARED), "no shared-mode recording"
+    reverse = pilot_replay.record_family(
+        FAMILY, corpus_dir=corpus, scratch=tmp_path / "b", reverse=True
+    )
+    by_name = {case.name: case.case for case in reverse.cases}
+    assert {case.name: case.case for case in forward.cases} == by_name, "order changes a case"
+    assert len({case.daemon_pid for case in forward.cases}) == 1, "the family is not shared"
+
+
+@contextmanager
+def _migrated(tmp_path: Path) -> Iterator[tuple[PostgresHubDatabase, str]]:
+    """A per-run database with the checkout's schema applied; yields it and its run token."""
+    home = tmp_path / "schema-home"
+    home.mkdir(parents=True, exist_ok=True)
+    with recorder_v3.open_run_database() as run:
+        _apply_schema(run.url, home)
+        yield PostgresHubDatabase(run.url), run.name.rsplit("_", 1)[1][:8]
+
+
+SEEDS = [
+    {"project": {"policy": {}}},
+    {"principal": {"label": "caller", "kind": "session", "status": "active", "agent": "agent"}},
+    {"principal": {"label": "seat", "kind": "agent_run", "status": "active", "agent": "agent"}},
+]
+
+
+def test_seed_kinds_apply_with_fixed_ids(tmp_path: Path) -> None:
+    name = "pilot_probe_seeded"
+    assert recorder_v3_seeds.case_project_id(name) == str(uuid.uuid5(PILOT_NS, name)), (
+        "the case project id is not fixed by the case name"
+    )
+    assert recorder_v3_seeds.SEED_KINDS >= {"project", "principal", "git", "team"}
+    case = {"name": name, "seed": SEEDS}
+    with _migrated(tmp_path) as (database, token):
+        first = recorder_v3_seeds.apply_case_seeds(
+            case, database=database, run_root=tmp_path / "run", run_token=token
+        )
+        assert first.project_id == recorder_v3_seeds.case_project_id(name)
+        assert set(first.principals) == {"caller", "seat"}, "a principal is not seeded"
+        with pytest.raises(SeedError):
+            recorder_v3_seeds.apply_case_seeds(
+                {"name": "pilot_probe_unknown", "seed": [{"wizard": {}}]},
+                database=database,
+                run_root=tmp_path / "run",
+                run_token=token,
+            )
+
+
+def test_startup_keys_apply_and_inventory_holds(tmp_path: Path) -> None:
+    changed = {**RULE_BODY, "unknown_field": 1}
+    with pytest.raises(StartupError):
+        recorder_v3_startup.validate_definition("rules", changed)
+    recorder_v3_startup.validate_definition("rules", RULE_BODY)
+    entry = {"definitions": {"rules": [{"name": "synthetic-probe-rule", "definition": RULE_BODY}]}}
+    with _migrated(tmp_path) as (database, _token):
+        recorder_v3_startup.apply_pilot_startup(
+            entry,
+            database=database,
+            home=tmp_path / "home",
+            project_root=tmp_path / "project",
+            machine_id=str(uuid.uuid4()),
+        )
+        inventory = recorder_v3_startup.definition_inventory(database)
+        assert "synthetic-probe-rule" in inventory.get("rules", []), "the declared rule is absent"
+
+
+def test_seed_accepts_201() -> None:
+    created = httpx.MockTransport(lambda _request: httpx.Response(201, json={"id": "t-1"}))
+    step = {"method": "POST", "path": "/api/tasks", "credential": "operator", "body": {}}
+    refusal: str | None = None
+    with httpx.Client(transport=created, base_url="http://127.0.0.1:1") as client:
+        try:
+            send_seed_http(client, step, operator={"Authorization": "Bearer probe"})
+        except RecorderError as error:
+            refusal = str(error)
+    assert refusal is None, f"a 201 seed answer is refused: {refusal}"
+
+
+def test_as_recorded_keeps_snapshot_order() -> None:
+    entry = {"table": "tasks", "key": ["id"], "columns": "all", "order": "as_recorded"}
+    after = [{"id": "b", "title": "second"}, {"id": "a", "title": "first"}]
+    delta = recorder_v3.table_delta([], after, entry, window=WINDOW)
+    assert [row["id"] for row in delta["added"]] == ["b", "a"], "added rows are sorted by key"
+    before = [{"id": "z", "title": "x"}, {"id": "y", "title": "x"}]
+    removed = recorder_v3.table_delta(before, [], entry, window=WINDOW)
+    assert [row["id"] for row in removed["removed"]] == ["z", "y"], "removed rows are sorted"
+
+
+@pytest.mark.parametrize("name", ["monotonic", "timestamp"])
+def test_pilot_lint_refuses_monotonic_and_timestamp(name: str) -> None:
+    case = _case("pilot_probe_lint", normalizers={"/response/body/at": name})
+    assert pilot_scan.lint_pilot_case(case), f"the lint passes a {name} normalizer"
+    ranked = _case("pilot_probe_lint", normalizers={"/response/body/at": "ts_rank"})
+    assert pilot_scan.lint_pilot_case(ranked) == [], "the lint refuses ts_rank"
+
+
+def _run_vector(vector: Mapping[str, Any]) -> Any:
+    kind = vector["kind"]
+    if kind == "rows":
+        return normalizers_v3.normalize_rows(
+            vector["rows"],
+            key=vector["key"],
+            order=vector["order"],
+            normalizers=vector["normalizers"],
+            window=WINDOW,
+        )
+    if kind == "captures":
+        return normalizers_v3.normalize_captures(
+            vector["items"], vector["normalizers"], window=WINDOW
+        )
+    return normalizers_v3.normalize_document(
+        vector["document"], vector["normalizers"], window=WINDOW
+    )
+
+
+def _vector_problem(vector: Mapping[str, Any]) -> str | None:
+    """Why the vector does not hold, or None when it does."""
+    try:
+        result: Any = _run_vector(vector)
+    except NormalizationError as error:
+        result = error
+    if vector["expect"] == "pass":
+        return None if result == vector["normalized"] else f"{vector['id']}: {result}"
+    if not isinstance(result, NormalizationError):
+        return f"{vector['id']} does not fail"
+    if vector["error"] not in str(result):
+        return f"{vector['id']}: {result} lacks {vector['error']!r}"
+    return None
+
+
+def _vectors(name: str) -> list[dict[str, Any]]:
+    return [vector for vector in VECTORS["vectors"] if name in json.dumps(vector["normalizers"])]
+
+
+@pytest.mark.parametrize("vector", _vectors("ts_rank"), ids=lambda vector: vector["id"])
+def test_ts_rank_vectors(vector: dict[str, Any]) -> None:
+    assert _vector_problem(vector) is None, "a ts_rank vector does not hold"
+
+
+@pytest.mark.parametrize("vector", _vectors("seq_rank"), ids=lambda vector: vector["id"])
+def test_seq_rank_vectors(vector: dict[str, Any]) -> None:
+    assert _vector_problem(vector) is None, "a seq_rank vector does not hold"
+
+
+@pytest.mark.parametrize("vector", _vectors("alias"), ids=lambda vector: vector["id"])
+def test_alias_vectors(vector: dict[str, Any]) -> None:
+    assert _vector_problem(vector) is None, "an alias vector does not hold"
+
+
+def test_tags_key_vocabulary(tmp_path: Path) -> None:
+    good = [
+        HEAD_TAG,
+        "intent_review:ir-1",
+        "known_bad_candidate:kb-1",
+        "set_recorded:unordered",
+        "debt:d-1",
+        "scope:project",
+        "observed:after_tool_raised:SecurityError",
+    ]
+    loaded = _load(tmp_path / "good", [_case("pilot_probe_tags", tags=good)])
+    assert isinstance(loaded, list), f"the tag vocabulary is refused: {loaded}"
+    refused = {
+        "no head": ["debt:d-1"],
+        "two heads": [HEAD_TAG, "head:" + "1" * 40],
+        "short head": ["head:abc"],
+        "unknown prefix": [HEAD_TAG, "colour:red"],
+        "bad class": [HEAD_TAG, "observed:after_tool_raised:securityError"],
+    }
+    for index, (what, tags) in enumerate(refused.items()):
+        result = _load(tmp_path / f"bad-{index}", [_case("pilot_probe_tags", tags=tags)])
+        assert isinstance(result, str), f"{what} is accepted"
+
+
+GROUPS: dict[str, dict[str, dict[str, Any]]] = {FAMILY: {"isolated": {"config": {}}}}
+
+
+@pytest.mark.integration
+def test_group_key_and_group_daemons(tmp_path: Path) -> None:
+    grouped = [_case("pilot_probe_g1", group="isolated"), _case("pilot_probe_g2", group="isolated")]
+    _loads(tmp_path / "ok", grouped, "a declared group", shared_families=[FAMILY], groups=GROUPS)
+    undeclared = [_case("pilot_probe_g3", group="elsewhere")]
+    _refused(tmp_path / "undeclared", undeclared, "an undeclared group", groups=GROUPS)
+    both = [_case("pilot_probe_g4", daemon="own", group="isolated")]
+    _refused(tmp_path / "both", both, "a case with both keys", groups=GROUPS)
+    manifest = {"shared_families": [FAMILY], "groups": GROUPS}
+    plan = pilot_replay.plan_groups([*grouped, _case("pilot_probe_main")], manifest)
+    assert len(plan.groups) == 2, "the group and the main group are not two daemons"
+    names = ("pilot_probe_g1", "pilot_probe_g2", "pilot_probe_main")
+    corpus = _probe_corpus(tmp_path / "corpus", names, groups=GROUPS)
+    for name in ("pilot_probe_g1", "pilot_probe_g2"):
+        path = corpus / "templates" / f"{name}.json"
+        template = json.loads(path.read_text())
+        path.write_text(json.dumps({**template, "group": "isolated"}))
+    pids: dict[str, int] = {}
+
+    def remember(case: RecordedCase, daemon: RecorderDaemon) -> None:
+        pids[case.name] = case.daemon_pid
+
+    pilot_replay.record_family(
+        FAMILY, corpus_dir=corpus, scratch=tmp_path / "s", hooks=RecordHooks(on_case=remember)
+    )
+    assert pids["pilot_probe_g1"] == pids["pilot_probe_g2"], "a group's cases use two daemons"
+    assert pids["pilot_probe_main"] != pids["pilot_probe_g1"], "the group shares the main daemon"
+
+
+def test_agent_run_seed_is_canonical_uuid_with_reverse_link(tmp_path: Path) -> None:
+    name, label, token = "pilot_probe_run", "seat", secrets.token_hex(4)
+    expected = str(uuid.UUID(hex=token + uuid.uuid5(PILOT_NS, f"{name}/{label}").hex[8:]))
+    run_id = recorder_v3_seeds.agent_run_id(name, label, run_token=token)
+    assert run_id == expected, "the run id is not the canonical run-token UUID"
+    case = {"name": name, "seed": SEEDS[2:]}
+    with _migrated(tmp_path) as (database, run_token):
+        seeded = recorder_v3_seeds.apply_case_seeds(
+            case, database=database, run_root=tmp_path / "run", run_token=run_token
+        )
+        principal = seeded.principals[label]
+        assert principal.run_id == str(uuid.UUID(principal.run_id or "")), "not canonical"
+        with database.transaction() as connection:
+            row = connection.execute(
+                "SELECT agent_run_id FROM sessions WHERE id = %s", (principal.session_id,)
+            ).fetchone()
+        assert row is not None and row["agent_run_id"] == principal.run_id, "no reverse link"
+        envelope = {"run": f"@run_id:{label}@", "session": f"@session_id:{label}@"}
+        resolved = recorder_v3_seeds.resolve_placeholders(envelope, seeded=seeded, case_name=name)
+        assert resolved == {"run": principal.run_id, "session": principal.session_id}
+
+
+def _rule_rows(database: PostgresHubDatabase) -> list[Any]:
+    with database.transaction() as connection:
+        return connection.execute("SELECT name, tags, source FROM rule_definitions").fetchall()
+
+
+def test_pilot_rules_tagged_synthetic_never_default(tmp_path: Path) -> None:
+    arguments = recorder_v3_startup.rule_create_arguments(
+        {"name": "synthetic-probe-rule", "definition": RULE_BODY}
+    )
+    assert arguments.get("tags") == ["synthetic"], "a pilot rule is not tagged synthetic"
+    entry = {"definitions": {"rules": [{"name": "synthetic-probe-rule", "definition": RULE_BODY}]}}
+    with _migrated(tmp_path) as (database, _token):
+        recorder_v3_startup.apply_pilot_startup(
+            entry,
+            database=database,
+            home=tmp_path / "home",
+            project_root=tmp_path / "project",
+            machine_id=str(uuid.uuid4()),
+        )
+        rows = [row for row in _rule_rows(database) if row["name"] == "synthetic-probe-rule"]
+        assert rows and all("synthetic" in row["tags"] for row in rows), "a rule lacks the tag"
+        assert not [row for row in _rule_rows(database) if "default" in (row["tags"] or [])]
+
+
+def test_startup_rule_source_and_daemon_side_calls() -> None:
+    entry = {"name": "synthetic-probe-rule", "definition": RULE_BODY, "source": "custom"}
+    arguments = recorder_v3_startup.rule_create_arguments(entry)
+    assert arguments.get("source") == "custom", "the rule source is not passed through"
+    assert (
+        recorder_v3_startup.rule_create_arguments({**entry, "enabled": False}).get("enabled")
+        is False
+    )
+    effect = {"type": "mcp_call", "server": "synthetic-unlisted", "tool": "anything"}
+    definitions = {
+        "rules": [{"name": "synthetic-call-rule", "definition": {**RULE_BODY, "effect": effect}}]
+    }
+    policy: dict[str, list[Any]] = {"daemon_side": []}
+    assert recorder_v3_startup.check_daemon_side_calls(definitions, policy=policy), (
+        "an unlisted daemon-side call passes"
+    )
+    listed = {
+        "daemon_side": [{"kind": "mcp_call", "server": "synthetic-unlisted", "tool": "anything"}]
+    }
+    assert recorder_v3_startup.check_daemon_side_calls(definitions, policy=listed) == []
+
+
+def test_fail_once_key_resolves_to_case_name_at_send() -> None:
+    template = {"request": {"body": {"key": "@fail_once_key@", "value": 1}}}
+    text = json.dumps(template)
+    seeded = SeededCase()
+    names = ("pilot_probe_fail_a", "pilot_probe_fail_b")
+    resolved = [
+        recorder_v3_seeds.resolve_placeholders(json.loads(text), seeded=seeded, case_name=name)
+        for name in names
+    ]
+    keys = [item["request"]["body"]["key"] for item in resolved]
+    assert keys == list(names), "the fail-once key is not the case name at send time"
+    assert keys[0] != keys[1]
+    assert json.loads(text) == template and "@fail_once_key@" in text, "the template changed"
+    assert VALUELESS == {"none", "invalid:bearer_empty"}

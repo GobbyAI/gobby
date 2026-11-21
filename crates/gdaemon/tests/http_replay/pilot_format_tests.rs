@@ -1,0 +1,268 @@
+//! The pilot case format on the Rust side: credential shapes, the target key, seed kinds, the
+//! `as_recorded` order, the rank and alias normalizers, and the changed-only form of a denied
+//! column. The normalizer vectors are the shared file both engines replay.
+
+use std::path::PathBuf;
+
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::corpus::parse_case;
+use super::corpus_pilot::{
+    BARE_CREDENTIALS, CREDENTIAL_KINDS, INVALID_FORMS, check_pilot_keys, is_known_credential,
+};
+use super::db_delta::{Row, table_delta};
+use super::normalize::{Window, run_vector};
+
+/// A minimal valid HTTP case; `extra` keys go right after `credential`.
+fn case(name: &str, credential: &str, extra: &[(&str, Value)]) -> Value {
+    let mut object = Map::new();
+    object.insert("schema_version".into(), json!(3));
+    object.insert("name".into(), json!(name));
+    object.insert("kind".into(), json!("http"));
+    object.insert("family".into(), json!("pilot_probe"));
+    object.insert("backend".into(), json!("up"));
+    object.insert("credential".into(), json!(credential));
+    for (key, value) in extra {
+        object.insert((*key).into(), value.clone());
+    }
+    object.insert("ledger_key".into(), json!("HTTP GET /api/auth/status"));
+    object.insert(
+        "request".into(),
+        json!({"method": "GET", "path": "/api/auth/status", "query": {}, "headers": {}, "body": null}),
+    );
+    object.insert(
+        "response".into(),
+        json!({"status": 200, "headers": {"content-type": "application/json"}, "body": {}}),
+    );
+    object.insert("mask".into(), json!([]));
+    Value::Object(object)
+}
+
+fn row(value: Value) -> Row {
+    value.as_object().expect("row object").clone()
+}
+
+fn vector_file() -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/contracts/pilot_normalizer_vectors.json");
+    serde_json::from_slice(&std::fs::read(&path).expect("read vectors")).expect("json")
+}
+
+fn window_of(file: &Value) -> Window {
+    let at = |key: &str| {
+        OffsetDateTime::parse(file["window"][key].as_str().expect("bound"), &Rfc3339)
+            .expect("window bound is RFC 3339")
+    };
+    Window {
+        start: at("start"),
+        end: at("end"),
+    }
+}
+
+/// Replay every vector whose normalizers name `name` (all vectors for an empty name).
+fn replay_vectors(name: &str) -> usize {
+    let file = vector_file();
+    let window = window_of(&file);
+    let mut count = 0;
+    for vector in file["vectors"].as_array().expect("vectors") {
+        if !vector["normalizers"].to_string().contains(name) {
+            continue;
+        }
+        count += 1;
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let result = run_vector(vector, &window);
+        match vector["expect"].as_str() {
+            Some("pass") => match result {
+                Ok(normalized) => assert_eq!(normalized, vector["normalized"], "{id}"),
+                Err(error) => panic!("{id}: {error}"),
+            },
+            Some("fail") => {
+                let expected = vector["error"]
+                    .as_str()
+                    .expect("fail vectors name an error");
+                match result {
+                    Ok(value) => panic!("{id} must fail, got {value}"),
+                    Err(error) => {
+                        let text = error.to_string();
+                        assert!(text.contains(expected), "{id}: {text:?} lacks {expected:?}");
+                    }
+                }
+            }
+            other => panic!("{id}: unknown expect {other:?}"),
+        }
+    }
+    count
+}
+
+#[test]
+fn r1_credential_shapes() {
+    for kind in CREDENTIAL_KINDS {
+        let name = format!("{kind}:holder");
+        assert!(
+            is_known_credential(&name),
+            "{name} is not a known credential"
+        );
+    }
+    for form in INVALID_FORMS {
+        let name = format!("invalid:{form}");
+        assert!(
+            is_known_credential(&name),
+            "{name} is not a known credential"
+        );
+    }
+    for bare in BARE_CREDENTIALS {
+        assert!(
+            is_known_credential(bare),
+            "{bare} is not a known credential"
+        );
+    }
+    for bad in [
+        "wizard:holder",
+        "session:Holder",
+        "session:",
+        "invalid:unknown_form",
+    ] {
+        assert!(!is_known_credential(bad), "{bad} is accepted");
+    }
+    let parsed = parse_case(&case("pilot_probe_session", "session:holder", &[]));
+    assert!(
+        parsed.is_ok(),
+        "a session credential is refused: {parsed:?}"
+    );
+    let refused = parse_case(&case("pilot_probe_bad", "wizard:holder", &[]));
+    assert!(refused.is_err(), "an unknown credential kind is accepted");
+}
+
+#[test]
+fn r2_target_key() {
+    let backend = case(
+        "pilot_probe_backend_status",
+        "operator",
+        &[("target", json!("backend"))],
+    );
+    let parsed = parse_case(&backend);
+    assert!(parsed.is_ok(), "a backend target is refused: {parsed:?}");
+    let sideways = case(
+        "pilot_probe_x",
+        "operator",
+        &[("target", json!("sideways"))],
+    );
+    assert!(parse_case(&sideways).is_err(), "a bad target is accepted");
+    assert!(
+        check_pilot_keys(&sideways).is_err(),
+        "the pilot check accepts a bad target"
+    );
+}
+
+#[test]
+fn r3_seed_kinds() {
+    let seeds = json!([
+        {"project": {"policy": {}}},
+        {"principal": {"label": "caller", "kind": "session", "status": "active", "agent": "agent"}},
+        {"git": "linear", "worktrees": [], "dirty": {}},
+        {"team": {}}
+    ]);
+    let seeded = case("pilot_probe_seeded", "operator", &[]);
+    let mut object = seeded.as_object().expect("case").clone();
+    object.insert("seed".into(), seeds);
+    let reordered = reorder_seed(object);
+    let parsed = parse_case(&reordered);
+    assert!(parsed.is_ok(), "a pilot seed kind is refused: {parsed:?}");
+    let mut unknown = reordered.as_object().expect("case").clone();
+    unknown.insert("seed".into(), json!([{"wizard": {}}]));
+    assert!(
+        parse_case(&Value::Object(unknown)).is_err(),
+        "an unknown seed kind is accepted"
+    );
+}
+
+/// Put `seed` after `request`, where the key order holds it.
+fn reorder_seed(object: Map<String, Value>) -> Value {
+    let mut ordered = Map::new();
+    for (key, value) in &object {
+        if key == "seed" {
+            continue;
+        }
+        ordered.insert(key.clone(), value.clone());
+        if key == "request" {
+            ordered.insert("seed".into(), object["seed"].clone());
+        }
+    }
+    Value::Object(ordered)
+}
+
+#[test]
+fn r4_as_recorded_order() {
+    let window = window_of(&vector_file());
+    let entry = json!({"table": "tasks", "key": ["id"], "order": "as_recorded", "normalizers": {}});
+    let after = [
+        row(json!({"id": "b", "title": "second"})),
+        row(json!({"id": "a", "title": "first"})),
+    ];
+    let delta = table_delta(&[], &after, &entry, &window).expect("delta");
+    let ids: Vec<&str> = delta["added"]
+        .as_array()
+        .expect("added")
+        .iter()
+        .filter_map(|image| image["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["b", "a"],
+        "added rows are sorted by key under as_recorded"
+    );
+}
+
+#[test]
+fn r5_ts_rank_vectors() {
+    assert_eq!(
+        replay_vectors("ts_rank"),
+        3,
+        "the ts_rank vectors are not all present"
+    );
+}
+
+#[test]
+fn r6_seq_rank_vectors() {
+    assert_eq!(
+        replay_vectors("seq_rank"),
+        3,
+        "the seq_rank vectors are not all present"
+    );
+}
+
+#[test]
+fn r7_alias_vectors() {
+    assert_eq!(
+        replay_vectors("alias"),
+        3,
+        "the alias vectors are not all present"
+    );
+}
+
+#[test]
+fn r8_changed_only_form() {
+    let window = window_of(&vector_file());
+    let entry = json!({"table": "config_store", "key": ["key"], "order": "set", "normalizers": {}});
+    let before = [row(json!({"key": "a.b", "value": "\"one\""}))];
+    let after = [row(json!({"key": "a.b", "value": "\"two\""}))];
+    let delta = table_delta(&before, &after, &entry, &window).expect("delta");
+    assert_eq!(
+        delta["changed"],
+        json!([{"key": {"key": "a.b"}, "column": "value", "change": "changed"}]),
+        "a denied column's change shows its values"
+    );
+    let added = table_delta(&[], &after, &entry, &window).expect("delta");
+    assert_eq!(
+        added["added"],
+        json!([{"key": "a.b", "value": "@denied@"}]),
+        "a denied column shows its value in an added image"
+    );
+}
+
+#[test]
+fn r9_pilot_vector_file_replays() {
+    assert_eq!(replay_vectors(""), 9, "the pilot vector file has 9 vectors");
+}
