@@ -6,6 +6,7 @@
 //! `finish` or bind, so work that must precede admission belongs in the hook's own awaited body,
 //! not in the task it spawns.
 
+pub mod family;
 pub mod hub;
 pub mod progress;
 pub mod readiness;

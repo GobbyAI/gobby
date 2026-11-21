@@ -702,20 +702,17 @@ const POLL_SCRIPT: &str = "import sys\n\
 from gobby.cli.daemon_start import _poll_startup_progress\n\
 sys.exit(0 if _poll_startup_progress(int(sys.argv[1]), max_wait=20) else 1)\n";
 
-#[test]
-fn pythons_poll_fails_fast_on_the_live_typed_refusal() -> Result<()> {
-    let Some(run) = run_database() else {
-        return Ok(());
-    };
+/// The checkout's interpreter, which the poll child runs.
+fn poll_python() -> PathBuf {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = checkout_python(&repo_root);
     assert!(python.is_file(), "run uv sync first");
-    let root = FixtureRoot::new(run.url());
-    let mut boot = boot(&root, "boot");
-    wait_accept(&mut boot, root.ports.http);
+    python
+}
 
-    let started = Instant::now();
-    let poll = Command::new(&python)
+/// Runs the poll against the root's port in a child with a cleared environment inside the root.
+fn run_poll(python: &Path, root: &FixtureRoot) -> Result<std::process::Output> {
+    Ok(Command::new(python)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", root.path())
@@ -723,7 +720,21 @@ fn pythons_poll_fails_fast_on_the_live_typed_refusal() -> Result<()> {
         .env("GOBBY_TEST_PROTECT", "1")
         .current_dir(root.path())
         .args(["-I", "-c", POLL_SCRIPT, &root.ports.http.to_string()])
-        .output()?;
+        .output()?)
+}
+
+#[test]
+fn pythons_poll_fails_fast_on_the_live_typed_refusal() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let python = poll_python();
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+    wait_accept(&mut boot, root.ports.http);
+
+    let started = Instant::now();
+    let poll = run_poll(&python, &root)?;
     let elapsed = started.elapsed();
 
     let stderr = String::from_utf8_lossy(&poll.stderr);
@@ -738,5 +749,101 @@ fn pythons_poll_fails_fast_on_the_live_typed_refusal() -> Result<()> {
         elapsed < Duration::from_secs(5),
         "the poll failed fast: {elapsed:?}"
     );
+    Ok(())
+}
+
+/// Polls the startup-progress row until it answers 200, the boot exits, or `within` passes. A
+/// 503, standby included, is retried. Gives the 200 body, or every distinct answer seen.
+fn wait_for_row(boot: &mut Boot, port: u16, within: Duration) -> Result<Value, String> {
+    let started = Instant::now();
+    let mut seen: Vec<String> = Vec::new();
+    while started.elapsed() < within {
+        match get(port, "/api/admin/startup-progress") {
+            Some((200, body)) => return Ok(body),
+            Some((status, body)) => {
+                let answer = format!("{status} {body}");
+                if !seen.contains(&answer) {
+                    seen.push(answer);
+                }
+            }
+            None => {}
+        }
+        if let Some(status) = boot.exited() {
+            seen.push(format!("the boot exited: {status}"));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(seen.join("\n"))
+}
+
+#[test]
+fn hub_step_shows_on_the_live_row() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut applied(&run)?, true)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+    wait_accept(&mut boot, root.ports.http);
+
+    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT);
+
+    let body = match row {
+        Ok(body) => body,
+        Err(seen) => panic!(
+            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+             fixture stderr:\n{}",
+            boot.stderr()
+        ),
+    };
+    let completed = body["steps_completed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        completed.contains(&Value::from("PostgreSQL hub initialized")),
+        "the hub step is on the row: {body}"
+    );
+    assert_eq!(body["done"], Value::Bool(true), "the start is done: {body}");
+    Ok(())
+}
+
+#[test]
+fn pythons_poll_passes_against_the_live_native_row() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let python = poll_python();
+    seed(&mut applied(&run)?, true)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+    wait_accept(&mut boot, root.ports.http);
+    if let Err(seen) = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT) {
+        panic!(
+            "the native row answers 200 before the poll starts; it answered:\n{seen}\n\
+             fixture stderr:\n{}",
+            boot.stderr()
+        );
+    }
+
+    let poll = run_poll(&python, &root)?;
+
+    let stdout = String::from_utf8_lossy(&poll.stdout);
+    let stderr = String::from_utf8_lossy(&poll.stderr);
+    assert_eq!(
+        poll.status.code(),
+        Some(0),
+        "the poll passes\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for line in [
+        "Subsystem initialization:",
+        "  + PostgreSQL hub initialized",
+    ] {
+        assert!(
+            stdout.lines().any(|printed| printed == line),
+            "stdout has {line:?}: {stdout}"
+        );
+    }
     Ok(())
 }

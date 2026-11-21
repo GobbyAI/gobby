@@ -108,6 +108,10 @@ mod startup_identity;
 #[cfg(unix)]
 mod startup_no_worker;
 
+#[path = "startup_progress_row.rs"]
+#[cfg(unix)]
+mod startup_progress_row;
+
 #[path = "startup_readiness_config.rs"]
 mod startup_readiness_config;
 
