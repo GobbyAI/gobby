@@ -1,0 +1,343 @@
+//! The hub step against the isolated test hub: each test builds its schema state on its own run
+//! database and runs `connect_with_retry` over the production connector.
+//!
+//! The tests are plain `#[test]`s: the blocking client the step returns owns a runtime of its
+//! own, so it is built, used and dropped outside the runtime that drives the loop.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{Context, Result};
+use gobby_core::postgres::connect_readwrite;
+use gobby_core::schema::{
+    BASELINE_CHECKSUM, BASELINE_SQL, BASELINE_VERSION, SchemaIdentityContract, SchemaRunner,
+    split_sql_statements,
+};
+use gobby_daemon::startup::hub::{
+    ConnectError, HubConnector, HubOutcome, PgHubConnector, STARTUP_RETRY_DELAYS, VERIFY_REFUSED,
+    VerifyRefusal, connect_with_retry, verify_database_identity,
+};
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+
+/// A fresh run database on the test hub, or `None` after printing a skip line.
+fn run_database() -> Option<RunDatabase> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    Some(start_run_database(&guard).expect("start a run database"))
+}
+
+fn head() -> i32 {
+    SchemaIdentityContract::embedded().latest_version
+}
+
+/// The run database applied to the embedded head, as the schema commands apply it.
+fn applied_to_head(run: &RunDatabase) -> Result<()> {
+    let mut client = connect_readwrite(run.url())?;
+    SchemaRunner::new(&mut client, "public")?.apply()?;
+    Ok(())
+}
+
+/// The run database holding the baseline only, so every migration is pending. The statements and
+/// the receipt are the runner's own baseline step for a fresh lineage, under the same catalog lock.
+fn baseline_only(run: &RunDatabase) -> Result<()> {
+    let mut client = connect_readwrite(run.url())?;
+    let mut transaction = client.transaction()?;
+    transaction.batch_execute(
+        "SET LOCAL lock_timeout = '30s'; \
+         LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE",
+    )?;
+    for statement in split_sql_statements(BASELINE_SQL)? {
+        transaction.batch_execute(&statement)?;
+    }
+    transaction.execute(
+        "INSERT INTO schema_migrations(version, filename, checksum, applied_at) \
+         VALUES ($1, $2, $3, NOW())",
+        &[
+            &BASELINE_VERSION,
+            &format!("baseline@{BASELINE_VERSION}"),
+            &BASELINE_CHECKSUM,
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// One `schema_migrations` row: version, filename, checksum and applied_at as text.
+type Receipt = (i32, Option<String>, Option<String>, String);
+
+/// Every receipt row, in order.
+fn receipts(run: &RunDatabase) -> Result<Vec<Receipt>> {
+    let mut client = connect_readwrite(run.url())?;
+    Ok(client
+        .query(
+            "SELECT version, filename, checksum, applied_at::text FROM schema_migrations \
+             ORDER BY version, filename",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect())
+}
+
+fn current_version(run: &RunDatabase) -> Result<i32> {
+    let mut client = connect_readwrite(run.url())?;
+    Ok(SchemaRunner::new(&mut client, "public")?.current_version()?)
+}
+
+fn execute(run: &RunDatabase, statement: &str, version: i32) -> Result<()> {
+    let mut client = connect_readwrite(run.url())?;
+    let changed = client.execute(statement, &[&version])?;
+    anyhow::ensure!(changed == 1, "{statement} changed {changed} rows");
+    Ok(())
+}
+
+/// The production connector, counting its attempts.
+struct Counting {
+    inner: PgHubConnector,
+    attempts: AtomicUsize,
+}
+
+impl HubConnector for Counting {
+    type Client = postgres::Client;
+
+    fn connect_and_apply(&self) -> Result<Self::Client, ConnectError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.inner.connect_and_apply()
+    }
+}
+
+/// Runs the hub step's loop over the production connector; returns its outcome and attempts.
+fn hub_step(run: &RunDatabase) -> (HubOutcome<postgres::Client>, usize) {
+    let connector = Arc::new(Counting {
+        inner: PgHubConnector::new(run.url().to_owned()),
+        attempts: AtomicUsize::new(0),
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime");
+    let outcome = runtime.block_on(connect_with_retry(connector.clone(), &STARTUP_RETRY_DELAYS));
+    (outcome, connector.attempts.load(Ordering::SeqCst))
+}
+
+fn expect_ready(outcome: HubOutcome<postgres::Client>) -> postgres::Client {
+    match outcome {
+        HubOutcome::Ready(client) => client,
+        HubOutcome::Refused(refusal) => panic!("expected Ready, got Refused({})", refusal.detail()),
+        HubOutcome::Exit(error) => panic!("expected Ready, got Exit({error:#})"),
+    }
+}
+
+fn expect_refused(outcome: HubOutcome<postgres::Client>) -> VerifyRefusal {
+    match outcome {
+        HubOutcome::Refused(refusal) => refusal,
+        HubOutcome::Ready(_) => panic!("expected Refused, got Ready"),
+        HubOutcome::Exit(error) => panic!("expected Refused, got Exit({error:#})"),
+    }
+}
+
+fn expect_identity_refusal(run: &RunDatabase) -> Result<VerifyRefusal> {
+    let mut client = connect_readwrite(run.url())?;
+    let error = verify_database_identity(&mut SchemaRunner::new(&mut client, "public")?, false)
+        .expect_err("verify refuses this schema");
+    error
+        .downcast_ref::<VerifyRefusal>()
+        .cloned()
+        .with_context(|| format!("expected a VerifyRefusal, got {error:#}"))
+}
+
+#[test]
+fn empty_hub_is_applied_and_verified() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    assert_eq!(current_version(&run)?, 0, "the run database starts empty");
+
+    let (outcome, _) = hub_step(&run);
+    let mut client = expect_ready(outcome);
+
+    assert_eq!(
+        SchemaRunner::new(&mut client, "public")?.current_version()?,
+        head()
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_migration_is_applied_then_verified() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    baseline_only(&run)?;
+    assert_eq!(current_version(&run)?, BASELINE_VERSION);
+    assert!(BASELINE_VERSION < head(), "a migration is pending");
+
+    let (outcome, _) = hub_step(&run);
+    let mut client = expect_ready(outcome);
+
+    let mut runner = SchemaRunner::new(&mut client, "public")?;
+    assert_eq!(runner.current_version()?, head());
+    runner.verify().context("the applied hub verifies")?;
+    Ok(())
+}
+
+#[test]
+fn hub_ahead_by_destructive_receipt_is_refused_with_its_text() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    applied_to_head(&run)?;
+    let ahead = head() + 1;
+    {
+        let mut client = connect_readwrite(run.url())?;
+        client.execute(
+            "INSERT INTO schema_migrations(version, filename, checksum, applied_at) \
+             VALUES ($1, $2, 'fixture', NOW())",
+            &[&ahead, &format!("{ahead}_fixture_destructive.sql")],
+        )?;
+    }
+    let before = receipts(&run)?;
+
+    let (outcome, _) = hub_step(&run);
+    let refusal = expect_refused(outcome);
+
+    assert_eq!(
+        refusal.detail(),
+        format!(
+            "binary-embedded schema identity v{} does not match database schema v{ahead}",
+            head()
+        )
+    );
+    assert_eq!(refusal.public_reason(), VERIFY_REFUSED);
+    assert_eq!(refusal.to_string(), VERIFY_REFUSED);
+    assert_eq!(receipts(&run)?, before, "apply never ran");
+    Ok(())
+}
+
+#[test]
+fn verify_drift_at_head_is_refused_with_the_fixed_reason() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    applied_to_head(&run)?;
+    execute(
+        &run,
+        "UPDATE schema_migrations SET checksum = 'drifted' WHERE version = $1",
+        head(),
+    )?;
+
+    let (outcome, _) = hub_step(&run);
+    let refusal = expect_refused(outcome);
+
+    let prefix = format!(
+        "binary-embedded schema identity v{0} does not match database schema v{0}: ",
+        head()
+    );
+    assert!(
+        refusal.detail().starts_with(&prefix),
+        "{}",
+        refusal.detail()
+    );
+    assert!(
+        refusal.detail().contains("schema receipt drift"),
+        "{}",
+        refusal.detail()
+    );
+    assert_eq!(refusal.public_reason(), VERIFY_REFUSED);
+    assert_eq!(refusal.to_string(), VERIFY_REFUSED);
+    Ok(())
+}
+
+#[test]
+fn apply_time_error_on_a_pending_hub_exits() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    applied_to_head(&run)?;
+    execute(
+        &run,
+        "DELETE FROM schema_migrations WHERE version = $1",
+        head(),
+    )?;
+    let lower = BASELINE_VERSION + 1;
+    execute(
+        &run,
+        "UPDATE schema_migrations SET checksum = 'drifted' WHERE version = $1",
+        lower,
+    )?;
+    assert_eq!(
+        current_version(&run)?,
+        head() - 1,
+        "the ahead check is skipped"
+    );
+
+    let (outcome, attempts) = hub_step(&run);
+
+    assert_eq!(attempts, 1, "an apply-time error is never retried");
+    match outcome {
+        HubOutcome::Exit(error) => assert!(
+            format!("{error:#}").contains(&format!("receipt mismatch for schema asset v{lower}")),
+            "{error:#}"
+        ),
+        HubOutcome::Refused(refusal) => {
+            panic!(
+                "an apply-time error is never a refusal: {}",
+                refusal.detail()
+            )
+        }
+        HubOutcome::Ready(_) => panic!("expected Exit, got Ready"),
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_details_keep_todays_texts() -> Result<()> {
+    let Some(behind) = run_database() else {
+        return Ok(());
+    };
+    applied_to_head(&behind)?;
+    execute(
+        &behind,
+        "DELETE FROM schema_migrations WHERE version = $1",
+        head(),
+    )?;
+    assert_eq!(
+        expect_identity_refusal(&behind)?.detail(),
+        format!(
+            "binary-embedded schema identity v{} does not match database schema v{}",
+            head(),
+            head() - 1
+        )
+    );
+
+    let Some(drifted) = run_database() else {
+        return Ok(());
+    };
+    applied_to_head(&drifted)?;
+    execute(
+        &drifted,
+        "UPDATE schema_migrations SET checksum = 'drifted' WHERE version = $1",
+        head(),
+    )?;
+    let prefix = format!(
+        "binary-embedded schema identity v{0} does not match database schema v{0}: \
+         schema verification failed: schema receipt drift: ",
+        head()
+    );
+    let refusal = expect_identity_refusal(&drifted)?;
+    assert!(
+        refusal.detail().starts_with(&prefix),
+        "{}",
+        refusal.detail()
+    );
+    Ok(())
+}

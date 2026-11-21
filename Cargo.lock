@@ -2560,6 +2560,7 @@ dependencies = [
  "libc",
  "nix 0.29.0",
  "num-bigint",
+ "postgres",
  "rand 0.8.6",
  "rcgen",
  "serde",

@@ -8,12 +8,14 @@ use gobby_core::bootstrap::{bootstrap_path, postgres_database_url_from_bootstrap
 use gobby_core::degradation::redact_database_url;
 use gobby_core::postgres::connect_readwrite;
 use gobby_core::schema::{
-    SchemaIdentityContract, SchemaRunner, VerificationReport,
-    sweep_test_schemas as sweep_orphaned_test_schemas,
+    SchemaIdentityContract, SchemaRunner, sweep_test_schemas as sweep_orphaned_test_schemas,
 };
 use gobby_daemon::front_door::compare;
 use gobby_daemon::front_door::waivers::WaiverManifest;
 use gobby_daemon::logging;
+use gobby_daemon::startup::hub::{
+    SchemaConnectUnavailable, transient_schema_failure, verify_database_identity,
+};
 use time::OffsetDateTime;
 
 const DATABASE_URL_ENV: &str = "GOBBY_DATABASE_URL";
@@ -120,36 +122,6 @@ fn compare_report(since: Option<i64>) -> Result<()> {
     }
     Ok(())
 }
-
-fn transient_schema_failure(error: &anyhow::Error) -> bool {
-    if error.is::<SchemaConnectUnavailable>() {
-        return true;
-    }
-    error
-        .downcast_ref::<deadpool_postgres::tokio_postgres::Error>()
-        .is_some_and(|error| {
-            error.is_closed()
-                || error.code().is_none_or(|code| {
-                    code.code().starts_with("08")
-                        || matches!(code.code(), "57P01" | "57P02" | "57P03")
-                })
-        })
-}
-
-#[derive(Debug)]
-struct SchemaConnectUnavailable(String);
-
-impl std::fmt::Display for SchemaConnectUnavailable {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "failed to connect to the Gobby PostgreSQL hub at {}",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for SchemaConnectUnavailable {}
 
 fn sweep_test_schemas(age_hours: u64) -> Result<()> {
     let age_seconds =
@@ -277,29 +249,6 @@ fn validate_schema_name(schema: &str) -> Result<()> {
     } else {
         anyhow::bail!("invalid PostgreSQL schema name; expected ^[a-z_][a-z0-9_]{{0,62}}$")
     }
-}
-
-fn verify_database_identity(
-    runner: &mut SchemaRunner<'_>,
-    allow_uninitialized: bool,
-) -> Result<Option<VerificationReport>> {
-    let database_version = runner.current_version()?;
-    // Pytest sweeps a fresh isolated database before applying its first worker schema.
-    // With no receipts there is no database identity yet, so only sweeping may proceed.
-    if allow_uninitialized && database_version == 0 {
-        return Ok(None);
-    }
-    let embedded_version = SchemaIdentityContract::embedded().latest_version;
-    if database_version != embedded_version {
-        anyhow::bail!(
-            "binary-embedded schema identity v{embedded_version} does not match database schema v{database_version}"
-        );
-    }
-    runner.verify().map(Some).map_err(|error| {
-        anyhow::anyhow!(
-            "binary-embedded schema identity v{embedded_version} does not match database schema v{database_version}: {error}"
-        )
-    })
 }
 
 fn resolve_database_url() -> Result<String> {

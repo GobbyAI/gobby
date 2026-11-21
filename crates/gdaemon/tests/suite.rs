@@ -98,6 +98,9 @@ mod run_modes;
 #[path = "schema_cli.rs"]
 mod schema_cli;
 
+#[path = "startup_hub.rs"]
+mod startup_hub;
+
 #[path = "waivers.rs"]
 mod waivers;
 
