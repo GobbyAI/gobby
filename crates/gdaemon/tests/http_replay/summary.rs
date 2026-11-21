@@ -262,7 +262,7 @@ async fn summary_json_has_the_documented_fields() {
         serde_json::to_value(&run.expected).expect("counts")
     );
     assert_eq!(json["recorded"]["health"]["match"], 4);
-    assert_eq!(json["excluded"].as_array().map(Vec::len), Some(14));
+    assert_eq!(json["excluded"].as_array().map(Vec::len), Some(15));
     assert!(json["failures"].is_array());
     assert!(
         json["elapsed_seconds"]

@@ -11,10 +11,11 @@
   "hooks_execute_below_floor.json": "2c39ebef897a741b3943f82db4d20fa5d78337e17b6bc0d0f7691060ee3e6d88",
   "hooks_execute_ok.json": "692bb422035e010c23e1615c8ffc23924ac473db0bb1188dd786b697a763f836",
   "hooks_execute_replay.json": "09de130c5b3221927b4ea3f7f13cdc3f7083e018189d58306b6feb87432618b6",
-  "manifest.json": "4e3b147143630b4e2bbe97c964ba6ec6dbd6d74ee8ee2272c97eacef057859be",
+  "manifest.json": "b9d7748a2946187bbdb4df191065b0a351dbf12535973eee76a5b71370ce88da",
   "mask_vector.json": "c7e89b8a8b83a1f3fe2fd37a3833317bd873bcaa69e14e1f31d2d8bce955afc1",
   "runtime_handshake.json": "b360b9baeecb630a9cefb1304627962553cf7a5d82d8bf64f74fa65e3954557e",
   "runtime_handshake_challenge.json": "983733d35dcb6a1ee1add9b557bd7951674d678bb05db67e30fddfd2d05d3b8f",
+  "startup_progress_backend_down.json": "e10730e00ba916f323bbc01cac0b9878a3c883408360319669e81b4ae486f2c4",
   "tasks_list.json": "3f9e21467f13355fcf4ee9b58b4d09294614853d0120b2a9339864ffd24285e9",
   "terminal_backend_down.json": "8a1ec0d0326686bedc74560ff6cb6d7e133b8d4ca79ca68d736ff36dc083aed3"
 }

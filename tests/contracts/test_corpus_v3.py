@@ -18,7 +18,7 @@ from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError, classify_replay
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 
-V2_CASE_COUNT = 16
+V2_CASE_COUNT = 17
 # The schema 3 case files in manifest order. Adding or dropping a case changes this pin in the same
 # change, as V2_CASE_COUNT does for schema 2, so a case cannot leave the corpus silently.
 V3_CASE_FILES = (
