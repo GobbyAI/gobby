@@ -46,6 +46,11 @@ impl BackendSupervisor {
         self.exit_read_hold = Some(hold);
     }
 
+    /// The supervisor for a start that runs no backend worker.
+    pub fn without_child(self) -> Self {
+        self
+    }
+
     /// One supervised heartbeat. It waits for the lease lock for at most
     /// [`HEARTBEAT_LOCK_LIMIT`]. Every error, a lease lock wait that fails at its bound
     /// included, publishes Lost before it is returned, so a `LeaseLost` exit never leaves

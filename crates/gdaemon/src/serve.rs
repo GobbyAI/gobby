@@ -358,12 +358,9 @@ where
         let started = publish_start_outcome(&supervisor, outcome);
         let (applier, mut first_read) = match &started {
             Ok(started) => {
-                // The backend worker's handler rotates the files it shares with gdaemon.
-                let command = BackendConfig::from_environment(home)?.command;
-                let command: Vec<_> = command.iter().map(|part| part.to_string_lossy()).collect();
                 let routed = RoutedActivation {
                     settings: crate::logging::LogSettings::for_home(home),
-                    backend_command: command.join(" "),
+                    backend_command: routed_backend_command(form, home)?,
                     start_warnings: started.start_warnings.clone(),
                     config: started.ctx.subscribe_config(),
                 };
@@ -431,7 +428,10 @@ where
                 Some(Arc::new(started.ctx.clone())),
                 tokio::spawn(owner_run(
                     state.clone(),
-                    supervisor,
+                    match form {
+                        StartForm::Worker => supervisor,
+                        StartForm::NoWorker => supervisor.without_child(),
+                    },
                     shutdown,
                     bootstrap.clone(),
                     terminals,
@@ -504,6 +504,14 @@ pub fn publish_start_outcome(
     }
 }
 
+/// The backend command whose handler rotates the log files it shares with gdaemon, if any.
+#[cfg(unix)]
+fn routed_backend_command(_form: StartForm, home: &Path) -> Result<Option<String>> {
+    let command = BackendConfig::from_environment(home)?.command;
+    let command: Vec<_> = command.iter().map(|part| part.to_string_lossy()).collect();
+    Ok(Some(command.join(" ")))
+}
+
 #[cfg(unix)]
 async fn owner_run(
     state: Arc<crate::state::RuntimeState>,
@@ -524,7 +532,7 @@ async fn owner_run(
 #[cfg(unix)]
 struct RoutedActivation {
     settings: crate::logging::LogSettings,
-    backend_command: String,
+    backend_command: Option<String>,
     start_warnings: Vec<String>,
     config: tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
 }
@@ -554,7 +562,11 @@ impl RoutedActivation {
         // The files open under the epoch current at activation; the applier then applies
         // that epoch from the same channel and reports its rejected settings.
         let activate = move |current: gobby_core::family::ConfigEpoch| {
-            crate::logging::activate_at(settings, Some(&backend_command), &current.active_values)
+            crate::logging::activate_at(
+                settings,
+                backend_command.as_deref(),
+                &current.active_values,
+            )
         };
         if config_read {
             crate::family_start::activate_after_first_read(None, config.clone(), activate).await?;

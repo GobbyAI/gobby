@@ -31,6 +31,7 @@ use tokio::{
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
+use super::common::fixture_isolation::BACKEND_COMMAND;
 use super::lease::{LIFETIME_OPEN, hub_lock};
 
 use axum::body::{Body, to_bytes};
@@ -732,6 +733,166 @@ async fn lease_loss_drains_the_backend_before_releasing_pid() -> Result<()> {
         let mut standby = db.lease("after-loss")?;
         assert!(standby.try_acquire().await?);
         assert!(claim_pid_file(&home.path().join("gobby.pid"), Role::Maintenance)?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+/// Lease-scoped work that counts its admissions and records the exit each end was given.
+#[derive(Clone, Default)]
+struct CountsScope {
+    admitted: Arc<std::sync::atomic::AtomicUsize>,
+    ended: Arc<Mutex<Vec<Option<SupervisorExit>>>>,
+}
+
+impl CountsScope {
+    fn admitted(&self) -> usize {
+        self.admitted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn ended(&self) -> Vec<Option<SupervisorExit>> {
+        self.ended.lock().expect("the end record").clone()
+    }
+}
+
+impl LeaseScoped for CountsScope {
+    fn admit(&mut self) -> Result<()> {
+        self.admitted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn end(&mut self, exit: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
+        self.ended.lock().expect("the end record").push(exit);
+        std::future::ready(())
+    }
+}
+
+/// A supervisor built without a backend child, on an acquired lease, whose configured command
+/// is the stand-in that leaves `backend-started` in the home if it is ever spawned.
+struct ChildlessRun {
+    home: TempDir,
+    application: String,
+    observer: watch::Receiver<LeaseState>,
+    supervisor: BackendSupervisor,
+}
+
+async fn childless(db: &TestDb, machine: &str) -> Result<ChildlessRun> {
+    let home = TempDir::new()?;
+    let mut lease = db.lease(machine)?;
+    ensure!(lease.try_acquire().await?, "fixture must hold lease");
+    let application = lease.application_name().to_owned();
+    let observer = lease.subscribe();
+    let claim =
+        claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
+    let mut config = BackendConfig::from_command_json(home.path(), Some(BACKEND_COMMAND))?;
+    config
+        .environment
+        .insert("GOBBY_HOME".into(), home.path().as_os_str().to_owned());
+    config.heartbeat_interval = Duration::from_millis(100);
+    Ok(ChildlessRun {
+        home,
+        application,
+        observer,
+        supervisor: BackendSupervisor::new(lease, claim, config).without_child(),
+    })
+}
+
+#[tokio::test]
+async fn supervisor_without_child_holds_the_lease_and_spawns_nothing() -> Result<()> {
+    database_case(async |db| {
+        let run = childless(db, "no-child-owner").await?;
+        let marker = run.home.path().join("backend-started");
+        let mut status = run.supervisor.subscribe();
+        let scope = CountsScope::default();
+        let (mut supervisor, mut scoped) = (run.supervisor, scope.clone());
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { supervisor.run_ending(rx, &mut scoped).await });
+        let _abort = AbortOnDrop(task.abort_handle());
+
+        let seen = wait_for_status(&mut status, |current| {
+            matches!(current, BackendStatus::Stopped)
+        })
+        .await;
+        let current = status.borrow().clone();
+        assert!(
+            seen.is_ok(),
+            "the lifetime never published Stopped: {seen:?}; status {current:?}, \
+             backend-started exists: {}",
+            marker.exists()
+        );
+        // Ten heartbeats pass with the status unchanged.
+        let left = status_within(&mut status, Duration::from_secs(1), |current| {
+            *current != BackendStatus::Stopped
+        })
+        .await;
+        assert!(!left, "the status left Stopped: {:?}", *status.borrow());
+        assert!(!marker.exists(), "a backend child was spawned");
+        assert_eq!(*status.borrow(), BackendStatus::Stopped);
+        assert_eq!(
+            *run.observer.borrow(),
+            LeaseState::Active,
+            "the lease is held"
+        );
+        assert_eq!(scope.admitted(), 1, "the scoped work was admitted once");
+        assert_eq!(scope.ended(), Vec::new(), "the scoped work has not ended");
+
+        stop.send(true)?;
+        assert_eq!(
+            timeout(Duration::from_secs(10), task).await???,
+            SupervisorExit::Stopped
+        );
+        assert_eq!(scope.ended(), vec![Some(SupervisorExit::Stopped)]);
+        let mut after = db.lease("after-no-child")?;
+        assert!(after.try_acquire().await?, "the lease was released at stop");
+        assert!(
+            claim_pid_file(&run.home.path().join("gobby.pid"), Role::Maintenance)?.is_some(),
+            "the PID claim was released at stop"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn supervisor_without_child_ends_at_lease_loss() -> Result<()> {
+    database_case(async |db| {
+        let run = childless(db, "no-child-loss-owner").await?;
+        let marker = run.home.path().join("backend-started");
+        let mut status = run.supervisor.subscribe();
+        let scope = CountsScope::default();
+        let (mut supervisor, mut scoped) = (run.supervisor, scope.clone());
+        let (_stop, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { supervisor.run_ending(rx, &mut scoped).await });
+        let _abort = AbortOnDrop(task.abort_handle());
+
+        let seen = wait_for_status(&mut status, |current| {
+            matches!(current, BackendStatus::Stopped)
+        })
+        .await;
+        let current = status.borrow().clone();
+        assert!(
+            seen.is_ok(),
+            "the lifetime never published Stopped: {seen:?}; status {current:?}, \
+             backend-started exists: {}",
+            marker.exists()
+        );
+        let rows = db
+            .admin
+            .query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1",
+                &[&run.application],
+            )
+            .await?;
+        assert_eq!(rows.len(), 1);
+
+        assert_eq!(
+            timeout(Duration::from_secs(10), task).await???,
+            SupervisorExit::LeaseLost
+        );
+        assert_eq!(scope.ended(), vec![Some(SupervisorExit::LeaseLost)]);
+        assert_eq!(*status.borrow(), BackendStatus::Stopped);
+        assert!(!marker.exists(), "a backend child was spawned");
         Ok(())
     })
     .await

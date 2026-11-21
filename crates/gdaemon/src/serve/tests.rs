@@ -265,7 +265,7 @@ async fn start_with_an_unreadable_configuration(logs: std::path::PathBuf) {
 
     let routed = RoutedActivation {
         settings: crate::logging::LogSettings::defaults(logs.clone()),
-        backend_command: "fixture-backend".to_owned(),
+        backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
         config: started.ctx.subscribe_config(),
     };
@@ -404,7 +404,7 @@ async fn start_at_an_error_floor(logs: std::path::PathBuf, readable_at_start: bo
 
     let routed = RoutedActivation {
         settings: crate::logging::LogSettings::defaults(logs),
-        backend_command: "fixture-backend".to_owned(),
+        backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
         config: started.ctx.subscribe_config(),
     };
@@ -534,7 +534,7 @@ async fn start_with_an_unusable_default_directory(dir: std::path::PathBuf) {
 
     let routed = RoutedActivation {
         settings: crate::logging::LogSettings::defaults(blocked.join("logs")),
-        backend_command: "fixture-backend".to_owned(),
+        backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
         config: started.ctx.subscribe_config(),
     };
@@ -614,4 +614,26 @@ fn serve_startup_raises_the_launchd_fd_soft_limit() {
         "soft limit stayed at {}",
         limit.rlim_cur
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn no_worker_form_routes_logging_with_gdaemon_as_rotation_owner() -> Result<()> {
+    use crate::logging::writer::{RotationOwner, owner_for};
+    let home = tempfile::tempdir()?;
+
+    let worker = routed_backend_command(StartForm::Worker, home.path())?;
+    let no_worker = routed_backend_command(StartForm::NoWorker, home.path())?;
+
+    assert_eq!(
+        owner_for(worker.as_deref()),
+        RotationOwner::Worker,
+        "the worker form's handler rotates: {worker:?}"
+    );
+    assert_eq!(
+        owner_for(no_worker.as_deref()),
+        RotationOwner::Gdaemon,
+        "with no worker, gdaemon rotates the shared files: {no_worker:?}"
+    );
+    Ok(())
 }

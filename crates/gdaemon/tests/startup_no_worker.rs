@@ -318,6 +318,70 @@ fn assert_refused(port: u16, path: &str, reason: &str, stderr: &str) {
     assert_eq!(body["backend"]["state"], "refused", "{path}");
 }
 
+/// Asserts that an admitted boot runs no worker: the native row answers done, gobby start's poll
+/// passes, no backend child is spawned while the lease is held, and a proxied row answers the
+/// down 503 that names the backend target.
+fn assert_admitted_without_a_worker(
+    root: &FixtureRoot,
+    port: u16,
+    run: &RunDatabase,
+) -> Result<()> {
+    let started = Instant::now();
+    let mut answers: Vec<String> = Vec::new();
+    let row = loop {
+        match get(port, "/api/admin/startup-progress") {
+            Some((200, body)) => break Some(body),
+            Some(answer) => {
+                let answer = format!("{answer:?}");
+                if !answers.contains(&answer) {
+                    answers.push(answer);
+                }
+            }
+            None => {}
+        }
+        if started.elapsed() >= BOOT_WAIT {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let Some(row) = row else {
+        panic!("the native row answers 200 within {BOOT_WAIT:?}; it answered: {answers:?}");
+    };
+    assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
+
+    let poll = run_poll(&poll_python(), root)?;
+    assert_eq!(
+        poll.status.code(),
+        Some(0),
+        "gobby start's poll passes\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&poll.stdout),
+        String::from_utf8_lossy(&poll.stderr)
+    );
+
+    std::thread::sleep(Duration::from_secs(2));
+    let tasks = get(port, "/api/tasks");
+    assert!(
+        !root.path().join("backend-started").exists(),
+        "no backend child was spawned; /api/tasks answered {tasks:?}"
+    );
+    assert_eq!(
+        count(run, "SELECT count(*) FROM deployment_runtime")?,
+        1,
+        "the lease's row is held"
+    );
+    let target = format!("127.0.0.1:{}", root.ports.http_backend());
+    let down = serde_json::json!({
+        "status": "unavailable",
+        "backend": {"state": "down", "target": target},
+    });
+    assert_eq!(
+        tasks,
+        Some((503, down)),
+        "a proxied row answers the down 503"
+    );
+    Ok(())
+}
+
 /// Asserts that the watched boot exited with status 1.
 fn assert_exit_1(seen: &Watched) {
     let code = seen.exited.and_then(|status| status.code());
@@ -474,6 +538,7 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
     assert!(seen.accepted, "the boot is admitted: {seen:?}");
     assert_eq!(keys.len(), 1, "the machine's key exists before admission");
     assert!(session, "the system session exists before admission");
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
     drop(first);
 
     let mut second = boot(&root, "second");
@@ -483,7 +548,7 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
     assert_eq!(machine_row(&run)?, machine, "first_seen and ref are kept");
     assert_eq!(api_key_ids(&run)?, keys, "the key is kept");
     assert!(system_session_exists(&run)?, "the system session is kept");
-    Ok(())
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
 #[test]
@@ -505,7 +570,7 @@ fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
         boot.stderr()
     );
     assert!(seen.accepted, "the boot is admitted: {seen:?}");
-    Ok(())
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
 #[test]
@@ -655,7 +720,7 @@ fn postgres_up_during_retry_delays_still_starts() -> Result<()> {
         boot.stderr()
     );
     assert!(seen.accepted, "the boot is admitted: {seen:?}");
-    Ok(())
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
 #[test]
@@ -806,7 +871,7 @@ fn hub_step_shows_on_the_live_row() -> Result<()> {
         "the hub step is on the row: {body}"
     );
     assert_eq!(body["done"], Value::Bool(true), "the start is done: {body}");
-    Ok(())
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
 #[test]
@@ -845,5 +910,5 @@ fn pythons_poll_passes_against_the_live_native_row() -> Result<()> {
             "stdout has {line:?}: {stdout}"
         );
     }
-    Ok(())
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
