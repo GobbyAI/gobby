@@ -4,8 +4,9 @@
 module or a vector, and refuses to write, leaving no file behind, when the serialized text still
 holds a registered or confined value in any of its forms or any shape the corpus scan refuses.
 ``TARGET_DIRS`` lists every directory the writer can target; the scan covers exactly that list.
-A path outside that list is refused too, unless the caller names a scratch root outside the
-checkout that holds it (a recording made only to be compared, never committed).
+A path outside that list is refused too, unless it lies outside the checkout and the caller
+names a scratch root outside the checkout that holds it (a recording made only to be compared,
+never committed). No scratch root admits a path inside the checkout.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ def target_refusal(path: Path, *, scratch_root: Path | None = None) -> str | Non
     """Why ``path`` is no place the writer may write, or None when it is one.
 
     Paths are compared resolved, by components. ``path`` must lie under a ``TARGET_DIRS`` entry,
-    or under ``scratch_root`` when that root lies outside the checkout.
+    or outside the checkout under ``scratch_root`` when that root lies outside the checkout too.
     """
     resolved = path.resolve()
     if any(resolved.is_relative_to(target.resolve()) for target in TARGET_DIRS):
@@ -76,8 +77,11 @@ def target_refusal(path: Path, *, scratch_root: Path | None = None) -> str | Non
     relative = _relative(path)
     if scratch_root is None:
         return f"{relative}: outside the writer's targets"
+    checkout = pilot_scan.REPO_ROOT.resolve()
+    if resolved.is_relative_to(checkout):
+        return f"{relative}: inside the checkout and outside the writer's targets"
     root = scratch_root.resolve()
-    if root.is_relative_to(pilot_scan.REPO_ROOT.resolve()):
+    if root.is_relative_to(checkout):
         return f"{relative}: the scratch root lies inside the checkout"
     if not resolved.is_relative_to(root):
         return f"{relative}: outside the writer's targets and the scratch root"

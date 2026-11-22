@@ -195,7 +195,7 @@ def test_isolated_daemon_is_stopped_by_the_harness_teardown(
     assert not psutil.pid_exists(pid), "the daemon survived"
 
 
-UNREAL_PID = 999_999  # above the highest pid the host assigns, so no real group has it
+UNREAL_PID = 999_999  # the test replaces os.killpg, so its group signals are recorded, never sent
 
 
 class _DeniedRoot:

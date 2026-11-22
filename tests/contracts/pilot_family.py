@@ -180,28 +180,52 @@ def name_scan_copy(case: Mapping[str, Any]) -> Mapping[str, Any]:
     return {**case, "response": {**response, "result": blanked}}
 
 
+def _decoded_strings(node: Any) -> Iterator[str]:
+    """Every key and string value of a JSON document, decoded; a string holding JSON is opened."""
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            yield str(key)
+            yield from _decoded_strings(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _decoded_strings(item)
+    elif isinstance(node, str):
+        try:
+            parsed = json.loads(node)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (Mapping, list)):
+            yield from _decoded_strings(parsed)
+        else:
+            yield node
+
+
 def _scan_text(path: Path) -> str:
     text = path.read_text()
-    if path.parent != V3_DIR or path.suffix != ".json":
+    if path.suffix != ".json":
         return text
     try:
         document = json.loads(text)
     except ValueError:
         return text
-    if not isinstance(document, Mapping) or not is_discovery_case(document):
-        return text
-    return name_scan_text(document)
+    if path.parent == V3_DIR and isinstance(document, Mapping):
+        return name_scan_text(document)
+    return "\n".join(_decoded_strings(document))
 
 
 def name_scan_text(case: Mapping[str, Any]) -> str:
-    """The text the name scan reads for a discovery case, serialized as the writer does."""
-    return json.dumps(name_scan_copy(case), indent=2, ensure_ascii=False)
+    """The text the name scan reads for a case: its decoded strings, one per line.
+
+    Word boundaries come from the decoded values, never from escaped JSON text, so a name right
+    after a newline, a tab or a non-ASCII character is still a whole token.
+    """
+    return "\n".join(_decoded_strings(name_scan_copy(case)))
 
 
 def bundled_name_findings(cases: Sequence[Mapping[str, Any]], families: Sequence[str]) -> list[str]:
     """One finding per family file that names a bundled definition.
 
-    A discovery case file is read through ``name_scan_copy``.
+    Every JSON file is read as its decoded strings; a case file through ``name_scan_text``.
     """
     from tests.contracts import rules_corpus
 
