@@ -200,8 +200,24 @@ def _decoded_strings(node: Any) -> Iterator[str]:
             yield node
 
 
+def _yaml_scan_text(path: Path, text: str) -> str:
+    """The decoded keys and string values of every document in a YAML file, one per line.
+
+    A YAML file that does not parse is refused: its raw text would hide a name behind an escape.
+    """
+    try:
+        documents = list(yaml.safe_load_all(text))
+    except yaml.YAMLError as error:
+        raise ValueError(
+            f"{path.name} does not parse as YAML, so the bundled-name scan refuses it: {error}"
+        ) from error
+    return "\n".join(line for document in documents for line in _decoded_strings(document))
+
+
 def _scan_text(path: Path) -> str:
     text = path.read_text()
+    if path.suffix in (".yaml", ".yml"):
+        return _yaml_scan_text(path, text)
     if path.suffix != ".json":
         return text
     try:
@@ -225,7 +241,8 @@ def name_scan_text(case: Mapping[str, Any]) -> str:
 def bundled_name_findings(cases: Sequence[Mapping[str, Any]], families: Sequence[str]) -> list[str]:
     """One finding per family file that names a bundled definition.
 
-    Every JSON file is read as its decoded strings; a case file through ``name_scan_text``.
+    Every JSON and YAML file is read as its decoded keys and strings; a case file through
+    ``name_scan_text``. A YAML file that does not parse raises ``ValueError``.
     """
     from tests.contracts import rules_corpus
 
