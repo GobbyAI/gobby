@@ -1,6 +1,7 @@
-//! The `_personal/.gobby/project.json` marker: kept when valid, else published below files_home
-//! without following a symlink at any component.
+//! The `_personal/.gobby/project.json` marker: kept when valid, else published below files_home.
+//! Both the read and the publish refuse a symlink at any component and never follow one.
 
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::io::ErrorKind;
@@ -32,8 +33,8 @@ pub(super) fn ensure_personal_marker(
     restrict_personal_directory(files_home, &personal_dir)?;
     let marker = personal_dir.join(".gobby").join("project.json");
     let shown = marker.display();
-    if marker.exists() {
-        match read_marker(&marker) {
+    if let Some(read) = read_marker(files_home)? {
+        match read {
             Ok(data) if is_valid_personal_identity(&data) => return Ok(()),
             Ok(_) => {}
             Err(error) => log::warn!("Rewriting corrupt personal project.json {shown}: {error}"),
@@ -50,7 +51,7 @@ pub(super) fn ensure_personal_marker(
         .map_err(|error| IdentityError::Other(error.to_string()))?;
     content.push(b'\n');
     publish_marker(files_home, &content)?;
-    if !read_marker(&marker).is_ok_and(|data| is_valid_personal_identity(&data)) {
+    if !matches!(read_marker(files_home)?, Some(Ok(data)) if is_valid_personal_identity(&data)) {
         return Err(IdentityError::Other(format!(
             "Failed to establish personal project identity at {shown}"
         )));
@@ -58,9 +59,58 @@ pub(super) fn ensure_personal_marker(
     Ok(())
 }
 
-fn read_marker(path: &Path) -> Result<serde_json::Value, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+/// What a marker read found: `None` when the marker or a directory on its path is absent, else
+/// the decoded JSON or why it could not be read or decoded.
+type MarkerRead = Option<Result<serde_json::Value, String>>;
+
+/// Reads `_personal/.gobby/project.json` through held descriptors: files_home, `_personal` and
+/// `.gobby` are each opened `O_DIRECTORY | O_NOFOLLOW`, the two descendants by `openat` on their
+/// parent's descriptor, and `project.json` is opened `O_NOFOLLOW | O_NONBLOCK` below `.gobby`
+/// and must be a regular file. A symlink at any component, or a marker that is not a regular
+/// file, is refused before anything is read through it. Python reads the marker by path, which
+/// follows a symlink; that is not ported.
+#[cfg(unix)]
+fn read_marker(files_home: &Path) -> Result<MarkerRead, IdentityError> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+
+    let refused = |error: std::io::Error| {
+        IdentityError::Other(format!("cannot open files_home descendant: {error}"))
+    };
+    let mut parent = open_files_home(files_home)?;
+    for component in [PERSONAL_PROJECT_NAME, ".gobby"] {
+        let name = c_name(component.as_bytes()).map_err(refused)?;
+        parent = match open_at(parent.as_raw_fd(), &name, DIRECTORY_FLAGS, 0) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(refused(error)),
+        };
+    }
+    let name = c_name(b"project.json").map_err(refused)?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let mut file = match open_at(parent.as_raw_fd(), &name, flags, 0) {
+        Ok(descriptor) => fs::File::from(descriptor),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Err(refused(error)),
+        Err(error) => return Ok(Some(Err(error.to_string()))),
+    };
+    let metadata = file.metadata().map_err(refused)?;
+    if !metadata.file_type().is_file() {
+        return Err(IdentityError::Other(
+            "cannot open files_home descendant: project.json is not a regular file".to_owned(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    Ok(Some(match file.read_to_end(&mut bytes) {
+        Ok(_) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    }))
+}
+
+/// Unreachable on native Windows, where `require_files_home` refuses first.
+#[cfg(not(unix))]
+fn read_marker(_files_home: &Path) -> Result<MarkerRead, IdentityError> {
+    Err(IdentityError::Other(FILES_HOME_UNSUPPORTED.to_owned()))
 }
 
 /// Python's `require_files_home` check: files_home is a directory and not a symlink.
