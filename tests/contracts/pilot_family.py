@@ -180,38 +180,53 @@ def name_scan_copy(case: Mapping[str, Any]) -> Mapping[str, Any]:
     return {**case, "response": {**response, "result": blanked}}
 
 
-def _decoded_strings(node: Any) -> Iterator[str]:
-    """Every key and string value of a JSON document, decoded; a string holding JSON is opened."""
+_CONTAINERS = (Mapping, list, tuple, set, frozenset)
+
+
+def _decoded_strings(node: Any, seen: dict[int, Any] | None = None) -> Iterator[str]:
+    """Every key and string value of a decoded document; a string holding JSON is opened.
+
+    Mappings, lists, tuples and sets are each descended once, so an alias cycle ends. ``seen``
+    holds every visited container, which keeps its id from being reused by a later one.
+    """
+    if isinstance(node, _CONTAINERS):
+        seen = {} if seen is None else seen
+        if id(node) in seen:
+            return
+        seen[id(node)] = node
     if isinstance(node, Mapping):
         for key, value in node.items():
             yield str(key)
-            yield from _decoded_strings(value)
-    elif isinstance(node, list):
+            yield from _decoded_strings(value, seen)
+    elif isinstance(node, _CONTAINERS):
         for item in node:
-            yield from _decoded_strings(item)
+            yield from _decoded_strings(item, seen)
     elif isinstance(node, str):
         try:
             parsed = json.loads(node)
         except ValueError:
             parsed = None
         if isinstance(parsed, (Mapping, list)):
-            yield from _decoded_strings(parsed)
+            yield from _decoded_strings(parsed, seen)
         else:
             yield node
 
 
 def _yaml_scan_text(path: Path, text: str) -> str:
-    """The decoded keys and string values of every document in a YAML file, one per line.
+    """A YAML file's raw text followed by the decoded keys and strings of each document.
 
-    A YAML file that does not parse is refused: its raw text would hide a name behind an escape.
+    The raw text covers comments, anchor and alias labels and any node the decoded walk misses;
+    the decoded strings cover a name behind an escape. A file that fails to load in any way is
+    refused with its name, since only its raw text would be left to scan.
     """
     try:
         documents = list(yaml.safe_load_all(text))
-    except yaml.YAMLError as error:
+    except Exception as error:
         raise ValueError(
-            f"{path.name} does not parse as YAML, so the bundled-name scan refuses it: {error}"
+            f"{path.name} does not load as YAML, so the bundled-name scan refuses it: {error}"
         ) from error
-    return "\n".join(line for document in documents for line in _decoded_strings(document))
+    decoded = "\n".join(line for document in documents for line in _decoded_strings(document))
+    return f"{text}\n{decoded}"
 
 
 def _scan_text(path: Path) -> str:
@@ -241,8 +256,9 @@ def name_scan_text(case: Mapping[str, Any]) -> str:
 def bundled_name_findings(cases: Sequence[Mapping[str, Any]], families: Sequence[str]) -> list[str]:
     """One finding per family file that names a bundled definition.
 
-    Every JSON and YAML file is read as its decoded keys and strings; a case file through
-    ``name_scan_text``. A YAML file that does not parse raises ``ValueError``.
+    Every JSON file is read as its decoded keys and strings, a case file through
+    ``name_scan_text``; a YAML file as its raw text plus its decoded strings. A YAML file that
+    fails to load raises ``ValueError`` naming the file.
     """
     from tests.contracts import rules_corpus
 
