@@ -342,6 +342,10 @@ def isolated_daemon(
                 project_root=root,
                 machine_id=E2E_MACHINE_ID,
             )
+        # The seeding pool is closed before the start: a daemon a replay module shares across
+        # its tests holds no pool of this process open past the test that started it.
+        database.close()
+        database = None
         env = isolated_daemon_env(
             home,
             base_url=base_url,

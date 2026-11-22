@@ -1,0 +1,96 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_create_task_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:plain",
+  "tags": [
+    "head:12c3da0cb2d8a3345e42e82b3e66aff713670b54"
+  ],
+  "ledger_key": "MCP gobby-tasks:create_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "create_task",
+    "arguments": {
+      "title": "Synthetic created task",
+      "category": "code"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "plain",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "id": "@uuid:1@",
+      "seq_num": 1,
+      "ref": "#1"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "task_type",
+        "category",
+        "priority"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "6ccaa446-7b3b-565f-94f1-036e07b364bf",
+            "seq_num": 1,
+            "title": "Synthetic created task",
+            "task_type": "task",
+            "category": "code",
+            "priority": 2
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/result/id": "uuid_ordinal"
+  },
+  "mask": []
+}

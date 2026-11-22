@@ -55,8 +55,10 @@ def seed_team(
         row.name, definition_json=json.dumps(row.definition_json)
     )
     sessions = SessionManager(database)
+    # A seat finds its team through this session: a pipeline source whose external id names the
+    # execution, as the pipeline runner registers it.
     parent = sessions.register(
-        external_id=f"{case_name}/pipeline",
+        external_id=f"pipeline-{execution.id}",
         source="pipeline",
         machine_id=_machine(),
         project_id=project_id,

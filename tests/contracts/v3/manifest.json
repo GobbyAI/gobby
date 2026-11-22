@@ -41,7 +41,18 @@
     "voice_mcp_add_vocab.json",
     "voice_mcp_list_vocab.json",
     "voice_mcp_remove_vocab.json",
-    "voice_mcp_clear_vocab.json"
+    "voice_mcp_clear_vocab.json",
+    "tasks_http_close_commit_sha.json",
+    "tasks_http_close_closure_rule_block.json",
+    "tasks_mcp_list_tools_gobby_tasks.json",
+    "tasks_mcp_list_tools_gobby_tasks_ops.json",
+    "tasks_mcp_create_task_ok.json",
+    "tasks_mcp_claim_task_selection_fence.json",
+    "tasks_mcp_claim_fence_allowed.json",
+    "tasks_mcp_link_commit_ok.json",
+    "tasks_mcp_record_attestation_claim_flow_advance.json",
+    "tasks_mcp_land_commit_candidate_not_linked.json",
+    "tasks_mcp_land_commit_base_update_required.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -49,8 +60,11 @@
     "mcp": {"parity": "proxy", "origin": "python"},
     "ws": {"parity": "proxy", "origin": "python"},
     "communications": {"parity": "proxy", "origin": "python"},
-    "voice": {"parity": "proxy", "origin": "python"}
+    "voice": {"parity": "proxy", "origin": "python"},
+    "tasks_http": {"parity": "proxy", "origin": "python"},
+    "tasks_mcp": {"parity": "proxy", "origin": "python"}
   },
+  "shared_families": ["tasks_http", "tasks_mcp"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -71,6 +85,72 @@
     },
     "voice": {
       "config": {"voice.enabled": true, "voice.stt_enabled": true}
+    },
+    "tasks_http": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}}},
+          {"name": "synthetic-worker", "definition": {"name": "synthetic-worker", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-implementation"], "task_attestation_kinds": {"synthetic-implementation": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}}},
+          {"name": "synthetic-reviewer", "definition": {"name": "synthetic-reviewer", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-review"], "task_attestation_kinds": {"synthetic-review": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}}},
+          {"name": "synthetic-coordinator", "definition": {"name": "synthetic-coordinator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["manage_task_claims", "coordinate_tasks"]}},
+          {"name": "synthetic-claimer-in", "definition": {"name": "synthetic-claimer-in", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["manage_task_claims"], "task_claim_scope": {"task_types": ["task"]}}},
+          {"name": "synthetic-claimer-out", "definition": {"name": "synthetic-claimer-out", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["manage_task_claims"], "task_claim_scope": {"task_types": ["bug"]}}},
+          {"name": "synthetic-releaser", "definition": {"name": "synthetic-releaser", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["release_own_claim"]}},
+          {"name": "synthetic-team-seat", "definition": {"name": "synthetic-team-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["add_team_task_labels"]}},
+          {"name": "synthetic-lander-in", "definition": {"name": "synthetic-lander-in", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["land_tasks"], "task_land_scope": {"categories": ["code"]}}},
+          {"name": "synthetic-lander-out", "definition": {"name": "synthetic-lander-out", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["land_tasks"], "task_land_scope": {"categories": ["docs"]}}},
+          {"name": "synthetic-closer-own", "definition": {"name": "synthetic-closer-own", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "task_close_scope": {"own_claim_only": true}}},
+          {"name": "synthetic-protected", "definition": {"name": "synthetic-protected", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "respect_task_protections": true}},
+          {"name": "synthetic-label-remover", "definition": {"name": "synthetic-label-remover", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["remove_security_review_label"]}},
+          {"name": "synthetic-plain", "definition": {"name": "synthetic-plain", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}}}
+        ],
+        "rules": [
+          {"name": "synthetic-close-needs-implementation", "definition": {"event": "task_close", "when": "reason == 'done' and 'synthetic-gated' in (task.get('labels') or []) and latest_attestation('synthetic-implementation').get('result') != 'approved'", "effects": [{"type": "block", "reason": "synthetic-close-needs-implementation"}]}},
+          {"name": "synthetic-fence-selection", "definition": {"event": "before_tool", "when": "event.data.get('tool_name') in ('call_tool', 'mcp__gobby__call_tool') and tool_input.get('server_name') == 'gobby-tasks' and ((tool_input.get('tool_name') == 'claim_task' and pending_selection_fence_calls(tool_input.get('task_id'))) or (tool_input.get('tool_name') == 'create_task' and str(tool_input.get('claim')).lower() == 'true' and pending_selection_fence_calls(None)))", "effects": [{"type": "block", "reason": "Synthetic fence: {{ pending_selection_fence_calls(tool_input.get('task_id') if tool_input.get('tool_name') == 'claim_task' else None) | join(', ') }}"}]}}
+        ],
+        "pipelines": [
+          {"name": "synthetic-claim-flow", "definition": {"name": "synthetic-claim-flow", "steps": [{"id": "admit", "mcp": {"server": "synthetic", "tool": "admit_team"}}, {"id": "synthetic-implement", "prompt": "Synthetic seat."}, {"id": "synthetic-review", "prompt": "Synthetic seat."}], "claim_flow": {"synthetic-implement": {"agent": "synthetic-worker","done_when": ["synthetic-implementation"], "next": ["synthetic-review"]}, "synthetic-review": {"agent": "synthetic-reviewer","done_when": ["synthetic-review"], "on_rejected": ["synthetic-implement"]}}}}
+        ]
+      },
+      "git_histories": {
+        "base": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]},
+        "candidate": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b"]},
+        "unlinked": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-unlinked", "message": "synthetic-unlinked", "files": {"synthetic/unlinked.txt": "Synthetic unlinked change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "9b398ac7fd45019839046ff86c062de1c22f188b"]},
+        "diverged": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/change.txt": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "527d658c5b45519cd202a99f9a9fdce5ba5a8ca0"]}
+      }
+    },
+    "tasks_mcp": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}}},
+          {"name": "synthetic-worker", "definition": {"name": "synthetic-worker", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-implementation"], "task_attestation_kinds": {"synthetic-implementation": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}}},
+          {"name": "synthetic-reviewer", "definition": {"name": "synthetic-reviewer", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-review"], "task_attestation_kinds": {"synthetic-review": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}}},
+          {"name": "synthetic-coordinator", "definition": {"name": "synthetic-coordinator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["manage_task_claims", "coordinate_tasks"]}},
+          {"name": "synthetic-claimer-in", "definition": {"name": "synthetic-claimer-in", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["manage_task_claims"], "task_claim_scope": {"task_types": ["task"]}}},
+          {"name": "synthetic-claimer-out", "definition": {"name": "synthetic-claimer-out", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["manage_task_claims"], "task_claim_scope": {"task_types": ["bug"]}}},
+          {"name": "synthetic-releaser", "definition": {"name": "synthetic-releaser", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["release_own_claim"]}},
+          {"name": "synthetic-team-seat", "definition": {"name": "synthetic-team-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["add_team_task_labels"]}},
+          {"name": "synthetic-lander-in", "definition": {"name": "synthetic-lander-in", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["land_tasks"], "task_land_scope": {"categories": ["code"]}}},
+          {"name": "synthetic-lander-out", "definition": {"name": "synthetic-lander-out", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["land_tasks"], "task_land_scope": {"categories": ["docs"]}}},
+          {"name": "synthetic-closer-own", "definition": {"name": "synthetic-closer-own", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "task_close_scope": {"own_claim_only": true}}},
+          {"name": "synthetic-protected", "definition": {"name": "synthetic-protected", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "respect_task_protections": true}},
+          {"name": "synthetic-label-remover", "definition": {"name": "synthetic-label-remover", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}, "capabilities": ["remove_security_review_label"]}},
+          {"name": "synthetic-plain", "definition": {"name": "synthetic-plain", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-close-*", "name:synthetic-fence-*"], "exclude": []}}}}
+        ],
+        "rules": [
+          {"name": "synthetic-close-needs-implementation", "definition": {"event": "task_close", "when": "reason == 'done' and 'synthetic-gated' in (task.get('labels') or []) and latest_attestation('synthetic-implementation').get('result') != 'approved'", "effects": [{"type": "block", "reason": "synthetic-close-needs-implementation"}]}},
+          {"name": "synthetic-fence-selection", "definition": {"event": "before_tool", "when": "event.data.get('tool_name') in ('call_tool', 'mcp__gobby__call_tool') and tool_input.get('server_name') == 'gobby-tasks' and ((tool_input.get('tool_name') == 'claim_task' and pending_selection_fence_calls(tool_input.get('task_id'))) or (tool_input.get('tool_name') == 'create_task' and str(tool_input.get('claim')).lower() == 'true' and pending_selection_fence_calls(None)))", "effects": [{"type": "block", "reason": "Synthetic fence: {{ pending_selection_fence_calls(tool_input.get('task_id') if tool_input.get('tool_name') == 'claim_task' else None) | join(', ') }}"}]}}
+        ],
+        "pipelines": [
+          {"name": "synthetic-claim-flow", "definition": {"name": "synthetic-claim-flow", "steps": [{"id": "admit", "mcp": {"server": "synthetic", "tool": "admit_team"}}, {"id": "synthetic-implement", "prompt": "Synthetic seat."}, {"id": "synthetic-review", "prompt": "Synthetic seat."}], "claim_flow": {"synthetic-implement": {"agent": "synthetic-worker","done_when": ["synthetic-implementation"], "next": ["synthetic-review"]}, "synthetic-review": {"agent": "synthetic-reviewer","done_when": ["synthetic-review"], "on_rejected": ["synthetic-implement"]}}}}
+        ]
+      },
+      "git_histories": {
+        "base": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]},
+        "candidate": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b"]},
+        "unlinked": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-unlinked", "message": "synthetic-unlinked", "files": {"synthetic/unlinked.txt": "Synthetic unlinked change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "9b398ac7fd45019839046ff86c062de1c22f188b"]},
+        "diverged": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/change.txt": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "527d658c5b45519cd202a99f9a9fdce5ba5a8ca0"]}
+      }
     }
   }
 }

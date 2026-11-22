@@ -25,7 +25,7 @@ import httpx
 import pytest
 
 from scripts.parity_waivers import DIFF, PASSED
-from tests.contracts import corpus_v3, recorder_v3
+from tests.contracts import corpus_v3, recorder_v3, v3_pins
 from tests.contracts.comms import fake_edge
 from tests.contracts.comms.fake_edge import (
     DECODE_ERROR_KEY,
@@ -48,7 +48,6 @@ STATUS_DIR = REPO_ROOT / "docs" / "contracts" / "parity-ledger-status.d"
 STATUS_FILES = ("comms-cron-hub-nodes.json", "websocket-chat-voice-ui.json")
 COMMS_VOICE_FAMILIES = frozenset({"communications", "voice"})
 COMMS_VOICE_CASE_COUNT = 36
-TOTAL_V3_CASE_COUNT = 41
 COMMS_VOICE_LEDGER_KEY_COUNT = 34
 GOBBY_CHAT_CHANNEL_ID = "00000000-0000-4000-8000-00000000c0c0"
 CORPUS_SLACK_CHANNEL_NAME = "corpus-slack"
@@ -464,8 +463,9 @@ def test_every_provider_reaching_case_declares_a_provider_edge_side_effect() -> 
 @pytest.mark.unit
 def test_no_committed_case_holds_a_generated_secret_value() -> None:
     manifest = corpus_v3.load_manifest(V3_DIR)
-    assert len(manifest["cases"]) == TOTAL_V3_CASE_COUNT, (
-        f"expected {TOTAL_V3_CASE_COUNT} schema 3 cases, found {len(manifest['cases'])}"
+    # The pins name every manifest case, the landed ones and each pilot family's, in order.
+    assert list(manifest["cases"]) == list(v3_pins.ALL), (
+        f"expected the {len(v3_pins.ALL)} pinned schema 3 cases, found {len(manifest['cases'])}"
     )
     leaking = [
         name
