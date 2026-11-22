@@ -78,7 +78,7 @@ fn a_symlinked_personal_or_gobby_directory_is_refused_and_not_written_through() 
         }
         std::os::unix::fs::symlink(&outside, home.join(linked)).expect("plant the symlink");
 
-        let result = ensure_personal_marker(&home, CREATED_AT);
+        let result = ensure_personal_marker(&home, CREATED_AT, &mut Vec::new());
 
         assert!(
             result.is_err(),
@@ -131,7 +131,7 @@ fn linked_personal(
 fn a_symlinked_personal_directory_is_refused_before_its_target_mode_changes() {
     let (_temp, home, outside) = linked_personal(|_| {});
 
-    let result = ensure_personal_marker(&home, CREATED_AT);
+    let result = ensure_personal_marker(&home, CREATED_AT, &mut Vec::new());
 
     assert_eq!(
         (result.is_err(), mode_of(&outside), entries(&outside)),
@@ -152,7 +152,7 @@ fn a_symlinked_personal_directory_holding_a_valid_marker_is_refused_unchanged() 
             .expect("write a valid marker in the target");
     });
 
-    let result = ensure_personal_marker(&home, CREATED_AT);
+    let result = ensure_personal_marker(&home, CREATED_AT, &mut Vec::new());
     let kept = std::fs::read_to_string(outside.join(".gobby").join("project.json"))
         .expect("read the target's marker");
 
@@ -188,7 +188,7 @@ fn a_symlinked_gobby_directory_holding_a_valid_marker_is_refused_unchanged() {
     std::os::unix::fs::symlink(&outside, home.join("_personal").join(".gobby"))
         .expect("plant the .gobby symlink");
 
-    let result = ensure_personal_marker(&home, CREATED_AT);
+    let result = ensure_personal_marker(&home, CREATED_AT, &mut Vec::new());
     let kept =
         std::fs::read_to_string(outside.join("project.json")).expect("read the target's marker");
 
@@ -214,7 +214,7 @@ fn a_symlinked_project_json_naming_a_valid_marker_is_refused_unchanged() {
     std::os::unix::fs::symlink(&outside, gobby.join("project.json"))
         .expect("plant the project.json symlink");
 
-    let result = ensure_personal_marker(&home, CREATED_AT);
+    let result = ensure_personal_marker(&home, CREATED_AT, &mut Vec::new());
     let kept = std::fs::read_to_string(&outside).expect("read the outside marker");
 
     assert_eq!(
@@ -248,7 +248,7 @@ fn a_project_json_that_is_a_directory_or_a_fifo_is_refused_and_left_in_place() {
             assert_eq!(status, 0, "make project.json a FIFO");
         }
 
-        let result = ensure_personal_marker(&home, CREATED_AT);
+        let result = ensure_personal_marker(&home, CREATED_AT, &mut Vec::new());
         let file_type = std::fs::symlink_metadata(&marker)
             .expect("stat project.json")
             .file_type();
@@ -286,7 +286,7 @@ fn an_unreadable_personal_directory_is_set_to_0700_and_gets_its_marker() {
     std::fs::set_permissions(&personal, std::fs::Permissions::from_mode(0o000))
         .expect("close _personal to 0000");
 
-    let result = ensure_personal_marker(&home, CREATED_AT);
+    let result = ensure_personal_marker(&home, CREATED_AT, &mut Vec::new());
     let mode = mode_of(&personal);
     std::fs::set_permissions(&personal, std::fs::Permissions::from_mode(0o700))
         .expect("reopen _personal for cleanup");
@@ -308,7 +308,7 @@ fn a_symlinked_files_home_is_refused_and_not_written_through() {
     std::fs::create_dir(&outside).expect("create the link target");
     std::os::unix::fs::symlink(&outside, &home).expect("plant the symlink");
 
-    let result = ensure_personal_marker(&home, CREATED_AT);
+    let result = ensure_personal_marker(&home, CREATED_AT, &mut Vec::new());
 
     assert!(
         result.is_err(),
@@ -319,6 +319,52 @@ fn a_symlinked_files_home_is_refused_and_not_written_through() {
         Vec::<String>::new(),
         "nothing is written through the symlinked files_home"
     );
+}
+
+/// The marker step logs nothing itself: a marker that is not JSON returns Python's two repair
+/// warnings, one with the wrong identity returns only the repair warning, and a valid one none.
+#[cfg(unix)]
+#[test]
+fn marker_repairs_return_pythons_warnings_in_order() {
+    use super::{IdentityNotice, NoticeLevel};
+
+    let valid = format!(
+        "{{\"id\": \"{}\", \"name\": \"_personal\", \"created_at\": \"{CREATED_AT}\"}}",
+        crate::project::PERSONAL_PROJECT_ID
+    );
+    let cases = [
+        ("not json", "not json\n".to_owned(), 2),
+        ("wrong identity", "{\"id\": \"other\"}\n".to_owned(), 1),
+        ("valid", valid, 0),
+    ];
+    for (label, content, expected_count) in cases {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let home = temp.path().join("files");
+        let directory = home.join("_personal").join(".gobby");
+        std::fs::create_dir_all(&directory).expect("create the marker directory");
+        let marker = directory.join("project.json");
+        std::fs::write(&marker, &content).expect("plant the marker");
+        let mut notices = Vec::new();
+
+        let result = ensure_personal_marker(&home, CREATED_AT, &mut notices);
+
+        let shown = marker.display();
+        let decode = serde_json::from_str::<serde_json::Value>(&content)
+            .err()
+            .map(|error| format!("Rewriting corrupt personal project.json {shown}: {error}"));
+        let repair = format!(
+            "Repairing personal project.json {shown}: expected id {} and name _personal",
+            crate::project::PERSONAL_PROJECT_ID
+        );
+        let expected: Vec<IdentityNotice> = decode
+            .into_iter()
+            .chain(std::iter::once(repair))
+            .map(|text| IdentityNotice::new(NoticeLevel::Warn, text))
+            .take(expected_count)
+            .collect();
+        assert!(result.is_ok(), "{label}: {result:?}");
+        assert_eq!(notices, expected, "{label}");
+    }
 }
 
 #[test]

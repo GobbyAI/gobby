@@ -40,6 +40,28 @@ impl From<postgres::Error> for IdentityError {
     }
 }
 
+/// The level Python logs an [`IdentityNotice`] at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Debug,
+    Info,
+    Warn,
+}
+
+/// A line an identity step leaves for its caller to log, in Python's text; the steps themselves
+/// log nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityNotice {
+    pub level: NoticeLevel,
+    pub text: String,
+}
+
+impl IdentityNotice {
+    fn new(level: NoticeLevel, text: String) -> Self {
+        Self { level, text }
+    }
+}
+
 /// The deterministic system-session id for one machine.
 pub fn system_session_id(machine_id: Uuid) -> Uuid {
     let name = format!("gobby://system-session/{machine_id}");
@@ -97,10 +119,13 @@ pub fn lowest_free_ref(taken: &[i32]) -> i32 {
         .unwrap_or(i32::MAX)
 }
 
-/// Upserts the `_personal` project and, in local mode with a files_home, its marker file.
+/// Upserts the `_personal` project and, in local mode with a files_home, its marker file. The
+/// marker's repair lines are pushed onto `notices` as they happen, so they stay there when a later
+/// step fails.
 pub fn ensure_personal_project(
     client: &mut impl GenericClient,
     view: &FilesHomeView,
+    notices: &mut Vec<IdentityNotice>,
 ) -> Result<(), IdentityError> {
     let mut txn = client.transaction()?;
     txn.execute(
@@ -126,7 +151,7 @@ pub fn ensure_personal_project(
     let local = view.datastore_mode == DatastoreMode::Local;
     match &view.files_home {
         Some(home) if local && !home.as_os_str().is_empty() => {
-            ensure_personal_marker(home, &created_at)
+            ensure_personal_marker(home, &created_at, notices)
         }
         _ => Ok(()),
     }
@@ -231,11 +256,13 @@ pub fn upsert_machine_seen(
     Ok(machine_id)
 }
 
-/// Creates this machine's system session once and leaves an existing one in place.
+/// Creates this machine's system session once and leaves an existing one in place. A created
+/// session returns Python's line for the caller to log: info for the hub's first session, and a
+/// warning when other sessions already exist.
 pub fn ensure_system_session(
     client: &mut impl GenericClient,
     machine_id: Uuid,
-) -> Result<(), IdentityError> {
+) -> Result<Option<IdentityNotice>, IdentityError> {
     let session_id = system_session_id(machine_id);
     let external_id = system_session_external_id(machine_id);
     let mut txn = client.transaction()?;
@@ -247,7 +274,7 @@ pub fn ensure_system_session(
     if let Some(existing) = txn.query_opt(select, &[&session_id])? {
         check_system_session(&existing, session_id, machine_id, &external_id)?;
         txn.commit()?;
-        return Ok(());
+        return Ok(None);
     }
     let had_existing_sessions = txn
         .query_opt("SELECT 1 FROM sessions LIMIT 1", &[])?
@@ -274,12 +301,17 @@ pub fn ensure_system_session(
     })?;
     check_system_session(&recreated, session_id, machine_id, &external_id)?;
     txn.commit()?;
-    if had_existing_sessions {
-        log::warn!("Recreated missing system session {session_id}");
+    Ok(Some(if had_existing_sessions {
+        IdentityNotice::new(
+            NoticeLevel::Warn,
+            format!("Recreated missing system session {session_id}"),
+        )
     } else {
-        log::info!("Created system session {session_id}");
-    }
-    Ok(())
+        IdentityNotice::new(
+            NoticeLevel::Info,
+            format!("Created system session {session_id}"),
+        )
+    }))
 }
 
 /// Python's two checks on a system-session row: its machine, then its external id.

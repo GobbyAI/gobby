@@ -12,8 +12,8 @@ use anyhow::{Context, Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
 use gobby_core::bootstrap::read_files_home_view_at;
 use gobby_core::hub_identity::{
-    IdentityError, ensure_personal_project, ensure_system_session, require_sole_user,
-    upsert_machine_seen,
+    IdentityError, IdentityNotice, NoticeLevel, ensure_personal_project, ensure_system_session,
+    require_sole_user, upsert_machine_seen,
 };
 use gobby_core::local_api_key::{AdoptionOutcome, adopt_local_api_key};
 use gobby_core::machine::read_machine_id_from_home;
@@ -164,7 +164,8 @@ pub async fn run_hub_step<C: HubConnector<Client = postgres::Client>>(
 /// The runtime role, then `_personal`, the sole user, this machine's row, the local API key and
 /// the system session, in that order. A key adoption failure or legacy-config skip is warned once,
 /// a failed readback that leaves a minted key live is warned once before the failure, and the
-/// start continues.
+/// start continues. The identity steps' own lines are logged here at their levels, the marker's
+/// before its step's result is acted on, so a failed publish still leaves them.
 fn identity_steps(
     client: &mut postgres::Client,
     home: &Path,
@@ -180,7 +181,10 @@ fn identity_steps(
         exit(anyhow!(ROLE_UNAVAILABLE))
     })?;
     let view = read_files_home_view_at(bootstrap_path).map_err(|error| exit(anyhow!(error)))?;
-    identity(ensure_personal_project(client, &view))?;
+    let mut notices = Vec::new();
+    let personal = ensure_personal_project(client, &view, &mut notices);
+    notices.iter().for_each(log_notice);
+    identity(personal)?;
     let machine = read_machine_id_from_home(home)
         .map_err(anyhow::Error::from)
         .and_then(|text| Ok(Uuid::parse_str(text.trim())?))
@@ -199,7 +203,19 @@ fn identity_steps(
             tracing::warn!(target: "gobby.lifecycle", "Local API key adoption failed: {error}");
         }
     }
-    identity(ensure_system_session(client, machine))
+    let session = identity(ensure_system_session(client, machine))?;
+    session.iter().for_each(log_notice);
+    Ok(())
+}
+
+/// Logs one identity step's line once through the startup logger, at Python's level.
+fn log_notice(notice: &IdentityNotice) {
+    let text = &notice.text;
+    match notice.level {
+        NoticeLevel::Debug => tracing::debug!(target: "gobby.lifecycle", "{text}"),
+        NoticeLevel::Info => tracing::info!(target: "gobby.lifecycle", "{text}"),
+        NoticeLevel::Warn => tracing::warn!(target: "gobby.lifecycle", "{text}"),
+    }
 }
 
 /// One identity step's result, with any end of the hub step as its error.

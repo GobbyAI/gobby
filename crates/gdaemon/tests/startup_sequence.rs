@@ -621,6 +621,160 @@ fn bootstrap_readback_failure_after_publish_warns_once_through_the_startup_logge
     Ok(())
 }
 
+/// The captured records that contain `needle`, in order.
+fn records_naming(logged: &str, needle: &str) -> Vec<String> {
+    logged
+        .lines()
+        .filter(|line| line.contains(needle))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The daemon installs a tracing sink only, so Python's system-session lines must reach the
+/// startup logger (`gobby.lifecycle`): an info line when the first session is created, and a
+/// warning when the system session is recreated on a hub that already holds other sessions.
+#[test]
+fn system_session_creation_and_recreation_log_through_the_startup_logger() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let mut client = applied(&run)?;
+    insert_user(&mut client)?;
+    let home = Home::new();
+    let session = system_session_id(id(MACHINE));
+    let needle = format!("system session {session}");
+    let mark = log_mark();
+
+    let first = start(&home, &run);
+
+    assert!(
+        matches!(first, Ok(StartOutcome::Admitted(_))),
+        "the first start is admitted: {}",
+        describe(&first)
+    );
+    let created = format!("INFO gobby.lifecycle message=Created system session {session}");
+    let logged = captured_since(mark);
+    assert_eq!(
+        records_naming(&logged, &needle),
+        vec![created],
+        "the creation is logged once at info through the tracing sink: {logged}"
+    );
+
+    client.execute("DELETE FROM sessions WHERE id = $1", &[&session])?;
+    client.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, \
+         agent_depth) VALUES ($1, 'fixture-other-session', $2, 'claude', $3, 'active', 0)",
+        &[&Uuid::from_u128(0x41), &id(MACHINE), &id(PERSONAL)],
+    )?;
+    let mark = log_mark();
+
+    let second = start(&home, &run);
+
+    assert!(
+        matches!(second, Ok(StartOutcome::Admitted(_))),
+        "the second start is admitted: {}",
+        describe(&second)
+    );
+    let recreated =
+        format!("WARN gobby.lifecycle message=Recreated missing system session {session}");
+    let logged = captured_since(mark);
+    assert_eq!(
+        records_naming(&logged, &needle),
+        vec![recreated],
+        "the recreation is warned once through the tracing sink: {logged}"
+    );
+    Ok(())
+}
+
+/// A home whose `_personal/.gobby/project.json` holds text that is not JSON; returns its path.
+fn corrupt_personal_marker(home: &Home) -> Result<PathBuf> {
+    let directory = home.path().join("files").join("_personal").join(".gobby");
+    std::fs::create_dir_all(&directory)?;
+    let marker = directory.join("project.json");
+    std::fs::write(&marker, b"not json\n")?;
+    Ok(marker)
+}
+
+/// Python's two warnings for a marker that is not JSON, as the tracing sink records them.
+fn corrupt_marker_warnings(marker: &Path) -> Vec<String> {
+    let decode = serde_json::from_slice::<Value>(b"not json\n")
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    let shown = marker.display();
+    vec![
+        format!(
+            "WARN gobby.lifecycle message=Rewriting corrupt personal project.json {shown}: {decode}"
+        ),
+        format!(
+            "WARN gobby.lifecycle message=Repairing personal project.json {shown}: expected id \
+             {PERSONAL} and name _personal"
+        ),
+    ]
+}
+
+/// The daemon installs a tracing sink only, so Python's warnings for a corrupt personal marker
+/// must reach the startup logger (`gobby.lifecycle`) in order, and the repaired start goes on.
+#[test]
+fn corrupt_personal_marker_is_warned_through_the_startup_logger() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let mut client = applied(&run)?;
+    insert_user(&mut client)?;
+    let home = Home::new();
+    let marker = corrupt_personal_marker(&home)?;
+    let mark = log_mark();
+
+    let result = start(&home, &run);
+
+    assert!(
+        matches!(result, Ok(StartOutcome::Admitted(_))),
+        "a repaired marker does not stop the start: {}",
+        describe(&result)
+    );
+    let logged = captured_since(mark);
+    assert_eq!(
+        records_naming(&logged, "personal project.json"),
+        corrupt_marker_warnings(&marker),
+        "both warnings reach the tracing sink once each, in order: {logged}"
+    );
+    let repaired: Value = serde_json::from_slice(&std::fs::read(&marker)?)?;
+    assert_eq!(repaired["id"], PERSONAL, "the marker is rewritten");
+    Ok(())
+}
+
+/// The warnings for a corrupt marker precede its publish, so a publish that fails still leaves
+/// both of them in the startup logger before the start exits.
+#[test]
+fn corrupt_personal_marker_warnings_survive_a_failed_publish() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let mut client = applied(&run)?;
+    insert_user(&mut client)?;
+    let home = Home::new();
+    let marker = corrupt_personal_marker(&home)?;
+    let directory = marker.parent().map(Path::to_path_buf).unwrap_or_default();
+    let _locked = ReadOnly::new(&directory);
+    let mark = log_mark();
+
+    let result = start(&home, &run);
+
+    assert!(
+        result.is_err(),
+        "a marker that cannot be published exits: {}",
+        describe(&result)
+    );
+    let logged = captured_since(mark);
+    assert_eq!(
+        records_naming(&logged, "personal project.json"),
+        corrupt_marker_warnings(&marker),
+        "both warnings reach the tracing sink before the failure: {logged}"
+    );
+    Ok(())
+}
+
 #[test]
 fn hub_without_the_runtime_role_writes_no_identity() -> Result<()> {
     let Some(run) = run_database() else {

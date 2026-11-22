@@ -1,5 +1,5 @@
 //! Native datastore readiness: PostgreSQL, Qdrant and FalkorDB answer before the daemon admits,
-//! retried until [`DEADLINE`]; every failure is a fixed text with no credential or URL secret.
+//! retried until [`DEADLINE`]; every failure is sanitized text with no credential or URL secret.
 
 use std::{collections::BTreeMap, fmt, future::Future, sync::Arc, time::Duration};
 
@@ -399,7 +399,7 @@ pub async fn run_readiness(
 }
 
 /// Skips for `test_mode`, runs the host, Qdrant and credential pre-checks, then attempts until
-/// one passes or `deadline` has passed. The error is always one of the fixed texts.
+/// one passes or `deadline` has passed. The error is sanitized text, as a [`ReadinessFailure`] is.
 pub async fn run_readiness_with_deadline(
     config: &ReadinessConfig,
     probes: &impl ReadinessProbes,

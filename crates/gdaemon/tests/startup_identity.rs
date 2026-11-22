@@ -6,8 +6,8 @@ use std::path::Path;
 use anyhow::Result;
 use gobby_core::bootstrap::{DatastoreMode, FilesHomeView};
 use gobby_core::hub_identity::{
-    IdentityError, ensure_personal_project, ensure_system_session, require_sole_user,
-    upsert_machine_seen,
+    IdentityError, IdentityNotice, NoticeLevel, ensure_personal_project, ensure_system_session,
+    require_sole_user, upsert_machine_seen,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::project::PERSONAL_PROJECT_ID;
@@ -169,7 +169,7 @@ fn personal_project_is_upserted_and_undeleted() -> Result<()> {
     client.execute("DELETE FROM projects WHERE id = $1", &[&personal_id()])?;
     assert_eq!(personal_row(&mut client)?, None, "the row starts absent");
 
-    let inserted = ensure_personal_project(&mut client, &remote_view());
+    let inserted = ensure_personal_project(&mut client, &remote_view(), &mut Vec::new());
 
     assert!(inserted.is_ok(), "{inserted:?}");
     assert_eq!(
@@ -182,7 +182,7 @@ fn personal_project_is_upserted_and_undeleted() -> Result<()> {
         "UPDATE projects SET name = 'renamed-personal', deleted_at = NOW() WHERE id = $1",
         &[&personal_id()],
     )?;
-    let restored = ensure_personal_project(&mut client, &remote_view());
+    let restored = ensure_personal_project(&mut client, &remote_view(), &mut Vec::new());
 
     assert!(restored.is_ok(), "{restored:?}");
     assert_eq!(
@@ -218,7 +218,7 @@ fn personal_marker_written_only_in_local_mode_with_files_home() -> Result<()> {
         hub_daemon_url: None,
     };
 
-    let written = ensure_personal_project(&mut client, &local);
+    let written = ensure_personal_project(&mut client, &local, &mut Vec::new());
 
     assert!(written.is_ok(), "{written:?}");
     let marker = marker_path(&local_home);
@@ -241,7 +241,7 @@ fn personal_marker_written_only_in_local_mode_with_files_home() -> Result<()> {
         files_home: Some(remote_home.clone()),
         hub_daemon_url: None,
     };
-    let skipped = ensure_personal_project(&mut client, &remote);
+    let skipped = ensure_personal_project(&mut client, &remote, &mut Vec::new());
 
     assert!(skipped.is_ok(), "{skipped:?}");
     assert!(
@@ -266,7 +266,7 @@ fn personal_marker_created_at_is_pythons_isoformat() -> Result<()> {
         return Ok(());
     };
     let mut client = applied_client(&run)?;
-    let upserted = ensure_personal_project(&mut client, &remote_view());
+    let upserted = ensure_personal_project(&mut client, &remote_view(), &mut Vec::new());
     assert!(upserted.is_ok(), "{upserted:?}");
     let temp = tempfile::tempdir()?;
     // isoformat() writes six fractional digits when the microsecond is not 0, and none when it is.
@@ -295,7 +295,7 @@ fn personal_marker_created_at_is_pythons_isoformat() -> Result<()> {
             hub_daemon_url: None,
         };
 
-        let written = ensure_personal_project(&mut client, &local);
+        let written = ensure_personal_project(&mut client, &local, &mut Vec::new());
 
         assert!(written.is_ok(), "{label}: {written:?}");
         let marker = std::fs::read(marker_path(&home))?;
@@ -421,7 +421,14 @@ fn system_session_created_once_and_left_in_place() -> Result<()> {
 
     let created = ensure_system_session(&mut client, id(MACHINE));
 
-    assert!(created.is_ok(), "{created:?}");
+    assert_eq!(
+        created.map_err(|error| error.to_string()),
+        Ok(Some(IdentityNotice {
+            level: NoticeLevel::Info,
+            text: format!("Created system session {SYSTEM_SESSION}"),
+        })),
+        "the first session returns Python's info line for the caller to log"
+    );
     let row = session_row(&mut client)?;
     let Some(first) = row else {
         panic!("the first call creates the system session");
@@ -450,7 +457,11 @@ fn system_session_created_once_and_left_in_place() -> Result<()> {
 
     let again = ensure_system_session(&mut client, id(MACHINE));
 
-    assert!(again.is_ok(), "{again:?}");
+    assert_eq!(
+        again.map_err(|error| error.to_string()),
+        Ok(None),
+        "an existing session returns no line"
+    );
     assert_eq!(
         session_row(&mut client)?,
         Some(first),

@@ -11,7 +11,7 @@ use serde::Serialize;
 #[cfg(unix)]
 use uuid::Uuid;
 
-use super::{IdentityError, PERSONAL_PROJECT_NAME};
+use super::{IdentityError, IdentityNotice, NoticeLevel, PERSONAL_PROJECT_NAME};
 use crate::project::PERSONAL_PROJECT_ID;
 
 /// The `_personal/.gobby/project.json` payload, in Python's key order.
@@ -22,25 +22,32 @@ struct PersonalMarker<'a> {
     created_at: &'a str,
 }
 
-/// Python's `ensure_personal_project_identity`: keeps a valid marker, else publishes one.
+/// Python's `ensure_personal_project_identity`: keeps a valid marker, else publishes one. Python's
+/// chmod and repair lines are pushed onto `notices` before the publish they precede.
 pub(super) fn ensure_personal_marker(
     files_home: &Path,
     created_at: &str,
+    notices: &mut Vec<IdentityNotice>,
 ) -> Result<(), IdentityError> {
     require_files_home(files_home)?;
     let personal_dir = files_home.join(PERSONAL_PROJECT_NAME);
     #[cfg(unix)]
-    restrict_personal_directory(files_home, &personal_dir)?;
+    restrict_personal_directory(files_home, &personal_dir, notices)?;
     let marker = personal_dir.join(".gobby").join("project.json");
     let shown = marker.display();
+    let mut warn = |text: String| notices.push(IdentityNotice::new(NoticeLevel::Warn, text));
     if let Some(read) = read_marker(files_home)? {
         match read {
             Ok(data) if is_valid_personal_identity(&data) => return Ok(()),
             Ok(_) => {}
-            Err(error) => log::warn!("Rewriting corrupt personal project.json {shown}: {error}"),
+            Err(error) => warn(format!(
+                "Rewriting corrupt personal project.json {shown}: {error}"
+            )),
         }
         let expected = format!("expected id {PERSONAL_PROJECT_ID} and name _personal");
-        log::warn!("Repairing personal project.json {shown}: {expected}");
+        warn(format!(
+            "Repairing personal project.json {shown}: {expected}"
+        ));
     }
     let payload = PersonalMarker {
         id: PERSONAL_PROJECT_ID,
@@ -177,11 +184,12 @@ fn open_files_home(files_home: &Path) -> Result<std::os::fd::OwnedFd, IdentityEr
 /// one swapped in after the lookup is not followed. Python chmods the path, which follows a
 /// symlink to its target; that is not ported. A `_personal` the owner cannot read is still
 /// repaired, as Python repairs it. An absent `_personal` is left for the publish to create, and a
-/// failed chmod is only logged, as Python logs it.
+/// failed chmod is only a debug line on `notices`, as Python logs it.
 #[cfg(unix)]
 fn restrict_personal_directory(
     files_home: &Path,
     personal_dir: &Path,
+    notices: &mut Vec<IdentityNotice>,
 ) -> Result<(), IdentityError> {
     use std::os::fd::AsRawFd as _;
 
@@ -230,7 +238,10 @@ fn restrict_personal_directory(
     if changed != 0 {
         let error = std::io::Error::last_os_error();
         let shown = personal_dir.display();
-        log::debug!("Failed to chmod personal project path {shown}: {error}");
+        notices.push(IdentityNotice::new(
+            NoticeLevel::Debug,
+            format!("Failed to chmod personal project path {shown}: {error}"),
+        ));
     }
     Ok(())
 }
