@@ -107,9 +107,10 @@ def _wait_ready(path: Path) -> str:
 
 def _exited(process: psutil.Process) -> bool:
     try:
-        return process.status() == psutil.STATUS_ZOMBIE
+        status: str = process.status()
     except psutil.NoSuchProcess:
         return True
+    return status == str(psutil.STATUS_ZOMBIE)
 
 
 def _survivors(processes: list[psutil.Process]) -> list[int]:
