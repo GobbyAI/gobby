@@ -27,7 +27,7 @@ const HEAD_READ: &[u8] = b"SELECT tablename FROM pg_tables";
 
 /// The test hub from `DATABASE_URL`, or `None` after printing a skip line.
 #[allow(clippy::print_stderr)]
-fn test_database_url() -> Option<String> {
+pub(super) fn test_database_url() -> Option<String> {
     match database_url_with_env(&|name| std::env::var(name).ok()) {
         Ok(url) => Some(url),
         Err(DbUrlError::Unset) => {
