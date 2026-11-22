@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gobby_core::bootstrap::{TlsMode, read_files_home_view_at, read_hub_database_bootstrap_file};
+use gobby_core::project::find_project_root;
 use gobby_test_support::ports::{DaemonPorts, daemon_ports};
 use serde_json::json;
 use tempfile::TempDir;
@@ -39,6 +40,15 @@ pub const ALLOWLIST: [&str; 6] = [
 
 /// The machine id the root's `machine_id` file holds.
 pub const MACHINE_ID: &str = "21000000-0000-4000-8000-0000000000a7";
+
+/// `dir` resolved to its physical path when no Gobby project lies above that path, otherwise
+/// the project root found above it.
+pub fn outside_any_project(dir: &Path) -> Result<PathBuf, PathBuf> {
+    match find_project_root(dir) {
+        Some(project) => Err(project),
+        None => Ok(dir.to_path_buf()),
+    }
+}
 
 /// The command for `program` with the environment cleared, then only `GOBBY_HOME` and `HOME` set
 /// to `root`, `TMPDIR` inside it, [`CHILD_PATH`] and `GOBBY_TEST_PROTECT=1`, and `root` as its

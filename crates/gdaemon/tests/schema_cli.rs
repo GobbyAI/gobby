@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -11,7 +12,7 @@ use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
 use tempfile::TempDir;
 
-use super::common::fixture_isolation::{CHILD_PATH, isolated_command};
+use super::common::fixture_isolation::{CHILD_PATH, isolated_command, outside_any_project};
 
 const TEST_HUB: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test";
 const LIVE_HUB: &str = "postgresql://gobby:gobby@localhost:60891/gobby";
@@ -153,6 +154,110 @@ fn schema_child_runs_in_a_private_directory_outside_any_project_with_only_the_al
     let home = SchemaChildHome::new()?;
     let command = schema_child_command(gdaemon_program(), &home, TEST_HUB);
     assert_schema_child_isolation(&home, &command, TEST_HUB);
+    Ok(())
+}
+
+/// A Gobby project, with its marker, and a directory inside it that a symlink in a second
+/// directory names; no project lies on the symlink's lexical parents.
+struct AliasedProjectDir {
+    project: TempDir,
+    aliases: TempDir,
+}
+
+impl AliasedProjectDir {
+    fn new() -> Result<Self> {
+        let project = TempDir::new().context("a temporary project")?;
+        std::fs::create_dir(project.path().join(".gobby"))
+            .context("create the project's .gobby")?;
+        std::fs::write(project.path().join(".gobby").join("project.json"), "{}")
+            .context("write the project marker")?;
+        std::fs::create_dir(project.path().join("inside"))
+            .context("create a project subdirectory")?;
+        let aliases = TempDir::new().context("a directory outside the project")?;
+        symlink(project.path().join("inside"), aliases.path().join("alias"))
+            .context("link the alias to the project subdirectory")?;
+        Ok(Self { project, aliases })
+    }
+
+    fn alias(&self) -> PathBuf {
+        self.aliases.path().join("alias")
+    }
+
+    fn physical_project(&self) -> Result<PathBuf> {
+        self.project
+            .path()
+            .canonicalize()
+            .context("the project's physical path")
+    }
+}
+
+#[test]
+fn outside_project_guard_refuses_a_project_reached_through_a_symlink_alias() -> Result<()> {
+    let fixture = AliasedProjectDir::new()?;
+    let alias = fixture.alias();
+    assert_eq!(
+        find_project_root(&alias),
+        None,
+        "the alias's lexical parents hold no project: {}",
+        alias.display()
+    );
+
+    let guarded = outside_any_project(&alias);
+
+    assert_eq!(
+        guarded,
+        Err(fixture.physical_project()?),
+        "the guard refuses the alias, whose physical path lies under the project"
+    );
+    Ok(())
+}
+
+#[test]
+fn isolated_builder_refuses_a_working_directory_under_a_project_reached_through_a_symlink_alias()
+-> Result<()> {
+    let fixture = AliasedProjectDir::new()?;
+    let alias = fixture.alias();
+
+    let built = std::panic::catch_unwind(|| isolated_command(gdaemon_program(), &alias));
+
+    assert!(
+        built.is_err(),
+        "the builder refuses a working directory whose physical path lies under a project: {}",
+        alias.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn isolated_builder_runs_the_child_at_the_physical_path_of_an_aliased_root() -> Result<()> {
+    let root = TempDir::new().context("a temporary root")?;
+    let aliases = TempDir::new().context("a directory for the alias")?;
+    let alias = aliases.path().join("root");
+    symlink(root.path(), &alias).context("link the alias to the root")?;
+    let physical = root
+        .path()
+        .canonicalize()
+        .context("the root's physical path")?;
+
+    let command = isolated_command(gdaemon_program(), &alias);
+
+    assert_eq!(
+        command.get_current_dir(),
+        Some(physical.as_path()),
+        "the child runs at the root's physical path"
+    );
+    for key in ["GOBBY_HOME", "HOME"] {
+        assert_eq!(
+            explicit_env(&command, key),
+            Some(physical.clone()),
+            "{key} is the root's physical path"
+        );
+    }
+    assert_eq!(
+        explicit_env(&command, "TMPDIR"),
+        Some(physical.join("tmp")),
+        "TMPDIR is inside the root's physical path"
+    );
     Ok(())
 }
 
