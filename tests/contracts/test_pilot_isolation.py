@@ -685,6 +685,38 @@ def test_role_issuer_check_admits_listed_class_and_silent_unlisted_case() -> Non
     assert check("synthetic_ix_ok", [interactive], ISSUERS) == ("gobby_ix_",), "ix refused"
 
 
+def _issuer_outcome(case: dict[str, Any], classes: tuple[str, ...]) -> str:
+    """Whether the role issuer check admits ``case`` issuing one role of each class."""
+    token = secrets.token_hex(6)
+    issued = [_role_name(role_class, token) for role_class in classes]
+    try:
+        recorder_v3_isolation.check_role_issuers(case["name"], issued, ISSUERS, case=case)
+    except recorder_v3_isolation.RoleIssuerError:
+        return "refused"
+    return "admitted"
+
+
+def test_grant_case_may_issue_the_handshake_class_and_nothing_else() -> None:
+    grant_case = {"name": "synthetic_grant_status", "credential": "grant"}
+    assert _issuer_outcome(grant_case, ("agent",)) == "refused", "a grant case issued agent roles"
+    assert _issuer_outcome(grant_case, ("ix",)) == "admitted", (
+        "an unlisted grant case may not issue the class its own grant mint issues"
+    )
+
+
+def test_handshake_allowance_follows_a_grant_credential_on_the_case_or_a_seed_step() -> None:
+    plain = {"name": "synthetic_plain_status", "credential": "operator"}
+    assert _issuer_outcome(plain, ("ix",)) == "refused", "a non-grant case issued handshake roles"
+    seeded = {
+        **plain,
+        "name": "synthetic_seeded_status",
+        "seed": [{"http": {"method": "GET", "path": "/", "credential": "grant_for:holder"}}],
+    }
+    assert _issuer_outcome(seeded, ("ix",)) == "admitted", (
+        "a grant_for seed step does not allow the class its grant mint issues"
+    )
+
+
 def _record_role(run: Any, name: str) -> None:
     with run.connect() as connection:
         connection.execute(

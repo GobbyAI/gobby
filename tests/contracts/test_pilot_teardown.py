@@ -1,0 +1,192 @@
+"""The harness daemon stop: front door first, the runner's budget, stragglers hard-killed.
+
+Every tree here is a synthetic tree of Python processes started by the test; no daemon runs.
+The root stands in for the front door: it forwards SIGTERM to its child and then keeps running
+without reaping it, so the exited child stays a zombie, as the backend runner does under the
+front door's grace.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import psutil
+import pytest
+
+from tests.contracts import pilot_teardown, recorder_v3_isolation
+from tests.e2e import conftest as e2e
+
+READY_SECONDS = 10.0
+SETTLE_SECONDS = 2.0
+
+GRANDCHILD = """
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).write_text("ready")
+while True:
+    time.sleep(1)
+"""
+
+CHILD = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+marker, ready, grandchild = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+
+def cleanup(_signum, _frame):
+    time.sleep(3)
+    Path(marker).write_text("cleaned")
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, cleanup)
+ready_grandchild = ready.with_suffix(".grandchild")
+held = subprocess.Popen([sys.executable, "-c", grandchild, str(ready_grandchild)])
+while not ready_grandchild.exists():
+    time.sleep(0.05)
+ready.write_text(str(held.pid))
+while True:
+    time.sleep(1)
+"""
+
+ROOT = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+ready = Path(sys.argv[1])
+child_ready = ready.with_suffix(".child")
+held = subprocess.Popen(
+    [sys.executable, "-c", sys.argv[2], sys.argv[3], str(child_ready), sys.argv[4]]
+)
+stopping = []
+
+def forward(_signum, _frame):
+    os.kill(held.pid, signal.SIGTERM)
+    stopping.append(True)
+
+signal.signal(signal.SIGTERM, forward)
+while not child_ready.exists():
+    time.sleep(0.05)
+ready.write_text(f"{held.pid} {child_ready.read_text()}")
+while not stopping:
+    time.sleep(0.05)
+time.sleep(30)
+"""
+
+STUBBORN_ROOT = """
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).write_text("ready")
+while True:
+    time.sleep(1)
+"""
+
+
+@pytest.fixture
+def started() -> Iterator[list[psutil.Process]]:
+    """Processes the test started; any still running at teardown is killed."""
+    processes: list[psutil.Process] = []
+    yield processes
+    for process in processes:
+        if process.is_running():
+            process.kill()
+
+
+def _wait_ready(path: Path) -> str:
+    deadline = time.monotonic() + READY_SECONDS
+    while not path.exists() or not path.read_text():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{path.name} was not written")
+        time.sleep(0.05)
+    return path.read_text()
+
+
+def _exited(process: psutil.Process) -> bool:
+    try:
+        return process.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+def _survivors(processes: list[psutil.Process]) -> list[int]:
+    """The pids of ``processes`` that stay alive, neither gone nor a zombie, after a settle."""
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while time.monotonic() < deadline:
+        if all(_exited(process) for process in processes):
+            return []
+        time.sleep(0.05)
+    return [process.pid for process in processes if not _exited(process)]
+
+
+def _spawn(script: str, *args: str) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        [sys.executable, "-c", script, *args], stdin=subprocess.DEVNULL, start_new_session=True
+    )
+
+
+def test_stop_gives_the_runner_its_cleanup_and_kills_the_straggler(
+    tmp_path: Path, started: list[psutil.Process]
+) -> None:
+    marker, ready = tmp_path / "cleaned", tmp_path / "tree.ready"
+    root = _spawn(ROOT, str(ready), CHILD, str(marker), GRANDCHILD)
+    started.append(psutil.Process(root.pid))
+    started.extend(psutil.Process(int(pid)) for pid in _wait_ready(ready).split())
+    begun = time.monotonic()
+    pilot_teardown.stop_daemon_tree(root.pid)
+    elapsed = time.monotonic() - begun
+    root.wait(timeout=SETTLE_SECONDS)
+    assert marker.exists(), "the runner was not given the time to finish its cleanup"
+    assert elapsed < 10.0, "the stop waited past the runner's exit"
+    assert _survivors(started) == [], "a process of the tree survived the stop"
+
+
+def test_stop_kills_a_term_ignoring_root_once_its_budget_is_spent(
+    tmp_path: Path, started: list[psutil.Process]
+) -> None:
+    ready = tmp_path / "root.ready"
+    root = _spawn(STUBBORN_ROOT, str(ready))
+    started.append(psutil.Process(root.pid))
+    _wait_ready(ready)
+    begun = time.monotonic()
+    pilot_teardown.stop_daemon_tree(root.pid, timeout=2.0)
+    elapsed = time.monotonic() - begun
+    root.wait(timeout=SETTLE_SECONDS)
+    assert elapsed < 5.0, "the stop overran its budget"
+    assert elapsed >= 1.5, "the root was killed before its budget was spent"
+
+
+def test_isolated_daemon_is_stopped_by_the_harness_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: dict[str, list[int]] = {"harness": [], "shared": []}
+
+    def spy(name: str) -> object:
+        def stop(pid: int, *_args: object, **_kwargs: object) -> None:
+            calls[name].append(pid)
+            process = psutil.Process(pid)
+            process.kill()
+            process.wait(timeout=SETTLE_SECONDS)
+
+        return stop
+
+    command = [sys.executable, "-c", "import time; time.sleep(60)"]
+    monkeypatch.setattr(e2e, "native_daemon_command", lambda _env, _backend: command)
+    monkeypatch.setattr(e2e, "wait_for_daemon_health", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "probe_daemon_websocket", lambda *_a, **_k: None)
+    monkeypatch.setattr(pilot_teardown, "stop_daemon_tree", spy("harness"))
+    monkeypatch.setattr(e2e, "terminate_process_tree", spy("shared"))
+    project = tmp_path / "project"
+    project.mkdir()
+    config = tmp_path / recorder_v3_isolation.HOME_NAME / "config.yaml"
+    env = {"PATH": os.pathsep.join(recorder_v3_isolation.SYSTEM_PATH_DIRS)}
+    with recorder_v3_isolation.start_isolated_daemon(project, (config, 1, 2), env=env) as daemon:
+        assert daemon is not None
+        pid = daemon.pid
+    assert calls == {"harness": [pid], "shared": []}, (
+        "the isolated daemon is not stopped by the harness teardown"
+    )
+    assert not psutil.pid_exists(pid), "the daemon survived"

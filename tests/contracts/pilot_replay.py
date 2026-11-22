@@ -195,17 +195,31 @@ def collect_redact_normalize(
     after_pass_observation: Mapping[str, Any] | None,
     response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
     log_size: Callable[[Path], int] | None = None,
+    window_start: datetime | None = None,
 ) -> Collected:
-    """Collect one case's raw answer from ``daemon``, redact it, normalize it."""
+    """Collect one case's raw answer from ``daemon``, redact it, normalize it.
+
+    A daemon that runs whole cases (a replay group daemon) runs this same pipeline around its
+    own send and returns what it collected, with the case's observed deltas. ``window_start``
+    opens the window earlier than the send, for a case whose seeds run inside it.
+    """
     from tests.contracts.recorder_v3 import _normalize_response
 
+    runner = getattr(daemon, "run_case", None)
+    if runner is not None:
+        collected: Collected = runner(
+            case,
+            after_pass_observation=after_pass_observation,
+            response_secret_fields=response_secret_fields,
+        )
+        return collected
     observed = after_pass_observation is not None and case.get(
         "name"
     ) in after_pass_observation.get("cases", [])
     log = daemon.run_home / "logs" / MCP_LOG_NAME
     size = log_size or (lambda path: path.stat().st_size if path.exists() else 0)
     tags: tuple[str, ...] = ()
-    started = datetime.now(UTC)
+    started = window_start or datetime.now(UTC)
     if observed:
         assert after_pass_observation is not None
         before = size(log)
@@ -390,6 +404,7 @@ def record_family(
                     assert daemon is not None
                     registry = SecretRegistry()
                     _seed_registry(registry, daemon, run)
+                    check_started_inventory(group_startup(group, family, manifest), run)
                     if hooks.on_started is not None:
                         hooks.on_started(daemon, registry)
                     for name in ordered:
@@ -449,6 +464,98 @@ def record_family_to(
     )
 
 
+class InventoryError(AssertionError):
+    """A started group daemon holds a definition row its startup does not declare."""
+
+
+def check_started_inventory(startup: Mapping[str, Any] | None, run: Any) -> None:
+    """Refuse a started daemon whose run database holds an undeclared definition row.
+
+    Only a startup that declares definitions is checked: its rows are then the whole inventory,
+    so a row the daemon created at start is named here.
+    """
+    from gobby.storage.hub.postgres import PostgresHubDatabase
+    from tests.contracts import pilot_family, recorder_v3_startup
+
+    if not startup or not startup.get("definitions"):
+        return
+    database = PostgresHubDatabase(run.url)
+    try:
+        inventory = recorder_v3_startup.definition_inventory(database)
+    finally:
+        database.close()
+    undeclared = pilot_family.undeclared_rows(startup, inventory)
+    if undeclared:
+        raise InventoryError(f"the started daemon holds undeclared definitions: {undeclared}")
+
+
+class GroupDaemon:
+    """One running group daemon for replay: its run database, its daemon and its registry.
+
+    ``run_case`` runs a committed case through the recorder's case sequence, which calls the
+    one pipeline around its send, and returns the response and the recorded deltas it observed.
+    """
+
+    def __init__(self, group: str, family: str, manifest: Mapping[str, Any], run_root: Path):
+        from contextlib import ExitStack
+
+        from tests.contracts import recorder_v3, recorder_v3_isolation
+
+        self._stack = ExitStack()
+        self.startup = group_startup(group, family, manifest)
+        self.scratch = run_root
+        try:
+            self.run = self._stack.enter_context(recorder_v3.open_run_database())
+            daemon = self._stack.enter_context(
+                recorder_v3_isolation.isolated_recorder_daemon(
+                    self.run, run_root=run_root, startup=self.startup
+                )
+            )
+            assert daemon is not None
+            self.daemon = daemon
+            self.run_home = daemon.home
+            self.registry = SecretRegistry()
+            _seed_registry(self.registry, daemon, self.run)
+            check_started_inventory(self.startup, self.run)
+        except BaseException:
+            self._stack.close()
+            raise
+
+    def send(self, case: Mapping[str, Any]) -> Any:
+        raise NotImplementedError("a group daemon runs whole cases through run_case")
+
+    def run_case(
+        self,
+        case: Mapping[str, Any],
+        *,
+        after_pass_observation: Mapping[str, Any] | None = None,
+        response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
+    ) -> Collected:
+        from tests.contracts import recorder_v3
+
+        recorded, tags = recorder_v3.observe_template(
+            self.run,
+            self.daemon,
+            case,
+            operator=self.daemon.operator_headers(),
+            scratch=self.scratch,
+            registry=self.registry,
+            after_pass_observation=after_pass_observation,
+            response_secret_fields=response_secret_fields,
+        )
+        return Collected(
+            response=recorded.get("response"),
+            tags=tags,
+            db_delta=[entry.get("recorded") for entry in recorded.get("db_delta", []) or []],
+            side_effects=[
+                entry.get("recorded") for entry in recorded.get("side_effects", []) or []
+            ],
+        )
+
+    def close(self) -> None:
+        self._stack.close()
+
+
 class ReplayGroups:
     """A module-scoped cache of group daemons for one replay target.
 
@@ -459,11 +566,26 @@ class ReplayGroups:
     def __init__(self, families: Sequence[str], *, scratch: Path) -> None:
         self.families = tuple(families)
         self.scratch = scratch
+        self._daemons: dict[str, GroupDaemon] = {}
 
     def daemon_for(self, case: Mapping[str, Any]) -> CaseDaemon:
         """The running daemon of the case's group, started on first use."""
-        raise NotImplementedError("the group replay driver is not built yet")
+        from tests.contracts import corpus_v3
+
+        family = str(case.get("family", ""))
+        if family not in self.families:
+            raise ValueError(f"{case.get('name')}: family {family!r} is not replayed here")
+        manifest = corpus_v3.load_manifest(corpus_v3.V3_DIR)
+        group = group_key(case, manifest)
+        daemon = self._daemons.get(group)
+        if daemon is None:
+            run_root = self.scratch / f"group-{len(self._daemons)}"
+            daemon = GroupDaemon(group, family, manifest, run_root)
+            self._daemons[group] = daemon
+        return daemon
 
     def close(self) -> None:
         """Stop every group daemon this cache started."""
-        return None
+        daemons, self._daemons = list(self._daemons.values()), {}
+        for daemon in daemons:
+            daemon.close()

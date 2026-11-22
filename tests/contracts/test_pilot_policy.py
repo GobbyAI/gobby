@@ -374,6 +374,16 @@ def test_inventory_pair_counts_pinned_and_every_pair_known() -> None:
             assert text in known or pair.get("reason"), f"{block}: {text} is not a known pair"
 
 
+def test_daemon_side_entries_name_what_their_kind_calls() -> None:
+    entries = pilot_policy.load_policy()["daemon_side"]
+    calls = [entry for entry in entries if entry["kind"] in ("mcp_call", "pipeline_mcp_step")]
+    commands = [entry for entry in entries if entry["kind"] == "run_command"]
+    assert len(calls) + len(commands) == len(entries), "a daemon-side entry has an unknown kind"
+    unnamed = [entry for entry in calls if not (entry.get("server") and entry.get("tool"))]
+    assert unnamed == [], "a daemon-side call entry names no server or no tool"
+    assert all(entry.get("argv") for entry in commands), "a run_command entry names no argv"
+
+
 def test_landed_block_regenerates_and_landed_cases_pass_policy(tmp_path: Path) -> None:
     policy = pilot_policy.load_policy()
     assert policy["landed"], "the landed block is empty"

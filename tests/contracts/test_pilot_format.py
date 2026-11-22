@@ -24,6 +24,7 @@ from gobby.utils.break_glass import break_glass_path
 from tests.contracts import (
     corpus_v3,
     normalizers_v3,
+    pilot_policy,
     pilot_replay,
     pilot_scan,
     pilot_send,
@@ -782,6 +783,42 @@ def test_startup_rule_source_and_daemon_side_calls() -> None:
         "daemon_side": [{"kind": "mcp_call", "server": "synthetic-unlisted", "tool": "anything"}]
     }
     assert recorder_v3_startup.check_daemon_side_calls(definitions, policy=listed) == []
+
+
+def _pipeline_step_calls(pipeline: str, server: str | None, tool: str) -> dict[str, Any]:
+    step = {"id": "synthetic-step", "mcp": {"server": server, "tool": tool}}
+    return {"pipelines": [{"name": pipeline, "definition": {"steps": [step]}}]}
+
+
+def _listed_pipeline_step() -> dict[str, Any]:
+    entries = pilot_policy.load_policy()["daemon_side"]
+    return next(e for e in entries if e["kind"] == "pipeline_mcp_step" and "pipeline" in e)
+
+
+def test_daemon_side_call_on_no_entry_is_refused() -> None:
+    policy = pilot_policy.load_policy()
+    listed = _listed_pipeline_step()
+    unlisted = _pipeline_step_calls("synthetic-unlisted-flow", "synthetic", listed["tool"])
+    assert recorder_v3_startup.check_daemon_side_calls(unlisted, policy=policy), (
+        "a pipeline step on no daemon-side entry passes"
+    )
+    serverless = _pipeline_step_calls(listed["pipeline"], None, listed["tool"])
+    assert recorder_v3_startup.check_daemon_side_calls(serverless, policy=policy), (
+        "a pipeline step that names no server passes the daemon-side list"
+    )
+
+
+def test_daemon_side_call_differing_in_one_named_key_is_refused() -> None:
+    policy = pilot_policy.load_policy()
+    listed = _listed_pipeline_step()
+    renamed = _pipeline_step_calls("synthetic-other-flow", listed.get("server"), listed["tool"])
+    assert recorder_v3_startup.check_daemon_side_calls(renamed, policy=policy), (
+        "a pipeline step under another pipeline name passes"
+    )
+    moved = _pipeline_step_calls(listed["pipeline"], "synthetic-other-server", listed["tool"])
+    assert recorder_v3_startup.check_daemon_side_calls(moved, policy=policy), (
+        "a pipeline step on another server passes the daemon-side list"
+    )
 
 
 def test_fail_once_key_resolves_to_case_name_at_send() -> None:

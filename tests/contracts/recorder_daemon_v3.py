@@ -65,6 +65,8 @@ class RecorderDaemon:
     pid: int
     test_user_password: str = field(default="", repr=False)
     test_user_password_hash: str = field(default="", repr=False)
+    # The startup's named git histories, which a case's git seed builds in its checkout.
+    git_histories: Mapping[str, Any] = field(default_factory=dict)
 
     def operator_headers(self) -> dict[str, str]:
         """Bearer headers for the bootstrap key, read from the isolated home."""
@@ -356,6 +358,7 @@ def isolated_daemon(
                 pid=instance.pid,
                 test_user_password=password,
                 test_user_password_hash=password_hash,
+                git_histories=dict((startup or {}).get("git_histories") or {}),
             )
             if startup is not None and startup.get("channels"):
                 if edge is None:

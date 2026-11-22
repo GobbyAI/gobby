@@ -63,6 +63,8 @@ VALUELESS = frozenset({"none", "invalid:bearer_empty"})
 LABEL = re.compile(r"[a-z][a-z0-9_]*")
 AUTHORIZATION = "Authorization"
 SESSION_HEADER = "X-Gobby-Session-Id"
+# The project header an identity-binding route reads as the caller's project.
+CALLER_PROJECT_HEADER = "X-Gobby-Project-Id"
 RUN_HEADER = "X-Gobby-Agent-Run-Id"
 EXECUTION_HEADER = "X-Gobby-Managed-Execution-Id"
 GRANT_HEADER = "X-Gobby-Runtime-Grant"
@@ -159,7 +161,7 @@ def _session_token(context: RecipeContext, principal: Principal, *, ttl: int | N
     token = local_token.issue_session_api_token(
         _signing_key(context),
         session_id=principal.session_id,
-        project_id=context.project_id,
+        project_id=principal.project_id or context.project_id,
         machine_id=_machine_id(context),
         **({"ttl_seconds": ttl} if ttl is not None else {}),
     )
@@ -172,7 +174,7 @@ def _run_token(context: RecipeContext, principal: Principal) -> str:
         _signing_key(context),
         agent_run_id=principal.run_id or "",
         session_id=principal.session_id,
-        project_id=context.project_id,
+        project_id=principal.project_id or context.project_id,
         machine_id=_machine_id(context),
     )
     context.registry.register(token, "agent_token")
@@ -257,13 +259,29 @@ def credential_headers(credential: str, *, context: RecipeContext) -> dict[str, 
     if kind == "invalid":
         return _invalid(context, parsed.form or "")
     principal = _principal(context, parsed)
-    if kind in ("session", "session_unbound"):
+    # A bound credential names its caller project, as the hook and CLI clients send it: an
+    # identity-binding route refuses a token whose caller project or session is not named.
+    bound = {CALLER_PROJECT_HEADER: principal.project_id or context.project_id}
+    if kind == "session_unbound":
         return {**_bearer(_session_token(context, principal)), SESSION_HEADER: principal.session_id}
-    if kind in ("agent_run", "agent_run_unbound", "managed"):
+    if kind == "session":
+        return {
+            **_bearer(_session_token(context, principal)),
+            SESSION_HEADER: principal.session_id,
+            **bound,
+        }
+    if kind == "agent_run_unbound":
         return {
             **_bearer(_run_token(context, principal)),
             RUN_HEADER: principal.run_id or "",
             SESSION_HEADER: principal.session_id,
+        }
+    if kind in ("agent_run", "managed"):
+        return {
+            **_bearer(_run_token(context, principal)),
+            RUN_HEADER: principal.run_id or "",
+            SESSION_HEADER: principal.session_id,
+            **bound,
         }
     if kind == "grant_for":
         return {
@@ -271,12 +289,14 @@ def credential_headers(credential: str, *, context: RecipeContext) -> dict[str, 
             RUN_HEADER: principal.run_id or "",
             SESSION_HEADER: principal.session_id,
             GRANT_HEADER: _grant(context),
+            **bound,
         }
     if kind == "tool":
         return {
             **_bearer(_tool_token(context, principal)),
             EXECUTION_HEADER: principal.run_id or principal.session_id,
             SESSION_HEADER: principal.session_id,
+            **bound,
         }
     if kind == "maintenance":
         return _bearer(_maintenance_token(context, principal))

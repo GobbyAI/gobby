@@ -95,6 +95,7 @@ def _daemon_side_entries(definitions: Mapping[str, Any]) -> list[dict[str, Any]]
                 found.append(
                     {
                         "kind": "pipeline_mcp_step",
+                        "pipeline": entry.get("name"),
                         "server": mcp.get("server"),
                         "tool": mcp.get("tool"),
                     }
@@ -105,11 +106,15 @@ def _daemon_side_entries(definitions: Mapping[str, Any]) -> list[dict[str, Any]]
 def check_daemon_side_calls(
     definitions: Mapping[str, Any], *, policy: Mapping[str, Any]
 ) -> list[str]:
-    """Every ``mcp_call``, pipeline mcp step and ``run_command`` not on the ``daemon_side`` list."""
+    """Every ``mcp_call``, pipeline mcp step and ``run_command`` not on the ``daemon_side`` list.
+
+    A listed entry admits a call when every key the entry names has the call's value, so the
+    admission step of a listed pipeline is named by its pipeline and tool, not by its server.
+    """
     listed = [dict(item) for item in policy.get("daemon_side", [])]
     problems: list[str] = []
     for call in _daemon_side_entries(definitions):
-        if not any(all(item.get(key) == value for key, value in call.items()) for item in listed):
+        if not any(all(call.get(key) == value for key, value in item.items()) for item in listed):
             problems.append(f"the daemon-side call {call} is not on the daemon_side list")
     return problems
 
@@ -157,9 +162,16 @@ def apply_pilot_startup(
     )
     if problems:
         raise StartupError(problems[0])
-    for other in ("mcp_servers", "break_glass", "git_histories", "sql"):
+    for other in ("mcp_servers", "break_glass", "sql"):
         if other in entry:
             raise StartupError(f"the {other} startup key is applied by the family that declares it")
+    if "git_histories" in entry:
+        from tests.contracts.recorder_v3_git import GitHistoryError, apply_git_histories
+
+        try:
+            apply_git_histories(entry["git_histories"] or {}, run_root=project_root)
+        except GitHistoryError as error:
+            raise StartupError(str(error)) from error
     for kind in DEFINITION_KINDS:
         for item in definitions.get(kind, []) or []:
             validate_definition(kind, item["definition"])

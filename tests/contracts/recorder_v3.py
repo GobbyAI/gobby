@@ -36,8 +36,7 @@ from typing import Any
 import httpx
 import psycopg
 from psycopg import sql
-from websockets.exceptions import ConnectionClosed
-from websockets.sync.client import ClientConnection, connect
+from websockets.sync.client import connect
 
 from scripts.parity_waivers import Waiver
 from tests.contracts import corpus_v3, http_corpus, pilot_replay, pilot_send, pilot_writer
@@ -51,6 +50,10 @@ from tests.contracts.normalizers_v3 import (
     unordered_key,
 )
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
+from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
+from tests.contracts.recorder_v3_captures import pg_notify_capture as pg_notify_capture
+from tests.contracts.recorder_v3_captures import ws_publish_capture as ws_publish_capture
 from tests.contracts.recorder_v3_delta import files_captures as files_captures
 from tests.contracts.recorder_v3_delta import files_delta as files_delta
 from tests.contracts.recorder_v3_delta import snapshot_files as snapshot_files
@@ -175,184 +178,11 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
+        elif "git" in step or next(iter(step), "") in ("project", "principal", "team"):
+            # Per-case seeds: applied before these steps, when the case is prepared.
+            continue
         else:
             raise RecorderError(f"seed step {index} is neither sql nor http")
-
-
-# Captures: every listener opens before the request and drains after it.
-
-
-class _Drainer:
-    """Collects items from a background reader until the stream has been quiet for a while."""
-
-    def __init__(self) -> None:
-        self.items: list[Any] = []
-        self._lock = threading.Lock()
-        self._last = time.monotonic()
-
-    def add(self, item: Any) -> None:
-        with self._lock:
-            self.items.append(item)
-            self._last = time.monotonic()
-
-    def touch(self) -> None:
-        """Restart the quiet period: a drain begins only after the request has returned."""
-        with self._lock:
-            self._last = time.monotonic()
-
-    def settled(self, started: float) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            quiet = now - self._last >= CAPTURE_QUIET_SECONDS
-        return quiet or now - started >= CAPTURE_CAP_SECONDS
-
-    def snapshot(self) -> list[Any]:
-        with self._lock:
-            return list(self.items)
-
-
-class PgNotifyCapture:
-    """LISTEN on the run database before the request, so every notification is captured."""
-
-    def __init__(self, run: RunDatabase, channels: Sequence[str]) -> None:
-        self._run = run
-        self._channels = list(channels)
-        self._connection: psycopg.Connection[Any] | None = None
-        self._drainer = _Drainer()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def __enter__(self) -> PgNotifyCapture:
-        self._connection = psycopg.connect(self._run.url, autocommit=True)
-        for channel in self._channels:
-            self._connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
-        self._thread = threading.Thread(target=self._read, daemon=True)
-        self._thread.start()
-        return self
-
-    def _read(self) -> None:
-        assert self._connection is not None
-        while not self._stop.is_set():
-            for notice in self._connection.notifies(timeout=0.1, stop_after=1):
-                self._drainer.add({"channel": notice.channel, "payload": notice.payload})
-
-    def drain(self) -> list[dict[str, Any]]:
-        self._drainer.touch()
-        started = time.monotonic()
-        while not self._drainer.settled(started):
-            time.sleep(0.05)
-        return list(self._drainer.snapshot())
-
-    def __exit__(self, *exc: object) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-        if self._connection is not None:
-            self._connection.close()
-
-
-@contextmanager
-def pg_notify_capture(run: RunDatabase, channels: Sequence[str]) -> Iterator[PgNotifyCapture]:
-    capture = PgNotifyCapture(run, channels)
-    with capture:
-        yield capture
-
-
-def _decode_frame(frame: Any) -> Any:
-    """Decode one text frame as JSON; a frame that is not JSON decodes to None and is skipped."""
-    try:
-        return json.loads(frame)
-    except ValueError:
-        return None
-
-
-class WsPublishCapture:
-    """A WS client connected before the request; keeps the frames whose type is declared."""
-
-    def __init__(self, url: str, types: Sequence[str], *, headers: Mapping[str, str] | None = None):
-        self._url = url
-        self._types = frozenset(types)
-        self._headers = dict(headers or {})
-        self._drainer = _Drainer()
-        self._socket: ClientConnection | None = None
-        self._thread: threading.Thread | None = None
-
-    def __enter__(self) -> WsPublishCapture:
-        self._socket = connect(self._url, additional_headers=self._headers, proxy=None)
-        try:
-            self._subscribe()
-        except BaseException:
-            # __exit__ does not run when __enter__ raises, so the socket is closed here.
-            self._socket.close()
-            raise
-        self._thread = threading.Thread(target=self._read, daemon=True)
-        self._thread.start()
-        return self
-
-    def _subscribe(self) -> None:
-        """Subscribe to the declared types, then wait for the daemon's acknowledgement.
-
-        The daemon delivers an event type only to a connection that subscribed to it (the
-        broadcast filter), so the capture must subscribe before the request. Frames that arrive
-        before the acknowledgement are kept when their type is declared.
-        """
-        assert self._socket is not None
-        self._socket.send(json.dumps({"type": "subscribe", "events": sorted(self._types)}))
-        deadline = time.monotonic() + CAPTURE_CAP_SECONDS
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RecorderError("the daemon did not acknowledge the ws_publish subscription")
-            try:
-                frame = self._socket.recv(timeout=remaining)
-            except TimeoutError as error:
-                raise RecorderError(
-                    "the daemon did not acknowledge the ws_publish subscription"
-                ) from error
-            decoded = _decode_frame(frame)
-            if not isinstance(decoded, dict):
-                continue
-            if decoded.get("type") == "subscribe_success":
-                return
-            if decoded.get("type") == "error":
-                raise RecorderError(f"the daemon rejected the ws_publish subscription: {decoded}")
-            self._keep(decoded)
-
-    def _keep(self, decoded: dict[str, Any]) -> None:
-        if decoded.get("type") in self._types:
-            self._drainer.add(decoded)
-
-    def _read(self) -> None:
-        assert self._socket is not None
-        try:
-            while True:
-                decoded = _decode_frame(self._socket.recv())
-                if isinstance(decoded, dict):
-                    self._keep(decoded)
-        except ConnectionClosed:
-            return
-
-    def drain(self) -> list[dict[str, Any]]:
-        self._drainer.touch()
-        started = time.monotonic()
-        while not self._drainer.settled(started):
-            time.sleep(0.05)
-        return list(self._drainer.snapshot())
-
-    def __exit__(self, *exc: object) -> None:
-        if self._socket is not None:
-            self._socket.close()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-
-
-@contextmanager
-def ws_publish_capture(
-    url: str, types: Sequence[str], *, headers: Mapping[str, str] | None = None
-) -> Iterator[WsPublishCapture]:
-    capture = WsPublishCapture(url, types, headers=headers)
-    with capture:
-        yield capture
 
 
 # Senders: one per kind. Each returns the raw answer for normalization.
@@ -605,6 +435,7 @@ class Observation:
     response: Any
     db_delta: list[Any] = field(default_factory=list)
     side_effects: list[Any] = field(default_factory=list)
+    tags: tuple[str, ...] = ()
 
 
 def _normalize_response(case: Mapping[str, Any], raw: Any, window: Window) -> Any:
@@ -664,8 +495,16 @@ def _run_case(
     scratch: Path,
     edge: ProviderEdgeLog | None = None,
     registry: SecretRegistry | None = None,
+    after_pass_observation: Mapping[str, Any] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[Observation, Window]:
-    """Run one case end to end and return its raw-but-normalized observation and its window."""
+    """Run one case end to end and return its raw-but-normalized observation and its window.
+
+    A pilot case's per-case seeds run first, inside the window, so the rows they write carry
+    timestamps the window ranks; its request then resolves against what they produced.
+    """
+    from tests.contracts.recorder_v3_case import prepare_case, resolve_step
+
     kind = corpus_v3.case_kind(case)
     seed = case.get("seed", [])
     # The send policy pins the numeric loopback origin, so the daemon's port is addressed there.
@@ -675,13 +514,28 @@ def _run_case(
         port += BACKEND_PORT_OFFSET
     origin = f"http://127.0.0.1:{port}"
     pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent)
+    run_registry = registry if registry is not None else SecretRegistry()
+    window_start = datetime.now(UTC)
     with closing(pool):
         client = pool.client(case)
-        apply_seed(
-            run,
-            seed,
-            send_http=lambda step: send_seed_http(client, step, operator=operator),
+        prepared = prepare_case(
+            run, daemon, case, client=client, registry=run_registry, operator=operator
         )
+        context = prepared.context
+
+        def seed_http(step: Mapping[str, Any]) -> None:
+            if context is None:
+                send_seed_http(client, step, operator=operator)
+                return
+            resolved = resolve_step(step, prepared, str(case.get("name")))
+            send_seed_http(
+                pool.client({**case, "credential": resolved["credential"]}),
+                resolved,
+                operator=operator,
+                context=context,
+            )
+
+        apply_seed(run, seed, send_http=seed_http)
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
         before = [snapshot_table(run, entry) for entry in entries]
@@ -717,15 +571,27 @@ def _run_case(
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
                     )
-            sender = _CaseSender(
-                run_home=daemon.home,
-                registry=registry if registry is not None else SecretRegistry(),
-                deliver=lambda sent: _send(
-                    kind, sent, client, daemon, operator=operator, scratch=scratch
-                ),
-            )
+
+            def deliver(sent: Mapping[str, Any]) -> Any:
+                if context is None:
+                    return _send(kind, sent, client, daemon, operator=operator, scratch=scratch)
+                return _send(
+                    kind,
+                    prepared.sent,
+                    client,
+                    daemon,
+                    operator=operator,
+                    scratch=scratch,
+                    context=context,
+                )
+
+            sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
             collected = pilot_replay.collect_redact_normalize(
-                case, daemon=sender, after_pass_observation=None
+                case,
+                daemon=sender,
+                after_pass_observation=after_pass_observation,
+                response_secret_fields=response_secret_fields,
+                window_start=window_start if context is not None else None,
             )
             drained = {index: capture.drain() for index, capture in captures.items()}
         finished = datetime.now(UTC)
@@ -748,7 +614,10 @@ def _run_case(
             normalize_captures(items, effect.get("normalizers", {}), window=window)
         )
     return Observation(
-        response=collected.response, db_delta=observed_db, side_effects=observed_effects
+        response=collected.response,
+        db_delta=observed_db,
+        side_effects=observed_effects,
+        tags=collected.tags,
     ), window
 
 
@@ -772,10 +641,23 @@ def _send(
     *,
     operator: Mapping[str, str],
     scratch: Path,
+    context: Any = None,
 ) -> Any:
-    """Send one case of the given kind and return its raw response, redacted by kind."""
+    """Send one case of the given kind and return its raw response, redacted by kind.
+
+    With a recipe ``context`` the case's declared credential sends its recipe's headers.
+    """
+    from tests.contracts.recorder_v3_case import case_headers
+
+    def credential() -> dict[str, str]:
+        return case_headers(
+            str(case.get("credential", "none")),
+            context=context,
+            landed=lambda: recorder_credential_headers(client, case["credential"], operator),
+        )
+
     if kind == "http":
-        headers = recorder_credential_headers(client, case["credential"], operator)
+        headers = credential()
         request = case["request"]
         headers.update(request["headers"])
         response = client.request(
@@ -791,7 +673,8 @@ def _send(
     if kind == "mcp":
         invocation = case["invocation"]
         if invocation["transport"] == "rest":
-            return send_mcp_rest(client, invocation, operator=operator)
+            rest = operator if context is None else credential()
+            return send_mcp_rest(client, invocation, operator=rest)
         if invocation["transport"] == "stdio":
             return send_mcp_stdio(
                 invocation,
@@ -880,12 +763,47 @@ def record_template(
     """
     if seed_registry and registry is not None:
         pilot_replay._seed_registry(registry, daemon, run)
+    case, _tags = observe_template(
+        run,
+        daemon,
+        template,
+        operator=operator,
+        scratch=scratch,
+        edge=edge,
+        registry=registry,
+        role_issuers=role_issuers,
+    )
+    return case
+
+
+def observe_template(
+    run: RunDatabase,
+    daemon: Any,
+    template: Mapping[str, Any],
+    *,
+    operator: Mapping[str, str],
+    scratch: Path,
+    edge: ProviderEdgeLog | None = None,
+    registry: SecretRegistry | None = None,
+    role_issuers: Mapping[str, Sequence[str]] | None = None,
+    after_pass_observation: Mapping[str, Any] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Run one template or committed case; return the case as recorded and its derived tags."""
     case = copy.deepcopy(dict(template))
     with ExitStack() as roles:
         if role_issuers is not None:
             roles.enter_context(role_issuers_checked(run, str(case.get("name")), role_issuers))
         observation, _window = _run_case(
-            run, daemon, case, operator=operator, scratch=scratch, edge=edge, registry=registry
+            run,
+            daemon,
+            case,
+            operator=operator,
+            scratch=scratch,
+            edge=edge,
+            registry=registry,
+            after_pass_observation=after_pass_observation,
+            response_secret_fields=response_secret_fields,
         )
     refuse_pending_captures(str(case.get("name", "")), observation.side_effects)
     if "waiver" in case and str(case["waiver"]).endswith(".native-extension"):
@@ -893,7 +811,7 @@ def record_template(
     else:
         case["response"] = observation.response
     _recorded_entries(case, observation)
-    return {key: case[key] for key in corpus_v3.V3_KEY_ORDER if key in case}
+    return {key: case[key] for key in corpus_v3.V3_KEY_ORDER if key in case}, observation.tags
 
 
 def case_bytes(case: Mapping[str, Any]) -> bytes:

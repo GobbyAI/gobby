@@ -69,15 +69,21 @@ class Principal:
     session_id: str
     session_ref: str
     run_id: str | None = None
+    # The project the principal's session belongs to: the case project unless a seed names another.
+    project_id: str | None = None
 
 
 @dataclass(frozen=True)
 class SeededCase:
-    """What a case's seeds produced: its project, its checkout and its principals by label."""
+    """What a case's seeds produced: its project, its checkout and its principals by label.
+
+    ``projects`` holds the further projects a case seeds under an alias (``{"as": <alias>}``).
+    """
 
     project_id: str | None = None
     checkout: Path | None = None
     principals: Mapping[str, Principal] = field(default_factory=dict)
+    projects: Mapping[str, str] = field(default_factory=dict)
 
 
 def case_project_id(case_name: str) -> str:
@@ -97,10 +103,20 @@ def apply_case_seeds(
     run_root: Path,
     run_token: str,
     machine_id: str = E2E_MACHINE_ID,
+    histories: Mapping[str, Any] | None = None,
 ) -> SeededCase:
-    """Apply the case's project, principal, git and team seeds in order, as the run's machine."""
+    """Apply the case's project, principal, git and team seeds in order, as the run's machine.
+
+    ``histories`` are the startup's named git histories, which a git seed builds by name.
+    """
     with _bound_machine(machine_id):
-        return _apply_case_seeds(case, database=database, run_root=run_root, run_token=run_token)
+        return _apply_case_seeds(
+            case,
+            database=database,
+            run_root=run_root,
+            run_token=run_token,
+            histories=histories or {},
+        )
 
 
 def _apply_case_seeds(
@@ -109,11 +125,15 @@ def _apply_case_seeds(
     database: PostgresHubDatabase,
     run_root: Path,
     run_token: str,
+    histories: Mapping[str, Any],
 ) -> SeededCase:
+    from tests.contracts.recorder_v3_git import GitHistoryError, apply_git_seed
+
     name = str(case["name"])
     project_id: str | None = None
     checkout: Path | None = None
     principals: dict[str, Principal] = {}
+    others: dict[str, str] = {}
     for order, step in enumerate(case.get("seed", []) or []):
         if not isinstance(step, Mapping) or ("git" not in step and len(step) != 1):
             raise SeedError(f"{name}: seed step {order} is not one seed object")
@@ -122,18 +142,46 @@ def _apply_case_seeds(
             raise SeedError(f"{name}: unknown seed kind {kind!r}")
         if kind in ("http", "sql"):
             continue
+        if kind == "project" and isinstance(body, Mapping) and body.get("as"):
+            alias = str(body["as"])
+            others[alias], _ = _seed_project(
+                f"{name}/{alias}", body, database=database, run_root=run_root
+            )
+            continue
+        if project_id is None or checkout is None:
+            seeded_body = body if kind == "project" else {}
+            project_id, checkout = _seed_project(
+                name, seeded_body, database=database, run_root=run_root
+            )
+            if kind == "project":
+                continue
         if kind == "project":
-            project_id, checkout = _seed_project(name, body, database=database, run_root=run_root)
-        elif kind == "principal":
-            if project_id is None:
-                project_id, checkout = _seed_project(name, {}, database=database, run_root=run_root)
+            raise SeedError(f"{name}: a case seeds its project once")
+        if kind == "principal":
+            target = project_id
+            if isinstance(body, Mapping) and body.get("project"):
+                target = others.get(str(body["project"]), "")
+                if not target:
+                    raise SeedError(f"{name}: no seeded project {body['project']!r}")
             principal = _seed_principal(
-                name, body, database=database, project_id=project_id, run_token=run_token
+                name, body, database=database, project_id=target, run_token=run_token
             )
             principals[principal.label] = principal
+        elif kind == "git":
+            try:
+                apply_git_seed(body, checkout=checkout, run_root=run_root, histories=histories)
+            except GitHistoryError as error:
+                raise SeedError(f"{name}: {error}") from error
         else:
-            raise SeedError(f"{name}: the {kind} seed is applied by the family that declares it")
-    return SeededCase(project_id=project_id, checkout=checkout, principals=principals)
+            from tests.contracts.recorder_v3_team import seed_team
+
+            for principal in seed_team(
+                name, body, database=database, project_id=project_id, run_token=run_token
+            ):
+                principals[principal.label] = principal
+    return SeededCase(
+        project_id=project_id, checkout=checkout, principals=principals, projects=others
+    )
 
 
 def _ensure_machine(database: PostgresHubDatabase) -> None:
@@ -165,16 +213,16 @@ def _seed_project(
     from gobby.storage.projects import LocalProjectManager
 
     project_id = case_project_id(name)
-    checkout = run_root / HOME_NAME / "projects" / name
+    checkout = run_root / HOME_NAME / "projects" / name.replace("/", "-")
     _ensure_machine(database)
     (checkout / ".gobby").mkdir(parents=True, exist_ok=True)
-    marker: dict[str, Any] = {"id": project_id, "name": name}
+    marker: dict[str, Any] = {"id": project_id, "name": name.replace("/", "-")}
     policy = body.get("policy") if isinstance(body, Mapping) else None
     if policy:
         marker["task_protection_policy"] = dict(policy)
     (checkout / ".gobby" / "project.json").write_text(json.dumps(marker), encoding="utf-8")
     LocalProjectManager(database).create(
-        name, str(checkout), machine_id=_machine(), project_id=project_id
+        str(marker["name"]), str(checkout), machine_id=_machine(), project_id=project_id
     )
     LocalProjectCheckoutManager(database).register(_machine(), project_id, str(checkout))
     return project_id, checkout
@@ -231,6 +279,7 @@ def _seed_principal(
         session_id=session.id,
         session_ref=f"#{session.seq_num}",
         run_id=run_id,
+        project_id=project_id,
     )
 
 

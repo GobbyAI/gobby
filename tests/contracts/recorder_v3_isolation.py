@@ -50,6 +50,7 @@ ROLE_PATTERN = re.compile(
     r"(gobby_agent_[0-9a-f]{32}|gobby_ix_([0-9a-f]{16}|[A-Za-z0-9]{1,8}_[0-9a-f]{8}_[0-9a-f]{8})"
     r"|gobby_mnt_[0-9a-f]{32})_[1-9][0-9]*"
 )
+GRANT_MINT_ROLE_CLASS = "gobby_ix_"
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 AUDIT_PATH_MARKER = ": ~/.gobby/"
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
@@ -485,7 +486,11 @@ def role_issuer_block() -> dict[str, list[str]]:
 
 
 def check_role_issuers(
-    case_name: str, issued: Iterable[str], issuers: Mapping[str, Sequence[str]] | None = None
+    case_name: str,
+    issued: Iterable[str],
+    issuers: Mapping[str, Sequence[str]] | None = None,
+    *,
+    case: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
     """Refuse a case whose newly issued role names differ from the role issuer block.
 
@@ -493,6 +498,7 @@ def check_role_issuers(
     ``role_issuers`` block by default). A case outside the block must issue nothing, a listed
     case must issue at least one role, and every issued name must have the listed class.
     Returns the classes issued. A refusal names the case and the classes, never a role name.
+    ``case`` is the case as sent, read for the credentials it and its seed steps present.
     """
     if issuers is None:
         issuers = role_issuer_block()
@@ -513,7 +519,11 @@ def check_role_issuers(
 
 @contextmanager
 def role_issuers_checked(
-    run: RunDatabase, case_name: str, issuers: Mapping[str, Sequence[str]] | None = None
+    run: RunDatabase,
+    case_name: str,
+    issuers: Mapping[str, Sequence[str]] | None = None,
+    *,
+    case: Mapping[str, Any] | None = None,
 ) -> Iterator[None]:
     """Check the role names the scope newly records in the run database against the block.
 

@@ -1,0 +1,202 @@
+"""Capture listeners of the v3 recorder: every listener opens before the request, drains after it.
+
+``pg_notify_capture`` LISTENs on the run database; ``ws_publish_capture`` subscribes a WebSocket
+client to the declared event types. Both drain once the stream has been quiet for the capture
+quiet period, or at the cap.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
+
+import psycopg
+from psycopg import sql
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import ClientConnection, connect
+
+from tests.contracts.recorder_v3_support import (
+    CAPTURE_CAP_SECONDS,
+    CAPTURE_QUIET_SECONDS,
+    RecorderError,
+)
+
+if TYPE_CHECKING:
+    from tests.contracts.recorder_v3 import RunDatabase
+
+
+class _Drainer:
+    """Collects items from a background reader until the stream has been quiet for a while."""
+
+    def __init__(self) -> None:
+        self.items: list[Any] = []
+        self._lock = threading.Lock()
+        self._last = time.monotonic()
+
+    def add(self, item: Any) -> None:
+        with self._lock:
+            self.items.append(item)
+            self._last = time.monotonic()
+
+    def touch(self) -> None:
+        """Restart the quiet period: a drain begins only after the request has returned."""
+        with self._lock:
+            self._last = time.monotonic()
+
+    def settled(self, started: float) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            quiet = now - self._last >= CAPTURE_QUIET_SECONDS
+        return quiet or now - started >= CAPTURE_CAP_SECONDS
+
+    def snapshot(self) -> list[Any]:
+        with self._lock:
+            return list(self.items)
+
+
+class PgNotifyCapture:
+    """LISTEN on the run database before the request, so every notification is captured."""
+
+    def __init__(self, run: RunDatabase, channels: Sequence[str]) -> None:
+        self._run = run
+        self._channels = list(channels)
+        self._connection: psycopg.Connection[Any] | None = None
+        self._drainer = _Drainer()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> PgNotifyCapture:
+        self._connection = psycopg.connect(self._run.url, autocommit=True)
+        for channel in self._channels:
+            self._connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+        return self
+
+    def _read(self) -> None:
+        assert self._connection is not None
+        while not self._stop.is_set():
+            for notice in self._connection.notifies(timeout=0.1, stop_after=1):
+                self._drainer.add({"channel": notice.channel, "payload": notice.payload})
+
+    def drain(self) -> list[dict[str, Any]]:
+        self._drainer.touch()
+        started = time.monotonic()
+        while not self._drainer.settled(started):
+            time.sleep(0.05)
+        return list(self._drainer.snapshot())
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        if self._connection is not None:
+            self._connection.close()
+
+
+@contextmanager
+def pg_notify_capture(run: RunDatabase, channels: Sequence[str]) -> Iterator[PgNotifyCapture]:
+    capture = PgNotifyCapture(run, channels)
+    with capture:
+        yield capture
+
+
+def _decode_frame(frame: Any) -> Any:
+    """Decode one text frame as JSON; a frame that is not JSON decodes to None and is skipped."""
+    try:
+        return json.loads(frame)
+    except ValueError:
+        return None
+
+
+class WsPublishCapture:
+    """A WS client connected before the request; keeps the frames whose type is declared."""
+
+    def __init__(self, url: str, types: Sequence[str], *, headers: Mapping[str, str] | None = None):
+        self._url = url
+        self._types = frozenset(types)
+        self._headers = dict(headers or {})
+        self._drainer = _Drainer()
+        self._socket: ClientConnection | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> WsPublishCapture:
+        self._socket = connect(self._url, additional_headers=self._headers, proxy=None)
+        try:
+            self._subscribe()
+        except BaseException:
+            # __exit__ does not run when __enter__ raises, so the socket is closed here.
+            self._socket.close()
+            raise
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+        return self
+
+    def _subscribe(self) -> None:
+        """Subscribe to the declared types, then wait for the daemon's acknowledgement.
+
+        The daemon delivers an event type only to a connection that subscribed to it (the
+        broadcast filter), so the capture must subscribe before the request. Frames that arrive
+        before the acknowledgement are kept when their type is declared.
+        """
+        assert self._socket is not None
+        self._socket.send(json.dumps({"type": "subscribe", "events": sorted(self._types)}))
+        deadline = time.monotonic() + CAPTURE_CAP_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RecorderError("the daemon did not acknowledge the ws_publish subscription")
+            try:
+                frame = self._socket.recv(timeout=remaining)
+            except TimeoutError as error:
+                raise RecorderError(
+                    "the daemon did not acknowledge the ws_publish subscription"
+                ) from error
+            decoded = _decode_frame(frame)
+            if not isinstance(decoded, dict):
+                continue
+            if decoded.get("type") == "subscribe_success":
+                return
+            if decoded.get("type") == "error":
+                raise RecorderError(f"the daemon rejected the ws_publish subscription: {decoded}")
+            self._keep(decoded)
+
+    def _keep(self, decoded: dict[str, Any]) -> None:
+        if decoded.get("type") in self._types:
+            self._drainer.add(decoded)
+
+    def _read(self) -> None:
+        assert self._socket is not None
+        try:
+            while True:
+                decoded = _decode_frame(self._socket.recv())
+                if isinstance(decoded, dict):
+                    self._keep(decoded)
+        except ConnectionClosed:
+            return
+
+    def drain(self) -> list[dict[str, Any]]:
+        self._drainer.touch()
+        started = time.monotonic()
+        while not self._drainer.settled(started):
+            time.sleep(0.05)
+        return list(self._drainer.snapshot())
+
+    def __exit__(self, *exc: object) -> None:
+        if self._socket is not None:
+            self._socket.close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+@contextmanager
+def ws_publish_capture(
+    url: str, types: Sequence[str], *, headers: Mapping[str, str] | None = None
+) -> Iterator[WsPublishCapture]:
+    capture = WsPublishCapture(url, types, headers=headers)
+    with capture:
+        yield capture

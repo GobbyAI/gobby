@@ -146,18 +146,33 @@ def recorder_credential_headers(
 
 
 def send_seed_http(
-    client: httpx.Client, step: Mapping[str, Any], *, operator: Mapping[str, str]
+    client: httpx.Client,
+    step: Mapping[str, Any],
+    *,
+    operator: Mapping[str, str],
+    context: Any = None,
 ) -> None:
     """Send one seed step and refuse a failed answer.
 
     Every seed answers HTTP 200, or 201 for a create. A seed on the REST tool route must also
     answer a JSON body whose ``success`` is true, because that route answers a tool-level failure
-    with HTTP 200 as well.
+    with HTTP 200 as well. With a recipe ``context`` the step's credential sends its recipe's
+    headers, then the step's own headers.
     """
+    from tests.contracts.recorder_v3_case import case_headers
+
     path = step["path"]
     with declared_step(client, step["method"], path, step["credential"]):
-        headers = recorder_credential_headers(client, step["credential"], operator)
-        response = client.request(step["method"], path, headers=headers, json=step.get("body"))
+        headers = case_headers(
+            str(step["credential"]),
+            context=context,
+            landed=lambda: recorder_credential_headers(client, step["credential"], operator),
+        )
+        if context is not None:
+            headers.update(step.get("headers") or {})
+        response = client.request(
+            step["method"], path, headers=headers, params=step.get("query"), json=step.get("body")
+        )
     if response.status_code not in (200, 201):
         raise RecorderError(f"seed {path} answered {response.status_code}")
     if not path.startswith(REST_TOOL_PREFIX):

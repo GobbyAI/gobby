@@ -225,6 +225,11 @@ class InventoryCheck:
     control_flagged: bool
 
 
+def undeclared_rows(entry: Mapping[str, Any], inventory: Mapping[str, Sequence[str]]) -> list[str]:
+    """Each inventory row, as ``<kind>: <name>``, that the startup entry does not declare."""
+    return _undeclared(entry, inventory)
+
+
 def _undeclared(entry: Mapping[str, Any], inventory: Mapping[str, Sequence[str]]) -> list[str]:
     found: list[str] = []
     for kind, names in inventory.items():
