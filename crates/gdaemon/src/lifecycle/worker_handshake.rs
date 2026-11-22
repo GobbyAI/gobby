@@ -122,7 +122,8 @@ pub enum RunnerMode {
     Rust,
 }
 
-/// The compiled runner default. Its activation commit sets it to `Rust`.
+/// The compiled runner default, `Python`. It is the mode of a supervisor built without one and
+/// picks the startup-progress row's default backend.
 pub const RUNNER_DEFAULT: RunnerMode = RunnerMode::Python;
 
 /// Which steps the `startup_content` phase runs. A false member is sent on that phase's request.
