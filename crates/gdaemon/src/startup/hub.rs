@@ -176,7 +176,8 @@ fn identity_steps(
     take_runtime_role(client, runtime_role).map_err(|error| {
         tracing::error!(
             target: "gobby.lifecycle",
-            "PostgreSQL runtime role {runtime_role} could not be taken: {error:#}"
+            "PostgreSQL runtime role {runtime_role} could not be taken: {}",
+            render_error(&error)
         );
         exit(anyhow!(ROLE_UNAVAILABLE))
     })?;
@@ -343,13 +344,125 @@ pub fn verify_disposition(error: &anyhow::Error) -> ConnectError {
             _ => source.downcast_ref::<postgres::Error>(),
         });
     match driver.map(|driver| (classify(driver.code(), driver.is_closed()), driver)) {
-        Some((ErrorClass::Transient, _)) => ConnectError::Transient(format!("{error:#}")),
+        Some((ErrorClass::Transient, _)) => ConnectError::Transient(render_error(error)),
         Some((ErrorClass::Credential, driver)) => {
             ConnectError::Admission(credential_class(driver.code()))
         }
-        _ => ConnectError::Exit(anyhow!("{error:#}")),
+        _ => ConnectError::Exit(anyhow!(render_error(error))),
     }
 }
+
+/// The context a driver error that sits at the top of its chain is rendered under.
+const DRIVER_ERROR_CONTEXT: &str = "PostgreSQL request failed";
+
+/// The one rendering of an error at the startup boundary. With a driver error in its chain it is
+/// the context text above that error plus [`driver_error_class`], and never the server's message,
+/// detail or hint. Any other error keeps its whole chain.
+pub fn render_error(error: &anyhow::Error) -> String {
+    driver_error_text(error).unwrap_or_else(|| format!("{error:#}"))
+}
+
+/// The context text above the first driver-bearing layer of `error`'s chain, then that driver
+/// error's class; `None` when no layer holds a driver error. A driver-bearing layer's own text
+/// is never used: a transparent [`SchemaError::Postgres`] prints the server's text, and a
+/// [`SchemaError::Migration`] carries it in its detail, so a migration is named by its version
+/// and file only.
+fn driver_error_text(error: &anyhow::Error) -> Option<String> {
+    let mut parts = Vec::new();
+    for layer in error.chain() {
+        if let Some(failure) = layer.downcast_ref::<DriverFailure>() {
+            parts.push(failure.text.clone());
+            return Some(parts.join(": "));
+        }
+        let driver = match layer.downcast_ref::<SchemaError>() {
+            Some(SchemaError::Postgres(driver)) => Some(driver),
+            Some(SchemaError::Migration {
+                version,
+                filename,
+                source,
+                ..
+            }) => {
+                parts.push(format!("schema migration v{version} ({filename}) failed"));
+                Some(source)
+            }
+            Some(_) => None,
+            None => layer.downcast_ref::<postgres::Error>(),
+        };
+        if let Some(driver) = driver {
+            if parts.is_empty() {
+                parts.push(DRIVER_ERROR_CONTEXT.to_owned());
+            }
+            parts.push(driver_error_class(driver));
+            return Some(parts.join(": "));
+        }
+        parts.push(layer.to_string());
+    }
+    None
+}
+
+/// A driver error's safe class: `SQLSTATE <code>` when the server reported a well-formed code,
+/// otherwise a fixed word for the error kind. The driver exposes a closed connection and an I/O
+/// cause; a timeout is an I/O cause of kind `TimedOut`, and every other kind is `other`.
+fn driver_error_class(driver: &postgres::Error) -> String {
+    let code = driver.code().map(SqlState::code).filter(|code| {
+        code.len() == 5
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    });
+    if let Some(code) = code {
+        return format!("SQLSTATE {code}");
+    }
+    let io = std::error::Error::source(driver)
+        .and_then(|source| source.downcast_ref::<std::io::Error>());
+    let kind = if driver.is_closed() {
+        "closed connection"
+    } else {
+        match io.map(std::io::Error::kind) {
+            Some(std::io::ErrorKind::TimedOut) => "timeout",
+            Some(_) => "I/O error",
+            None => "other driver error",
+        }
+    };
+    kind.to_owned()
+}
+
+/// An error whose chain holds a driver error, for output: it reads as [`render_error`]'s text,
+/// and the original error stays typed behind [`DriverFailure::cause`] for classification. The
+/// cause is not a `source`, so no chain or `Debug` rendering reaches the server's text.
+pub struct DriverFailure {
+    text: String,
+    cause: anyhow::Error,
+}
+
+impl DriverFailure {
+    /// `error` as a [`DriverFailure`] when its chain holds a driver error, otherwise unchanged.
+    pub fn redact(error: anyhow::Error) -> anyhow::Error {
+        match driver_error_text(&error) {
+            Some(text) => Self { text, cause: error }.into(),
+            None => error,
+        }
+    }
+
+    /// The original error, typed, for classification only.
+    pub fn cause(&self) -> &anyhow::Error {
+        &self.cause
+    }
+}
+
+impl std::fmt::Display for DriverFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl std::fmt::Debug for DriverFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for DriverFailure {}
 
 /// Psycopg's class name for a class 28 SQLSTATE a statement reports after the connection is up,
 /// the only error text the admission line names.
@@ -391,19 +504,21 @@ fn connect_failure(error: anyhow::Error) -> ConnectError {
         Some(ErrorClass::Credential | ErrorClass::Other) => {
             ConnectError::Admission(CONNECT_REFUSAL_CLASS.to_owned())
         }
-        _ => ConnectError::Transient(format!("{error:#}")),
+        _ => ConnectError::Transient(render_error(&error)),
     }
 }
 
 /// A failed schema read or apply, by [`apply_error_class`]: an unavailable hub is retried, a
 /// class 28 refusal is an admission failure, and anything else is an exit.
 fn apply_failure(error: SchemaError) -> ConnectError {
-    match (apply_error_class(&error), &error) {
-        (ErrorClass::Transient, _) => ConnectError::Transient(error.to_string()),
-        (ErrorClass::Credential, SchemaError::Postgres(driver)) => {
-            ConnectError::Admission(credential_class(driver.code()))
-        }
-        _ => ConnectError::Exit(error.into()),
+    let class = apply_error_class(&error);
+    if let (ErrorClass::Credential, SchemaError::Postgres(driver)) = (class, &error) {
+        return ConnectError::Admission(credential_class(driver.code()));
+    }
+    let error = anyhow::Error::from(error);
+    match class {
+        ErrorClass::Transient => ConnectError::Transient(render_error(&error)),
+        _ => ConnectError::Exit(DriverFailure::redact(error)),
     }
 }
 
@@ -458,6 +573,9 @@ pub async fn connect_with_retry<C: HubConnector>(
 
 /// Whether `gdaemon schema verify` failed for a reason a later start can clear (exit 75).
 pub fn transient_schema_failure(error: &anyhow::Error) -> bool {
+    if let Some(failure) = error.downcast_ref::<DriverFailure>() {
+        return transient_schema_failure(failure.cause());
+    }
     if error.is::<SchemaConnectUnavailable>() {
         return true;
     }

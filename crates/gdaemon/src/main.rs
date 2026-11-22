@@ -14,7 +14,7 @@ use gobby_daemon::front_door::compare;
 use gobby_daemon::front_door::waivers::WaiverManifest;
 use gobby_daemon::logging;
 use gobby_daemon::startup::hub::{
-    SchemaConnectUnavailable, transient_schema_failure, verify_database_identity,
+    DriverFailure, SchemaConnectUnavailable, transient_schema_failure, verify_database_identity,
 };
 use time::OffsetDateTime;
 
@@ -141,7 +141,8 @@ fn sweep_test_schemas(age_hours: u64) -> Result<()> {
         .query_one("SELECT current_schema()", &[])?
         .get::<_, Option<String>>(0)
         .context("PostgreSQL connection has no current schema")?;
-    verify_database_identity(&mut SchemaRunner::new(&mut client, &schema)?, true)?;
+    verify_database_identity(&mut SchemaRunner::new(&mut client, &schema)?, true)
+        .map_err(DriverFailure::redact)?;
     let dropped = sweep_orphaned_test_schemas(&mut client, cutoff_epoch)?;
     println!("swept {dropped} orphaned PostgreSQL test schema(s)");
     Ok(())
@@ -230,7 +231,8 @@ fn verify_schema() -> Result<()> {
         .query_one("SELECT current_schema()", &[])?
         .get::<_, Option<String>>(0)
         .context("PostgreSQL connection has no current schema")?;
-    let report = verify_database_identity(&mut SchemaRunner::new(&mut client, &schema)?, false)?
+    let report = verify_database_identity(&mut SchemaRunner::new(&mut client, &schema)?, false)
+        .map_err(DriverFailure::redact)?
         .context("database schema is not initialized")?;
     println!(
         "schema verified (receipts={}, seed_rows={}, catalog_objects={})",
