@@ -15,7 +15,7 @@ use gobby_core::hub_identity::{
     IdentityError, ensure_personal_project, ensure_system_session, require_sole_user,
     upsert_machine_seen,
 };
-use gobby_core::local_api_key::adopt_local_api_key;
+use gobby_core::local_api_key::{AdoptionOutcome, adopt_local_api_key};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres::{
     InvalidDatabaseUrl, TlsConnectorUnavailable, connect_readwrite_without_grant,
@@ -162,7 +162,8 @@ pub async fn run_hub_step<C: HubConnector<Client = postgres::Client>>(
 }
 
 /// The runtime role, then `_personal`, the sole user, this machine's row, the local API key and
-/// the system session, in that order. A key adoption failure is logged and the start continues.
+/// the system session, in that order. A key adoption failure or legacy-config skip is warned once
+/// and the start continues.
 fn identity_steps(
     client: &mut postgres::Client,
     home: &Path,
@@ -185,8 +186,14 @@ fn identity_steps(
         .map_err(|error| exit(error.context("this machine's id is unreadable")))?;
     let owner = identity(require_sole_user(client))?;
     identity(upsert_machine_seen(client, machine, owner))?;
-    if let Err(error) = adopt_local_api_key(client, &machine.to_string(), bootstrap_path) {
-        tracing::warn!(target: "gobby.lifecycle", "Local API key adoption failed: {error}");
+    match adopt_local_api_key(client, &machine.to_string(), bootstrap_path) {
+        Ok(AdoptionOutcome::Settled) => {}
+        Ok(AdoptionOutcome::LegacySkipped(skip)) => {
+            tracing::warn!(target: "gobby.lifecycle", "{skip}");
+        }
+        Err(error) => {
+            tracing::warn!(target: "gobby.lifecycle", "Local API key adoption failed: {error}");
+        }
     }
     identity(ensure_system_session(client, machine))
 }

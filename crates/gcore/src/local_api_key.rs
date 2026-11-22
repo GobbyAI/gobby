@@ -5,7 +5,7 @@
 //! ([`crate::durable_file::exclusive_file_lock`]), and the minted plaintext never reaches a log,
 //! an error or a `Debug` impl.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use postgres::GenericClient;
 use serde_yaml::{Mapping, Value};
@@ -62,25 +62,62 @@ impl std::fmt::Debug for LocalApiKey {
     }
 }
 
+/// What adoption did when it did not fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptionOutcome {
+    /// The bootstrap names a live key bound to this machine, or it is not in local mode.
+    Settled,
+    /// The bootstrap is a legacy config, so nothing was read or written. The caller warns.
+    LegacySkipped(LegacySkip),
+}
+
+/// A legacy config that adoption skipped. Its `Display` is Python's warning, with the hint to
+/// migrate to the canonical bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacySkip {
+    legacy: PathBuf,
+    canonical: String,
+}
+
+impl std::fmt::Display for LegacySkip {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Skipping local API key adoption: {} is a legacy config with no sibling \
+             bootstrap.yaml; run `gobby install` to migrate to {}",
+            self.legacy.display(),
+            self.canonical
+        )
+    }
+}
+
 /// Makes the bootstrap at `bootstrap_path` name a live API key bound to `machine_id`, minting one
-/// for the sole installed user when it names none.
+/// for the sole installed user when it names none. A legacy config is skipped and returned as
+/// [`AdoptionOutcome::LegacySkipped`], logging nothing.
 pub fn adopt_local_api_key(
     client: &mut impl GenericClient,
     machine_id: &str,
     bootstrap_path: &Path,
-) -> Result<(), AdoptionError> {
+) -> Result<AdoptionOutcome, AdoptionError> {
     if bootstrap_path.file_name() != Some(BOOTSTRAP_FILENAME.as_ref()) {
         let canonical = crate::bootstrap::bootstrap_path().map_or_else(
             || BOOTSTRAP_FILENAME.to_owned(),
             |path| path.display().to_string(),
         );
-        log::warn!(
-            "Skipping local API key adoption: {} is a legacy config with no sibling \
-             bootstrap.yaml; run `gobby install` to migrate to {canonical}",
-            bootstrap_path.display()
-        );
-        return Ok(());
+        return Ok(AdoptionOutcome::LegacySkipped(LegacySkip {
+            legacy: bootstrap_path.to_path_buf(),
+            canonical,
+        }));
     }
+    adopt_bootstrap(client, machine_id, bootstrap_path).map(|()| AdoptionOutcome::Settled)
+}
+
+/// Adoption on the canonical `bootstrap.yaml` at `bootstrap_path`.
+fn adopt_bootstrap(
+    client: &mut impl GenericClient,
+    machine_id: &str,
+    bootstrap_path: &Path,
+) -> Result<(), AdoptionError> {
     let _lock = exclusive_file_lock(bootstrap_path)?;
     let mut data = read_bootstrap(bootstrap_path)?;
     if !is_local(&data) {

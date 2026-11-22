@@ -539,7 +539,9 @@ mod adoption {
 
     use gobby_core::api_key_format::{hash, hint, parse};
     use gobby_core::bootstrap::read_hub_database_bootstrap_file;
-    use gobby_core::local_api_key::{AdoptionError, LOCAL_DAEMON_KEY_LABEL, adopt_local_api_key};
+    use gobby_core::local_api_key::{
+        AdoptionError, AdoptionOutcome, LOCAL_DAEMON_KEY_LABEL, adopt_local_api_key,
+    };
     use gobby_test_support::database::RunDatabase;
     use gobby_test_support::full_daemon::checkout_python;
     use serde_json::{Value, json};
@@ -642,9 +644,16 @@ with exclusive_file_lock(Path(sys.argv[1])):
             bytes
         }
 
+        /// Adoption on the canonical bootstrap, which never takes the legacy skip.
         fn adopt(&mut self) -> Result<(), AdoptionError> {
             let path = self.bootstrap();
-            adopt_local_api_key(&mut self.client, MACHINE, &path)
+            adopt_local_api_key(&mut self.client, MACHINE, &path).map(|outcome| {
+                assert_eq!(
+                    outcome,
+                    AdoptionOutcome::Settled,
+                    "the canonical path is adopted"
+                );
+            })
         }
 
         fn insert_key(&mut self, key_id: &str, key: &str, revoked: bool) {

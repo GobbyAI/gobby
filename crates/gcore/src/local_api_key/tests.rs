@@ -11,7 +11,7 @@ use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for
 use serde_yaml::{Mapping, Value};
 use uuid::Uuid;
 
-use super::{adopt_local_api_key, publish_bootstrap_locked};
+use super::{AdoptionOutcome, adopt_local_api_key, publish_bootstrap_locked};
 use crate::api_key_format::parse;
 use crate::bootstrap::{parse_files_home_view, parse_hub_database_bootstrap};
 use crate::durable_file::exclusive_file_lock;
@@ -184,9 +184,16 @@ impl Fixture {
             .get(0)
     }
 
+    /// Adoption on the canonical bootstrap, which never takes the legacy skip.
     fn adopt(&mut self) -> Result<(), super::AdoptionError> {
         let path = self.bootstrap();
-        adopt_local_api_key(&mut self.client, MACHINE, &path)
+        adopt_local_api_key(&mut self.client, MACHINE, &path).map(|outcome| {
+            assert_eq!(
+                outcome,
+                AdoptionOutcome::Settled,
+                "the canonical path is adopted"
+            );
+        })
     }
 }
 
@@ -226,16 +233,23 @@ fn legacy_path_is_skipped_with_pythons_warning() {
     let (result, logs) =
         capture_logs(|| adopt_local_api_key(&mut fixture.client, MACHINE, &legacy));
 
-    assert!(result.is_ok(), "{result:?}");
+    // Ruling X7: the skip is returned for the caller's logger to warn, and gcore logs nothing.
+    let Ok(AdoptionOutcome::LegacySkipped(skip)) = result else {
+        panic!("the legacy config is skipped: {result:?}");
+    };
+    let warning = skip.to_string();
     let prefix = format!(
-        "WARN: Skipping local API key adoption: {} is a legacy config with no sibling \
+        "Skipping local API key adoption: {} is a legacy config with no sibling \
          bootstrap.yaml; run `gobby install` to migrate to ",
         legacy.display()
     );
     assert!(
-        logs.iter()
-            .any(|line| line.starts_with(&prefix) && line.ends_with("bootstrap.yaml")),
-        "Python's warning is logged: {logs:?}"
+        warning.starts_with(&prefix) && warning.ends_with("bootstrap.yaml"),
+        "the skip carries Python's warning: {warning}"
+    );
+    assert!(
+        logs.iter().all(|line| !line.contains("Skipping")),
+        "gcore does not log the skip itself: {logs:?}"
     );
     assert_eq!(
         fs::read(&legacy).ok().as_deref(),
