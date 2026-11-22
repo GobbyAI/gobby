@@ -655,6 +655,35 @@ fn configured_falkor_host_that_is_not_bare_fails_before_unseal_and_probe() {
 }
 
 #[test]
+fn configured_falkor_host_with_a_port_scheme_or_malformed_name_fails_before_unseal_and_probe() {
+    let cases = [
+        ("sentinel-port-h:6379", "sentinel-port-h"),
+        ("redis:sentinel-opaque-h", "sentinel-opaque-h"),
+        ("a..sentinel-label-h", "sentinel-label-h"),
+        ("-sentinel-dash-h", "sentinel-dash-h"),
+        ("[sentinel::1]", "sentinel::1"),
+    ];
+    let mut refusals = Vec::new();
+    for (host, fragment) in cases {
+        let rows = [(HOST_KEY, json_string(host))];
+        let Some(refusal) = refusal_for(&rows, HOST_KEY, fragment) else {
+            return;
+        };
+        refusals.push(refusal);
+    }
+
+    assert_eq!(
+        refusals,
+        (0..cases.len())
+            .map(|_| refused(FALKOR_INVALID))
+            .collect::<Vec<_>>(),
+        "a host with a port, an opaque scheme, an empty label, a leading dash or brackets is \
+         refused with the fixed text before the unseal and before any probe, and its value is \
+         never shown"
+    );
+}
+
+#[test]
 fn configured_marker_falkor_port_fails_before_unseal_and_probe() {
     let rows = [(PORT_KEY, json_string("$secret:falkordb_port"))];
     let Some(refusal) = refusal_for(&rows, PORT_KEY, "falkordb_port") else {

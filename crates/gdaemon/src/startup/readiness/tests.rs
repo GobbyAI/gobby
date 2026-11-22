@@ -582,6 +582,169 @@ async fn invalid_falkor_host_prints_fixed_text_in_debug_and_failure() {
     );
 }
 
+/// A DNS label of `length` ASCII letters.
+fn label(length: usize) -> String {
+    "a".repeat(length)
+}
+
+/// A dotted name of exactly `length` characters made of 63-character labels and a shorter last
+/// label.
+fn name_of_length(length: usize) -> String {
+    let mut name = String::new();
+    while name.len() + 64 < length {
+        name.push_str(&label(63));
+        name.push('.');
+    }
+    let last = length - name.len();
+    name.push_str(&label(last));
+    name
+}
+
+#[test]
+fn falkor_host_check_refuses_host_and_port_schemes_and_malformed_names() {
+    let refused = [
+        "localhost:6379".to_owned(),
+        "redis:x".to_owned(),
+        "redis://h".to_owned(),
+        "a..b".to_owned(),
+        "-a".to_owned(),
+        "a-.b".to_owned(),
+        ".".to_owned(),
+        "a.b..".to_owned(),
+        format!("{}.b", label(64)),
+        name_of_length(254),
+        "h\u{e9}te".to_owned(),
+        "[::1]".to_owned(),
+        "[::1]:6379".to_owned(),
+        "127.0.0.1:6379".to_owned(),
+    ];
+    let outcomes: Vec<(String, Result<(), &str>)> = refused
+        .iter()
+        .map(|host| {
+            let value =
+                BTreeMap::from([("databases.falkordb.host".to_owned(), Some(host.clone()))]);
+            (host.clone(), check_present_values(&value))
+        })
+        .collect();
+
+    assert_eq!(
+        outcomes,
+        refused
+            .iter()
+            .map(|host| (host.clone(), Err("FalkorDB configuration is invalid")))
+            .collect::<Vec<_>>(),
+        "a host with a port, a scheme, brackets, an empty label, a label that starts or ends \
+         with '-', a label over 63 characters, a name over 253 characters or a non-ASCII \
+         character is refused"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn falkor_host_check_accepts_host_names_and_ip_addresses_and_names_them_unambiguously() {
+    let accepted = [
+        ("localhost".to_owned(), "localhost:1234".to_owned()),
+        ("falkor_db".to_owned(), "falkor_db:1234".to_owned()),
+        (
+            "db.example.com.".to_owned(),
+            "db.example.com.:1234".to_owned(),
+        ),
+        ("a-b.c-d".to_owned(), "a-b.c-d:1234".to_owned()),
+        ("127.0.0.1".to_owned(), "127.0.0.1:1234".to_owned()),
+        ("::1".to_owned(), "[::1]:1234".to_owned()),
+        ("fe80::1:2".to_owned(), "[fe80::1:2]:1234".to_owned()),
+        (label(63), format!("{}:1234", label(63))),
+        (name_of_length(253), format!("{}:1234", name_of_length(253))),
+    ];
+    let mut outcomes = Vec::new();
+    for (host, _) in &accepted {
+        let value = BTreeMap::from([("databases.falkordb.host".to_owned(), Some(host.clone()))]);
+        let configured = ReadinessConfig {
+            falkor_host: host.clone(),
+            ..config()
+        };
+        let probes = FakeProbes::healthy().with_falkor(|_| false);
+        let result = one_attempt_for(&configured, &probes).await;
+        outcomes.push((
+            host.clone(),
+            check_present_values(&value),
+            format!("{configured:?}").contains(&format!("falkor_host: {host:?}")),
+            result,
+            probes.probe_count(),
+        ));
+    }
+
+    assert_eq!(
+        outcomes,
+        accepted
+            .iter()
+            .map(|(host, at)| (
+                host.clone(),
+                Ok(()),
+                true,
+                Err(format!("FalkorDB authentication or PING failed at {at}")),
+                3,
+            ))
+            .collect::<Vec<_>>(),
+        "a host name or an IP address passes the pre-check, Debug shows it, every probe runs, \
+         and the failure names an IPv6 address in brackets so its port is unambiguous"
+    );
+}
+
+/// One FalkorDB host per newly refused shape, each carrying a fragment no output may show.
+const MALFORMED_HOSTS: [(&str, &str); 7] = [
+    ("sentinel-port-h:6379", "sentinel-port-h"),
+    ("redis:sentinel-opaque-h", "sentinel-opaque-h"),
+    ("a..sentinel-empty-label-h", "sentinel-empty-label-h"),
+    ("-sentinel-leading-dash-h", "sentinel-leading-dash-h"),
+    ("sentinel-trailing-dash-h-", "sentinel-trailing-dash-h"),
+    ("sentinel-non-ascii-h\u{e9}", "sentinel-non-ascii-h"),
+    ("[sentinel::1]", "sentinel::1"),
+];
+
+#[tokio::test(start_paused = true)]
+async fn malformed_falkor_host_prints_fixed_text_in_debug_and_failure() {
+    let mut outcomes = Vec::new();
+    for (host, fragment) in MALFORMED_HOSTS {
+        let invalid = ReadinessConfig {
+            falkor_host: host.to_owned(),
+            ..config()
+        };
+        let probes = FakeProbes::healthy().with_falkor(|_| false);
+        let (result, _) = timed(&invalid, &probes).await;
+        let debug = format!("{invalid:?}");
+        let shown = debug.contains(fragment) || format!("{result:?}").contains(fragment);
+        outcomes.push((
+            host,
+            result,
+            probes.probe_count(),
+            debug.contains(r#"falkor_host: "<invalid FalkorDB host>""#),
+            shown,
+        ));
+    }
+
+    assert_eq!(
+        outcomes,
+        MALFORMED_HOSTS
+            .iter()
+            .map(|(host, _)| (
+                *host,
+                Err("FalkorDB configuration is invalid".to_owned()),
+                0,
+                true,
+                false
+            ))
+            .collect::<Vec<_>>(),
+        "a host with a port, an opaque scheme, an empty label, a dash at a label's edge, a \
+         non-ASCII character or brackets fails with the fixed text before any probe, its Debug \
+         prints a fixed placeholder, and neither shows the configured value"
+    );
+}
+
+/// Readiness for `config` with a zero deadline: exactly one attempt.
+async fn one_attempt_for(config: &ReadinessConfig, probes: &FakeProbes) -> Result<(), String> {
+    super::run_readiness_with_deadline(config, probes, Duration::ZERO).await
+}
+
 #[tokio::test(start_paused = true)]
 async fn success_on_attempt_k_returns_ok_after_k_minus_1_sleeps() {
     let mut outcomes = Vec::new();
