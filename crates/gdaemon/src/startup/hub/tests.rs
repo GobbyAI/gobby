@@ -19,6 +19,8 @@ use super::{
     connect_with_retry, verify_disposition,
 };
 
+mod verify_loss;
+
 /// A path no public text may carry.
 const SENTINEL_PATH: &str = "/Users/sentinel-home/.gobby/x";
 
