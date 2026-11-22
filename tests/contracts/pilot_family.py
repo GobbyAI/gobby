@@ -1,4 +1,4 @@
-"""One pilot family of the v3 corpus: its cases, its files, its startup and its replay groups.
+"""One pilot family of the v3 corpus: its cases, its files, its startup and its inventory.
 
 Case files are read raw and in manifest order, so a family with no recorded case gives an empty
 list rather than an error; each family test opens by requiring its list to be non-empty. The
@@ -15,12 +15,9 @@ import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import yaml
-
-if TYPE_CHECKING:
-    from tests.contracts.pilot_replay import CaseDaemon
 
 CONTRACTS_DIR = Path(__file__).resolve().parent
 V3_DIR = CONTRACTS_DIR / "v3"
@@ -253,7 +250,7 @@ def check_inventory(entry: Mapping[str, Any], scratch: Path) -> InventoryCheck:
         _apply_schema(run.url, home)
         database = PostgresHubDatabase(run.url)
         try:
-            recorder_v3_startup.apply_pilot_startup(
+            recorder_v3_startup.apply_family_startup(
                 entry,
                 database=database,
                 home=scratch / "home",
@@ -273,23 +270,3 @@ def check_inventory(entry: Mapping[str, Any], scratch: Path) -> InventoryCheck:
         undeclared=tuple(undeclared),
         control_flagged=any(UNDECLARED_PROBE_RULE in item for item in control),
     )
-
-
-class ReplayGroups:
-    """A module-scoped cache of group daemons for one replay target.
-
-    The first case of a daemon group starts that group's run database and daemon from the
-    family startup and the group's additions; ``close`` stops every daemon it started.
-    """
-
-    def __init__(self, families: Sequence[str], *, scratch: Path) -> None:
-        self.families = tuple(families)
-        self.scratch = scratch
-
-    def daemon_for(self, case: Mapping[str, Any]) -> CaseDaemon:
-        """The running daemon of the case's group, started on first use."""
-        raise NotImplementedError("the group replay driver is not built yet")
-
-    def close(self) -> None:
-        """Stop every group daemon this cache started."""
-        return None

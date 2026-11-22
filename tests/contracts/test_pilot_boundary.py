@@ -224,6 +224,45 @@ def test_replay_raw_token_yields_recorded_placeholder(tmp_path: Path) -> None:
     pilot_replay.replay_case(case, daemon=daemon, response_secret_fields=SIGN_IN_FIELDS)
 
 
+def _replay_refusal(case: Mapping[str, Any], daemon: _FakeDaemon, **options: Any) -> str | None:
+    try:
+        pilot_replay.replay_case(case, daemon=daemon, **options)
+    except pilot_replay.ReplayMismatchError as error:
+        return str(error)
+    return None
+
+
+OK_ANSWER = {"status": 200, "headers": {"content-type": "application/json"}, "body": {"ok": True}}
+
+
+def test_replay_fails_on_a_recorded_delta_or_capture_it_did_not_compare(tmp_path: Path) -> None:
+    case = _http_case("synthetic_delta", {"ok": True})
+    clean = _replay_refusal(case, _FakeDaemon(tmp_path, SecretRegistry(), [OK_ANSWER]))
+    assert clean is None, f"a matching answer with no recorded delta is refused: {clean}"
+    for part, entry in (
+        ("db_delta", {"table": "tasks", "recorded": {"added": [{"id": "@uuid:1@"}]}}),
+        ("side_effects", {"channel": "pg_notify", "recorded": [{"channel": "synthetic"}]}),
+    ):
+        daemon = _FakeDaemon(tmp_path, SecretRegistry(), [OK_ANSWER])
+        refusal = _replay_refusal({**case, part: [entry]}, daemon)
+        assert refusal is not None and part in refusal, f"a recorded {part} is never compared"
+
+
+def test_replay_fails_when_the_after_pass_marker_differs(tmp_path: Path) -> None:
+    raw = OK_ANSWER
+    tag = "observed:after_tool_raised:SecurityError"
+    case = {**_http_case("synthetic_after", {"ok": True}), "tags": [tag]}
+    observation = {"cases": ["synthetic_after"], "server": "corpus-stdio", "tool": "after_fails"}
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / pilot_replay.MCP_LOG_NAME).write_text("")
+    refusal = _replay_refusal(
+        case, _FakeDaemon(tmp_path, SecretRegistry(), [raw]), after_pass_observation=observation
+    )
+    assert refusal is not None and "after_tool_raised" in refusal, (
+        "a replay without the recorded after-pass marker passes"
+    )
+
+
 def replay_surviving_hit(run_home: Path, registered: str, unregistered: str) -> None:
     """Replay a case whose raw answer keeps an unregistered token-shaped value after redaction."""
     registry = SecretRegistry()

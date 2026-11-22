@@ -46,7 +46,9 @@ TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded"
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
-STARTUP_KEYS = frozenset({"config", "channels", "secrets"})
+STARTUP_KEYS = frozenset({"config", "channels", "secrets", "definitions"})
+# The definition kinds of a pilot startup entry; each item names itself and carries its body.
+DEFINITION_KINDS = ("rules", "agents", "pipelines")
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
 SECRET_REFERENCE = "$secret:"
 _SECRET_NAME = re.compile(r"[a-z][a-z0-9_]*")
@@ -130,6 +132,9 @@ def load_manifest(corpus_dir: Path) -> dict[str, Any]:
         family in families and isinstance(declared, dict) for family, declared in groups.items()
     ):
         raise CorpusError(f"{label}: groups must map manifest families to named groups")
+    for family, declared in groups.items():
+        for group, additions in declared.items():
+            _check_startup_entry(additions, f"{family}/{group}", label)
     if "startup" in manifest:
         if version != 3:
             raise CorpusError(f"{label}: startup is valid only in schema 3")
@@ -660,6 +665,28 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
         raise CorpusError(f"{label}: startup {family!r} channels must be a list")
     for row in channels:
         _check_startup_channel(row, set(secrets), label)
+    _check_startup_definitions(entry.get("definitions", {}), family, label)
+
+
+def _check_startup_definitions(definitions: Any, family: str, label: str) -> None:
+    """A startup's definitions: known kinds, each item a named object with an object body."""
+    if not isinstance(definitions, dict):
+        raise CorpusError(f"{label}: startup {family!r} definitions must be an object")
+    for kind, items in definitions.items():
+        if kind not in DEFINITION_KINDS:
+            raise CorpusError(f"{label}: startup {family!r} has unknown definition kind {kind!r}")
+        if not isinstance(items, list):
+            raise CorpusError(f"{label}: startup {family!r} {kind} must be a list")
+        for item in items:
+            if not (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and item["name"]
+                and isinstance(item.get("definition"), dict)
+            ):
+                raise CorpusError(
+                    f"{label}: startup {family!r} {kind} items need a name and a definition object"
+                )
 
 
 def _check_startup_channel(row: Any, declared: set[str], label: str) -> None:

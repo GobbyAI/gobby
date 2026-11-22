@@ -16,7 +16,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,11 +34,8 @@ from tests.contracts.recorder_v3_isolation import (
     prebuild_native_bin,
     start_isolated_daemon,
 )
-from tests.contracts.recorder_v3_support import (
-    CAPTURE_QUIET_SECONDS,
-    E2E_MACHINE_ID,
-    apply_startup,
-)
+from tests.contracts.recorder_v3_startup import apply_family_startup
+from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
@@ -303,7 +300,6 @@ def isolated_daemon(
     *,
     run_root: Path | None = None,
     audit_root: Path | None = None,
-    startup_applier: Callable[[PostgresHubDatabase, Path, Path], None] | None = None,
 ) -> Iterator[RecorderDaemon]:
     """Start one daemon through the recorder's own launcher, with an explicit child map.
 
@@ -337,9 +333,13 @@ def isolated_daemon(
         # first case and the daemon reads the same key rather than creating one.
         read_managed_signing_key(home / "bootstrap.yaml")
         if startup is not None:
-            apply_startup(startup, database=database, home=home, machine_id=E2E_MACHINE_ID)
-        if startup_applier is not None:
-            startup_applier(database, home, root)
+            apply_family_startup(
+                startup,
+                database=database,
+                home=home,
+                project_root=root,
+                machine_id=E2E_MACHINE_ID,
+            )
         env = isolated_daemon_env(
             home,
             base_url=base_url,

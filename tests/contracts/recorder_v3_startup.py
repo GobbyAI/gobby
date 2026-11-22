@@ -1,8 +1,10 @@
 """Startup appliers for pilot families: definitions, MCP servers, git histories and pre-start SQL.
 
 Every rule is created with the tag ``synthetic`` and never ``default``; a rule entry may carry
-``source`` and ``enabled``. Every daemon-side call a definition declares is checked against the
-send policy's ``daemon_side`` list before the daemon starts.
+``source`` and ``enabled``. Agents and pipelines are written through their own managers. Each
+definition is validated through its model first and refused when the model would change it.
+Every daemon-side call a definition declares is checked against the send policy's
+``daemon_side`` list before the daemon starts.
 """
 
 from __future__ import annotations
@@ -19,29 +21,47 @@ PILOT_STARTUP_KEYS = frozenset(
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 SYNTHETIC_TAG = "synthetic"
+_INVENTORY_TABLES = {
+    "rules": "rule_definitions",
+    "agents": "agent_definitions",
+    "pipelines": "pipeline_definitions",
+}
 
 
 class StartupError(ValueError):
     """A startup entry is unknown, a definition would change under the model, or a call is unlisted."""
 
 
+def _model(kind: str) -> Any:
+    if kind == "rules":
+        from gobby.workflows.definitions import RuleDefinitionBody
+
+        return RuleDefinitionBody
+    if kind == "agents":
+        from gobby.workflows.agent_models import AgentDefinitionBody
+
+        return AgentDefinitionBody
+    if kind == "pipelines":
+        from gobby.workflows.pipeline_models import PipelineDefinition
+
+        return PipelineDefinition
+    raise StartupError(f"unknown definition kind {kind!r}")
+
+
 def validate_definition(kind: str, body: Mapping[str, Any]) -> None:
     """Refuse a definition whose model dump differs from what was declared."""
-    if kind != "rules":
-        raise StartupError(f"definitions of kind {kind!r} are applied by their family")
     from pydantic import ValidationError
 
-    from gobby.workflows.definitions import RuleDefinitionBody
-
+    model = _model(kind)
     try:
-        model = RuleDefinitionBody.model_validate(dict(body))
+        validated = model.model_validate(dict(body))
     except ValidationError as error:
         raise StartupError(
-            f"the rule body does not validate: {error.errors()[0]['msg']}"
+            f"the {kind} body does not validate: {error.errors()[0]['msg']}"
         ) from error
-    dumped = model.model_dump(mode="json", exclude_unset=True)
+    dumped = validated.model_dump(mode="json", exclude_unset=True)
     if json.dumps(dumped, sort_keys=True) != json.dumps(dict(body), sort_keys=True):
-        raise StartupError("the rule body changes under the model")
+        raise StartupError(f"the {kind} body changes under the model")
 
 
 def rule_create_arguments(entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -94,6 +114,19 @@ def check_daemon_side_calls(
     return problems
 
 
+def _create_arguments(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The manager ``create`` arguments of an agent or pipeline entry."""
+    arguments: dict[str, Any] = {
+        "name": str(entry["name"]),
+        "definition_json": dict(entry["definition"]),
+        "tags": [SYNTHETIC_TAG],
+    }
+    for key in ("source", "enabled"):
+        if key in entry:
+            arguments[key] = entry[key]
+    return arguments
+
+
 def apply_pilot_startup(
     entry: Mapping[str, Any],
     *,
@@ -103,7 +136,12 @@ def apply_pilot_startup(
     machine_id: str,
     policy: Mapping[str, Any] | None = None,
 ) -> None:
-    """Apply the pilot startup keys of ``entry`` before the daemon starts."""
+    """Apply the pilot startup keys of ``entry`` before the daemon starts.
+
+    Every definition is validated before any is written, so a refused entry writes no row.
+    """
+    from gobby.storage.definitions.agents import AgentDefinitionManager
+    from gobby.storage.definitions.pipelines import PipelineDefinitionManager
     from gobby.storage.definitions.rules import RuleDefinitionManager
     from tests.contracts import pilot_policy
 
@@ -122,19 +160,51 @@ def apply_pilot_startup(
     for other in ("mcp_servers", "break_glass", "git_histories", "sql"):
         if other in entry:
             raise StartupError(f"the {other} startup key is applied by the family that declares it")
+    for kind in DEFINITION_KINDS:
+        for item in definitions.get(kind, []) or []:
+            validate_definition(kind, item["definition"])
     rules = RuleDefinitionManager(database)
     for rule in definitions.get("rules", []) or []:
-        validate_definition("rules", rule["definition"])
         rules.create(**rule_create_arguments(rule))
-    for kind in ("agents", "pipelines"):
-        if definitions.get(kind):
-            validate_definition(kind, {})
+    agents = AgentDefinitionManager(database)
+    for agent in definitions.get("agents", []) or []:
+        agents.create(**_create_arguments(agent))
+    pipelines = PipelineDefinitionManager(database)
+    for pipeline in definitions.get("pipelines", []) or []:
+        pipelines.create(**_create_arguments(pipeline))
+
+
+def apply_family_startup(
+    entry: Mapping[str, Any],
+    *,
+    database: PostgresHubDatabase,
+    home: Path,
+    project_root: Path,
+    machine_id: str,
+) -> None:
+    """Apply one daemon's whole startup entry: the landed keys, then the pilot keys."""
+    from tests.contracts.recorder_v3_support import apply_startup
+
+    landed = {key: value for key, value in entry.items() if key not in PILOT_STARTUP_KEYS}
+    pilot = {key: value for key, value in entry.items() if key in PILOT_STARTUP_KEYS}
+    apply_startup(landed, database=database, home=home, machine_id=machine_id)
+    if pilot:
+        apply_pilot_startup(
+            pilot,
+            database=database,
+            home=home,
+            project_root=project_root,
+            machine_id=machine_id,
+        )
 
 
 def definition_inventory(database: PostgresHubDatabase) -> dict[str, list[str]]:
-    """The definition names present in the run database by kind."""
+    """The live definition names in the run database, by kind."""
+    inventory: dict[str, list[str]] = {}
     with database.transaction() as connection:
-        rows = connection.execute(
-            "SELECT name FROM rule_definitions WHERE deleted_at IS NULL ORDER BY name"
-        ).fetchall()
-    return {"rules": [str(row["name"]) for row in rows]}
+        for kind, table in _INVENTORY_TABLES.items():
+            rows = connection.execute(
+                f"SELECT name FROM {table} WHERE deleted_at IS NULL ORDER BY name"
+            ).fetchall()
+            inventory[kind] = [str(row["name"]) for row in rows]
+    return inventory

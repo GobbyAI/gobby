@@ -72,6 +72,8 @@ SPECIAL_RULES = {
 CLOSER_SEATS = ("synthetic-closer", "synthetic-noland")
 EXPECTED_AGENTS = {"default", *CLOSER_SEATS, *SPECIAL_RULES.values()}
 POLICY_VARIABLE = "project_policy"
+# The one validator warning a synthetic definition may carry: a name the dry run cannot resolve.
+UNRESOLVED = "unresolved"
 
 
 def _cases(*families: str) -> list[dict[str, Any]]:
@@ -268,9 +270,10 @@ def test_synthetic_when_expressions_pass_closure_validator() -> None:
     rules = [rule for entry in entries for rule in _rules(entry)]
     closing = [r for r in rules if r["definition"].get("event") in ("task_close", "task_land")]
     assert closing, "the closure startup declares no closure rule"
-    refused = {
-        str(rule["name"]): [issue.message for issue in report.errors]
-        for rule in closing
-        if not (report := validate_rule(rule["definition"], name=str(rule["name"]))).valid
-    }
-    assert not refused, f"closure rules the validator refuses: {refused}"
+    refused: dict[str, list[str]] = {}
+    for rule in closing:
+        report = validate_rule(rule["definition"], name=str(rule["name"]))
+        issues = [*report.errors, *(w for w in report.warnings if w.code != UNRESOLVED)]
+        if issues:
+            refused[str(rule["name"])] = [f"{issue.code}: {issue.message}" for issue in issues]
+    assert not refused, f"closure rules with an issue other than an unresolved warning: {refused}"

@@ -426,6 +426,91 @@ def test_startup_keys_apply_and_inventory_holds(tmp_path: Path) -> None:
         assert "synthetic-probe-rule" in inventory.get("rules", []), "the declared rule is absent"
 
 
+SEAT_BODY = {
+    "name": "synthetic-probe-seat",
+    "prompts": {"agent": "Synthetic seat."},
+    "workflows": {"rule_selectors": {"include": ["name:synthetic-probe-*"], "exclude": []}},
+}
+FLOW_BODY = {
+    "name": "synthetic-probe-flow",
+    "type": "pipeline",
+    "steps": [{"id": "only", "exec": "true"}],
+}
+PROBE_DEFINITIONS = {
+    "rules": [{"name": "synthetic-probe-rule", "definition": RULE_BODY}],
+    "agents": [
+        {"name": "default", "definition": {**SEAT_BODY, "name": "default"}},
+        {"name": "synthetic-probe-seat", "definition": SEAT_BODY},
+    ],
+    "pipelines": [{"name": "synthetic-probe-flow", "definition": FLOW_BODY}],
+}
+
+
+def test_startup_agents_and_pipelines_apply_and_inventory_lists_three_kinds(
+    tmp_path: Path,
+) -> None:
+    for kind, body in (("agents", SEAT_BODY), ("pipelines", FLOW_BODY)):
+        recorder_v3_startup.validate_definition(kind, body)
+        with pytest.raises(StartupError):
+            recorder_v3_startup.validate_definition(kind, {**body, "misspelt_field": 1})
+    with _migrated(tmp_path) as (database, _token):
+        recorder_v3_startup.apply_pilot_startup(
+            {"definitions": PROBE_DEFINITIONS},
+            database=database,
+            home=tmp_path / "home",
+            project_root=tmp_path / "project",
+            machine_id=str(uuid.uuid4()),
+        )
+        inventory = recorder_v3_startup.definition_inventory(database)
+    assert inventory == {
+        "rules": ["synthetic-probe-rule"],
+        "agents": ["default", "synthetic-probe-seat"],
+        "pipelines": ["synthetic-probe-flow"],
+    }, f"the inventory after a three-kind startup is {inventory}"
+
+
+def test_family_startup_sends_landed_and_pilot_keys_to_their_appliers(tmp_path: Path) -> None:
+    entry = {"config": {}, "secrets": [], "definitions": {"rules": PROBE_DEFINITIONS["rules"]}}
+    with _migrated(tmp_path) as (database, _token):
+        refusal: str | None = None
+        try:
+            recorder_v3_startup.apply_family_startup(
+                entry,
+                database=database,
+                home=tmp_path / "home",
+                project_root=tmp_path / "project",
+                machine_id=str(uuid.uuid4()),
+            )
+        except StartupError as error:
+            refusal = str(error)
+        assert refusal is None, f"a startup with landed and pilot keys is refused: {refusal}"
+        rules = recorder_v3_startup.definition_inventory(database).get("rules")
+        assert rules == ["synthetic-probe-rule"], f"the startup rules are {rules}"
+
+
+def test_manifest_startup_accepts_definitions_and_refuses_unknown_kind(tmp_path: Path) -> None:
+    case = _case("pilot_probe_startup")
+    good = {FAMILY: {"definitions": PROBE_DEFINITIONS}}
+    _loads(tmp_path / "good", [case], "a startup with definitions", startup=good)
+    wizard: dict[str, Any] = {FAMILY: {"definitions": {"wizards": []}}}
+    _refused(tmp_path / "kind", [case], "an unknown definition kind", startup=wizard)
+    nameless = {FAMILY: {"definitions": {"rules": [{"definition": RULE_BODY}]}}}
+    _refused(tmp_path / "name", [case], "a definition without a name", startup=nameless)
+
+
+def test_group_startup_adds_its_definitions_to_the_family_startup() -> None:
+    family = {"definitions": {"rules": [{"name": "synthetic-a"}], "agents": [{"name": "default"}]}}
+    added = {"definitions": {"rules": [{"name": "synthetic-b", "source": "custom"}]}}
+    manifest = {"startup": {FAMILY: family}, "groups": {FAMILY: {"variant": added}}}
+    merged = pilot_replay.group_startup(f"{FAMILY}/variant", FAMILY, manifest) or {}
+    definitions = merged.get("definitions", {})
+    assert [r["name"] for r in definitions.get("rules", [])] == ["synthetic-a", "synthetic-b"], (
+        "a group's rules replace the family's rather than adding to them"
+    )
+    assert definitions.get("agents") == [{"name": "default"}], "the family agents are dropped"
+    assert pilot_replay.group_startup(FAMILY, FAMILY, manifest) == family
+
+
 def test_seed_accepts_201() -> None:
     created = httpx.MockTransport(lambda _request: httpx.Response(201, json={"id": "t-1"}))
     step = {"method": "POST", "path": "/api/tasks", "credential": "operator", "body": {}}

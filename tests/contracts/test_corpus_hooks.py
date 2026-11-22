@@ -83,7 +83,7 @@ def _shows_effect(case: Mapping[str, Any]) -> bool:
 
 def _is_canonical_uuid(value: Any) -> bool:
     try:
-        return isinstance(value, str) and str(uuid.UUID(value)) == value.lower()
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
     except ValueError:
         return False
 

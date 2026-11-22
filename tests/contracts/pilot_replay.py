@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 MCP_LOG_NAME = "mcp.log"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OWN_PREFIX = "own:"
+OBSERVED_TAG_PREFIX = "observed:after_tool_raised:"
 _HEAD_LINE = re.compile(
     rb"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[,.]\d+)? - [A-Z]+ +- \S+ - (?P<message>.*)$"
 )
@@ -55,11 +56,17 @@ class CaseDaemon(Protocol):
 
 @dataclass(frozen=True)
 class Collected:
-    """A case's answer after collect, redact and normalize, with its derived tags."""
+    """A case's answer after collect, redact and normalize, with its derived tags.
+
+    ``db_delta`` and ``side_effects`` are None while the collecting daemon gathers neither; a
+    replay of a case that recorded one then fails rather than passing on the response alone.
+    """
 
     response: Any
     tags: tuple[str, ...] = ()
     window: Window | None = field(default=None, compare=False)
+    db_delta: list[Any] | None = None
+    side_effects: list[Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -114,13 +121,21 @@ def plan_groups(cases: Sequence[Mapping[str, Any]], manifest: Mapping[str, Any])
     return GroupPlan(groups=groups)
 
 
-def _group_startup(
-    group: str, family: str, manifest: Mapping[str, Any]
-) -> Mapping[str, Any] | None:
+def group_startup(group: str, family: str, manifest: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The startup a group's daemon applies: the family startup plus the group's additions.
+
+    A group's definitions are added to the family's, kind by kind; any other key it names
+    replaces the family's value.
+    """
     startup: Mapping[str, Any] | None = manifest.get("startup", {}).get(family)
     if "/" in group and not group.startswith(OWN_PREFIX):
         named = manifest.get("groups", {}).get(family, {}).get(group.split("/", 1)[1], {})
-        merged = {**(startup or {}), **dict(named)}
+        merged: dict[str, Any] = {**(startup or {}), **dict(named)}
+        if "definitions" in named:
+            base = dict((startup or {}).get("definitions") or {})
+            for kind, items in (named.get("definitions") or {}).items():
+                base[kind] = [*(base.get(kind) or []), *items]
+            merged["definitions"] = base
         return merged or None
     return startup
 
@@ -135,7 +150,9 @@ def after_tool_raise_marker(
     """
     if end < start or start < 0:
         raise MarkerWindowError("the log window ends before it starts")
-    size = log_path.stat().st_size if log_path.exists() else 0
+    if not log_path.is_file():
+        raise MarkerWindowError("the daemon wrote no MCP log to read the window from")
+    size = log_path.stat().st_size
     if size < end:
         raise MarkerWindowError("the log is shorter than the window; it was rotated")
     with log_path.open("rb") as stream:
@@ -202,7 +219,7 @@ def collect_redact_normalize(
             tool=str(after_pass_observation["tool"]),
         )
         if marker["present"]:
-            tags = (f"observed:after_tool_raised:{marker['exception_class']}",)
+            tags = (f"{OBSERVED_TAG_PREFIX}{marker['exception_class']}",)
     else:
         raw = daemon.send(case)
     window = Window(start=started, end=datetime.now(UTC))
@@ -255,6 +272,28 @@ def replay_case(
             f"{case.get('name')}: {hits} secret-shaped value(s) remain after redaction; "
             f"the answer differs at {pointers[:20]}"
         )
+    for part, replayed in (
+        ("db_delta", collected.db_delta),
+        ("side_effects", collected.side_effects),
+    ):
+        recorded = [entry.get("recorded") for entry in case.get(part, []) or []]
+        if recorded and replayed is None:
+            raise ReplayMismatchError(f"{case.get('name')}: the recorded {part} was not collected")
+        if replayed is not None and replayed != recorded:
+            pointers = _differing_pointers(replayed, recorded)
+            raise ReplayMismatchError(f"{case.get('name')}: the {part} differs at {pointers[:20]}")
+    observed = after_pass_observation is not None and case.get(
+        "name"
+    ) in after_pass_observation.get("cases", [])
+    if observed:
+        recorded_tags = sorted(
+            str(tag) for tag in case.get("tags", []) if str(tag).startswith(OBSERVED_TAG_PREFIX)
+        )
+        if sorted(collected.tags) != recorded_tags:
+            raise ReplayMismatchError(
+                f"{case.get('name')}: the derived after_tool_raised marker {list(collected.tags)} "
+                f"differs from the recorded {recorded_tags}"
+            )
 
 
 def _recording_head() -> str:
@@ -346,7 +385,7 @@ def record_family(
         with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
             with recorder_v3.open_run_database() as run:
                 with recorder_v3_isolation.isolated_recorder_daemon(
-                    run, run_root=run_root, startup=_group_startup(group, family, manifest)
+                    run, run_root=run_root, startup=group_startup(group, family, manifest)
                 ) as daemon:
                     assert daemon is not None
                     registry = SecretRegistry()
@@ -408,3 +447,23 @@ def record_family_to(
         reverse=reverse,
         hooks=RecordHooks(on_started=started, on_case=write),
     )
+
+
+class ReplayGroups:
+    """A module-scoped cache of group daemons for one replay target.
+
+    The first case of a daemon group starts that group's run database and daemon from
+    ``group_startup``; ``close`` stops every daemon it started.
+    """
+
+    def __init__(self, families: Sequence[str], *, scratch: Path) -> None:
+        self.families = tuple(families)
+        self.scratch = scratch
+
+    def daemon_for(self, case: Mapping[str, Any]) -> CaseDaemon:
+        """The running daemon of the case's group, started on first use."""
+        raise NotImplementedError("the group replay driver is not built yet")
+
+    def close(self) -> None:
+        """Stop every group daemon this cache started."""
+        return None
