@@ -531,13 +531,17 @@ def _git(*args: str) -> str:
     ).stdout
 
 
-def _integration_merge_base() -> str:
-    """The merge base of HEAD with the integration branch, computed on every run.
+def _scan_base() -> str:
+    """The commit the rule-16 scan measures from, computed on every run.
 
-    The local branch is preferred; a CI checkout carries only the remote-tracking ref. Lines
-    other work landed on the integration branch are below this base, so only the lines this
-    branch adds are scanned.
+    Every integration ref that resolves (the local branch and origin's remote-tracking ref) goes
+    into one `git merge-base HEAD <refs...>`, so the base is the newest commit HEAD shares with
+    either ref, and a local branch that lags origin cannot pull the base back over lines other
+    work landed. When that merge base is HEAD itself (HEAD is on, or behind, the integration
+    branch), the scan measures from HEAD's first parent instead, so the commit at HEAD is still
+    scanned: for a merge commit that is the whole merged branch, otherwise only that one commit.
     """
+    tips: list[str] = []
     for ref in (INTEGRATION_BRANCH, f"refs/remotes/origin/{INTEGRATION_BRANCH}"):
         probe = subprocess.run(
             ["git", "-C", str(ROOT), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
@@ -546,16 +550,34 @@ def _integration_merge_base() -> str:
             check=False,
         )
         if probe.returncode == 0:
-            return _git("merge-base", "HEAD", probe.stdout.strip()).strip()
-    raise AssertionError(f"neither {INTEGRATION_BRANCH} nor origin/{INTEGRATION_BRANCH} resolves")
+            tips.append(probe.stdout.strip())
+    if not tips:
+        raise AssertionError(
+            f"neither {INTEGRATION_BRANCH} nor origin/{INTEGRATION_BRANCH} resolves"
+        )
+    base = _git("merge-base", "HEAD", *tips).strip()
+    if base == _git("rev-parse", "HEAD").strip():
+        return _git("rev-parse", "HEAD^1").strip()
+    return base
+
+
+def _tracked_added_counts(base: str) -> dict[str, int]:
+    """Added-line count per tracked .py or .rs file under SCAN_PATHS, from `git diff --numstat`."""
+    counts: dict[str, int] = {}
+    for row in _git("diff", "--numstat", "--no-renames", base, "--", *SCAN_PATHS).splitlines():
+        added, _deleted, rel = row.split("\t", 2)
+        if rel.endswith((".py", ".rs")) and int(added) > 0:
+            counts[rel] = int(added)
+    return counts
 
 
 def _added_lines(base: str) -> Iterator[tuple[str, str]]:
     """Yield (path, text) for each line the port adds to a .py or .rs file under SCAN_PATHS.
 
-    Tracked changes come from `git diff --unified=0 <base>`. Untracked new files count in full.
+    Tracked changes come from `git diff --unified=0 --no-renames <base>`. Untracked new files
+    count in full.
     """
-    diff = _git("diff", "--unified=0", base, "--", *SCAN_PATHS)
+    diff = _git("diff", "--unified=0", "--no-renames", base, "--", *SCAN_PATHS)
     current: str | None = None
     in_hunk = False
     for line in diff.splitlines():
@@ -596,10 +618,21 @@ def test_no_bundled_definition_names_in_added_lines() -> None:
     assert found is not None and found.group(0) == hyphenated
     assert matcher.search(f"x pre-{sample}-post y") is None
 
-    base = _integration_merge_base()
+    base = _scan_base()
     added = list(_added_lines(base))
-    if not added and base == _git("rev-parse", "HEAD").strip():
-        pytest.skip("HEAD is on the integration branch, so no port lines are unlanded")
-    assert added, "the scan paths carry no added lines, so the scan is vacuous"
+    # Not vacuous: the parser read every added line git counts for the tracked scan files, so an
+    # empty scan means the change adds no .py or .rs line under SCAN_PATHS, not a parse miss.
+    untracked = {
+        rel
+        for rel in _git(
+            "ls-files", "--others", "--exclude-standard", "--", *SCAN_PATHS
+        ).splitlines()
+        if rel.endswith((".py", ".rs"))
+    }
+    parsed: dict[str, int] = {}
+    for rel, _text in added:
+        if rel not in untracked:
+            parsed[rel] = parsed.get(rel, 0) + 1
+    assert parsed == _tracked_added_counts(base)
     violations = [f"{rel}: {text.strip()}" for rel, text in added if matcher.search(text)]
     assert violations == []
