@@ -139,6 +139,34 @@ def test_writer_refuses_registry_value_and_leaves_no_file(tmp_path: Path) -> Non
     assert path.read_text() == pilot_writer.serialize({"body": {"note": placeholder("probe")}})
 
 
+def test_writer_refuses_a_path_outside_its_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, outside = tmp_path / "target", tmp_path / "outside"
+    monkeypatch.setattr(pilot_writer, "TARGET_DIRS", (target,))
+    path = outside / "case.json"
+    try:
+        pilot_writer.write_committed(path, {"body": {"note": "plain"}}, registry=SecretRegistry())
+    except WriteRefusedError:
+        refused = True
+    else:
+        refused = False
+    assert refused, "a path outside the writer's targets was written"
+    assert not path.exists(), "a refused write left a file behind"
+    inside = target / "case.json"
+    pilot_writer.write_committed(inside, {"body": {"note": "plain"}}, registry=SecretRegistry())
+    assert inside.exists(), "a path inside the writer's targets was not written"
+
+
+def test_writer_targets_include_the_pin_directory() -> None:
+    pin_module = CONTRACTS / "v3_pins" / "pilot_probe.py"
+    covered = any(pin_module.is_relative_to(target) for target in pilot_writer.TARGET_DIRS)
+    assert covered, "the pin directory is outside the writer's targets"
+    assert pilot_writer.refusals(pin_module, "PILOT = ()\n", registry=SecretRegistry()) == [], (
+        "a plain pin module is refused in the pin directory"
+    )
+
+
 def test_scan_covers_exactly_writer_target_dirs() -> None:
     targets = set(pilot_writer.TARGET_DIRS)
     assert CONTRACTS / "v3" in targets, "the writer's targets miss the v3 corpus"

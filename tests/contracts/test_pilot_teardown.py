@@ -3,12 +3,14 @@
 Every tree here is a synthetic tree of Python processes started by the test; no daemon runs.
 The root stands in for the front door: it forwards SIGTERM to its child and then keeps running
 without reaping it, so the exited child stays a zombie, as the backend runner does under the
-front door's grace.
+front door's grace. The denied-signal tests use a synthetic process object instead, with the
+group kill replaced by a recorder, so nothing is signalled.
 """
 
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -191,3 +193,65 @@ def test_isolated_daemon_is_stopped_by_the_harness_teardown(
         "the isolated daemon is not stopped by the harness teardown"
     )
     assert not psutil.pid_exists(pid), "the daemon survived"
+
+
+UNREAL_PID = 999_999  # above the highest pid the host assigns, so no real group has it
+
+
+class _DeniedRoot:
+    """A synthetic root whose every signal and kill the host denies."""
+
+    def __init__(self, *, enumerable: bool) -> None:
+        self.pid = UNREAL_PID
+        self.enumerable = enumerable
+
+    def children(self, recursive: bool = False) -> list[psutil.Process]:
+        if not self.enumerable:
+            raise psutil.AccessDenied(self.pid)
+        return []
+
+    def send_signal(self, sig: int) -> None:
+        raise psutil.AccessDenied(self.pid)
+
+    def kill(self) -> None:
+        raise psutil.AccessDenied(self.pid)
+
+    def wait(self, timeout: float | None = None) -> None:
+        return None
+
+    def is_running(self) -> bool:
+        return True
+
+    def status(self) -> str:
+        return str(psutil.STATUS_RUNNING)
+
+
+@pytest.mark.parametrize("enumerable", [True, False], ids=["listed_children", "hidden_children"])
+def test_a_denied_signal_falls_through_to_the_group_kill(
+    monkeypatch: pytest.MonkeyPatch, enumerable: bool
+) -> None:
+    root = _DeniedRoot(enumerable=enumerable)
+    killed: list[tuple[int, int]] = []
+
+    def process(_pid: int) -> _DeniedRoot:
+        return root
+
+    def killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+
+    def wait_procs(
+        procs: list[object], timeout: float | None = None
+    ) -> tuple[list[object], list[object]]:
+        return [], list(procs)
+
+    monkeypatch.setattr(psutil, "Process", process)
+    monkeypatch.setattr(psutil, "wait_procs", wait_procs)
+    monkeypatch.setattr(os, "killpg", killpg)
+    try:
+        pilot_teardown.stop_daemon_tree(UNREAL_PID, timeout=0.1)
+    except psutil.AccessDenied:
+        escaped = True
+    else:
+        escaped = False
+    assert not escaped, "a denied signal escaped the stop"
+    assert killed == [(UNREAL_PID, signal.SIGKILL)], "the denied root's group was not killed"

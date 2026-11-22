@@ -423,6 +423,16 @@ def test_discovery_scan_finds_a_name_after_a_non_ascii_character() -> None:
     )
 
 
+def test_discovery_scan_finds_a_name_after_a_non_ascii_character_in_the_text_content() -> None:
+    case = _discovery_case({"server_name": "plain"}, "plain")
+    kept = {"name": f"x…{SYNTHETIC_NAME}", "description": "plain"}
+    text = json.dumps({"tools": [kept]}, ensure_ascii=False)
+    case["response"]["result"]["content"] = [{"type": "text", "text": text}]
+    assert _scan(case) == [f"case names {SYNTHETIC_NAME!r}"], (
+        "a name after a non-ASCII character in a kept text-content field was missed"
+    )
+
+
 def test_discovery_scan_blanks_only_the_product_tool_text() -> None:
     case = _discovery_case({"server_name": "plain"}, f"see {SYNTHETIC_NAME}")
     assert _scan(case) == [], "the product's own tool description was scanned"
