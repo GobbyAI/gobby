@@ -12,7 +12,9 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::StartForm;
 use crate::startup::hub::{HubOutcome, HubRefusal, PgHubConnector, run_hub_step};
 use crate::startup::progress::{StartupProgress, shared};
-use crate::startup::readiness::{ReadinessConfigReader, ReadinessProbes, run_readiness};
+use crate::startup::readiness::{
+    ReadinessConfigReader, ReadinessFailure, ReadinessProbes, run_readiness,
+};
 
 /// The routed target of the start's records.
 const TARGET: &str = "gobby.daemon";
@@ -167,15 +169,20 @@ where
     }
 }
 
-/// Reads the stored configuration and runs readiness on it; the error is readiness's own text.
+/// Reads the stored configuration and runs readiness on it; the error is a [`ReadinessFailure`]
+/// holding the read's or readiness's own text.
 async fn readiness(
     config: &impl ReadinessConfigReader,
     probes: &impl ReadinessProbes,
 ) -> anyhow::Result<()> {
-    let stored = config.read().await?;
+    let stored = config
+        .read()
+        .await
+        .map_err(|error| ReadinessFailure(error.to_string()))?;
     run_readiness(&stored, probes)
         .await
-        .map_err(|message| anyhow::anyhow!(message))
+        .map_err(ReadinessFailure)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -222,7 +222,7 @@ where
         .enable_all()
         .build()
         .context("failed to start the tokio runtime")?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, families)) = native else {
             let Some((node, claim)) = crate::state::NodeServices::prepare(&bootstrap, &path, home)?
@@ -478,7 +478,23 @@ where
         }
         .context("runtime owner task failed")??;
         result
-    })
+    });
+    drop(runtime);
+    exit_on_readiness_failure(&result);
+    result
+}
+
+/// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on
+/// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
+/// returns to the caller.
+#[cfg(unix)]
+fn exit_on_readiness_failure(result: &Result<()>) {
+    if let Err(error) = result
+        && let Some(failure) = error.downcast_ref::<crate::startup::readiness::ReadinessFailure>()
+    {
+        crate::logging::raw_stderr(&format!("Fatal error: {failure}"));
+        std::process::exit(1);
+    }
 }
 
 #[cfg(not(unix))]

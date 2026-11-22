@@ -73,6 +73,20 @@ impl fmt::Debug for RedactedSecret {
     }
 }
 
+/// A configuration read or readiness check that ended the start. Its `Display` is the step's
+/// own fixed text; `gdaemon serve` prints it after `Fatal error: ` and exits 1, as Python's
+/// runner does (runner_lifecycle.py:342-348).
+#[derive(Debug)]
+pub struct ReadinessFailure(pub String);
+
+impl fmt::Display for ReadinessFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadinessFailure {}
+
 /// The resolved configuration readiness checks.
 pub struct ReadinessConfig {
     /// True only when the stored `test_mode` is the JSON boolean `true`; the check is then skipped.
