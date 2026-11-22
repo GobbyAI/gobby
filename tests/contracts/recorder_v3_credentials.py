@@ -258,6 +258,8 @@ def credential_headers(credential: str, *, context: RecipeContext) -> dict[str, 
         return {BREAK_GLASS_HEADER: value}
     if kind == "invalid":
         return _invalid(context, parsed.form or "")
+    if kind in ("cookie", "cookie_revoked", "browser"):
+        return {}
     principal = _principal(context, parsed)
     # A bound credential names its caller project, as the hook and CLI clients send it: an
     # identity-binding route refuses a token whose caller project or session is not named.
