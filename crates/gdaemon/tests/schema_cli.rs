@@ -1,13 +1,199 @@
+use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use assert_cmd::Command;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::project::find_project_root;
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
+use tempfile::TempDir;
+
+use super::common::fixture_isolation::CHILD_PATH;
 
 const TEST_HUB: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test";
 const LIVE_HUB: &str = "postgresql://gobby:gobby@localhost:60891/gobby";
+
+/// Every environment entry a schema CLI child gets, and nothing else.
+const SCHEMA_CHILD_ALLOWLIST: [&str; 6] = [
+    "GOBBY_DATABASE_URL",
+    "GOBBY_HOME",
+    "GOBBY_TEST_PROTECT",
+    "HOME",
+    "PATH",
+    "TMPDIR",
+];
+
+/// The text the grant-aware connect adds when a refused password finds no project to
+/// rehandshake from.
+const NO_PROJECT_REHANDSHAKE: &str = "grant rehandshake skipped: no project root above";
+
+/// A private directory, outside any Gobby project, that one schema CLI child runs in.
+struct SchemaChildHome {
+    dir: TempDir,
+}
+
+impl SchemaChildHome {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            dir: TempDir::new().context("a private directory for the schema CLI child")?,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// The command every schema CLI child goes through: `program` with the environment cleared,
+/// only the allowlist set inside `home`, `database_url` as its hub, and `home` as its working
+/// directory.
+fn schema_child_command(
+    program: &Path,
+    _home: &SchemaChildHome,
+    database_url: &str,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env("GOBBY_DATABASE_URL", database_url);
+    command
+}
+
+fn gdaemon_program() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_gdaemon"))
+}
+
+fn explicit_env(command: &std::process::Command, key: &str) -> Option<PathBuf> {
+    command
+        .get_envs()
+        .find(|(name, _)| *name == OsStr::new(key))
+        .and_then(|(_, value)| value.map(PathBuf::from))
+}
+
+/// Panics unless `command` runs in `home`, with no Gobby project above it, and its explicit
+/// environment is exactly [`SCHEMA_CHILD_ALLOWLIST`] with every path inside `home`.
+fn assert_schema_child_isolation(
+    home: &SchemaChildHome,
+    command: &std::process::Command,
+    database_url: &str,
+) {
+    let base = home.path();
+    let keys: BTreeSet<String> = command
+        .get_envs()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    let allowed: BTreeSet<String> = SCHEMA_CHILD_ALLOWLIST
+        .iter()
+        .map(|key| (*key).to_owned())
+        .collect();
+    assert_eq!(
+        keys, allowed,
+        "the schema child's explicit environment is the allowlist"
+    );
+    assert_eq!(
+        command.get_current_dir(),
+        Some(base),
+        "the schema child runs in its private directory"
+    );
+    assert_eq!(
+        find_project_root(base),
+        None,
+        "no Gobby project lies above the schema child's working directory"
+    );
+    for key in ["GOBBY_HOME", "HOME"] {
+        assert_eq!(
+            explicit_env(command, key).as_deref(),
+            Some(base),
+            "{key} is the private directory"
+        );
+    }
+    let tmp = explicit_env(command, "TMPDIR").expect("TMPDIR is set");
+    assert!(
+        tmp.starts_with(base),
+        "TMPDIR is inside the private directory"
+    );
+    assert_eq!(
+        explicit_env(command, "PATH").as_deref(),
+        Some(Path::new(CHILD_PATH))
+    );
+    assert_eq!(
+        explicit_env(command, "GOBBY_TEST_PROTECT").as_deref(),
+        Some(Path::new("1"))
+    );
+    assert_eq!(
+        explicit_env(command, "GOBBY_DATABASE_URL").as_deref(),
+        Some(Path::new(database_url)),
+        "the schema child's hub is the given database URL"
+    );
+}
+
+/// `database_url` with its password replaced, so the hub refuses it with SQLSTATE 28P01.
+fn with_wrong_password(database_url: &str) -> String {
+    let (scheme, rest) = database_url
+        .split_once("://")
+        .expect("the database URL has a scheme");
+    let (userinfo, host) = rest.split_once('@').expect("the database URL names a user");
+    let user = userinfo.split(':').next().unwrap_or(userinfo);
+    format!("{scheme}://{user}:not-the-password-3c9e@{host}")
+}
+
+#[test]
+fn schema_child_runs_in_a_private_directory_outside_any_project_with_only_the_allowlist()
+-> Result<()> {
+    let home = SchemaChildHome::new()?;
+    let command = schema_child_command(gdaemon_program(), &home, TEST_HUB);
+    assert_schema_child_isolation(&home, &command, TEST_HUB);
+    Ok(())
+}
+
+#[test]
+fn schema_child_environment_is_cleared_to_the_allowlist() -> Result<()> {
+    let home = SchemaChildHome::new()?;
+
+    let output = schema_child_command(Path::new("/usr/bin/env"), &home, TEST_HUB).output()?;
+
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stdout)?;
+    let keys: BTreeSet<&str> = printed
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+        .collect();
+    let allowed: BTreeSet<&str> = SCHEMA_CHILD_ALLOWLIST.into_iter().collect();
+    // Only the names are compared and shown: an inherited value may be a secret.
+    assert_eq!(
+        keys, allowed,
+        "the schema child's environment is the allowlist"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_child_with_a_refused_password_cannot_rehandshake_with_a_daemon() -> Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let wrong_password = with_wrong_password(&database_url);
+    let home = SchemaChildHome::new()?;
+    let schema = format!("gdaemon_refused_password_{}", std::process::id());
+    let mut command = schema_child_command(gdaemon_program(), &home, &wrong_password);
+    command.args(["schema", "plan", "--schema", &schema]);
+    // Checked before the spawn: a child outside the private directory could reach a daemon.
+    assert_schema_child_isolation(&home, &command, &wrong_password);
+
+    let output = command.output()?;
+
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        !output.status.success(),
+        "the refused connect fails: {stderr}"
+    );
+    assert!(
+        stderr.contains(NO_PROJECT_REHANDSHAKE),
+        "the child finds no project to rehandshake from: {stderr}"
+    );
+    Ok(())
+}
 
 /// The one environment read of this file: `DATABASE_URL` through the shared guard entry.
 fn database_url_from(env: &dyn Fn(&str) -> Option<String>) -> Result<String, DbUrlError> {
