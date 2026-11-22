@@ -534,6 +534,93 @@ fn legacy_bootstrap_adoption_skip_warns_once_through_the_startup_logger() -> Res
     Ok(())
 }
 
+/// Bootstrap bytes that are not UTF-8, so every read of the file fails.
+const CORRUPT_BOOTSTRAP: &[u8] = b"\xff\xfe not UTF-8\n";
+
+/// Whether a session waits for the row lock an `INSERT INTO api_keys` takes.
+fn api_keys_insert_waits(client: &mut postgres::Client) -> Result<bool> {
+    let waiting = count(
+        client,
+        "SELECT count(*) FROM pg_locks WHERE relation = 'api_keys'::regclass \
+         AND mode = 'RowExclusiveLock' AND NOT granted",
+    )?;
+    Ok(waiting > 0)
+}
+
+/// The daemon installs a tracing sink only, so when the bootstrap readback fails after a failed
+/// publish, Python's warning that the minted key stays live must reach the startup logger
+/// (`gobby.lifecycle`) once, and the start goes on. The fault is injected by holding the key
+/// insert behind a table lock while the bootstrap is overwritten with bytes that are not UTF-8,
+/// so the publish's read and the readback both fail.
+#[test]
+fn bootstrap_readback_failure_after_publish_warns_once_through_the_startup_logger() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let mut client = applied(&run)?;
+    insert_user(&mut client)?;
+    let home = Home::new();
+    let bootstrap = home.bootstrap_path();
+    let step = home.hub_step(&run, PgHubStep::RUNTIME_ROLE);
+    let mark = log_mark();
+
+    let mut holder = connect_readwrite_without_grant(run.url())?;
+    holder.batch_execute("BEGIN; LOCK TABLE api_keys IN SHARE MODE")?;
+    let (result, corrupted) = std::thread::scope(|scope| {
+        let started = scope.spawn(|| start_with(&home, &step, Vec::new()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Each poll is a round trip to the hub, which paces the loop until the deadline.
+        let corrupted = loop {
+            match api_keys_insert_waits(&mut holder) {
+                Ok(true) => {
+                    break std::fs::write(&bootstrap, CORRUPT_BOOTSTRAP).map_err(Into::into);
+                }
+                Ok(false) if !started.is_finished() && std::time::Instant::now() < deadline => {}
+                Ok(false) => break Err(anyhow::anyhow!("the key insert never waited on the lock")),
+                Err(error) => break Err(error),
+            }
+        };
+        // Closing the connection ends its transaction and releases the lock on every path.
+        drop(holder);
+        let outcome = started
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the start panicked")));
+        (outcome, corrupted)
+    });
+    corrupted?;
+
+    assert!(
+        matches!(result, Ok(StartOutcome::Admitted(_))),
+        "a failed adoption does not stop the start: {}",
+        describe(&result)
+    );
+    let keys = client.query("SELECT id, revoked_at IS NULL FROM api_keys", &[])?;
+    assert_eq!(keys.len(), 1, "one key was minted");
+    let minted: Uuid = keys[0].get(0);
+    let live: bool = keys[0].get(1);
+    assert!(live, "a key whose readback failed is left live");
+    assert_eq!(
+        std::fs::read(&bootstrap)?,
+        CORRUPT_BOOTSTRAP.to_vec(),
+        "the publish did not replace the corrupted bootstrap"
+    );
+    let logged = captured_since(mark);
+    let expected = format!(
+        "WARN gobby.lifecycle message=Bootstrap readback failed after publishing API key \
+         {minted}; leaving it live"
+    );
+    let readbacks: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains("Bootstrap readback failed"))
+        .collect();
+    assert_eq!(
+        readbacks,
+        vec![expected.as_str()],
+        "the readback failure is warned exactly once through the tracing sink: {logged}"
+    );
+    Ok(())
+}
+
 #[test]
 fn hub_without_the_runtime_role_writes_no_identity() -> Result<()> {
     let Some(run) = run_database() else {
