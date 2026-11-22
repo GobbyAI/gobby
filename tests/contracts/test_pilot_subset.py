@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from tests.contracts import (
     corpus_v3,
@@ -445,13 +446,18 @@ CONTROL_CHARACTERS = pytest.mark.parametrize(
 
 
 def _corpus_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Mapping[str, Any]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: Mapping[str, Any],
+    yaml_files: Mapping[str, str] | None = None,
 ) -> list[str]:
     corpus = tmp_path / "v3"
     corpus.mkdir()
     manifest_path = corpus / "manifest.json"
     manifest_path.write_text(pilot_writer.serialize({"cases": [f"{case['name']}.json"]}))
     (corpus / f"{case['name']}.json").write_text(pilot_writer.serialize(case))
+    for file_name, text in (yaml_files or {}).items():
+        (corpus / file_name).write_text(text)
     monkeypatch.setattr(pilot_family, "V3_DIR", corpus)
     monkeypatch.setattr(pilot_family, "MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(pilot_family, "bundled_definition_names", lambda: {SYNTHETIC_NAME})
@@ -498,3 +504,68 @@ def test_corpus_scan_finds_a_name_after_a_control_character_in_a_plain_case(
     assert found == [f"pilot_plain.json names {SYNTHETIC_NAME!r}"], (
         "a name after a control character in a non-discovery corpus file was missed"
     )
+
+
+YAML_FIXTURE = "pilot_fixture.yaml"
+YAML_ESCAPES = pytest.mark.parametrize(
+    ("escape", "control"),
+    [("\\n", "\n"), ("\\t", "\t"), ("\\r", "\r")],
+    ids=["newline", "tab", "carriage_return"],
+)
+
+
+def _yaml_case() -> dict[str, Any]:
+    return {
+        "schema_version": 3,
+        "name": "pilot_yaml_reference",
+        "kind": "http",
+        "request": {"method": "POST", "body": {"definition_file": YAML_FIXTURE}},
+        "response": {"status": 200, "body": {"ok": True}},
+    }
+
+
+def _yaml_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> list[str]:
+    return _corpus_scan(tmp_path, monkeypatch, _yaml_case(), {YAML_FIXTURE: text})
+
+
+@YAML_ESCAPES
+def test_corpus_scan_finds_a_name_after_an_escape_in_a_quoted_yaml_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escape: str, control: str
+) -> None:
+    text = f'note: "x{escape}{SYNTHETIC_NAME}"\n'
+    assert yaml.safe_load(text) == {"note": f"x{control}{SYNTHETIC_NAME}"}
+    found = _yaml_scan(tmp_path, monkeypatch, text)
+    assert found == [f"{YAML_FIXTURE} names {SYNTHETIC_NAME!r}"], (
+        "a name after an escape in a double-quoted YAML value was missed"
+    )
+
+
+@YAML_ESCAPES
+def test_corpus_scan_finds_a_name_after_an_escape_in_a_quoted_yaml_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escape: str, control: str
+) -> None:
+    text = f'"x{escape}{SYNTHETIC_NAME}": 1\n'
+    assert yaml.safe_load(text) == {f"x{control}{SYNTHETIC_NAME}": 1}
+    found = _yaml_scan(tmp_path, monkeypatch, text)
+    assert found == [f"{YAML_FIXTURE} names {SYNTHETIC_NAME!r}"], (
+        "a name after an escape in a double-quoted YAML key was missed"
+    )
+
+
+def test_corpus_scan_finds_a_name_in_a_plain_yaml_scalar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found = _yaml_scan(tmp_path, monkeypatch, f"note: {SYNTHETIC_NAME}\n")
+    assert found == [f"{YAML_FIXTURE} names {SYNTHETIC_NAME!r}"], (
+        "a name in a plain YAML scalar was missed"
+    )
+
+
+def test_corpus_scan_refuses_a_yaml_file_that_does_not_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = f"note: [unclosed {SYNTHETIC_NAME}\n"
+    with pytest.raises(yaml.YAMLError):
+        yaml.safe_load(text)
+    with pytest.raises(ValueError, match=YAML_FIXTURE):
+        _yaml_scan(tmp_path, monkeypatch, text)
