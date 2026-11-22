@@ -35,6 +35,8 @@ INVENTORY = ROOT / "tests/contracts/runner_lifecycle.json"
 CENSUS = ROOT / "tests/contracts/runner_census.json"
 BUNDLED_WORKFLOWS = ROOT / "src/gobby/install/shared/workflows"
 BUNDLED_KINDS = ("agents", "pipelines", "rules")
+# The branch the port lands on. The rule-16 scan measures from its merge base with HEAD.
+INTEGRATION_BRANCH = "0.9.0"
 # Every .py and .rs file the port owns or adds to. The rule-16 scan reads only the lines the
 # port adds under these paths.
 SCAN_PATHS = (
@@ -529,6 +531,25 @@ def _git(*args: str) -> str:
     ).stdout
 
 
+def _integration_merge_base() -> str:
+    """The merge base of HEAD with the integration branch, computed on every run.
+
+    The local branch is preferred; a CI checkout carries only the remote-tracking ref. Lines
+    other work landed on the integration branch are below this base, so only the lines this
+    branch adds are scanned.
+    """
+    for ref in (INTEGRATION_BRANCH, f"refs/remotes/origin/{INTEGRATION_BRANCH}"):
+        probe = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return _git("merge-base", "HEAD", probe.stdout.strip()).strip()
+    raise AssertionError(f"neither {INTEGRATION_BRANCH} nor origin/{INTEGRATION_BRANCH} resolves")
+
+
 def _added_lines(base: str) -> Iterator[tuple[str, str]]:
     """Yield (path, text) for each line the port adds to a .py or .rs file under SCAN_PATHS.
 
@@ -575,8 +596,10 @@ def test_no_bundled_definition_names_in_added_lines() -> None:
     assert found is not None and found.group(0) == hyphenated
     assert matcher.search(f"x pre-{sample}-post y") is None
 
-    base = _load_json(INVENTORY)["base"]["commit"]
+    base = _integration_merge_base()
     added = list(_added_lines(base))
+    if not added and base == _git("rev-parse", "HEAD").strip():
+        pytest.skip("HEAD is on the integration branch, so no port lines are unlanded")
     assert added, "the scan paths carry no added lines, so the scan is vacuous"
     violations = [f"{rel}: {text.strip()}" for rel, text in added if matcher.search(text)]
     assert violations == []
