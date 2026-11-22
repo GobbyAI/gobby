@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
 use gobby_core::bootstrap::read_files_home_view_at;
 use gobby_core::hub_identity::{
@@ -300,13 +300,27 @@ pub fn apply_error_class(error: &SchemaError) -> ErrorClass {
     }
 }
 
-/// Maps an error from [`verify_database_identity`] to how the attempt ends: a [`VerifyRefusal`]
-/// is a refusal, matched by type, and any other error, a driver error included, is an exit, so
-/// a connection dropped during verify is not a sticky refusal.
+/// Maps an error from [`verify_database_identity`] to how the attempt ends. A [`VerifyRefusal`]
+/// is a refusal, matched by type. A driver error anywhere in the chain is classed by
+/// [`classify`] as an apply error is: an unavailable hub (a connection lost mid-verify) is
+/// retried, and a class 28 refusal is an admission failure. Any other error is an exit, so only
+/// a real schema mismatch is a sticky refusal.
 pub fn verify_disposition(error: &anyhow::Error) -> ConnectError {
-    match error.downcast_ref::<VerifyRefusal>() {
-        Some(refusal) => ConnectError::Refused(refusal.clone()),
-        None => ConnectError::Exit(anyhow!("{error:#}")),
+    if let Some(refusal) = error.downcast_ref::<VerifyRefusal>() {
+        return ConnectError::Refused(refusal.clone());
+    }
+    let driver = error
+        .chain()
+        .find_map(|source| match source.downcast_ref::<SchemaError>() {
+            Some(SchemaError::Postgres(driver)) => Some(driver),
+            _ => source.downcast_ref::<postgres::Error>(),
+        });
+    match driver.map(|driver| (classify(driver.code(), driver.is_closed()), driver)) {
+        Some((ErrorClass::Transient, _)) => ConnectError::Transient(format!("{error:#}")),
+        Some((ErrorClass::Credential, driver)) => {
+            ConnectError::Admission(credential_class(driver.code()))
+        }
+        _ => ConnectError::Exit(anyhow!("{error:#}")),
     }
 }
 
@@ -450,11 +464,15 @@ impl std::error::Error for SchemaConnectUnavailable {}
 /// Proves the database's schema identity is this binary's.
 ///
 /// A version mismatch, or a verify failure other than a driver error, is a [`VerifyRefusal`].
+/// A driver error stays the typed [`SchemaError`] cause of the returned error, so
+/// [`verify_disposition`] can class it.
 pub fn verify_database_identity(
     runner: &mut SchemaRunner<'_>,
     allow_uninitialized: bool,
 ) -> Result<Option<VerificationReport>> {
-    let database_version = runner.current_version()?;
+    let database_version = runner
+        .current_version()
+        .context("schema verify could not read the database schema version")?;
     // Pytest sweeps a fresh isolated database before applying its first worker schema.
     // With no receipts there is no database identity yet, so only sweeping may proceed.
     if allow_uninitialized && database_version == 0 {
@@ -466,14 +484,13 @@ pub fn verify_database_identity(
             "binary-embedded schema identity v{embedded_version} does not match database schema v{database_version}"
         ))));
     }
-    runner.verify().map(Some).map_err(|error| {
-        let detail = format!(
+    runner.verify().map(Some).map_err(|error| match error {
+        SchemaError::Postgres(_) => anyhow::Error::from(error).context(format!(
+            "schema verify could not read database schema v{database_version}"
+        )),
+        _ => logged(VerifyRefusal::drift(format!(
             "binary-embedded schema identity v{embedded_version} does not match database schema v{database_version}: {error}"
-        );
-        match error {
-            SchemaError::Postgres(_) => anyhow!(detail),
-            _ => logged(VerifyRefusal::drift(detail)),
-        }
+        ))),
     })
 }
 
