@@ -31,7 +31,7 @@ use tokio::{
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
-use super::common::fixture_isolation::BACKEND_COMMAND;
+use super::common::fixture_isolation::{BACKEND_COMMAND, isolated_command};
 use super::lease::{LIFETIME_OPEN, hub_lock};
 
 use axum::body::{Body, to_bytes};
@@ -919,8 +919,7 @@ assert os.read(fd,1)==b''
 async fn supervisor_death_gives_backend_eof() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
-        let command =
-            serde_json::to_string(&["uv", "run", "--no-sync", "python", "-c", EOF_BACKEND])?;
+        let command = backend_argv(EOF_BACKEND)?;
         let peer_path = Path::new(env!("CARGO_BIN_EXE_gdaemon"))
             .parent()
             .context("debug target directory")?
@@ -929,11 +928,11 @@ async fn supervisor_death_gives_backend_eof() -> Result<()> {
             peer_path.is_file(),
             "build backend_supervisor_fixture example first"
         );
-        let mut peer = tokio::process::Command::new(peer_path)
+        // The peer runs from its private home with a cleared environment, so it can find no
+        // Gobby project above its working directory and sees only the entries set here.
+        let mut peer = tokio::process::Command::from(isolated_command(&peer_path, home.path()))
             .env("DATABASE_URL", &db.url)
-            .env("GOBBY_TEST_PROTECT", "1")
             .env("GOBBY_BACKEND_COMMAND", command)
-            .env("UV_PROJECT_ENVIRONMENT", repo_venv())
             .env("GOBBY_LIFECYCLE_PEER_HOME", home.path())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
