@@ -167,8 +167,10 @@ def name_scan_copy(case: Mapping[str, Any]) -> Mapping[str, Any]:
     the JSON text content and the structured content. Every other part is kept as recorded.
     """
     response = case.get("response")
-    result = response.get("result") if isinstance(response, Mapping) else None
-    if not is_discovery_case(case) or not isinstance(result, Mapping):
+    if not is_discovery_case(case) or not isinstance(response, Mapping):
+        return case
+    result = response.get("result")
+    if not isinstance(result, Mapping):
         return case
     blanked = dict(result)
     if isinstance(result.get("content"), list):
@@ -188,7 +190,12 @@ def _scan_text(path: Path) -> str:
         return text
     if not isinstance(document, Mapping) or not is_discovery_case(document):
         return text
-    return json.dumps(name_scan_copy(document), indent=2)
+    return name_scan_text(document)
+
+
+def name_scan_text(case: Mapping[str, Any]) -> str:
+    """The text the name scan reads for a discovery case, serialized as the writer does."""
+    return json.dumps(name_scan_copy(case), indent=2, ensure_ascii=False)
 
 
 def bundled_name_findings(cases: Sequence[Mapping[str, Any]], families: Sequence[str]) -> list[str]:

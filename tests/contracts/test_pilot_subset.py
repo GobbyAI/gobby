@@ -1,4 +1,5 @@
-"""Subset recording, the shared-family skip, pin modules and the head-insensitive comparison.
+"""Subset recording, the shared-family skip, pin modules, the head-insensitive comparison and
+the discovery name scan.
 
 No daemon starts here. The subset tests read a synthetic corpus and drive the family recorder
 through a fake run database and daemon that count what was started; the recorder CLI tests
@@ -19,10 +20,12 @@ import pytest
 from tests.contracts import (
     corpus_v3,
     pilot_compare,
+    pilot_family,
     pilot_replay,
     recorder_v3,
     recorder_v3_isolation,
     recorder_v3_pins,
+    rules_corpus,
 )
 
 pytestmark = pytest.mark.unit
@@ -382,3 +385,44 @@ def test_compare_fails_on_a_missing_file(
         "a missing re-recording compares equal"
     )
     assert FIRST in capsys.readouterr().out, "the missing case is not named"
+
+
+SYNTHETIC_NAME = "pilot-synthetic-seat"
+
+
+def _discovery_case(arguments: Mapping[str, Any], description: str) -> dict[str, Any]:
+    tool = {"name": "pilot_tool", "description": description}
+    return {
+        "schema_version": 3,
+        "name": "pilot_discovery",
+        "kind": "mcp",
+        "invocation": {
+            "transport": "http",
+            "server": "gobby",
+            "tool": "list_tools",
+            "arguments": dict(arguments),
+        },
+        "response": {
+            "result": {
+                "content": [{"type": "text", "text": json.dumps({"tools": [tool]})}],
+                "structuredContent": {"tools": [tool]},
+            }
+        },
+    }
+
+
+def _scan(case: Mapping[str, Any]) -> list[str]:
+    text = pilot_family.name_scan_text(case)
+    return rules_corpus.find_bundled_name_mentions_in_texts([("case", text)], [SYNTHETIC_NAME])
+
+
+def test_discovery_scan_finds_a_name_after_a_non_ascii_character() -> None:
+    case = _discovery_case({"server_name": f"x…{SYNTHETIC_NAME}"}, "plain")
+    assert _scan(case) == [f"case names {SYNTHETIC_NAME!r}"], (
+        "a name after a non-ASCII character in a kept field was missed"
+    )
+
+
+def test_discovery_scan_blanks_only_the_product_tool_text() -> None:
+    case = _discovery_case({"server_name": "plain"}, f"see {SYNTHETIC_NAME}")
+    assert _scan(case) == [], "the product's own tool description was scanned"
