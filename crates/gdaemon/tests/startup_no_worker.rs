@@ -764,9 +764,10 @@ fn readiness_failure_exits_nonzero_with_the_message_in_the_log() -> Result<()> {
     Ok(())
 }
 
-/// Ruling W1: Python ends a failed readiness check with `Fatal error: {message}` and exit 1
-/// (runner_lifecycle.py:342-348), so the native start prints that one line, and no other line
-/// repeats the message.
+/// A failed readiness check ends the native start with exit 1 and one stderr line,
+/// `Fatal error: {message}`, and no other line repeats the message. The prefix follows Python
+/// (runner_lifecycle.py:342-348); the one-line rule is the native contract, since Python's
+/// `logger.exception` may repeat the message in its traceback.
 #[test]
 fn readiness_failure_prints_fatal_error_and_the_message_on_stderr_and_exits_1() -> Result<()> {
     let Some(run) = run_database() else {

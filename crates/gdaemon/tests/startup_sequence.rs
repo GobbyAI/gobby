@@ -479,7 +479,7 @@ fn api_key_adoption_failure_logs_and_continues() -> Result<()> {
     Ok(())
 }
 
-/// Ruling X7: the daemon installs a tracing sink only, so a legacy-bootstrap adoption skip must
+/// The daemon installs a tracing sink only, so a legacy-bootstrap adoption skip must
 /// reach the startup logger (`gobby.lifecycle`) once, with Python's migration hint, and the start
 /// goes on.
 #[test]

@@ -15,7 +15,7 @@ use super::{AdoptionOutcome, adopt_local_api_key, publish_bootstrap_locked};
 use crate::api_key_format::parse;
 use crate::bootstrap::{parse_files_home_view, parse_hub_database_bootstrap};
 use crate::durable_file::exclusive_file_lock;
-use crate::postgres::connect_readwrite;
+use crate::postgres::connect_readwrite_without_grant;
 use crate::schema::SchemaRunner;
 
 const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
@@ -96,7 +96,8 @@ fn fixture() -> Option<Fixture> {
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("start a run database");
-    let mut client = connect_readwrite(run.url()).expect("connect to the run database");
+    let mut client =
+        connect_readwrite_without_grant(run.url()).expect("connect to the run database");
     SchemaRunner::new(&mut client, "public")
         .and_then(|mut runner| runner.apply())
         .expect("apply the schema");
@@ -233,7 +234,7 @@ fn legacy_path_is_skipped_with_pythons_warning() {
     let (result, logs) =
         capture_logs(|| adopt_local_api_key(&mut fixture.client, MACHINE, &legacy));
 
-    // Ruling X7: the skip is returned for the caller's logger to warn, and gcore logs nothing.
+    // The skip is returned for the caller's logger to warn, and gcore logs nothing.
     let Ok(AdoptionOutcome::LegacySkipped(skip)) = result else {
         panic!("the legacy config is skipped: {result:?}");
     };

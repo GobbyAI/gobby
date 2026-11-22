@@ -512,14 +512,17 @@ async fn falkor_failure_message_names_host_and_port() {
     );
 }
 
-/// One FalkorDB host per refused shape (ruling X4): userinfo, a scheme, a path, a query and
-/// whitespace. Each carries a fragment no output may show.
-const NOT_BARE_HOSTS: [(&str, &str); 5] = [
+/// One FalkorDB host per refused shape: userinfo, a scheme, a path, a query, whitespace, a
+/// fragment, a backslash and a control character. Each carries a fragment no output may show.
+const NOT_BARE_HOSTS: [(&str, &str); 8] = [
     ("u:sentinel-pass-91ab@h", "sentinel-pass-91ab"),
     ("redis://sentinel-scheme-h", "sentinel-scheme-h"),
     ("h/sentinel-path-h", "sentinel-path-h"),
     ("h?sentinel-query-3d", "sentinel-query-3d"),
     ("h sentinel-space-h", "sentinel-space-h"),
+    ("h#sentinel-fragment-h", "sentinel-fragment-h"),
+    ("h\\sentinel-backslash-h", "sentinel-backslash-h"),
+    ("h\u{1}sentinel-control-h", "sentinel-control-h"),
 ];
 
 #[test]
@@ -538,7 +541,8 @@ fn falkor_host_that_is_not_a_bare_host_is_refused_by_the_pre_check() {
     assert_eq!(
         refusals,
         vec![Err("FalkorDB configuration is invalid"); NOT_BARE_HOSTS.len()],
-        "a host with userinfo, a scheme, a path, a query or whitespace is refused"
+        "a host with userinfo, a scheme, a path, a query, whitespace, a fragment, a backslash or \
+         a control character is refused"
     );
 }
 

@@ -46,6 +46,14 @@ filter = 'package(gobby-hooks)'
 test-group = 'ghook-process'
 
 [[profile.default.overrides]]
+# These two lifecycle cases create a scratch schema on the shared hub, so they join
+# the serial database group. A test takes the group of the first override that
+# names one, so this precedes the lease override, whose slow-timeout still applies;
+# the lifecycle fixture lock still orders them against the lease cases.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^lifecycle::supervisor_without_child_/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
 # Lease and lifecycle fixtures serialize on one advisory lock with a bounded
 # wait; queued behind long lifecycle cases, a lease case outwaits that bound.
 # Every worktree's runs share that key on the one test hub, and a hung case holds

@@ -224,6 +224,54 @@ fn a_symlinked_project_json_naming_a_valid_marker_is_refused_unchanged() {
     );
 }
 
+/// A `project.json` that is a directory or a FIFO is not a regular file: the step is refused
+/// with the fixed text, nothing reads from the FIFO, and the entry is left in place.
+#[cfg(unix)]
+#[test]
+fn a_project_json_that_is_a_directory_or_a_fifo_is_refused_and_left_in_place() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let mut outcomes = Vec::new();
+    for kind in ["directory", "fifo"] {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let home = temp.path().join("files");
+        let gobby = home.join("_personal").join(".gobby");
+        let marker = gobby.join("project.json");
+        std::fs::create_dir_all(&gobby).expect("create _personal/.gobby");
+        if kind == "directory" {
+            std::fs::create_dir(&marker).expect("make project.json a directory");
+        } else {
+            let path = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes())
+                .expect("a temp path has no NUL");
+            // SAFETY: `path` is a valid NUL-terminated C string that outlives the call.
+            let status = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+            assert_eq!(status, 0, "make project.json a FIFO");
+        }
+
+        let result = ensure_personal_marker(&home, CREATED_AT);
+        let file_type = std::fs::symlink_metadata(&marker)
+            .expect("stat project.json")
+            .file_type();
+        outcomes.push((
+            kind,
+            result.map_err(|error| error.to_string()),
+            file_type.is_dir(),
+            file_type.is_fifo(),
+        ));
+    }
+
+    let refused =
+        Err("cannot open files_home descendant: project.json is not a regular file".to_owned());
+    assert_eq!(
+        outcomes,
+        vec![
+            ("directory", refused.clone(), true, false),
+            ("fifo", refused, false, true),
+        ],
+        "a non-regular project.json is refused and left as it was"
+    );
+}
+
 /// A `_personal` directory its owner cannot read is set to 0700 and gets its marker, as Python's
 /// chmod of the path repairs it.
 #[cfg(unix)]

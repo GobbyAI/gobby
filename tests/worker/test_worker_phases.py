@@ -522,13 +522,23 @@ def _bundled_definition_names() -> set[str]:
     return names
 
 
-def _git(*args: str) -> str:
+def _git(*args: str, root: Path = ROOT) -> str:
+    """Run git in `root` with path quoting off, so a non-ASCII path prints as itself."""
     return subprocess.run(
-        ["git", "-C", str(ROOT), *args],
+        ["git", "-c", "core.quotepath=off", "-C", str(root), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     ).stdout
+
+
+def _lines(text: str) -> list[str]:
+    """Split `text` on newlines only, so a form feed or other separator stays inside its line."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
 
 
 def _scan_base() -> str:
@@ -561,26 +571,33 @@ def _scan_base() -> str:
     return base
 
 
-def _tracked_added_counts(base: str) -> dict[str, int]:
+def _tracked_added_counts(base: str, root: Path = ROOT) -> dict[str, int]:
     """Added-line count per tracked .py or .rs file under SCAN_PATHS, from `git diff --numstat`."""
     counts: dict[str, int] = {}
-    for row in _git("diff", "--numstat", "--no-renames", base, "--", *SCAN_PATHS).splitlines():
+    numstat = _git("diff", "--numstat", "--no-renames", base, "--", *SCAN_PATHS, root=root)
+    for row in _lines(numstat):
         added, _deleted, rel = row.split("\t", 2)
         if rel.endswith((".py", ".rs")) and int(added) > 0:
             counts[rel] = int(added)
     return counts
 
 
-def _added_lines(base: str) -> Iterator[tuple[str, str]]:
+def _untracked_scan_files(root: Path = ROOT) -> set[str]:
+    """Untracked .py and .rs files under SCAN_PATHS."""
+    listed = _git("ls-files", "--others", "--exclude-standard", "--", *SCAN_PATHS, root=root)
+    return {rel for rel in _lines(listed) if rel.endswith((".py", ".rs"))}
+
+
+def _added_lines(base: str, root: Path = ROOT) -> Iterator[tuple[str, str]]:
     """Yield (path, text) for each line the port adds to a .py or .rs file under SCAN_PATHS.
 
     Tracked changes come from `git diff --unified=0 --no-renames <base>`. Untracked new files
-    count in full.
+    count in full. Both are split on newlines only, so no added text escapes the scan.
     """
-    diff = _git("diff", "--unified=0", "--no-renames", base, "--", *SCAN_PATHS)
+    diff = _git("diff", "--unified=0", "--no-renames", base, "--", *SCAN_PATHS, root=root)
     current: str | None = None
     in_hunk = False
-    for line in diff.splitlines():
+    for line in _lines(diff):
         if line.startswith("diff --git "):
             current = None
             in_hunk = False
@@ -592,11 +609,9 @@ def _added_lines(base: str) -> Iterator[tuple[str, str]]:
         elif in_hunk and line.startswith("+") and current is not None:
             if current.endswith((".py", ".rs")):
                 yield current, line[1:]
-    untracked = _git("ls-files", "--others", "--exclude-standard", "--", *SCAN_PATHS)
-    for rel in untracked.splitlines():
-        if rel.endswith((".py", ".rs")):
-            for text in (ROOT / rel).read_text(encoding="utf-8").splitlines():
-                yield rel, text
+    for rel in sorted(_untracked_scan_files(root)):
+        for text in _lines((root / rel).read_text(encoding="utf-8")):
+            yield rel, text
 
 
 def test_no_bundled_definition_names_in_added_lines() -> None:
@@ -622,17 +637,47 @@ def test_no_bundled_definition_names_in_added_lines() -> None:
     added = list(_added_lines(base))
     # Not vacuous: the parser read every added line git counts for the tracked scan files, so an
     # empty scan means the change adds no .py or .rs line under SCAN_PATHS, not a parse miss.
-    untracked = {
-        rel
-        for rel in _git(
-            "ls-files", "--others", "--exclude-standard", "--", *SCAN_PATHS
-        ).splitlines()
-        if rel.endswith((".py", ".rs"))
-    }
+    assert _tracked_parse_counts(added, _untracked_scan_files()) == _tracked_added_counts(base)
+    violations = [f"{rel}: {text.strip()}" for rel, text in added if matcher.search(text)]
+    assert violations == []
+
+
+def _tracked_parse_counts(added: list[tuple[str, str]], untracked: set[str]) -> dict[str, int]:
+    """Added lines the parser yielded per tracked file, to compare with `git diff --numstat`."""
     parsed: dict[str, int] = {}
     for rel, _text in added:
         if rel not in untracked:
             parsed[rel] = parsed.get(rel, 0) + 1
-    assert parsed == _tracked_added_counts(base)
-    violations = [f"{rel}: {text.strip()}" for rel, text in added if matcher.search(text)]
-    assert violations == []
+    return parsed
+
+
+@pytest.mark.parametrize(
+    ("rel", "content"),
+    [
+        ("tests/worker/form_feed.py", "x = 1\x0cz = sentinel_after_form_feed\n"),
+        ("tests/worker/café.py", "sentinel_in_non_ascii_name = 1\n"),
+    ],
+    ids=["form-feed-inside-an-added-line", "non-ascii-file-name"],
+)
+def test_added_line_parser_reads_every_added_line_whole(
+    tmp_path: Path, rel: str, content: str
+) -> None:
+    """A synthetic repository: the parser yields the added file's path and line as written, and
+    its per-file count matches `git diff --numstat`."""
+    identity = (
+        *("-c", "user.name=fixture", "-c", "user.email=fixture@example.test"),
+        *("-c", "commit.gpgsign=false", "-c", f"core.hooksPath={tmp_path / 'no-hooks'}"),
+    )
+    _git("init", "-q", root=tmp_path)
+    _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", root=tmp_path)
+    base = _git("rev-parse", "HEAD", root=tmp_path).strip()
+    target = tmp_path / rel
+    target.parent.mkdir(parents=True)
+    target.write_bytes(content.encode("utf-8"))
+    _git("add", "--", rel, root=tmp_path)
+    _git(*identity, "commit", "-q", "-m", "add", root=tmp_path)
+
+    added = list(_added_lines(base, root=tmp_path))
+    counts = _tracked_added_counts(base, root=tmp_path)
+
+    assert (added, counts) == ([(rel, content.removesuffix("\n"))], {rel: 1})

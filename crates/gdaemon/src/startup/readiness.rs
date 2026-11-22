@@ -73,9 +73,10 @@ impl fmt::Debug for RedactedSecret {
     }
 }
 
-/// A configuration read or readiness check that ended the start. Its `Display` is the step's
-/// own fixed text; `gdaemon serve` prints it after `Fatal error: ` and exits 1, as Python's
-/// runner does (runner_lifecycle.py:342-348).
+/// A configuration read or readiness check that ended the start. Its `Display` is sanitized
+/// text: no secret and no raw configured value, though some messages carry a revision, a
+/// display URL or a validated host. `gdaemon serve` prints it after `Fatal error: ` and exits 1,
+/// as Python's runner does (runner_lifecycle.py:342-348).
 #[derive(Debug)]
 pub struct ReadinessFailure(pub String);
 
@@ -187,7 +188,8 @@ fn usable(key: &str, value: Option<&str>) -> bool {
     })
 }
 
-/// A host name or address alone: no userinfo, scheme, path, query, fragment or whitespace.
+/// A host name or address alone: no userinfo, scheme, path, query, fragment, backslash,
+/// whitespace or control character.
 fn bare_host(host: &str) -> bool {
     !host.is_empty()
         && !host.chars().any(|character| {
@@ -396,8 +398,8 @@ pub async fn run_readiness(
     run_readiness_with_deadline(config, probes, DEADLINE).await
 }
 
-/// Skips for `test_mode`, runs the host, Qdrant and credential pre-checks, then attempts until one passes or `deadline`
-/// has passed. The error is always one of the fixed texts.
+/// Skips for `test_mode`, runs the host, Qdrant and credential pre-checks, then attempts until
+/// one passes or `deadline` has passed. The error is always one of the fixed texts.
 pub async fn run_readiness_with_deadline(
     config: &ReadinessConfig,
     probes: &impl ReadinessProbes,

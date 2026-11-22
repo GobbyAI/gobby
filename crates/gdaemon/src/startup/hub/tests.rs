@@ -506,7 +506,7 @@ fn verify_refusal_is_matched_by_type() {
 }
 
 #[test]
-fn verify_driver_error_is_an_exit() {
+fn non_driver_verify_error_and_schema_verification_error_are_an_exit() {
     let refusal = VerifyRefusal::drift("schema receipt drift".to_owned());
     match verify_disposition(&anyhow::Error::from(refusal.clone())) {
         ConnectError::Refused(returned) => assert_eq!(returned, refusal),

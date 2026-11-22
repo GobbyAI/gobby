@@ -1,4 +1,4 @@
-//! A connection lost while the hub step verifies the schema (ruling W5). A forwarder in front
+//! A connection lost while the hub step verifies the schema. A forwarder in front
 //! of the isolated test hub drops both sockets when the client sends a chosen statement, so the
 //! verify fails with a real driver error, and the hub step must class it by that driver cause.
 
