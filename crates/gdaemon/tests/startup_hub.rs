@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
-use gobby_core::postgres::connect_readwrite;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{
     BASELINE_CHECKSUM, BASELINE_SQL, BASELINE_VERSION, SchemaIdentityContract, SchemaRunner,
     split_sql_statements,
@@ -41,7 +41,7 @@ fn head() -> i32 {
 
 /// The run database applied to the embedded head, as the schema commands apply it.
 fn applied_to_head(run: &RunDatabase) -> Result<()> {
-    let mut client = connect_readwrite(run.url())?;
+    let mut client = connect_readwrite_without_grant(run.url())?;
     SchemaRunner::new(&mut client, "public")?.apply()?;
     Ok(())
 }
@@ -49,7 +49,7 @@ fn applied_to_head(run: &RunDatabase) -> Result<()> {
 /// The run database holding the baseline only, so every migration is pending. The statements and
 /// the receipt are the runner's own baseline step for a fresh lineage, under the same catalog lock.
 fn baseline_only(run: &RunDatabase) -> Result<()> {
-    let mut client = connect_readwrite(run.url())?;
+    let mut client = connect_readwrite_without_grant(run.url())?;
     let mut transaction = client.transaction()?;
     transaction.batch_execute(
         "SET LOCAL lock_timeout = '30s'; \
@@ -76,7 +76,7 @@ type Receipt = (i32, Option<String>, Option<String>, String);
 
 /// Every receipt row, in order.
 fn receipts(run: &RunDatabase) -> Result<Vec<Receipt>> {
-    let mut client = connect_readwrite(run.url())?;
+    let mut client = connect_readwrite_without_grant(run.url())?;
     Ok(client
         .query(
             "SELECT version, filename, checksum, applied_at::text FROM schema_migrations \
@@ -89,12 +89,12 @@ fn receipts(run: &RunDatabase) -> Result<Vec<Receipt>> {
 }
 
 fn current_version(run: &RunDatabase) -> Result<i32> {
-    let mut client = connect_readwrite(run.url())?;
+    let mut client = connect_readwrite_without_grant(run.url())?;
     Ok(SchemaRunner::new(&mut client, "public")?.current_version()?)
 }
 
 fn execute(run: &RunDatabase, statement: &str, version: i32) -> Result<()> {
-    let mut client = connect_readwrite(run.url())?;
+    let mut client = connect_readwrite_without_grant(run.url())?;
     let changed = client.execute(statement, &[&version])?;
     anyhow::ensure!(changed == 1, "{statement} changed {changed} rows");
     Ok(())
@@ -151,7 +151,7 @@ fn expect_refused(outcome: HubOutcome<postgres::Client>) -> VerifyRefusal {
 }
 
 fn expect_identity_refusal(run: &RunDatabase) -> Result<VerifyRefusal> {
-    let mut client = connect_readwrite(run.url())?;
+    let mut client = connect_readwrite_without_grant(run.url())?;
     let error = verify_database_identity(&mut SchemaRunner::new(&mut client, "public")?, false)
         .expect_err("verify refuses this schema");
     error
@@ -216,6 +216,42 @@ fn a_wrong_password_fails_at_once_with_pythons_admission_line() -> Result<()> {
     Ok(())
 }
 
+/// The no-grant connect every setup, assertion and teardown here uses returns the hub's SQLSTATE
+/// 28P01 refusal as it is. gobby-core's grant-aware connect answers a 28P01 by rehandshaking a
+/// grant with the running daemon, and every way out of that path is either a connected client or
+/// an error carrying a `grant rehandshake` context (`connect_after_grant_rehandshake` in gcore's
+/// postgres module). So an error that holds the 28P01 and no such context made no grant call. The
+/// grant-aware connect is not run here: under a project root it would reach the running daemon.
+#[test]
+fn a_no_grant_connect_with_a_wrong_password_returns_the_refusal_and_makes_no_grant_call()
+-> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let url = with_wrong_password(run.url()).context("the run URL names a user and a host")?;
+
+    let error = match connect_readwrite_without_grant(&url) {
+        Ok(_) => panic!("the test hub accepted a wrong password"),
+        Err(error) => error,
+    };
+
+    let refused = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<postgres::Error>())
+        .with_context(|| format!("expected a driver error, got {error:#}"))?;
+    assert_eq!(
+        refused.code(),
+        Some(&postgres::error::SqlState::INVALID_PASSWORD),
+        "the hub refuses the login with SQLSTATE 28P01: {refused}"
+    );
+    let rendered = format!("{error:#}");
+    assert!(
+        !rendered.contains("grant rehandshake"),
+        "a no-grant connect never enters the grant path: {rendered}"
+    );
+    Ok(())
+}
+
 /// A login role on the test hub that the server refuses with SQLSTATE 53300 at connect time,
 /// dropped when the test ends.
 struct RoleAtConnectionLimit {
@@ -226,7 +262,7 @@ struct RoleAtConnectionLimit {
 impl RoleAtConnectionLimit {
     fn create(owner_url: &str) -> Result<Self> {
         let role = format!("gobby_hub_limit_{}", uuid::Uuid::new_v4().simple());
-        let mut owner = connect_readwrite(owner_url)?;
+        let mut owner = connect_readwrite_without_grant(owner_url)?;
         owner.batch_execute(&format!(
             "CREATE ROLE {role} LOGIN PASSWORD 'limit-pass-6b3f' CONNECTION LIMIT 0"
         ))?;
@@ -246,7 +282,7 @@ impl RoleAtConnectionLimit {
 
 impl Drop for RoleAtConnectionLimit {
     fn drop(&mut self) {
-        let dropped = connect_readwrite(&self.owner_url)
+        let dropped = connect_readwrite_without_grant(&self.owner_url)
             .and_then(|mut owner| Ok(owner.batch_execute(&format!("DROP ROLE {}", self.role))?));
         if let Err(error) = dropped {
             eprintln!("could not drop test role {}: {error:#}", self.role);
@@ -320,7 +356,7 @@ fn hub_ahead_by_destructive_receipt_is_refused_with_its_text() -> Result<()> {
     applied_to_head(&run)?;
     let ahead = head() + 1;
     {
-        let mut client = connect_readwrite(run.url())?;
+        let mut client = connect_readwrite_without_grant(run.url())?;
         client.execute(
             "INSERT INTO schema_migrations(version, filename, checksum, applied_at) \
              VALUES ($1, $2, 'fixture', NOW())",

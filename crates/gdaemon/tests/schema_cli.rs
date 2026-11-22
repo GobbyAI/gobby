@@ -2,7 +2,7 @@ use std::env;
 
 use anyhow::{Context, Result};
 use assert_cmd::Command;
-use gobby_core::postgres::connect_readwrite;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
 
@@ -49,7 +49,7 @@ fn data_preflight_cli_preserves_initialized_schema_version() -> Result<()> {
         database_url: database_url.clone(),
         name: format!("gdaemon_data_preflight_{}", std::process::id()),
     };
-    let mut admin = connect_readwrite(&database_url)?;
+    let mut admin = connect_readwrite_without_grant(&database_url)?;
     SchemaRunner::new(&mut admin, &scratch.name)?.apply()?;
     let before = SchemaRunner::new(&mut admin, &scratch.name)?.current_version()?;
     let output = Command::cargo_bin("gdaemon")?
@@ -73,7 +73,7 @@ struct ScratchSchema {
 
 impl Drop for ScratchSchema {
     fn drop(&mut self) {
-        if let Ok(mut client) = connect_readwrite(&self.database_url) {
+        if let Ok(mut client) = connect_readwrite_without_grant(&self.database_url) {
             let _ =
                 client.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.name));
         }
@@ -94,7 +94,8 @@ fn apply_builds_verified_baseline_in_named_schema() -> Result<()> {
         database_url: database_url.clone(),
         name: format!("gdaemon_cli_{}", std::process::id()),
     };
-    let mut admin = connect_readwrite(&database_url).context("connect to test PostgreSQL")?;
+    let mut admin =
+        connect_readwrite_without_grant(&database_url).context("connect to test PostgreSQL")?;
     admin.batch_execute(&format!(
         "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
         scratch.name
@@ -126,7 +127,8 @@ fn apply_uses_connection_current_schema_by_default() -> Result<()> {
         database_url: database_url.clone(),
         name: format!("gdaemon_current_schema_{}", std::process::id()),
     };
-    let mut admin = connect_readwrite(&database_url).context("connect to test PostgreSQL")?;
+    let mut admin =
+        connect_readwrite_without_grant(&database_url).context("connect to test PostgreSQL")?;
     admin.batch_execute(&format!(
         "DROP SCHEMA IF EXISTS \"{}\" CASCADE; CREATE SCHEMA \"{}\"",
         scratch.name, scratch.name
@@ -176,7 +178,8 @@ fn sweep_drops_only_aged_unlocked_test_schemas() -> Result<()> {
         database_url: database_url.clone(),
         name: format!("{}_agent_auth", live.name),
     };
-    let mut admin = connect_readwrite(&database_url).context("connect to test PostgreSQL")?;
+    let mut admin =
+        connect_readwrite_without_grant(&database_url).context("connect to test PostgreSQL")?;
     SchemaRunner::new(&mut admin, &authority.name)?.apply()?;
     admin.batch_execute(&format!(
         "CREATE SCHEMA \"{}\"; CREATE SCHEMA \"{}\"; \
@@ -241,7 +244,8 @@ fn sweep_rejects_database_schema_identity_mismatch() -> Result<()> {
         database_url: database_url.clone(),
         name: format!("gdaemon_sweep_mismatch_{}", std::process::id()),
     };
-    let mut admin = connect_readwrite(&database_url).context("connect to test PostgreSQL")?;
+    let mut admin =
+        connect_readwrite_without_grant(&database_url).context("connect to test PostgreSQL")?;
     SchemaRunner::new(&mut admin, &scratch.name)?.apply()?;
     let embedded_version = SchemaIdentityContract::embedded().latest_version;
     admin.execute(
@@ -279,7 +283,8 @@ fn plan_reports_fresh_schema_without_creating_it() -> Result<()> {
         database_url: database_url.clone(),
         name: format!("gdaemon_plan_fresh_{}", std::process::id()),
     };
-    let mut admin = connect_readwrite(&database_url).context("connect to test PostgreSQL")?;
+    let mut admin =
+        connect_readwrite_without_grant(&database_url).context("connect to test PostgreSQL")?;
     admin.batch_execute(&format!(
         "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
         scratch.name
@@ -316,7 +321,8 @@ fn plan_after_apply_reports_no_pending() -> Result<()> {
         database_url: database_url.clone(),
         name: format!("gdaemon_plan_applied_{}", std::process::id()),
     };
-    let mut admin = connect_readwrite(&database_url).context("connect to test PostgreSQL")?;
+    let mut admin =
+        connect_readwrite_without_grant(&database_url).context("connect to test PostgreSQL")?;
     admin.batch_execute(&format!(
         "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
         scratch.name

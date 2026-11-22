@@ -9,7 +9,7 @@ use gobby_core::hub_identity::{
     IdentityError, ensure_personal_project, ensure_system_session, require_sole_user,
     upsert_machine_seen,
 };
-use gobby_core::postgres::connect_readwrite;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::schema::SchemaRunner;
 use gobby_test_support::database::{RunDatabase, start_run_database};
@@ -42,7 +42,7 @@ fn run_database() -> Option<RunDatabase> {
 
 /// A client on the run database with the schema applied to the embedded head.
 fn applied_client(run: &RunDatabase) -> Result<postgres::Client> {
-    let mut client = connect_readwrite(run.url())?;
+    let mut client = connect_readwrite_without_grant(run.url())?;
     SchemaRunner::new(&mut client, "public")?.apply()?;
     Ok(client)
 }
