@@ -162,23 +162,62 @@ fn schema_child_environment_is_cleared_to_the_allowlist() -> Result<()> {
 
     let output = schema_child_command(Path::new("/usr/bin/env"), &home, TEST_HUB).output()?;
 
-    // Only the names are compared and shown: an inherited value may be a secret.
+    // Only the names are compared and shown: an inherited value may be a secret. A line
+    // whose text before '=' is not a variable name may be part of a multi-line value, so
+    // it is counted, never printed.
     let printed = String::from_utf8(output.stdout)?;
-    let keys: BTreeSet<&str> = printed
-        .lines()
-        .filter_map(|line| line.split_once('=').map(|(key, _)| key))
-        .collect();
+    let (keys, other_lines) = environment_names(&printed);
     assert!(
         output.status.success(),
-        "the environment-printing child succeeds: {}, names {keys:?}",
+        "the environment-printing child succeeds: {}, names {keys:?}, {other_lines} other lines",
         output.status
     );
     let allowed: BTreeSet<&str> = SCHEMA_CHILD_ALLOWLIST.into_iter().collect();
     assert_eq!(
-        keys, allowed,
-        "the schema child's environment is the allowlist"
+        (keys, other_lines),
+        (allowed, 0),
+        "the schema child's environment is the allowlist and no other line is printed"
     );
     Ok(())
+}
+
+/// The variable names in `env` output, and the number of lines that do not start with one.
+fn environment_names(printed: &str) -> (BTreeSet<&str>, usize) {
+    let mut names = BTreeSet::new();
+    let mut other_lines = 0;
+    for line in printed.lines() {
+        match line.split_once('=') {
+            Some((name, _)) if is_variable_name(name) => {
+                names.insert(name);
+            }
+            _ => other_lines += 1,
+        }
+    }
+    (names, other_lines)
+}
+
+/// Whether `name` matches `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_variable_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|rest| rest.is_ascii_alphanumeric() || rest == '_')
+}
+
+#[test]
+fn environment_names_count_value_fragments_without_naming_them() {
+    let printed = "HOME=/tmp/a\nPEM=-----BEGIN\nAbC/de+f=\n=x\n9X=1\nno equals\n_ok_1=v\n";
+    let (names, other_lines) = environment_names(printed);
+    assert_eq!(
+        names,
+        BTreeSet::from(["HOME", "PEM", "_ok_1"]),
+        "only lines that start with a variable name count as names"
+    );
+    assert_eq!(
+        other_lines, 4,
+        "the value fragment, the empty name, the digit-led name and the line with no '=' are counted"
+    );
 }
 
 #[test]

@@ -214,7 +214,7 @@ fn a_retried_server_error_prints_its_sqlstate_and_none_of_its_server_text() -> R
             &format!("{site:?} exhausted-attempts error"),
             &run.exit,
             RETRIED,
-            &[false, true, false],
+            &[true, true, true],
         ));
     }
     assert!(
@@ -264,7 +264,7 @@ fn a_server_error_that_ends_the_hub_step_prints_its_sqlstate_and_none_of_its_ser
             &format!("{site:?} exit text"),
             &run.exit,
             ENDS,
-            &[false, true, false],
+            &[true, true, true],
         ));
     }
     assert!(

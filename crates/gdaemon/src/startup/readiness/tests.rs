@@ -587,17 +587,52 @@ fn label(length: usize) -> String {
     "a".repeat(length)
 }
 
-/// A dotted name of exactly `length` characters made of 63-character labels and a shorter last
-/// label.
+/// A dotted name of exactly `length` characters (at least one) whose labels each have 1 to 63
+/// characters.
 fn name_of_length(length: usize) -> String {
     let mut name = String::new();
-    while name.len() + 64 < length {
-        name.push_str(&label(63));
+    while length - name.len() > 63 {
+        // Leave at least one character for the label after the dot.
+        let take = (length - name.len() - 2).min(63);
+        name.push_str(&label(take));
         name.push('.');
     }
     let last = length - name.len();
     name.push_str(&label(last));
     name
+}
+
+#[test]
+fn name_of_length_keeps_every_label_between_one_and_sixty_three_characters() {
+    let off: Vec<(usize, usize, Vec<usize>)> = (1..=300)
+        .map(|length| {
+            let name = name_of_length(length);
+            let labels: Vec<usize> = name.split('.').map(str::len).collect();
+            (length, name.len(), labels)
+        })
+        .filter(|(length, actual, labels)| {
+            actual != length || labels.iter().any(|label| !(1..=63).contains(label))
+        })
+        .collect();
+    assert_eq!(
+        off,
+        Vec::<(usize, usize, Vec<usize>)>::new(),
+        "every length from 1 to 300 gives a name of that length with labels of 1 to 63 characters"
+    );
+    assert_eq!(
+        (
+            name_of_length(253)
+                .split('.')
+                .map(str::len)
+                .collect::<Vec<_>>(),
+            name_of_length(254)
+                .split('.')
+                .map(str::len)
+                .collect::<Vec<_>>(),
+        ),
+        (vec![63, 63, 63, 61], vec![63, 63, 63, 62]),
+        "the refused and accepted name lengths keep their label shapes"
+    );
 }
 
 #[test]

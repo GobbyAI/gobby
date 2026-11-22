@@ -19,6 +19,7 @@ use super::{
     connect_with_retry, verify_disposition,
 };
 
+mod driver_class;
 mod driver_text;
 mod verify_loss;
 

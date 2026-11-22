@@ -869,11 +869,16 @@ fn dollar_brace_is_not_expanded() -> Result<()> {
         return Ok(());
     };
     let home = home(Kek::Vector);
-    seeded(&run, &[(GRAPH_KEY, &json_string("${HOME}"))])?;
+    // The Qdrant URL is free text read through the configuration resolver, so this
+    // exercises the path an expansion would be added on.
+    seeded(&run, &[(URL_KEY, &json_string("${HOME}"))])?;
     let result = read(run.url(), home.path());
 
     assert_eq!(
-        result.as_ref().ok().map(|config| config.graph.clone()),
+        result
+            .as_ref()
+            .ok()
+            .and_then(|config| config.qdrant_url.clone()),
         Some("${HOME}".to_owned()),
         "a stored value is used as written"
     );
