@@ -22,6 +22,7 @@ from tests.contracts import (
     pilot_compare,
     pilot_family,
     pilot_replay,
+    pilot_writer,
     recorder_v3,
     recorder_v3_isolation,
     recorder_v3_pins,
@@ -436,3 +437,64 @@ def test_discovery_scan_finds_a_name_after_a_non_ascii_character_in_the_text_con
 def test_discovery_scan_blanks_only_the_product_tool_text() -> None:
     case = _discovery_case({"server_name": "plain"}, f"see {SYNTHETIC_NAME}")
     assert _scan(case) == [], "the product's own tool description was scanned"
+
+
+CONTROL_CHARACTERS = pytest.mark.parametrize(
+    "control", ["\n", "\t", "\r"], ids=["newline", "tab", "carriage_return"]
+)
+
+
+def _corpus_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Mapping[str, Any]
+) -> list[str]:
+    corpus = tmp_path / "v3"
+    corpus.mkdir()
+    manifest_path = corpus / "manifest.json"
+    manifest_path.write_text(pilot_writer.serialize({"cases": [f"{case['name']}.json"]}))
+    (corpus / f"{case['name']}.json").write_text(pilot_writer.serialize(case))
+    monkeypatch.setattr(pilot_family, "V3_DIR", corpus)
+    monkeypatch.setattr(pilot_family, "MANIFEST_PATH", manifest_path)
+    monkeypatch.setattr(pilot_family, "bundled_definition_names", lambda: {SYNTHETIC_NAME})
+    return pilot_family.bundled_name_findings([case], ["pilot-synthetic-family"])
+
+
+@CONTROL_CHARACTERS
+def test_discovery_scan_finds_a_name_after_a_control_character_in_a_kept_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    case = _discovery_case({"server_name": f"x{control}{SYNTHETIC_NAME}"}, "plain")
+    found = _corpus_scan(tmp_path, monkeypatch, case)
+    assert found == [f"pilot_discovery.json names {SYNTHETIC_NAME!r}"], (
+        "a name after a control character in a kept discovery field was missed"
+    )
+
+
+@CONTROL_CHARACTERS
+def test_discovery_scan_finds_a_name_after_a_control_character_in_the_text_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    case = _discovery_case({"server_name": "plain"}, "plain")
+    kept = {"name": f"x{control}{SYNTHETIC_NAME}", "description": "plain"}
+    text = json.dumps({"tools": [kept]}, ensure_ascii=False)
+    case["response"]["result"]["content"] = [{"type": "text", "text": text}]
+    found = _corpus_scan(tmp_path, monkeypatch, case)
+    assert found == [f"pilot_discovery.json names {SYNTHETIC_NAME!r}"], (
+        "a name after a control character in a kept text-content field was missed"
+    )
+
+
+@CONTROL_CHARACTERS
+def test_corpus_scan_finds_a_name_after_a_control_character_in_a_plain_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    case = {
+        "schema_version": 3,
+        "name": "pilot_plain",
+        "kind": "http",
+        "request": {"method": "POST", "body": {"note": f"x{control}{SYNTHETIC_NAME}"}},
+        "response": {"status": 200, "body": {"ok": True}},
+    }
+    found = _corpus_scan(tmp_path, monkeypatch, case)
+    assert found == [f"pilot_plain.json names {SYNTHETIC_NAME!r}"], (
+        "a name after a control character in a non-discovery corpus file was missed"
+    )

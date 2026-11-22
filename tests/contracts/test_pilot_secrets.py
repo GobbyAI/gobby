@@ -191,6 +191,21 @@ def test_writer_scratch_root_admits_only_its_own_tree_outside_the_checkout(
     assert not (CONTRACTS / "scratch_probe").exists(), "a refused write made a directory"
 
 
+def test_an_ancestor_scratch_root_never_admits_a_checkout_path() -> None:
+    checkout = pilot_scan.REPO_ROOT.resolve()
+    ancestor = checkout.parent
+    for path in (
+        CONTRACTS / "scratch_probe" / "ancestor.json",
+        checkout / "src" / "scratch_probe.json",
+    ):
+        refusal = pilot_writer.target_refusal(path, scratch_root=ancestor)
+        assert refusal is not None, "an ancestor scratch root admitted a path inside the checkout"
+    beside = ancestor / f"{checkout.name}-scratch-probe" / "case.json"
+    assert pilot_writer.target_refusal(beside, scratch_root=ancestor) is None, (
+        "an ancestor scratch root refused a path outside the checkout"
+    )
+
+
 def test_scan_covers_exactly_writer_target_dirs() -> None:
     targets = set(pilot_writer.TARGET_DIRS)
     assert CONTRACTS / "v3" in targets, "the writer's targets miss the v3 corpus"
