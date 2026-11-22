@@ -764,6 +764,39 @@ fn readiness_failure_exits_nonzero_with_the_message_in_the_log() -> Result<()> {
     Ok(())
 }
 
+/// Ruling W1: Python ends a failed readiness check with `Fatal error: {message}` and exit 1
+/// (runner_lifecycle.py:342-348), so the native start prints that one line, and no other line
+/// repeats the message.
+#[test]
+fn readiness_failure_prints_fatal_error_and_the_message_on_stderr_and_exits_1() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut applied(&run)?, false)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, BOOT_WAIT, false);
+
+    let stderr = boot.stderr();
+    let mentions: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains(QDRANT_MISSING))
+        .collect();
+    assert_eq!(
+        mentions.len(),
+        1,
+        "one stderr line carries the readiness message ({seen:?}):\n{stderr}"
+    );
+    assert!(
+        mentions[0].contains(&format!("Fatal error: {QDRANT_MISSING}")),
+        "the readiness message is printed after `Fatal error: ` ({seen:?}):\n{stderr}"
+    );
+    assert_exit_1(&seen);
+    assert!(!seen.accepted, "the port never accepted");
+    Ok(())
+}
+
 /// Runs the checkout's `_poll_startup_progress` against `port` with `max_wait=20`.
 const POLL_SCRIPT: &str = "import sys\n\
 from gobby.cli.daemon_start import _poll_startup_progress\n\
