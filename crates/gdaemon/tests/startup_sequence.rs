@@ -114,18 +114,23 @@ fn count(client: &mut postgres::Client, query: &str) -> Result<i64> {
     Ok(client.query_one(query, &[])?.get(0))
 }
 
-/// A temporary home holding `machine_id`, and a local-mode bootstrap in `bootstrap_dir`, whose
-/// files_home is under the home.
+/// A temporary home holding `machine_id`, and a local-mode bootstrap named `bootstrap_file` in
+/// `bootstrap_dir`, whose files_home is under the home.
 struct Home {
     dir: TempDir,
     bootstrap_dir: PathBuf,
+    bootstrap_file: &'static str,
 }
 
 impl Home {
     fn new() -> Self {
         let dir = TempDir::new().expect("a temporary home");
         let bootstrap_dir = dir.path().to_path_buf();
-        let home = Self { dir, bootstrap_dir };
+        let home = Self {
+            dir,
+            bootstrap_dir,
+            bootstrap_file: "bootstrap.yaml",
+        };
         home.write();
         home
     }
@@ -135,7 +140,24 @@ impl Home {
         let dir = TempDir::new().expect("a temporary home");
         let bootstrap_dir = dir.path().join("config");
         std::fs::create_dir(&bootstrap_dir).expect("create the bootstrap directory");
-        let home = Self { dir, bootstrap_dir };
+        let home = Self {
+            dir,
+            bootstrap_dir,
+            bootstrap_file: "bootstrap.yaml",
+        };
+        home.write();
+        home
+    }
+
+    /// A home whose only bootstrap is a legacy `config.yaml`, with no sibling bootstrap.yaml.
+    fn with_legacy_config() -> Self {
+        let dir = TempDir::new().expect("a temporary home");
+        let bootstrap_dir = dir.path().to_path_buf();
+        let home = Self {
+            dir,
+            bootstrap_dir,
+            bootstrap_file: "config.yaml",
+        };
         home.write();
         home
     }
@@ -157,7 +179,7 @@ impl Home {
     }
 
     fn bootstrap_path(&self) -> PathBuf {
-        self.bootstrap_dir.join("bootstrap.yaml")
+        self.bootstrap_dir.join(self.bootstrap_file)
     }
 
     /// The production hub step on `run` with `role`, its paths asserted under the home.
@@ -454,6 +476,61 @@ fn api_key_adoption_failure_logs_and_continues() -> Result<()> {
         logged.contains("Local API key adoption failed: "),
         "the adoption failure is logged as a warning: {logged}"
     );
+    Ok(())
+}
+
+/// Ruling X7: the daemon installs a tracing sink only, so a legacy-bootstrap adoption skip must
+/// reach the startup logger (`gobby.lifecycle`) once, with Python's migration hint, and the start
+/// goes on.
+#[test]
+fn legacy_bootstrap_adoption_skip_warns_once_through_the_startup_logger() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let mut client = applied(&run)?;
+    insert_user(&mut client)?;
+    let home = Home::with_legacy_config();
+    let legacy = home.bootstrap_path();
+    assert!(
+        !home.path().join("bootstrap.yaml").exists(),
+        "the legacy config has no sibling bootstrap.yaml"
+    );
+    let legacy_before = std::fs::read(&legacy)?;
+    let mark = log_mark();
+
+    let result = start(&home, &run);
+
+    assert!(
+        matches!(result, Ok(StartOutcome::Admitted(_))),
+        "a skipped adoption does not stop the start: {}",
+        describe(&result)
+    );
+    let logged = captured_since(mark);
+    let prefix = format!(
+        "WARN gobby.lifecycle message=Skipping local API key adoption: {} is a legacy config \
+         with no sibling bootstrap.yaml; run `gobby install` to migrate to ",
+        legacy.display()
+    );
+    let skips: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains("Skipping local API key adoption"))
+        .collect();
+    assert_eq!(
+        skips.len(),
+        1,
+        "the skip is warned exactly once through the tracing sink: {logged}"
+    );
+    let skip = skips.first().copied().unwrap_or_default();
+    assert!(
+        skip.starts_with(&prefix) && skip.ends_with("bootstrap.yaml"),
+        "the warning is the startup logger's, with the migration hint: {logged}"
+    );
+    assert_eq!(
+        std::fs::read(&legacy)?,
+        legacy_before,
+        "the legacy config is not rewritten"
+    );
+    assert_eq!(count(&mut client, "SELECT count(*) FROM api_keys")?, 0);
     Ok(())
 }
 
