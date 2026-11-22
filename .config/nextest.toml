@@ -62,14 +62,18 @@ filter = 'package(gobby-daemon) & binary(suite) & test(/^native_ws_transport::/)
 test-group = 'gdaemon-native-ws'
 
 [[profile.default.overrides]]
-filter = 'package(gobby-core) & (test(schema::runner_tests) | binary(catalog_manifest_freshness) | binary(schema_contract))'
+# Applying the schema writes the shared hub roles (pg_authid), which the catalog
+# lock test takes NOWAIT, so every schema-applying test runs in this group.
+filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
 # Schema subprocesses share hub roles and must not inherit sibling capture pipes
 # while long apply tests run (the macOS FD_CLOEXEC race described above).
 # Node fixtures hold one advisory lock; schedule them before their bounded lock wait.
-filter = 'package(gobby-daemon) & (test(retention::tests::database) | (binary(suite) & (test(/^schema_cli::/) | test(/^cli_contract::/) | test(/^nodes::/) | test(/^node_internal_route::/))))'
+# The startup modules apply the schema to run databases, and the verify-loss
+# cases create a scratch schema on the hub; in parallel they time out on its locks.
+filter = 'package(gobby-daemon) & (test(retention::tests::database) | test(/^startup::hub::tests::verify_loss::/) | (binary(suite) & (test(/^schema_cli::/) | test(/^cli_contract::/) | test(/^nodes::/) | test(/^node_internal_route::/) | test(/^startup_hub::/) | test(/^startup_identity::/) | test(/^startup_no_worker::/) | test(/^startup_readiness_config::/) | test(/^startup_sequence::/))))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
