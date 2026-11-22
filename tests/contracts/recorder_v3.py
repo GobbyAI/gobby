@@ -882,6 +882,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=V3_DIR)
     parser.add_argument("--family")
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--cases")
+    parser.add_argument("--pins", action="store_true")
     args = parser.parse_args(argv)
     if args.reverse and args.family is None:
         parser.error("--reverse needs --family")

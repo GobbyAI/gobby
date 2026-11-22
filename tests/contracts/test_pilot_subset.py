@@ -1,0 +1,334 @@
+"""Subset recording, the shared-family skip, pin modules and the head-insensitive comparison.
+
+No daemon starts here. The subset tests read a synthetic corpus and drive the family recorder
+through a fake run database and daemon that count what was started; the recorder CLI tests
+replace the family recorder, the provider edge and the per-case run with fakes.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.contracts import (
+    corpus_v3,
+    pilot_compare,
+    pilot_replay,
+    recorder_v3,
+    recorder_v3_isolation,
+    recorder_v3_pins,
+)
+
+pytestmark = pytest.mark.unit
+
+FAMILY = "pilot_subset"
+OTHER = "pilot_other"
+EMPTY = "pilot_empty"
+UNSHARED = "pilot_single"
+FIRST, SECOND, THIRD, FOURTH = (f"pilot_subset_{part}" for part in ("a", "b", "c", "d"))
+FOREIGN = "pilot_other_e"
+HEAD_ONE, HEAD_TWO = "1" * 40, "2" * 40
+
+
+def _template(name: str, family: str = FAMILY, **extra: Any) -> dict[str, Any]:
+    return {
+        "schema_version": 3,
+        "name": name,
+        "kind": "http",
+        "family": family,
+        "credential": "none",
+        "request": {"method": "GET", "path": "/api/auth/status", "query": {}, "headers": {}},
+        **extra,
+    }
+
+
+TEMPLATES = (
+    _template(FIRST),
+    _template(SECOND, group="second"),
+    _template(THIRD),
+    _template(FOURTH),
+    _template(FOREIGN, family=OTHER),
+)
+FAMILIES = {name: {"parity": "proxy", "origin": "python"} for name in (FAMILY, OTHER, EMPTY)}
+MANIFEST = {
+    "schema_version": 3,
+    "cases": [f"{template['name']}.json" for template in TEMPLATES],
+    "families": FAMILIES,
+    "shared_families": [FAMILY, OTHER],
+}
+
+
+def _plan(**selection: Any) -> dict[str, list[str]]:
+    return pilot_replay.select_plan(TEMPLATES, MANIFEST, family=FAMILY, **selection).groups
+
+
+def test_subset_plan_keeps_only_the_named_cases_in_manifest_order() -> None:
+    assert _plan(cases=[FOURTH, FIRST]) == {FAMILY: [FIRST, FOURTH]}, (
+        "the subset is not the named cases in manifest order"
+    )
+
+
+def test_subset_plan_leaves_out_a_group_with_no_named_case() -> None:
+    assert _plan() == {FAMILY: [FIRST, THIRD, FOURTH], f"{FAMILY}/second": [SECOND]}
+    assert _plan(cases=[SECOND]) == {f"{FAMILY}/second": [SECOND]}, (
+        "a group none of whose cases is named is still planned"
+    )
+
+
+@pytest.mark.parametrize("name", ["pilot_subset_missing", FOREIGN], ids=["unknown", "foreign"])
+def test_subset_plan_refuses_an_unknown_or_foreign_name(name: str) -> None:
+    with pytest.raises(pilot_replay.SubsetError, match=name):
+        _plan(cases=[FIRST, name])
+
+
+def test_subset_plan_reverse_reverses_the_subset() -> None:
+    assert _plan(cases=[FIRST, THIRD, FOURTH], reverse=True) == {FAMILY: [FOURTH, THIRD, FIRST]}, (
+        "the reverse schedule does not reverse the named cases"
+    )
+
+
+def _write_corpus(root: Path, templates: tuple[dict[str, Any], ...] = TEMPLATES) -> Path:
+    (root / "templates").mkdir(parents=True)
+    for template in templates:
+        text = json.dumps(template)
+        (root / "templates" / f"{template['name']}.json").write_text(text)
+        (root / f"{template['name']}.json").write_text(text)
+    manifest = {**MANIFEST, "cases": [f"{template['name']}.json" for template in templates]}
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    return root
+
+
+class _FakeDaemon:
+    pid = 4242
+
+    def operator_headers(self) -> dict[str, str]:
+        return {}
+
+
+def test_family_recorder_starts_only_the_named_cases_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+    recorded: list[str] = []
+
+    @contextmanager
+    def fake_daemon(run: object, *, run_root: Path, startup: object = None) -> Iterator[Any]:
+        started.append(run_root.name)
+        yield _FakeDaemon()
+
+    @contextmanager
+    def fake_database() -> Iterator[object]:
+        yield object()
+
+    @contextmanager
+    def no_audit(home: Path, log: Path) -> Iterator[None]:
+        yield None
+
+    def fake_record(run: object, daemon: object, template: Mapping[str, Any], **_: Any) -> Any:
+        recorded.append(str(template["name"]))
+        return dict(template)
+
+    def no_seed(registry: object, daemon: object, run: object) -> None:
+        return None
+
+    monkeypatch.setattr(recorder_v3_isolation, "isolated_recorder_daemon", fake_daemon)
+    monkeypatch.setattr(recorder_v3_isolation, "observed_writes", no_audit)
+    monkeypatch.setattr(recorder_v3, "open_run_database", fake_database)
+    monkeypatch.setattr(recorder_v3, "record_template", fake_record)
+    monkeypatch.setattr(pilot_replay, "_seed_registry", no_seed)
+    monkeypatch.setattr(pilot_replay, "_recording_head", lambda: HEAD_ONE)
+    result = pilot_replay.record_family(
+        FAMILY,
+        corpus_dir=_write_corpus(tmp_path / "corpus"),
+        scratch=tmp_path / "scratch",
+        real_home=tmp_path / "home",
+        cases=[THIRD, FIRST],
+    )
+    assert len(started) == 1, f"{len(started)} group daemons started for one named group"
+    assert recorded == [FIRST, THIRD], "the recorder ran cases that were not named"
+    assert [case.name for case in result.cases] == [FIRST, THIRD]
+
+
+def _family_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def fake(family: str, **kwargs: Any) -> pilot_replay.FamilyRecording:
+        calls.append({"family": family, **kwargs})
+        return pilot_replay.FamilyRecording()
+
+    monkeypatch.setattr(pilot_replay, "record_family_to", fake)
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix: str(tmp_path / "scratch"))
+    return calls
+
+
+class _FakeEdge:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def start(self) -> None:
+        return None
+
+    def stop(self) -> None:
+        return None
+
+
+def _own_run_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    recorded: list[str] = []
+
+    def fake(template: Mapping[str, Any], **_: Any) -> dict[str, Any]:
+        recorded.append(str(template["name"]))
+        return dict(template)
+
+    monkeypatch.setattr(recorder_v3, "FakeEdge", _FakeEdge)
+    monkeypatch.setattr(recorder_v3, "record_in_own_run", fake)
+    return recorded
+
+
+def test_cases_flag_reaches_the_family_recorder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _family_calls(monkeypatch, tmp_path)
+    argv = ["--family", FAMILY, "--cases", f"{THIRD},{FIRST}", "--out", str(tmp_path / "out")]
+    assert recorder_v3.main(argv) == 0
+    assert [list(call.get("cases") or ()) for call in calls] == [[THIRD, FIRST]], (
+        "the named cases do not reach the family recorder"
+    )
+
+
+@pytest.mark.parametrize("flag", [["--cases", FIRST], ["--pins"]], ids=["cases", "pins"])
+def test_cases_and_pins_flags_need_a_family(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: list[str]
+) -> None:
+    calls = _family_calls(monkeypatch, tmp_path)
+    recorded = _own_run_calls(monkeypatch)
+    (tmp_path / "templates").mkdir()
+    argv = [*flag, "--templates", str(tmp_path / "templates"), "--out", str(tmp_path / "out")]
+    with pytest.raises(SystemExit):
+        recorder_v3.main(argv)
+    assert calls == [] and recorded == [], "a flag that needs a family recorded something"
+
+
+def test_pins_flag_writes_the_pin_module_and_records_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _family_calls(monkeypatch, tmp_path)
+    pinned: list[str] = []
+
+    def fake_pins(family: str, **_: Any) -> Path:
+        pinned.append(family)
+        return tmp_path / f"{family}.py"
+
+    monkeypatch.setattr(recorder_v3_pins, "write_pins", fake_pins)
+    assert recorder_v3.main(["--family", FAMILY, "--pins"]) == 0
+    assert pinned == [FAMILY], "--pins did not write the family's pin module"
+    assert calls == [], "--pins recorded the family"
+
+
+def test_run_without_a_family_skips_shared_family_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded = _own_run_calls(monkeypatch)
+    single = _template("pilot_single_x", family=UNSHARED)
+    corpus = _write_corpus(tmp_path / "corpus", (*TEMPLATES, single))
+    manifest = json.loads((corpus / "manifest.json").read_text())
+    monkeypatch.setattr(corpus_v3, "load_manifest", lambda directory: manifest)
+    argv = ["--templates", str(corpus / "templates"), "--out", str(tmp_path / "out")]
+    assert recorder_v3.main(argv) == 0
+    assert recorded == ["pilot_single_x"], "a shared-family template was recorded on its own"
+
+
+EXPECTED_PIN = '''"""Case files of the pilot_subset family in manifest order, written by the recorder's --pins."""
+
+PILOT_SUBSET: tuple[str, ...] = (
+    "pilot_subset_a.json",
+    "pilot_subset_b.json",
+    "pilot_subset_c.json",
+    "pilot_subset_d.json",
+)
+'''
+EXPECTED_EMPTY_PIN = '''"""Case files of the pilot_empty family in manifest order, written by the recorder's --pins."""
+
+PILOT_EMPTY: tuple[str, ...] = ()
+'''
+
+
+def test_pin_module_lists_the_family_case_files_in_manifest_order(tmp_path: Path) -> None:
+    corpus = _write_corpus(tmp_path / "corpus")
+    out = tmp_path / "pins"
+    written = recorder_v3_pins.write_pins(FAMILY, corpus_dir=corpus, out_dir=out)
+    assert written == out / f"{FAMILY}.py" and written.is_file(), "no pin module was written"
+    assert written.read_text() == EXPECTED_PIN, "the pin module text differs"
+    empty = recorder_v3_pins.write_pins(EMPTY, corpus_dir=corpus, out_dir=out)
+    assert empty.is_file(), "no pin module was written for a family with no case"
+    assert empty.read_text() == EXPECTED_EMPTY_PIN, "the empty pin module text differs"
+
+
+def test_pin_module_refuses_a_family_absent_from_the_manifest(tmp_path: Path) -> None:
+    corpus = _write_corpus(tmp_path / "corpus")
+    out = tmp_path / "pins"
+    with pytest.raises(recorder_v3_pins.PinError, match="pilot_absent"):
+        recorder_v3_pins.write_pins("pilot_absent", corpus_dir=corpus, out_dir=out)
+    assert not out.exists() or list(out.iterdir()) == [], "a refused family left a pin module"
+
+
+def _recorded(name: str, head: str, status: int = 200) -> dict[str, Any]:
+    return {
+        **_template(name),
+        "tags": [f"head:{head}", "scope:case"],
+        "response": {"status": status, "headers": {}, "body": {"ok": True}},
+    }
+
+
+def _recording_dirs(
+    root: Path, committed: list[dict[str, Any]], scratch: list[dict[str, Any]]
+) -> tuple[Path, Path]:
+    dirs = (root / "committed", root / "scratch")
+    for directory, cases in zip(dirs, (committed, scratch), strict=True):
+        directory.mkdir(parents=True)
+        for case in cases:
+            (directory / f"{case['name']}.json").write_text(json.dumps(case, indent=2) + "\n")
+    return dirs
+
+
+def test_compare_ignores_only_the_head_tag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    committed, scratch = _recording_dirs(
+        tmp_path, [_recorded(FIRST, HEAD_ONE)], [_recorded(FIRST, HEAD_TWO)]
+    )
+    report = pilot_compare.compare(committed, scratch, cases=[FIRST])
+    assert report.compared == (FIRST,), "the named case was not compared"
+    assert report.differences == (), "a head tag alone counts as a difference"
+    assert pilot_compare.main([str(committed), str(scratch), "--cases", FIRST]) == 0
+    assert capsys.readouterr().out == "", "an equal recording printed a difference"
+
+
+def test_compare_names_the_first_differing_pointer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    committed, scratch = _recording_dirs(
+        tmp_path,
+        [_recorded(FIRST, HEAD_ONE), _recorded(THIRD, HEAD_ONE)],
+        [_recorded(FIRST, HEAD_TWO, status=201), _recorded(THIRD, HEAD_TWO)],
+    )
+    argv = [str(committed), str(scratch), "--cases", f"{FIRST},{THIRD}"]
+    assert pilot_compare.main(argv) == 1, "a changed field compares equal"
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1, f"{len(lines)} lines printed for one differing case"
+    assert FIRST in lines[0] and "/response/status" in lines[0], "the pointer is not named"
+
+
+def test_compare_fails_on_a_missing_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    committed, scratch = _recording_dirs(tmp_path, [_recorded(FIRST, HEAD_ONE)], [])
+    assert pilot_compare.main([str(committed), str(scratch), "--cases", FIRST]) == 1, (
+        "a missing re-recording compares equal"
+    )
+    assert FIRST in capsys.readouterr().out, "the missing case is not named"

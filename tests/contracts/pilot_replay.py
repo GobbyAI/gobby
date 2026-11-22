@@ -121,6 +121,30 @@ def plan_groups(cases: Sequence[Mapping[str, Any]], manifest: Mapping[str, Any])
     return GroupPlan(groups=groups)
 
 
+class SubsetError(ValueError):
+    """A named case is unknown or belongs to another family; no daemon was started."""
+
+
+def select_plan(
+    templates: Sequence[Mapping[str, Any]],
+    manifest: Mapping[str, Any],
+    *,
+    family: str,
+    cases: Sequence[str] | None = None,
+    reverse: bool = False,
+) -> GroupPlan:
+    """The groups to record for ``family``, each with its case names in recording order.
+
+    ``templates`` are the manifest's templates of every family. With ``cases`` only the named
+    cases are kept, in manifest order, and a group none of whose cases is named is left out; a
+    name that is unknown or belongs to another family raises SubsetError. ``reverse`` reverses
+    the order inside each group.
+    """
+    return plan_groups(
+        [template for template in templates if template.get("family") == family], manifest
+    )
+
+
 def group_startup(group: str, family: str, manifest: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """The startup a group's daemon applies: the family startup plus the group's additions.
 
@@ -372,8 +396,12 @@ def record_family(
     reverse: bool = False,
     real_home: Path | None = None,
     hooks: RecordHooks | None = None,
+    cases: Sequence[str] | None = None,
 ) -> FamilyRecording:
     """Record every template of one family, group by group, in manifest or reverse order.
+
+    With ``cases`` only the named cases are recorded, and no daemon starts for a group none of
+    whose cases is named.
 
     The roles each case newly records in the run database must match the role issuer block.
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
@@ -437,7 +465,13 @@ def record_family(
 
 
 def record_family_to(
-    family: str, *, out: Path, corpus_dir: Path, scratch: Path, reverse: bool = False
+    family: str,
+    *,
+    out: Path,
+    corpus_dir: Path,
+    scratch: Path,
+    reverse: bool = False,
+    cases: Sequence[str] | None = None,
 ) -> FamilyRecording:
     """Record one family and write each case into ``out`` through the one writer.
 

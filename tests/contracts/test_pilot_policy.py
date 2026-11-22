@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import secrets
+import shutil
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -384,12 +385,56 @@ def test_daemon_side_entries_name_what_their_kind_calls() -> None:
     assert all(entry.get("argv") for entry in commands), "a run_command entry names no argv"
 
 
+def test_tasks_preflight_block_holds_one_options_pair_per_tasks_route() -> None:
+    routes = pilot_policy.load_policy()["routes"]
+    preflight = routes.get("tasks_http_preflight", [])
+    pairs = [(pair.get("method"), pair.get("route")) for pair in preflight]
+    templates = {pair["route"] for pair in routes["tasks_http"]}
+    assert {route for _method, route in pairs} == templates, (
+        "the preflight routes differ from the tasks route templates"
+    )
+    assert len(pairs) == len(set(pairs)), "the preflight block repeats a pair"
+    assert all(pair.get("method") == "OPTIONS" and pair.get("reason") for pair in preflight), (
+        "a preflight pair is not OPTIONS or carries no reason"
+    )
+
+
+def test_pct23_task_ref_matches_its_route_and_a_literal_hash_is_refused(tmp_path: Path) -> None:
+    literal = _case("synthetic_get_ref", "operator", "GET", "/api/tasks/#12")
+    _assert_refused(*_send(tmp_path / "literal", literal), "a literal # in the path")
+    encoded = _case("synthetic_get_ref", "operator", "GET", "/api/tasks/%2312")
+    counting, error = _send(tmp_path / "encoded", encoded)
+    assert error is None and len(counting.requests) == 1, "a %23 task ref does not match its route"
+
+
 def test_landed_block_regenerates_and_landed_cases_pass_policy(tmp_path: Path) -> None:
     policy = pilot_policy.load_policy()
     assert policy["landed"], "the landed block is empty"
     assert pilot_policy.landed_block() == policy["landed"], "the landed block does not regenerate"
+    _check_landed_templates(tmp_path)
+
+
+def test_landed_block_ignores_a_shared_family_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    templates = tmp_path / "templates"
+    shutil.copytree(pilot_policy.TEMPLATE_DIR, templates)
+    probe = _case("tasks_http_synthetic_browser_probe", "browser", "GET", "/api/tasks")
+    (templates / f"{probe['name']}.json").write_text(
+        json.dumps({"schema_version": 3, "family": "tasks_http", **probe})
+    )
+    monkeypatch.setattr(pilot_policy, "TEMPLATE_DIR", templates)
+    block = pilot_policy.landed_block()
+    assert block == pilot_policy.load_policy()["landed"], (
+        "a shared-family template entered the landed block"
+    )
+    _check_landed_templates(tmp_path / "run-root")
+
+
+def _check_landed_templates(tmp_path: Path) -> None:
+    """Send every landed http template through the policy as its recipe builds it."""
     run_root, operator = _run_root(tmp_path)
-    templates = sorted((CONTRACTS / "v3" / "templates").glob("*.json"))
+    templates = sorted(pilot_policy.TEMPLATE_DIR.glob("*.json"))
     for path in templates:
         template = json.loads(path.read_text())
         if template.get("kind") != "http":

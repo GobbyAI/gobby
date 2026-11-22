@@ -24,6 +24,7 @@ from gobby.utils.break_glass import break_glass_path
 from tests.contracts import (
     corpus_v3,
     normalizers_v3,
+    pilot_family,
     pilot_policy,
     pilot_replay,
     pilot_scan,
@@ -835,3 +836,122 @@ def test_fail_once_key_resolves_to_case_name_at_send() -> None:
     assert keys[0] != keys[1]
     assert json.loads(text) == template and "@fail_once_key@" in text, "the template changed"
     assert VALUELESS == {"none", "invalid:bearer_empty"}
+
+
+# A synthetic stand-in for a bundled definition name that is also a plain English word.
+SCAN_WORD = "lanternfish"
+
+
+def _tool_answer(tool: str, *, mentions: bool) -> dict[str, Any]:
+    """A discovery answer whose brief, description and schema text mention the word or not."""
+    text = f"Marks the {SCAN_WORD} step." if mentions else "Marks one step."
+    if tool == "list_tools":
+        return {"success": True, "tools": [{"name": "synthetic_mark", "brief": text}]}
+    schema = {"type": "object", "properties": {"step": {"type": "string", "description": text}}}
+    entry = {"name": "synthetic_mark", "description": text, "inputSchema": schema}
+    return {"success": True, "tool": entry}
+
+
+def _discovery_case(
+    name: str,
+    tool: str,
+    *,
+    text_mentions: bool = True,
+    structured_mentions: bool = True,
+    arguments: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """A /mcp discovery case carrying its answer twice: as text content and as structured content."""
+    text = json.dumps(_tool_answer(tool, mentions=text_mentions), indent=2)
+    result = {
+        "content": [{"type": "text", "text": text}],
+        "isError": False,
+        "structuredContent": _tool_answer(tool, mentions=structured_mentions),
+    }
+    return {
+        "schema_version": 3,
+        "name": name,
+        "kind": "mcp",
+        "family": FAMILY,
+        "backend": "up",
+        "credential": "operator",
+        "ledger_key": f"MCP HTTP gobby:{tool}",
+        "invocation": {
+            "transport": "http",
+            "server": "gobby",
+            "tool": tool,
+            "arguments": dict(arguments or {"server_name": "synthetic-tools"}),
+        },
+        "response": {"jsonrpc": "2.0", "id": 2, "result": result},
+        "mask": [],
+    }
+
+
+def _name_scan_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cases: list[dict[str, Any]]
+) -> list[str]:
+    """The case names the family name scan flags, over a synthetic corpus and name list."""
+    corpus = tmp_path / "v3"
+    corpus.mkdir(parents=True)
+    for case in cases:
+        (corpus / f"{case['name']}.json").write_text(json.dumps(case, indent=2) + "\n")
+    manifest = {
+        "schema_version": 3,
+        "cases": [f"{case['name']}.json" for case in cases],
+        "families": {FAMILY: {"parity": "proxy", "origin": "python"}},
+    }
+    (corpus / "manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(pilot_family, "V3_DIR", corpus)
+    monkeypatch.setattr(pilot_family, "MANIFEST_PATH", corpus / "manifest.json")
+    monkeypatch.setattr(pilot_family, "bundled_definition_names", lambda: {SCAN_WORD})
+    findings = pilot_family.bundled_name_findings(cases, (FAMILY,))
+    names = [str(case["name"]) for case in cases]
+    return [name for name in names if any(f"{name}.json" in finding for finding in findings)]
+
+
+def test_discovery_text_is_exempt_from_the_name_scan_and_other_answers_are_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schema = _discovery_case("pilot_probe_schema_mentions", "get_tool_schema")
+    rest = _case("pilot_probe_rest_mentions", kind="mcp")
+    rest.pop("request")
+    rest["ledger_key"] = "MCP synthetic-tools:describe"
+    rest["invocation"] = {
+        "transport": "rest",
+        "server": "synthetic-tools",
+        "tool": "describe",
+        "arguments": {},
+    }
+    rest["response"] = {
+        "status": 200,
+        "headers": {},
+        "body": _tool_answer("get_tool_schema", mentions=True),
+    }
+    flagged = _name_scan_flags(tmp_path, monkeypatch, [schema, rest])
+    assert flagged == ["pilot_probe_rest_mentions"], (
+        "the exemption does not cover discovery text only"
+    )
+
+
+def test_discovery_exemption_blanks_the_structured_copy_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    structured = _discovery_case(
+        "pilot_probe_structured_mentions", "get_tool_schema", text_mentions=False
+    )
+    flagged = _name_scan_flags(tmp_path, monkeypatch, [structured])
+    assert flagged == [], "the structured copy of a discovery answer is still scanned"
+
+
+def test_discovery_request_arguments_are_still_name_scanned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listing = _discovery_case("pilot_probe_listing_mentions", "list_tools")
+    asked = _discovery_case(
+        "pilot_probe_request_mentions",
+        "get_tool_schema",
+        arguments={"server_name": "synthetic-tools", "tool_name": SCAN_WORD},
+    )
+    flagged = _name_scan_flags(tmp_path, monkeypatch, [listing, asked])
+    assert flagged == ["pilot_probe_request_mentions"], (
+        "a discovery request's arguments are exempt from the name scan"
+    )
