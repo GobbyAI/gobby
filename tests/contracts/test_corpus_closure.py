@@ -55,8 +55,9 @@ LAND_FACTS = (
     "candidate_contains_integration_base",
     "integration_path_grant",
 )
-# Subjects with no allowed form, each recorded once as blocked.
-BLOCKED_ONLY = ("nonblock_effect", "when_exception")
+# Subjects with no allowed form, each recorded once as blocked. A closure rule whose effect is
+# not a block is refused when it is stored, so closure never sees one and no case records it.
+BLOCKED_ONLY = ("when_exception",)
 CLOSE_REFUSALS = (
     "task_not_found",
     "no_session_context",
@@ -65,10 +66,7 @@ CLOSE_REFUSALS = (
     "task_protected",
     "close_state_changed",
 )
-SPECIAL_RULES = {
-    "synthetic-nonblock-effect": "synthetic-closer-nonblock",
-    "synthetic-raises-when": "synthetic-closer-raises",
-}
+SPECIAL_RULES = {"synthetic-raises-when": "synthetic-closer-raises"}
 CLOSER_SEATS = ("synthetic-closer", "synthetic-noland")
 EXPECTED_AGENTS = {"default", *CLOSER_SEATS, *SPECIAL_RULES.values()}
 POLICY_VARIABLE = "project_policy"
@@ -174,7 +172,7 @@ def test_closure_definitions_declared_and_inventory_holds(tmp_path: Path) -> Non
     assert names, "the closure startup declares no rule"
     stray = sorted(n for n in names if not n.startswith("synthetic-"))
     assert not stray, f"closure rules outside the synthetic names: {stray}"
-    assert set(SPECIAL_RULES) <= names, "the two special closure rules are not declared"
+    assert set(SPECIAL_RULES) <= names, "the special closure rule is not declared"
     check = pilot_family.check_inventory(entry, tmp_path)
     assert check.undeclared == (), f"undeclared rows after the closure startup: {check.undeclared}"
     assert check.control_flagged, "the inventory check misses an undeclared row"
@@ -235,7 +233,7 @@ def test_closure_rule_seats_are_disjoint() -> None:
     entry = pilot_family.startup("closure")
     agents = {str(a["name"]): a for a in pilot_family.definitions(entry, "agents")}
     rules = {str(rule["name"]): rule["definition"] for rule in _rules(entry)}
-    assert set(SPECIAL_RULES) <= set(rules), "the special closure rules are not declared"
+    assert set(SPECIAL_RULES) <= set(rules), "the special closure rule is not declared"
     names = sorted(rules)
     for seat in CLOSER_SEATS:
         for name in _selected(agents[seat], names):

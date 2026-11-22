@@ -314,12 +314,14 @@ def test_canary_redacted_in_body_and_header_in_every_form() -> None:
         base64.urlsafe_b64encode(raw).decode(),
         base64.urlsafe_b64encode(raw).decode().rstrip("="),
     )
-    for form in forms:
+    for index, form in enumerate(forms):
         answer = {"body": f"before {form} after", "headers": {"x-canary": form}}
-        assert registry.redact(answer) == {
+        # Compared first: a failure names the form by its index and never prints the canary.
+        redacted = registry.redact(answer) == {
             "body": f"before {marker} after",
             "headers": {"x-canary": marker},
-        }, "a form of the canary survives in a body or a header"
+        }
+        assert redacted, f"canary form {index} survives in a body or a header"
 
 
 def test_grant_file_capture_is_path_only_and_declared_leaves_registered(tmp_path: Path) -> None:
@@ -400,9 +402,11 @@ def test_scan_refuses_each_bad_fixture_and_passes_corpus() -> None:
         "secret key": '{"api_key": "plain-value"}',
     }
     for shape, text in bad.items():
-        assert pilot_scan.find_shapes(text), f"the scan passes a {shape}"
-    for value in _seal_values():
-        assert pilot_scan.find_shapes(f'{{"v": {json.dumps(value)}}}'), "a seal value passes"
+        refused = bool(pilot_scan.find_shapes(text))  # compared first: the text is never printed
+        assert refused, f"the scan passes a {shape}"
+    for index, value in enumerate(_seal_values()):
+        refused = bool(pilot_scan.find_shapes(f'{{"v": {json.dumps(value)}}}'))
+        assert refused, f"seal value {index} passes"
     assert pilot_scan.scanned_dirs(), "the scan covers no directory"
     assert pilot_scan.scan_dirs() == [], "the committed corpus does not pass the scan"
 

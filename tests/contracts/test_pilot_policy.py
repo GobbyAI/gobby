@@ -583,7 +583,7 @@ def test_closed_blocks_are_complete_and_agree() -> None:
         assert name in issuers[kind], f"{name} is not a {kind} issuer"
     assert len(policy["backend_twins"]) == 8, "the backend twin shapes differ from their pin"
     cannot = policy["cannot_record"]
-    assert len(cannot) == 34 and all(row["item"] and row["owner"] for row in cannot)
+    assert len(cannot) == 35 and all(row["item"] and row["owner"] for row in cannot)
     seams = [row for row in cannot if "rest_cases" in row]
     assert len(seams) == 3 and {n for row in seams for n in row["rest_cases"]} <= set(gateway)
     grant_rows = next(row["rows"] for row in cannot if "rows" in row)

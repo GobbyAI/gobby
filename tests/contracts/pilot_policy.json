@@ -2174,6 +2174,11 @@
         "GET /api/llm/vision/status",
         "GET /api/voice/status"
       ]
+    },
+    {
+      "item": "A closure rule whose effect is not a block",
+      "reason": "The definition is refused at storage, so closure never sees such a rule",
+      "owner": "none: the storage refusal is the behaviour, and the rules corpus records rule validation"
     }
   ],
   "path_arguments": [

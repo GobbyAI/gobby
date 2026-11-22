@@ -504,6 +504,66 @@ def test_manifest_startup_accepts_definitions_and_refuses_unknown_kind(tmp_path:
     assert isinstance(group, str) and "wizards" in group, "a group's unknown kind is accepted"
 
 
+PILOT_STARTUP = {
+    "mcp_servers": [
+        {
+            "name": "corpus-stdio",
+            "transport": "stdio",
+            "command": "@python@",
+            "args": ["-I", "@fixtures@/gateway/fixture_mcp_server.py"],
+        }
+    ],
+    "break_glass": True,
+    "git_histories": {
+        "base": {
+            "commits": [
+                {"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "x\n"}}
+            ],
+            "expected_shas": ["0" * 40],
+        }
+    },
+    "sql": ["synthetic_trigger.sql"],
+}
+BAD_PILOT_SHAPES: dict[str, Any] = {
+    "mcp_servers": [{"name": "corpus-stdio", "transport": "stdio", "url": "http://x"}],
+    "break_glass": "yes",
+    "git_histories": {"base": {"commits": [], "expected_shas": ["abc"]}},
+    "sql": ["../outside.sql"],
+}
+
+
+def test_loader_and_applier_agree_on_the_startup_key_set() -> None:
+    landed = {"config", "channels", "secrets"}
+    expected = landed | recorder_v3_startup.PILOT_STARTUP_KEYS
+    assert corpus_v3.STARTUP_KEYS == expected, (
+        f"the loader keys {sorted(corpus_v3.STARTUP_KEYS)} differ from {sorted(expected)}"
+    )
+
+
+@pytest.mark.parametrize("key", sorted(PILOT_STARTUP))
+def test_manifest_accepts_each_pilot_startup_key_in_a_family_and_a_group(
+    tmp_path: Path, key: str
+) -> None:
+    case = _case("pilot_probe_startup")
+    entry = {key: PILOT_STARTUP[key]}
+    family = _load(tmp_path / "family", [case], startup={FAMILY: entry})
+    assert isinstance(family, list), f"a family startup with {key} is refused: {family}"
+    grouped = {FAMILY: {"variant": entry}}
+    group = _load(tmp_path / "group", [case], groups=grouped)
+    assert isinstance(group, list), f"a group addition with {key} is refused: {group}"
+
+
+@pytest.mark.parametrize("key", sorted(BAD_PILOT_SHAPES))
+def test_manifest_refuses_a_misshapen_pilot_startup_key(tmp_path: Path, key: str) -> None:
+    case = _case("pilot_probe_startup")
+    entry = {key: BAD_PILOT_SHAPES[key]}
+    family = _load(tmp_path / "family", [case], startup={FAMILY: entry})
+    assert isinstance(family, str) and key in family, f"a misshapen {key} startup is accepted"
+    grouped = {FAMILY: {"variant": entry}}
+    group = _load(tmp_path / "group", [case], groups=grouped)
+    assert isinstance(group, str) and key in group, f"a misshapen {key} group is accepted"
+
+
 def test_group_startup_adds_its_definitions_to_the_family_startup() -> None:
     family = {"definitions": {"rules": [{"name": "synthetic-a"}], "agents": [{"name": "default"}]}}
     added = {"definitions": {"rules": [{"name": "synthetic-b", "source": "custom"}]}}

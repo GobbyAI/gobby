@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from tests.contracts.http_corpus import (
@@ -46,7 +46,26 @@ TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded"
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
-STARTUP_KEYS = frozenset({"config", "channels", "secrets", "definitions"})
+# The last five are the pilot keys the startup applier owns; the first three are applied as landed.
+STARTUP_KEYS = frozenset(
+    {
+        "config",
+        "channels",
+        "secrets",
+        "definitions",
+        "mcp_servers",
+        "break_glass",
+        "git_histories",
+        "sql",
+    }
+)
+# One startup MCP server: the keys it may name, each passed to the server manager's upsert.
+STARTUP_MCP_KEYS = frozenset(
+    {"name", "transport", "command", "args", "enabled", "description", "connect_timeout"}
+)
+GIT_HISTORY_KEYS = frozenset({"commits", "expected_shas"})
+GIT_COMMIT_KEYS = frozenset({"branch", "message", "files"})
+_SHA_TEXT = re.compile(r"[0-9a-f]{40}")
 # The definition kinds of a pilot startup entry; each item names itself and carries its body.
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
@@ -666,6 +685,85 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     for row in channels:
         _check_startup_channel(row, set(secrets), label)
     _check_startup_definitions(entry.get("definitions", {}), family, label)
+    if not isinstance(entry.get("break_glass", True), bool):
+        raise CorpusError(f"{label}: startup {family!r} break_glass must be true or false")
+    _check_startup_mcp_servers(entry.get("mcp_servers", []), family, label)
+    _check_startup_git_histories(entry.get("git_histories", {}), family, label)
+    sql = entry.get("sql", [])
+    if not isinstance(sql, list) or not all(_relative_file(name, ".sql") for name in sql):
+        raise CorpusError(
+            f"{label}: startup {family!r} sql must list relative .sql seed file names"
+        )
+
+
+def _relative_file(name: Any, suffix: str = "") -> bool:
+    """A non-empty relative path that stays below its base directory."""
+    if not isinstance(name, str) or not name or not name.endswith(suffix):
+        return False
+    path = PurePosixPath(name)
+    return not path.is_absolute() and ".." not in path.parts and "\\" not in name
+
+
+def _git_commit_shaped(commit: Any) -> bool:
+    """One history commit: exactly a branch, a message and relative file paths mapped to text."""
+    if not isinstance(commit, dict) or set(commit) != GIT_COMMIT_KEYS:
+        return False
+    named = all(isinstance(commit[key], str) and commit[key] for key in ("branch", "message"))
+    files = commit["files"]
+    return (
+        named
+        and isinstance(files, dict)
+        and all(_relative_file(path) and isinstance(text, str) for path, text in files.items())
+    )
+
+
+def _check_startup_mcp_servers(servers: Any, family: str, label: str) -> None:
+    """Startup MCP servers: named rows with a transport and only the listed keys."""
+    if not isinstance(servers, list):
+        raise CorpusError(f"{label}: startup {family!r} mcp_servers must be a list")
+    for row in servers:
+        if not isinstance(row, dict) or not set(row) <= STARTUP_MCP_KEYS:
+            raise CorpusError(
+                f"{label}: startup {family!r} mcp_servers rows take only {sorted(STARTUP_MCP_KEYS)}"
+            )
+        named = all(isinstance(row.get(key), str) and row[key] for key in ("name", "transport"))
+        args = row.get("args", [])
+        typed = (
+            isinstance(row.get("command", ""), str)
+            and isinstance(args, list)
+            and all(isinstance(arg, str) for arg in args)
+            and isinstance(row.get("enabled", True), bool)
+            and isinstance(row.get("description", ""), str)
+            and isinstance(row.get("connect_timeout", 0), int | float)
+        )
+        if not (named and typed):
+            raise CorpusError(
+                f"{label}: startup {family!r} mcp_servers rows need a name, a transport "
+                "and typed values"
+            )
+
+
+def _check_startup_git_histories(histories: Any, family: str, label: str) -> None:
+    """Startup git histories: named commit lists with the SHAs each history must produce."""
+    if not isinstance(histories, dict):
+        raise CorpusError(f"{label}: startup {family!r} git_histories must be an object")
+    for name, history in histories.items():
+        where = f"{label}: startup {family!r} git_histories {name!r}"
+        if not isinstance(history, dict) or set(history) != GIT_HISTORY_KEYS:
+            raise CorpusError(f"{where} needs exactly {sorted(GIT_HISTORY_KEYS)}")
+        commits, shas = history["commits"], history["expected_shas"]
+        if not isinstance(commits, list) or not commits:
+            raise CorpusError(f"{where} needs a non-empty commits list")
+        if not all(_git_commit_shaped(commit) for commit in commits):
+            raise CorpusError(
+                f"{where} commits need a branch, a message and relative files mapped to text"
+            )
+        if (
+            not isinstance(shas, list)
+            or not shas
+            or not all(isinstance(sha, str) and _SHA_TEXT.fullmatch(sha) for sha in shas)
+        ):
+            raise CorpusError(f"{where} expected_shas must list 40-hex commit SHAs")
 
 
 def _check_startup_definitions(definitions: Any, family: str, label: str) -> None:
