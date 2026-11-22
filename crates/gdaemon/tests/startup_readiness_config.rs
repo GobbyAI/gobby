@@ -869,14 +869,11 @@ fn dollar_brace_is_not_expanded() -> Result<()> {
         return Ok(());
     };
     let home = home(Kek::Vector);
-    seeded(&run, &[(HOST_KEY, &json_string("${HOME}"))])?;
+    seeded(&run, &[(GRAPH_KEY, &json_string("${HOME}"))])?;
     let result = read(run.url(), home.path());
 
     assert_eq!(
-        result
-            .as_ref()
-            .ok()
-            .map(|config| config.falkor_host.clone()),
+        result.as_ref().ok().map(|config| config.graph.clone()),
         Some("${HOME}".to_owned()),
         "a stored value is used as written"
     );
