@@ -927,7 +927,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             case = record_in_own_run(
                 document, scratch=scratch, startup=startup, edge=edge, registry=registry
             )
-            pilot_writer.write_committed(args.out / f"{case['name']}.json", case, registry=registry)
+            target = args.out / f"{case['name']}.json"
+            pilot_writer.write_committed(target, case, registry=registry, scratch_root=args.out)
             print(f"recorded {case['name']}", file=sys.stderr)
     finally:
         edge.stop()

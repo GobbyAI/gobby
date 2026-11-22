@@ -4,6 +4,8 @@
 module or a vector, and refuses to write, leaving no file behind, when the serialized text still
 holds a registered or confined value in any of its forms or any shape the corpus scan refuses.
 ``TARGET_DIRS`` lists every directory the writer can target; the scan covers exactly that list.
+A path outside that list is refused too, unless the caller names a scratch root outside the
+checkout that holds it (a recording made only to be compared, never committed).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ TARGET_DIRS: tuple[Path, ...] = (
     CONTRACTS_DIR / "gateway",
     CONTRACTS_DIR / "comms" / "edge",
     CONTRACTS_DIR / "realdata",
+    CONTRACTS_DIR / "v3_pins",
     CONTRACTS_DIR / "secret_dispositions.json",
     CONTRACTS_DIR / "pilot_policy.json",
     CONTRACTS_DIR / "pilot_normalizer_vectors.json",
@@ -61,8 +64,36 @@ def refusals(path: Path, payload: Any, *, registry: SecretRegistry) -> list[str]
     return lines
 
 
-def write_committed(path: Path, payload: Any, *, registry: SecretRegistry) -> None:
-    """Write ``payload`` at ``path``, or raise WriteRefusedError and write nothing."""
+def target_refusal(path: Path, *, scratch_root: Path | None = None) -> str | None:
+    """Why ``path`` is no place the writer may write, or None when it is one.
+
+    Paths are compared resolved, by components. ``path`` must lie under a ``TARGET_DIRS`` entry,
+    or under ``scratch_root`` when that root lies outside the checkout.
+    """
+    resolved = path.resolve()
+    if any(resolved.is_relative_to(target.resolve()) for target in TARGET_DIRS):
+        return None
+    relative = _relative(path)
+    if scratch_root is None:
+        return f"{relative}: outside the writer's targets"
+    root = scratch_root.resolve()
+    if root.is_relative_to(pilot_scan.REPO_ROOT.resolve()):
+        return f"{relative}: the scratch root lies inside the checkout"
+    if not resolved.is_relative_to(root):
+        return f"{relative}: outside the writer's targets and the scratch root"
+    return None
+
+
+def write_committed(
+    path: Path, payload: Any, *, registry: SecretRegistry, scratch_root: Path | None = None
+) -> None:
+    """Write ``payload`` at ``path``, or raise WriteRefusedError and write nothing.
+
+    ``path`` must lie under a target, or under ``scratch_root`` outside the checkout.
+    """
+    misplaced = target_refusal(path, scratch_root=scratch_root)
+    if misplaced is not None:
+        raise WriteRefusedError(misplaced)
     found = refusals(path, payload, registry=registry)
     if found:
         raise WriteRefusedError("; ".join(found))

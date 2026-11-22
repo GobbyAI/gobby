@@ -496,7 +496,7 @@ def record_family_to(
 
     def write(entry: RecordedCase, daemon: RecorderDaemon) -> None:
         path = out / f"{entry.name}.json"
-        pilot_writer.write_committed(path, entry.case, registry=registries[0])
+        pilot_writer.write_committed(path, entry.case, registry=registries[0], scratch_root=out)
 
     return record_family(
         family,

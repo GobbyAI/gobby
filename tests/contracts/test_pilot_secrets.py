@@ -64,6 +64,7 @@ EXPECTED_TARGETS = {
     CONTRACTS / "gateway",
     CONTRACTS / "comms" / "edge",
     CONTRACTS / "realdata",
+    CONTRACTS / "v3_pins",
     CONTRACTS / "secret_dispositions.json",
     CONTRACTS / "pilot_policy.json",
     CONTRACTS / "pilot_normalizer_vectors.json",
@@ -132,10 +133,14 @@ def test_writer_refuses_registry_value_and_leaves_no_file(tmp_path: Path) -> Non
     value = secrets.token_urlsafe(32)
     registry.register(value, "probe")
     path = tmp_path / "case.json"
-    with pytest.raises(WriteRefusedError):
-        pilot_writer.write_committed(path, {"body": {"note": value}}, registry=registry)
+    with pytest.raises(WriteRefusedError, match="registered probe value"):
+        pilot_writer.write_committed(
+            path, {"body": {"note": value}}, registry=registry, scratch_root=tmp_path
+        )
     assert list(tmp_path.iterdir()) == [], "a refused write left a file behind"
-    pilot_writer.write_committed(path, {"body": {"note": placeholder("probe")}}, registry=registry)
+    pilot_writer.write_committed(
+        path, {"body": {"note": placeholder("probe")}}, registry=registry, scratch_root=tmp_path
+    )
     assert path.read_text() == pilot_writer.serialize({"body": {"note": placeholder("probe")}})
 
 
@@ -165,6 +170,25 @@ def test_writer_targets_include_the_pin_directory() -> None:
     assert pilot_writer.refusals(pin_module, "PILOT = ()\n", registry=SecretRegistry()) == [], (
         "a plain pin module is refused in the pin directory"
     )
+
+
+def test_writer_scratch_root_admits_only_its_own_tree_outside_the_checkout(
+    tmp_path: Path,
+) -> None:
+    scratch, other = tmp_path / "scratch", tmp_path / "other"
+    plain = {"body": {"note": "plain"}}
+    inside = scratch / "case.json"
+    pilot_writer.write_committed(inside, plain, registry=SecretRegistry(), scratch_root=scratch)
+    assert inside.exists(), "a path under the scratch root was not written"
+    for path, root in (
+        (other / "case.json", scratch),
+        (scratch / ".." / "other" / "escape.json", scratch),
+        (CONTRACTS / "scratch_probe" / "case.json", CONTRACTS / "scratch_probe"),
+    ):
+        with pytest.raises(WriteRefusedError, match="outside|inside the checkout"):
+            pilot_writer.write_committed(path, plain, registry=SecretRegistry(), scratch_root=root)
+        assert not path.exists(), "a refused write left a file behind"
+    assert not (CONTRACTS / "scratch_probe").exists(), "a refused write made a directory"
 
 
 def test_scan_covers_exactly_writer_target_dirs() -> None:
@@ -557,11 +581,16 @@ def test_request_template_with_secret_refused(tmp_path: Path) -> None:
     template = {
         "request": {"method": "GET", "path": "/api/auth/status", "headers": {"X-Note": value}}
     }
-    with pytest.raises(WriteRefusedError):
-        pilot_writer.write_committed(templates / "probe.json", template, registry=registry)
+    with pytest.raises(WriteRefusedError, match="registered"):
+        pilot_writer.write_committed(
+            templates / "probe.json", template, registry=registry, scratch_root=tmp_path
+        )
     header = {"request": {"headers": {"Authorization": placeholder("probe")}}}
-    with pytest.raises(WriteRefusedError):
-        pilot_writer.write_committed(templates / "header.json", header, registry=registry)
+    with pytest.raises(WriteRefusedError) as refused:
+        pilot_writer.write_committed(
+            templates / "header.json", header, registry=registry, scratch_root=tmp_path
+        )
+    assert "outside" not in str(refused.value), "the header template is refused by its place"
     assert list(templates.iterdir()) == [], "a refused template was written"
 
 

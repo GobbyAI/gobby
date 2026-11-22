@@ -38,6 +38,9 @@ def stop_daemon_tree(pid: int, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> N
         root.send_signal(signal.SIGTERM)
     except psutil.NoSuchProcess:
         pass
+    except (psutil.AccessDenied, PermissionError):
+        _stop_group(root, timeout=timeout)
+        return
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if _exited(root) or (runners and all(_exited(runner) for runner in runners)):
@@ -47,7 +50,7 @@ def stop_daemon_tree(pid: int, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> N
     for process in stragglers:
         try:
             process.kill()
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
             pass
     psutil.wait_procs(stragglers, timeout=REAP_SECONDS)
 
@@ -69,11 +72,14 @@ def _exited(process: psutil.Process) -> bool:
 
 
 def _stop_group(root: psutil.Process, *, timeout: float) -> None:
-    """Signal the root, wait for it up to ``timeout``, then kill what is left of its group."""
+    """Signal the root, wait for it up to ``timeout``, then kill what is left of its group.
+
+    A denied signal skips the wait: the group kill still runs.
+    """
     try:
         root.send_signal(signal.SIGTERM)
         root.wait(timeout=timeout)
-    except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+    except (psutil.NoSuchProcess, psutil.TimeoutExpired, psutil.AccessDenied, PermissionError):
         pass
     try:
         os.killpg(root.pid, signal.SIGKILL)

@@ -156,7 +156,7 @@ def _blank_text_content(item: Any) -> Any:
         parsed = json.loads(text)
     except ValueError:
         return item
-    return {**item, "text": json.dumps(_blank_discovery_text(parsed))}
+    return {**item, "text": json.dumps(_blank_discovery_text(parsed), ensure_ascii=False)}
 
 
 def name_scan_copy(case: Mapping[str, Any]) -> Mapping[str, Any]:

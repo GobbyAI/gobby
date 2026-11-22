@@ -49,5 +49,7 @@ def write_pins(
         if json.loads((corpus_dir / "templates" / str(name)).read_text()).get("family") == family
     ]
     path = out_dir / f"{family}.py"
-    pilot_writer.write_committed(path, pin_text(family, file_names), registry=SecretRegistry())
+    pilot_writer.write_committed(
+        path, pin_text(family, file_names), registry=SecretRegistry(), scratch_root=out_dir
+    )
     return path
