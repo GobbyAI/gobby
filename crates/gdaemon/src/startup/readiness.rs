@@ -43,6 +43,8 @@ const DEFAULT_FALKOR_HOST: &str = "127.0.0.1";
 const DEFAULT_GRAPH: &str = "gobby_kg";
 const SECRET_REFERENCE_PREFIX: &str = "$secret:";
 const FALKOR_INVALID: &str = "FalkorDB configuration is invalid";
+/// What `Debug` prints in place of a FalkorDB host that is not a bare host.
+const INVALID_HOST_SHOWN: &str = "<invalid FalkorDB host>";
 const SCHEMA_MISSING: &str = "hub schema is missing or unreadable; run gobby start";
 const READ_FAILED: &str = "configuration read failed; see the daemon log";
 const PG_FAILED: &str = "Managed PostgreSQL readiness check failed: ";
@@ -120,11 +122,17 @@ impl ReadinessConfig {
 
 impl fmt::Debug for ReadinessConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An invalid host may carry a credential or other secret, so only a bare host is shown.
+        let host = if bare_host(&self.falkor_host) {
+            self.falkor_host.as_str()
+        } else {
+            INVALID_HOST_SHOWN
+        };
         formatter
             .debug_struct("ReadinessConfig")
             .field("test_mode", &self.test_mode)
             .field("qdrant_url", &self.qdrant_url.as_deref().map(display_url))
-            .field("falkor_host", &self.falkor_host)
+            .field("falkor_host", &host)
             .field("falkor_port", &self.falkor_port)
             .field("falkor_password", &self.falkor_password)
             .field("graph", &self.graph)
@@ -154,13 +162,25 @@ pub fn check_present_values(values: &BTreeMap<String, Option<String>>) -> Result
     Ok(())
 }
 
-/// A present value the resolvers use as given: not blank, no secret marker, a port that is a `u16`.
+/// A present value the resolvers use as given: not blank, no secret marker, a port that is a `u16`
+/// and a host that is a bare host.
 fn usable(key: &str, value: Option<&str>) -> bool {
     value.is_some_and(|text| {
         !text.trim().is_empty()
             && !contains_secret_marker(text)
             && (key != FALKOR_PORT_KEY || text.parse::<u16>().is_ok())
+            && (key != FALKOR_HOST_KEY || bare_host(text))
     })
+}
+
+/// A host name or address alone: no userinfo, scheme, path, query, fragment or whitespace.
+fn bare_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || matches!(character, '@' | '/' | '\\' | '?' | '#')
+        })
 }
 
 /// Reads the configuration readiness checks.
@@ -362,7 +382,7 @@ pub async fn run_readiness(
     run_readiness_with_deadline(config, probes, DEADLINE).await
 }
 
-/// Skips for `test_mode`, runs the two pre-checks, then attempts until one passes or `deadline`
+/// Skips for `test_mode`, runs the host, Qdrant and credential pre-checks, then attempts until one passes or `deadline`
 /// has passed. The error is always one of the fixed texts.
 pub async fn run_readiness_with_deadline(
     config: &ReadinessConfig,
@@ -371,6 +391,9 @@ pub async fn run_readiness_with_deadline(
 ) -> Result<(), String> {
     if config.test_mode {
         return Ok(());
+    }
+    if !bare_host(&config.falkor_host) {
+        return Err(FALKOR_INVALID.to_owned());
     }
     let Some(url) = config.qdrant_url.as_deref() else {
         return Err("Qdrant configuration is missing; run `gobby install`".to_owned());
