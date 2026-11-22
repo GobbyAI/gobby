@@ -142,9 +142,9 @@ def test_proof_shaped_value_in_unlabelled_capture_refused(tmp_path: Path) -> Non
     value = _proof_value()
     target = tmp_path / "case.json"
     capture = {"side_effects": [{"recorded": [{"unlabelled": value}]}]}
-    with pytest.raises(pilot_writer.WriteRefusedError) as refused:
+    with pytest.raises(pilot_writer.WriteRefusedError) as raised:
         pilot_writer.write_committed(target, capture, registry=registry, scratch_root=tmp_path)
-    assert "outside" not in str(refused.value), "the capture is refused by its place"
+    assert "outside" not in str(raised.value), "the capture is refused by its place"
     assert not target.exists(), "a refused write left a file behind"
     for place, payload in _four_places(value).items():
         refused = _refused(payload, registry)
