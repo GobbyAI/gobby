@@ -569,3 +569,78 @@ def test_corpus_scan_refuses_a_yaml_file_that_does_not_parse(
         yaml.safe_load(text)
     with pytest.raises(ValueError, match=YAML_FIXTURE):
         _yaml_scan(tmp_path, monkeypatch, text)
+
+
+def test_corpus_scan_finds_a_name_in_a_yaml_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = f"# see {SYNTHETIC_NAME}\nnote: plain\n"
+    assert yaml.safe_load(text) == {"note": "plain"}
+    found = _yaml_scan(tmp_path, monkeypatch, text)
+    assert found == [f"{YAML_FIXTURE} names {SYNTHETIC_NAME!r}"], (
+        "a name in a YAML comment was missed"
+    )
+
+
+def test_corpus_scan_finds_a_name_in_a_yaml_anchor_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = f"base: &{SYNTHETIC_NAME} {{key: plain}}\nref: *{SYNTHETIC_NAME}\n"
+    assert yaml.safe_load(text) == {"base": {"key": "plain"}, "ref": {"key": "plain"}}
+    found = _yaml_scan(tmp_path, monkeypatch, text)
+    assert found == [f"{YAML_FIXTURE} names {SYNTHETIC_NAME!r}"], (
+        "a name in a YAML anchor and alias label was missed"
+    )
+
+
+def test_corpus_scan_finds_a_name_as_a_yaml_ordered_map_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = f"!!omap [{{{SYNTHETIC_NAME}: 1}}]\n"
+    assert yaml.safe_load(text) == [(SYNTHETIC_NAME, 1)]
+    found = _yaml_scan(tmp_path, monkeypatch, text)
+    assert found == [f"{YAML_FIXTURE} names {SYNTHETIC_NAME!r}"], (
+        "a name as a key of a YAML ordered map was missed"
+    )
+
+
+def test_corpus_scan_finds_a_name_as_a_yaml_set_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = f"!!set {{{SYNTHETIC_NAME}: null}}\n"
+    assert yaml.safe_load(text) == {SYNTHETIC_NAME}
+    found = _yaml_scan(tmp_path, monkeypatch, text)
+    assert found == [f"{YAML_FIXTURE} names {SYNTHETIC_NAME!r}"], (
+        "a name as a member of a YAML set was missed"
+    )
+
+
+def _scan_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> list[str] | str:
+    try:
+        return _yaml_scan(tmp_path, monkeypatch, text)
+    except RecursionError:
+        return "the scan recursed without bound"
+
+
+def test_corpus_scan_survives_a_self_referencing_yaml_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = f"&loop [*loop, {SYNTHETIC_NAME}]\n"
+    loaded = yaml.safe_load(text)
+    assert loaded[0] is loaded, "the fixture does not load as a self-referencing list"
+    outcome = _scan_outcome(tmp_path, monkeypatch, text)
+    assert outcome == [f"{YAML_FIXTURE} names {SYNTHETIC_NAME!r}"], (
+        "the scan of a self-referencing YAML alias did not end with its finding"
+    )
+
+
+def test_corpus_scan_names_a_yaml_file_whose_scalar_fails_to_construct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = f"note: {SYNTHETIC_NAME}\nwhen: 2026-02-30\n"
+    with pytest.raises(ValueError) as raised:
+        yaml.safe_load(text)
+    is_yaml_error = isinstance(raised.value, yaml.YAMLError)
+    assert not is_yaml_error, "the fixture fails as a YAML syntax error, not on construction"
+    with pytest.raises(ValueError, match=YAML_FIXTURE):
+        _yaml_scan(tmp_path, monkeypatch, text)
