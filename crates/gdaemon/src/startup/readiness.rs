@@ -1,7 +1,7 @@
 //! Native datastore readiness: PostgreSQL, Qdrant and FalkorDB answer before the daemon admits,
 //! retried until [`DEADLINE`]; every failure is sanitized text with no credential or URL secret.
 
-use std::{collections::BTreeMap, fmt, future::Future, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fmt, future::Future, net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, ensure};
 use deadpool_postgres::tokio_postgres::IsolationLevel;
@@ -43,7 +43,7 @@ const DEFAULT_FALKOR_HOST: &str = "127.0.0.1";
 const DEFAULT_GRAPH: &str = "gobby_kg";
 const SECRET_REFERENCE_PREFIX: &str = "$secret:";
 const FALKOR_INVALID: &str = "FalkorDB configuration is invalid";
-/// What `Debug` prints in place of a FalkorDB host that is not a bare host.
+/// What `Debug` prints in place of a FalkorDB host that is not an IP address or host name.
 const INVALID_HOST_SHOWN: &str = "<invalid FalkorDB host>";
 const SCHEMA_MISSING: &str = "hub schema is missing or unreadable; run gobby start";
 const READ_FAILED: &str = "configuration read failed; see the daemon log";
@@ -188,15 +188,35 @@ fn usable(key: &str, value: Option<&str>) -> bool {
     })
 }
 
-/// A host name or address alone: no userinfo, scheme, path, query, fragment, backslash,
-/// whitespace or control character.
+/// An IP address `IpAddr` parses, or a host name: 1 to 253 characters before one optional
+/// trailing dot, in dot-separated labels of 1 to 63 ASCII letters, digits, '-' or '_', none
+/// starting or ending with '-'. A port, a scheme or brackets make the value neither. An IPv6
+/// address is taken bare, because the FalkorDB client resolves the (host, port) pair, where a
+/// bracketed host does not parse.
 fn bare_host(host: &str) -> bool {
-    !host.is_empty()
-        && !host.chars().any(|character| {
-            character.is_whitespace()
-                || character.is_control()
-                || matches!(character, '@' | '/' | '\\' | '?' | '#')
-        })
+    host.parse::<IpAddr>().is_ok() || host_name(host)
+}
+
+fn host_name(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    (1..=253).contains(&name.len()) && name.split('.').all(host_label)
+}
+
+fn host_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// The probed address as text, an IPv6 host in brackets so its port is unambiguous.
+fn falkor_address(host: &str, port: u16) -> String {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(address)) => format!("[{address}]:{port}"),
+        _ => format!("{host}:{port}"),
+    }
 }
 
 /// Reads the configuration readiness checks.
@@ -449,7 +469,7 @@ async fn attempt(
         return Err(format!("Qdrant is not healthy at {}", display_url(url)));
     }
     if !probes.falkor(config, &config.graph).await {
-        let at = format!("{}:{}", config.falkor_host, config.falkor_port);
+        let at = falkor_address(&config.falkor_host, config.falkor_port);
         return Err(format!("FalkorDB authentication or PING failed at {at}"));
     }
     Ok(())
