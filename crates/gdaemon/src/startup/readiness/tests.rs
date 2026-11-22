@@ -14,8 +14,8 @@ use gobby_core::postgres_pool::PoolError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    ProbeError, ReadinessConfig, ReadinessProbes, RedactedSecret, postgres_error_class,
-    run_readiness, stored_test_mode,
+    ProbeError, ReadinessConfig, ReadinessProbes, RedactedSecret, check_present_values,
+    postgres_error_class, run_readiness, stored_test_mode,
 };
 use crate::startup::progress;
 
@@ -509,6 +509,72 @@ async fn falkor_failure_message_names_host_and_port() {
         result,
         Err("FalkorDB authentication or PING failed at h:1234".to_owned()),
         "the message names the configured host and port"
+    );
+}
+
+/// One FalkorDB host per refused shape (ruling X4): userinfo, a scheme, a path, a query and
+/// whitespace. Each carries a fragment no output may show.
+const NOT_BARE_HOSTS: [(&str, &str); 5] = [
+    ("u:sentinel-pass-91ab@h", "sentinel-pass-91ab"),
+    ("redis://sentinel-scheme-h", "sentinel-scheme-h"),
+    ("h/sentinel-path-h", "sentinel-path-h"),
+    ("h?sentinel-query-3d", "sentinel-query-3d"),
+    ("h sentinel-space-h", "sentinel-space-h"),
+];
+
+#[test]
+fn falkor_host_that_is_not_a_bare_host_is_refused_by_the_pre_check() {
+    let refusals: Vec<Result<(), &str>> = NOT_BARE_HOSTS
+        .iter()
+        .map(|(host, _)| {
+            let value = BTreeMap::from([(
+                "databases.falkordb.host".to_owned(),
+                Some((*host).to_owned()),
+            )]);
+            check_present_values(&value)
+        })
+        .collect();
+
+    assert_eq!(
+        refusals,
+        vec![Err("FalkorDB configuration is invalid"); NOT_BARE_HOSTS.len()],
+        "a host with userinfo, a scheme, a path, a query or whitespace is refused"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_falkor_host_prints_fixed_text_in_debug_and_failure() {
+    let mut outcomes = Vec::new();
+    for (host, fragment) in NOT_BARE_HOSTS {
+        let invalid = ReadinessConfig {
+            falkor_host: host.to_owned(),
+            ..config()
+        };
+        let probes = FakeProbes::healthy().with_falkor(|_| false);
+        let (result, _) = timed(&invalid, &probes).await;
+        let debug = format!("{invalid:?}");
+        let shown = debug.contains(fragment) || format!("{result:?}").contains(fragment);
+        outcomes.push((
+            result,
+            probes.probe_count(),
+            debug.contains(r#"falkor_host: "<invalid FalkorDB host>""#),
+            shown,
+        ));
+    }
+
+    assert_eq!(
+        outcomes,
+        vec![
+            (
+                Err("FalkorDB configuration is invalid".to_owned()),
+                0,
+                true,
+                false
+            );
+            NOT_BARE_HOSTS.len()
+        ],
+        "an invalid host fails with the fixed text before any probe, its Debug prints a fixed \
+         placeholder, and neither shows the configured value"
     );
 }
 
