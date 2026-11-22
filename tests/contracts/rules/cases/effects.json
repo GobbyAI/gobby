@@ -1,0 +1,2150 @@
+{
+  "cases": [
+    {
+      "id": "synthetic-run-command-inline-success",
+      "kind": "seam_caller",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "caller": "inline_run_command",
+      "posix_only": true,
+      "seed": {
+        "session": true
+      },
+      "rules": [
+        {
+          "name": "synthetic-inline-detector",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "run_command",
+              "command": [
+                "{python}",
+                "-c",
+                "import json, sys, time\nevent = json.load(sys.stdin)\ntime.sleep(float(sys.argv[1]))\nprint(json.dumps({\"additionalContext\": \"synthetic detector saw: \" + event[\"tool_input\"][\"command\"]}))\n",
+                "0"
+              ],
+              "inject_result": true,
+              "timeout_seconds": 20
+            }
+          ]
+        }
+      ],
+      "event": {},
+      "input": {
+        "rule_name": "synthetic-inline-detector",
+        "event": {
+          "type": "before_tool",
+          "source": "claude",
+          "data": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "echo hi"
+            }
+          },
+          "metadata": {}
+        },
+        "deadline": null
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {},
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "effect": "run_command",
+            "delivery": "eager",
+            "rule": "synthetic-inline-detector"
+          },
+          {
+            "run_command_deadline": "none"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "returned": {
+          "context_parts": [
+            [
+              "rule:synthetic-inline-detector",
+              "synthetic detector saw: echo hi"
+            ]
+          ],
+          "audit_rows": [
+            [
+              "effect",
+              "success"
+            ]
+          ]
+        },
+        "reached": []
+      }
+    },
+    {
+      "id": "synthetic-effect-run-command-rule-pass",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "posix_only": true,
+      "rules": [
+        {
+          "name": "synthetic-inline-detector",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "run_command",
+              "command": [
+                "{python}",
+                "-c",
+                "import json, sys, time\nevent = json.load(sys.stdin)\ntime.sleep(float(sys.argv[1]))\nprint(json.dumps({\"additionalContext\": \"synthetic detector saw: \" + event[\"tool_input\"][\"command\"]}))\n",
+                "0"
+              ],
+              "inject_result": true,
+              "timeout_seconds": 20
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "run_command",
+            "delivery": "eager",
+            "rule": "synthetic-inline-detector"
+          },
+          {
+            "run_command_deadline": "none"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-inline-detector",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "run_command",
+                "delivery": "eager",
+                "rule": "synthetic-inline-detector"
+              },
+              {
+                "run_command_deadline": "none"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-inline-detector",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      },
+      "known_bad": [
+        "known-bad-d45a6fbd1961"
+      ],
+      "known_bad_expect": [
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "response.context",
+          "classification": "contains",
+          "value": "synthetic detector saw: echo hi",
+          "from": {
+            "case": "synthetic-run-command-inline-success",
+            "path": "returned.context_parts.0.1"
+          }
+        },
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "effect_log",
+          "classification": "extends",
+          "adds": [
+            {
+              "from": {
+                "case": "synthetic-run-command-inline-success",
+                "path": "effect_log.2"
+              }
+            }
+          ]
+        },
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "passes.0.response.context",
+          "classification": "contains",
+          "value": "synthetic detector saw: echo hi",
+          "from": {
+            "case": "synthetic-run-command-inline-success",
+            "path": "returned.context_parts.0.1"
+          }
+        },
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "passes.0.effect_log",
+          "classification": "extends",
+          "adds": [
+            {
+              "from": {
+                "case": "synthetic-run-command-inline-success",
+                "path": "effect_log.2"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "synthetic-effect-set-variable",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-set-variable",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "set_variable",
+              "variable": "synthetic_v",
+              "value": "x"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "synthetic_v": "x"
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "set_variable",
+            "delivery": "eager",
+            "rule": "synthetic-effect-set-variable"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-set-variable",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "set_variable",
+                "delivery": "eager",
+                "rule": "synthetic-effect-set-variable"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-set-variable",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "synthetic_v": "x"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-inject-context",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-inject-context",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "inject_context",
+              "template": "synthetic context"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "inject_context",
+            "delivery": "eager",
+            "rule": "synthetic-effect-inject-context"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-inject-context",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "context": "synthetic context",
+          "context_parts": [
+            [
+              "rule:synthetic-effect-inject-context",
+              "synthetic context"
+            ]
+          ]
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "context": "synthetic context",
+              "context_parts": [
+                [
+                  "rule:synthetic-effect-inject-context",
+                  "synthetic context"
+                ]
+              ]
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "inject_context",
+                "delivery": "eager",
+                "rule": "synthetic-effect-inject-context"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-inject-context",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-set-display-content",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-set-display-content",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "set_display_content",
+              "template": "shown"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "set_display_content",
+            "delivery": "eager",
+            "rule": "synthetic-effect-set-display-content"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-set-display-content",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "display_content": "shown"
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "display_content": "shown"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "set_display_content",
+                "delivery": "eager",
+                "rule": "synthetic-effect-set-display-content"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-set-display-content",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-mcp-call",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-mcp-call",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "mcp_call",
+              "server": "synthetic-server",
+              "tool": "synthetic-tool",
+              "arguments": {}
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "mcp_call",
+            "delivery": "eager",
+            "rule": "synthetic-effect-mcp-call"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-mcp-call",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "metadata": {
+            "mcp_calls": [
+              {
+                "server": "synthetic-server",
+                "tool": "synthetic-tool",
+                "arguments": {},
+                "background": false,
+                "inject_result": false,
+                "block_on_failure": false,
+                "block_on_success": false
+              }
+            ]
+          }
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "metadata": {
+                "mcp_calls": [
+                  {
+                    "server": "synthetic-server",
+                    "tool": "synthetic-tool",
+                    "arguments": {},
+                    "background": false,
+                    "inject_result": false,
+                    "block_on_failure": false,
+                    "block_on_success": false
+                  }
+                ]
+              }
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "mcp_call",
+                "delivery": "eager",
+                "rule": "synthetic-effect-mcp-call"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-mcp-call",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-observe",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-observe",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic observation"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_observations": [
+            {
+              "category": "general",
+              "message": "synthetic observation",
+              "timestamp": "<volatile>",
+              "rule": "synthetic-effect-observe"
+            }
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "observe",
+            "delivery": "eager",
+            "rule": "synthetic-effect-observe"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-observe",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "observe",
+                "delivery": "eager",
+                "rule": "synthetic-effect-observe"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-observe",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_observations": [
+                {
+                  "category": "general",
+                  "message": "synthetic observation",
+                  "timestamp": "<volatile>",
+                  "rule": "synthetic-effect-observe"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-rewrite-input",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-rewrite-input",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "rewrite_input",
+              "input_updates": {
+                "command": "echo rewritten"
+              }
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "rewrite_input",
+            "delivery": "eager",
+            "rule": "synthetic-effect-rewrite-input"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-rewrite-input",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "modified_input": {
+            "command": "echo rewritten"
+          }
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "modified_input": {
+                "command": "echo rewritten"
+              }
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "rewrite_input",
+                "delivery": "eager",
+                "rule": "synthetic-effect-rewrite-input"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-rewrite-input",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-set-permission-response",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-set-permission-response",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "set_permission_response",
+              "permission_decision": "allow"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "set_permission_response",
+            "delivery": "eager",
+            "rule": "synthetic-effect-set-permission-response"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-set-permission-response",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "permission_decision": "allow"
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "permission_decision": "allow"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "set_permission_response",
+                "delivery": "eager",
+                "rule": "synthetic-effect-set-permission-response"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-set-permission-response",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-set-retry",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-set-retry",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "set_retry",
+              "retry": true
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "set_retry",
+            "delivery": "eager",
+            "rule": "synthetic-effect-set-retry"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-set-retry",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "retry": true
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "retry": true
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "set_retry",
+                "delivery": "eager",
+                "rule": "synthetic-effect-set-retry"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-set-retry",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-set-watch-paths",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-set-watch-paths",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "set_watch_paths",
+              "watch_paths": [
+                "synthetic/path"
+              ]
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "set_watch_paths",
+            "delivery": "eager",
+            "rule": "synthetic-effect-set-watch-paths"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-set-watch-paths",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "watch_paths": [
+            "synthetic/path"
+          ]
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "watch_paths": [
+                "synthetic/path"
+              ]
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "set_watch_paths",
+                "delivery": "eager",
+                "rule": "synthetic-effect-set-watch-paths"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-set-watch-paths",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-set-worktree-path",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-set-worktree-path",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "set_worktree_path",
+              "worktree_path": "synthetic/worktree"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "set_worktree_path",
+            "delivery": "eager",
+            "rule": "synthetic-effect-set-worktree-path"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-set-worktree-path",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "worktree_path": "synthetic/worktree"
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "worktree_path": "synthetic/worktree"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "set_worktree_path",
+                "delivery": "eager",
+                "rule": "synthetic-effect-set-worktree-path"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-set-worktree-path",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-set-elicitation",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-set-elicitation",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "set_elicitation",
+              "elicitation_action": "accept"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "set_elicitation",
+            "delivery": "eager",
+            "rule": "synthetic-effect-set-elicitation"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-set-elicitation",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "elicitation_action": "accept"
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "elicitation_action": "accept"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "set_elicitation",
+                "delivery": "eager",
+                "rule": "synthetic-effect-set-elicitation"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-set-elicitation",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-load-skill",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-load-skill",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "load_skill",
+              "skill": "synthetic-skill"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "load_skill",
+            "delivery": "eager",
+            "rule": "synthetic-effect-load-skill"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-load-skill",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "context": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue.",
+          "context_parts": [
+            [
+              "skill:synthetic-skill",
+              "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+            ]
+          ]
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "context": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue.",
+              "context_parts": [
+                [
+                  "skill:synthetic-skill",
+                  "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+                ]
+              ]
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "load_skill",
+                "delivery": "eager",
+                "rule": "synthetic-effect-load-skill"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-load-skill",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-run-command",
+      "kind": "rule_pass",
+      "posix_only": true,
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-run-command",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "run_command",
+              "command": [
+                "synthetic-binary"
+              ]
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "run_command",
+            "delivery": "eager",
+            "rule": "synthetic-effect-run-command"
+          },
+          {
+            "run_command_deadline": "none"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-run-command",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "run_command",
+                "delivery": "eager",
+                "rule": "synthetic-effect-run-command"
+              },
+              {
+                "run_command_deadline": "none"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-run-command",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      },
+      "known_bad": [
+        "known-bad-d45a6fbd1961"
+      ],
+      "known_bad_expect": [
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "effect_log",
+          "classification": "extends"
+        },
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "passes.0.effect_log",
+          "classification": "extends"
+        }
+      ]
+    },
+    {
+      "id": "synthetic-effect-proxy-hook",
+      "kind": "rule_pass",
+      "posix_only": true,
+      "proxy": {
+        "rtk": "echo-prefix"
+      },
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-proxy-hook",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "proxy_hook",
+              "handler": "synthetic-unknown-handler",
+              "timeout_seconds": 10
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-proxy-hook",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-proxy-hook",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-effect-block",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-effect-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic block"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "block",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_last_blocked_tool": "Bash",
+          "_last_blocked_rule_name": "synthetic-effect-block",
+          "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-effect-block]\nsynthetic block",
+          "_last_blocked_recovery_conditions": [],
+          "_block_reasons_shown": [
+            "synthetic-effect-block:<token>"
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "seam": "metrics_events",
+            "call": "record_events",
+            "outcome": "ok"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-effect-block",
+            "result": "block",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "decision": "block",
+          "reason": "Rule enforced by Gobby: [synthetic-effect-block]\nsynthetic block"
+        },
+        "passes": [
+          {
+            "outcome_class": "block",
+            "response": {
+              "decision": "block",
+              "reason": "Rule enforced by Gobby: [synthetic-effect-block]\nsynthetic block"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "seam": "metrics_events",
+                "call": "record_events",
+                "outcome": "ok"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              },
+              {
+                "write": "workflow_audit_log",
+                "call": "log",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-effect-block",
+                "result": "block",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_last_blocked_tool": "Bash",
+              "_last_blocked_rule_name": "synthetic-effect-block",
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-effect-block]\nsynthetic block",
+              "_last_blocked_recovery_conditions": [],
+              "_block_reasons_shown": [
+                "synthetic-effect-block:<token>"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

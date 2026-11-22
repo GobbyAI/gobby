@@ -1,0 +1,1049 @@
+{
+  "cases": [
+    {
+      "id": "synthetic-deadline-handed-to-effects",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [
+        "S-DEADLINE"
+      ],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "posix_only": true,
+      "deadline": "expired",
+      "rules": [
+        {
+          "name": "synthetic-deadline-handoff",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "run_command",
+              "command": [
+                "{python}",
+                "-c",
+                "import json, sys, time\nevent = json.load(sys.stdin)\ntime.sleep(float(sys.argv[1]))\nprint(json.dumps({\"additionalContext\": \"synthetic detector saw: \" + event[\"tool_input\"][\"command\"]}))\n",
+                "0"
+              ],
+              "inject_result": true,
+              "timeout_seconds": 20
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "run_command",
+            "delivery": "eager",
+            "rule": "synthetic-deadline-handoff"
+          },
+          {
+            "run_command_deadline": "expired"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-deadline-handoff",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "run_command",
+                "delivery": "eager",
+                "rule": "synthetic-deadline-handoff"
+              },
+              {
+                "run_command_deadline": "expired"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-deadline-handoff",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      },
+      "known_bad": [
+        "known-bad-d45a6fbd1961"
+      ],
+      "known_bad_expect": [
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "effect_log",
+          "classification": "extends"
+        },
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "response.context",
+          "classification": "unpinned",
+          "reason": "the detector would run under the one-second floor against a real process start; the floor arithmetic is pinned by the boundary case synthetic-deadline-run-command-floor"
+        },
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "passes.0.effect_log",
+          "classification": "extends"
+        },
+        {
+          "row": "known-bad-d45a6fbd1961",
+          "path": "passes.0.response.context",
+          "classification": "unpinned",
+          "reason": "the detector would run under the one-second floor against a real process start; the floor arithmetic is pinned by the boundary case synthetic-deadline-run-command-floor"
+        }
+      ]
+    },
+    {
+      "id": "synthetic-deadline-run-command-floor",
+      "kind": "seam_caller",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "caller": "inline_run_command",
+      "seed": {
+        "session": true
+      },
+      "rules": [
+        {
+          "name": "synthetic-deadline-detector",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "run_command",
+              "command": [
+                "synthetic-detector"
+              ],
+              "inject_result": true,
+              "timeout_seconds": 5
+            }
+          ]
+        }
+      ],
+      "event": {},
+      "input": {
+        "rule_name": "synthetic-deadline-detector",
+        "event": {
+          "type": "before_tool",
+          "source": "claude",
+          "data": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "echo hi"
+            }
+          },
+          "metadata": {}
+        },
+        "command_boundary": {
+          "duration": 0.5,
+          "context": "synthetic detector result"
+        },
+        "deadline_remaining": -1.0
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {},
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "effect": "run_command",
+            "delivery": "eager",
+            "rule": "synthetic-deadline-detector"
+          },
+          {
+            "run_command_deadline": "expired"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "returned": {
+          "context_parts": [
+            [
+              "rule:synthetic-deadline-detector",
+              "synthetic detector result"
+            ]
+          ],
+          "audit_rows": [
+            [
+              "effect",
+              "success"
+            ]
+          ],
+          "command_timeouts": [
+            1.0
+          ]
+        },
+        "reached": []
+      }
+    },
+    {
+      "id": "synthetic-deadline-run-command-overrun",
+      "kind": "seam_caller",
+      "provenance": "synthetic",
+      "scenario_ids": [
+        "S-DEADLINE"
+      ],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "caller": "inline_run_command",
+      "seed": {
+        "session": true
+      },
+      "rules": [
+        {
+          "name": "synthetic-deadline-detector",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "run_command",
+              "command": [
+                "synthetic-detector"
+              ],
+              "inject_result": true,
+              "timeout_seconds": 5
+            }
+          ]
+        }
+      ],
+      "event": {},
+      "input": {
+        "rule_name": "synthetic-deadline-detector",
+        "event": {
+          "type": "before_tool",
+          "source": "claude",
+          "data": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "echo hi"
+            }
+          },
+          "metadata": {}
+        },
+        "command_boundary": {
+          "duration": 1.5,
+          "context": "synthetic detector result"
+        },
+        "deadline_remaining": -1.0
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {},
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "effect": "run_command",
+            "delivery": "eager",
+            "rule": "synthetic-deadline-detector"
+          },
+          {
+            "run_command_deadline": "expired"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "returned": {
+          "context_parts": [],
+          "audit_rows": [
+            [
+              "effect",
+              "timeout"
+            ]
+          ],
+          "command_timeouts": [
+            1.0
+          ]
+        },
+        "reached": []
+      }
+    },
+    {
+      "id": "synthetic-deadline-run-command-within-budget",
+      "kind": "seam_caller",
+      "provenance": "synthetic",
+      "scenario_ids": [
+        "S-DEADLINE"
+      ],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "caller": "inline_run_command",
+      "seed": {
+        "session": true
+      },
+      "rules": [
+        {
+          "name": "synthetic-deadline-detector",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "run_command",
+              "command": [
+                "synthetic-detector"
+              ],
+              "inject_result": true,
+              "timeout_seconds": 5
+            }
+          ]
+        }
+      ],
+      "event": {},
+      "input": {
+        "rule_name": "synthetic-deadline-detector",
+        "event": {
+          "type": "before_tool",
+          "source": "claude",
+          "data": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "echo hi"
+            }
+          },
+          "metadata": {}
+        },
+        "command_boundary": {
+          "duration": 1.5,
+          "context": "synthetic detector result"
+        },
+        "deadline_remaining": null
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {},
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "effect": "run_command",
+            "delivery": "eager",
+            "rule": "synthetic-deadline-detector"
+          },
+          {
+            "run_command_deadline": "none"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "returned": {
+          "context_parts": [
+            [
+              "rule:synthetic-deadline-detector",
+              "synthetic detector result"
+            ]
+          ],
+          "audit_rows": [
+            [
+              "effect",
+              "success"
+            ]
+          ],
+          "command_timeouts": [
+            5.0
+          ]
+        },
+        "reached": []
+      }
+    },
+    {
+      "id": "synthetic-deadline-run-command-remaining-budget",
+      "kind": "seam_caller",
+      "provenance": "synthetic",
+      "scenario_ids": [
+        "S-DEADLINE"
+      ],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "caller": "inline_run_command",
+      "seed": {
+        "session": true
+      },
+      "rules": [
+        {
+          "name": "synthetic-deadline-detector",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "run_command",
+              "command": [
+                "synthetic-detector"
+              ],
+              "inject_result": true,
+              "timeout_seconds": 5
+            }
+          ]
+        }
+      ],
+      "event": {},
+      "input": {
+        "rule_name": "synthetic-deadline-detector",
+        "event": {
+          "type": "before_tool",
+          "source": "claude",
+          "data": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "echo hi"
+            }
+          },
+          "metadata": {}
+        },
+        "command_boundary": {
+          "duration": 2.0,
+          "context": "synthetic detector result"
+        },
+        "deadline_remaining": 2.5
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {},
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "effect": "run_command",
+            "delivery": "eager",
+            "rule": "synthetic-deadline-detector"
+          },
+          {
+            "run_command_deadline": "live"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "returned": {
+          "context_parts": [
+            [
+              "rule:synthetic-deadline-detector",
+              "synthetic detector result"
+            ]
+          ],
+          "audit_rows": [
+            [
+              "effect",
+              "success"
+            ]
+          ],
+          "command_timeouts": [
+            2.5
+          ]
+        },
+        "reached": []
+      }
+    },
+    {
+      "id": "synthetic-parse-skip",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [
+        "S-PARSE-SKIP"
+      ],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-corrupt-row",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "never applies"
+            }
+          ],
+          "corrupt": {
+            "event": "before_tool"
+          }
+        },
+        {
+          "name": "synthetic-valid-row",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "valid"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_observations": [
+            {
+              "category": "general",
+              "message": "valid",
+              "timestamp": "<volatile>",
+              "rule": "synthetic-valid-row"
+            }
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "observe",
+            "delivery": "eager",
+            "rule": "synthetic-valid-row"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-valid-row",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "observe",
+                "delivery": "eager",
+                "rule": "synthetic-valid-row"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-valid-row",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_observations": [
+                {
+                  "category": "general",
+                  "message": "valid",
+                  "timestamp": "<volatile>",
+                  "rule": "synthetic-valid-row"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-cond-error-block",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [
+        "S-COND-ERR-BLOCK"
+      ],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-broken-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "unreachable"
+            }
+          ],
+          "when": "variables['synthetic_missing']['x'] == 1"
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "block",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_last_blocked_tool": "Bash",
+          "_last_blocked_rule_name": "synthetic-broken-block",
+          "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-broken-block]\nunreachable",
+          "_last_blocked_recovery_conditions": [],
+          "_block_reasons_shown": [
+            "synthetic-broken-block:<token>"
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "seam": "metrics_events",
+            "call": "record_events",
+            "outcome": "ok"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-broken-block",
+            "result": "block",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "decision": "block",
+          "reason": "Rule enforced by Gobby: [synthetic-broken-block]\nunreachable"
+        },
+        "passes": [
+          {
+            "outcome_class": "block",
+            "response": {
+              "decision": "block",
+              "reason": "Rule enforced by Gobby: [synthetic-broken-block]\nunreachable"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "seam": "metrics_events",
+                "call": "record_events",
+                "outcome": "ok"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              },
+              {
+                "write": "workflow_audit_log",
+                "call": "log",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-broken-block",
+                "result": "block",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_last_blocked_tool": "Bash",
+              "_last_blocked_rule_name": "synthetic-broken-block",
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-broken-block]\nunreachable",
+              "_last_blocked_recovery_conditions": [],
+              "_block_reasons_shown": [
+                "synthetic-broken-block:<token>"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-cond-error-nonblock",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [
+        "S-COND-ERR-NONBLOCK"
+      ],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-broken-observe",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "unreachable"
+            }
+          ],
+          "when": "variables['synthetic_missing']['x'] == 1"
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-deadline",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [
+        "S-DEADLINE"
+      ],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-deadline-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "deadline block"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo hi"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "block",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_last_blocked_tool": "Bash",
+          "_last_blocked_rule_name": "synthetic-deadline-block",
+          "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-deadline-block]\ndeadline block",
+          "_last_blocked_recovery_conditions": [],
+          "_block_reasons_shown": [
+            "synthetic-deadline-block:<token>"
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "seam": "metrics_events",
+            "call": "record_events",
+            "outcome": "ok"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-deadline-block",
+            "result": "block",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "decision": "block",
+          "reason": "Rule enforced by Gobby: [synthetic-deadline-block]\ndeadline block"
+        },
+        "passes": [
+          {
+            "outcome_class": "block",
+            "response": {
+              "decision": "block",
+              "reason": "Rule enforced by Gobby: [synthetic-deadline-block]\ndeadline block"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "seam": "metrics_events",
+                "call": "record_events",
+                "outcome": "ok"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              },
+              {
+                "write": "workflow_audit_log",
+                "call": "log",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-deadline-block",
+                "result": "block",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_last_blocked_tool": "Bash",
+              "_last_blocked_rule_name": "synthetic-deadline-block",
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-deadline-block]\ndeadline block",
+              "_last_blocked_recovery_conditions": [],
+              "_block_reasons_shown": [
+                "synthetic-deadline-block:<token>"
+              ]
+            }
+          }
+        ]
+      },
+      "deadline": {
+        "seconds": 0.0
+      }
+    }
+  ]
+}
