@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import secrets
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -323,7 +323,16 @@ def test_family_flags_drive_the_shared_family_recorder(
 ) -> None:
     calls: list[tuple[str, Path, Path, bool]] = []
 
-    def fake(family: str, *, out: Path, corpus_dir: Path, scratch: Path, reverse: bool) -> Any:
+    def fake(
+        family: str,
+        *,
+        out: Path,
+        corpus_dir: Path,
+        scratch: Path,
+        reverse: bool,
+        cases: Sequence[str] | None,
+    ) -> Any:
+        assert cases is None, "a run without --cases named cases"
         calls.append((family, out, corpus_dir, reverse))
         return pilot_replay.FamilyRecording()
 

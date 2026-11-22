@@ -27,6 +27,8 @@ BUNDLED_WORKFLOWS_DIR = REPO_ROOT / "src" / "gobby" / "install" / "shared" / "wo
 LEDGER_PATH = REPO_ROOT / "docs" / "port" / "ledger.md"
 PIN_PACKAGE = "tests.contracts.v3_pins"
 UNDECLARED_PROBE_RULE = "synthetic-undeclared-probe"
+DISCOVERY_TOOLS = frozenset({"list_tools", "get_tool_schema"})
+DISCOVERY_TEXT_FIELDS = frozenset({"brief", "description", "inputSchema"})
 _LEDGER_ROW = re.compile(r"^\| `([^`]+)` \|", re.MULTILINE)
 
 
@@ -123,12 +125,82 @@ def bundled_definition_names() -> set[str]:
     return names
 
 
+def is_discovery_case(case: Mapping[str, Any]) -> bool:
+    """Whether a case is a ``/mcp`` call of the gobby server's tool listing or tool schema."""
+    invocation = case.get("invocation")
+    return (
+        case.get("kind") == "mcp"
+        and isinstance(invocation, Mapping)
+        and invocation.get("transport") == "http"
+        and invocation.get("server") == "gobby"
+        and invocation.get("tool") in DISCOVERY_TOOLS
+    )
+
+
+def _blank_discovery_text(node: Any) -> Any:
+    if isinstance(node, Mapping):
+        return {
+            key: "" if key in DISCOVERY_TEXT_FIELDS else _blank_discovery_text(value)
+            for key, value in node.items()
+        }
+    if isinstance(node, list):
+        return [_blank_discovery_text(item) for item in node]
+    return node
+
+
+def _blank_text_content(item: Any) -> Any:
+    text = item.get("text") if isinstance(item, Mapping) else None
+    if not isinstance(text, str):
+        return item
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return item
+    return {**item, "text": json.dumps(_blank_discovery_text(parsed))}
+
+
+def name_scan_copy(case: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The case as the name scan reads it.
+
+    In a discovery case the product's own tool text is no reference to a definition, so every
+    ``brief``, ``description`` and ``inputSchema`` value is blanked in both copies of the answer:
+    the JSON text content and the structured content. Every other part is kept as recorded.
+    """
+    response = case.get("response")
+    result = response.get("result") if isinstance(response, Mapping) else None
+    if not is_discovery_case(case) or not isinstance(result, Mapping):
+        return case
+    blanked = dict(result)
+    if isinstance(result.get("content"), list):
+        blanked["content"] = [_blank_text_content(item) for item in result["content"]]
+    if "structuredContent" in result:
+        blanked["structuredContent"] = _blank_discovery_text(result["structuredContent"])
+    return {**case, "response": {**response, "result": blanked}}
+
+
+def _scan_text(path: Path) -> str:
+    text = path.read_text()
+    if path.parent != V3_DIR or path.suffix != ".json":
+        return text
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(document, Mapping) or not is_discovery_case(document):
+        return text
+    return json.dumps(name_scan_copy(document), indent=2)
+
+
 def bundled_name_findings(cases: Sequence[Mapping[str, Any]], families: Sequence[str]) -> list[str]:
-    """One finding per family file that names a bundled definition."""
+    """One finding per family file that names a bundled definition.
+
+    A discovery case file is read through ``name_scan_copy``.
+    """
     from tests.contracts import rules_corpus
 
-    return rules_corpus.find_bundled_name_mentions(
-        family_files(cases, families), sorted(bundled_definition_names())
+    return rules_corpus.find_bundled_name_mentions_in_texts(
+        ((path.name, _scan_text(path)) for path in family_files(cases, families)),
+        sorted(bundled_definition_names()),
     )
 
 

@@ -434,8 +434,7 @@ def test_landed_block_ignores_a_shared_family_template(
 def _check_landed_templates(tmp_path: Path) -> None:
     """Send every landed http template through the policy as its recipe builds it."""
     run_root, operator = _run_root(tmp_path)
-    templates = sorted(pilot_policy.TEMPLATE_DIR.glob("*.json"))
-    for path in templates:
+    for path in pilot_policy.landed_templates():
         template = json.loads(path.read_text())
         if template.get("kind") != "http":
             continue
@@ -638,7 +637,7 @@ def test_closed_blocks_are_complete_and_agree() -> None:
         assert name in issuers[kind], f"{name} is not a {kind} issuer"
     assert len(policy["backend_twins"]) == 8, "the backend twin shapes differ from their pin"
     cannot = policy["cannot_record"]
-    assert len(cannot) == 35 and all(row["item"] and row["owner"] for row in cannot)
+    assert len(cannot) == 36 and all(row["item"] and row["owner"] for row in cannot)
     seams = [row for row in cannot if "rest_cases" in row]
     assert len(seams) == 3 and {n for row in seams for n in row["rest_cases"]} <= set(gateway)
     grant_rows = next(row["rows"] for row in cannot if "rows" in row)

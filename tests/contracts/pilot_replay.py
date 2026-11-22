@@ -140,9 +140,18 @@ def select_plan(
     name that is unknown or belongs to another family raises SubsetError. ``reverse`` reverses
     the order inside each group.
     """
-    return plan_groups(
-        [template for template in templates if template.get("family") == family], manifest
-    )
+    own = [template for template in templates if template.get("family") == family]
+    if cases is not None:
+        known = {str(template["name"]) for template in own}
+        stray = [name for name in cases if name not in known]
+        if stray:
+            raise SubsetError(f"not cases of family {family}: {', '.join(stray)}")
+        named = set(cases)
+        own = [template for template in own if str(template["name"]) in named]
+    groups = plan_groups(own, manifest).groups
+    if reverse:
+        groups = {group: list(reversed(names)) for group, names in groups.items()}
+    return GroupPlan(groups=groups)
 
 
 def group_startup(group: str, family: str, manifest: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -344,13 +353,13 @@ def _recording_head() -> str:
     return result.stdout.strip()
 
 
-def _templates(family: str, corpus_dir: Path, manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _templates(corpus_dir: Path, manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The template of every manifest case, of every family, in manifest order."""
     from tests.contracts.recorder_v3 import read_template
 
-    templates = [
+    return [
         read_template(corpus_dir / "templates" / str(name)) for name in manifest.get("cases", [])
     ]
-    return [template for template in templates if template.get("family") == family]
 
 
 def _seed_registry(registry: SecretRegistry, daemon: RecorderDaemon, run: Any) -> None:
@@ -411,8 +420,9 @@ def record_family(
 
     hooks = hooks or RecordHooks()
     manifest = json.loads((corpus_dir / "manifest.json").read_text())
-    templates = {str(t["name"]): t for t in _templates(family, corpus_dir, manifest)}
-    plan = plan_groups(list(templates.values()), manifest)
+    every = _templates(corpus_dir, manifest)
+    plan = select_plan(every, manifest, family=family, cases=cases, reverse=reverse)
+    templates = {str(t["name"]): t for t in every if t.get("family") == family}
     home = real_home if real_home is not None else recorder_v3_isolation.real_home()
     head = _recording_head()
     issuers = recorder_v3_isolation.role_issuer_block()
@@ -422,7 +432,6 @@ def record_family(
     daemon_writes: list[str] = []
     for index, (group, names) in enumerate(plan.groups.items()):
         run_root = scratch / f"group-{index}"
-        ordered = list(reversed(names)) if reverse else list(names)
         audit_log = scratch / f"group-{index}-in-process.log"
         with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
             with recorder_v3.open_run_database() as run:
@@ -435,7 +444,7 @@ def record_family(
                     check_started_inventory(group_startup(group, family, manifest), run)
                     if hooks.on_started is not None:
                         hooks.on_started(daemon, registry)
-                    for name in ordered:
+                    for name in names:
                         case = recorder_v3.record_template(
                             run,
                             daemon,
@@ -495,6 +504,7 @@ def record_family_to(
         scratch=scratch,
         reverse=reverse,
         hooks=RecordHooks(on_started=started, on_case=write),
+        cases=cases,
     )
 
 

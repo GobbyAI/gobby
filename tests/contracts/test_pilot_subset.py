@@ -111,11 +111,10 @@ class _FakeDaemon:
         return {}
 
 
-def test_family_recorder_starts_only_the_named_cases_groups(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _fake_group_run(
+    monkeypatch: pytest.MonkeyPatch, started: list[str], recorded: list[str]
 ) -> None:
-    started: list[str] = []
-    recorded: list[str] = []
+    """Replace the run database, group daemon, audit and per-case recording with counters."""
 
     @contextmanager
     def fake_daemon(run: object, *, run_root: Path, startup: object = None) -> Iterator[Any]:
@@ -143,6 +142,14 @@ def test_family_recorder_starts_only_the_named_cases_groups(
     monkeypatch.setattr(recorder_v3, "record_template", fake_record)
     monkeypatch.setattr(pilot_replay, "_seed_registry", no_seed)
     monkeypatch.setattr(pilot_replay, "_recording_head", lambda: HEAD_ONE)
+
+
+def test_family_recorder_starts_only_the_named_cases_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+    recorded: list[str] = []
+    _fake_group_run(monkeypatch, started, recorded)
     result = pilot_replay.record_family(
         FAMILY,
         corpus_dir=_write_corpus(tmp_path / "corpus"),
@@ -153,6 +160,49 @@ def test_family_recorder_starts_only_the_named_cases_groups(
     assert len(started) == 1, f"{len(started)} group daemons started for one named group"
     assert recorded == [FIRST, THIRD], "the recorder ran cases that were not named"
     assert [case.name for case in result.cases] == [FIRST, THIRD]
+
+
+def test_family_recorder_records_a_reversed_subset_in_reverse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+    recorded: list[str] = []
+    _fake_group_run(monkeypatch, started, recorded)
+    result = pilot_replay.record_family(
+        FAMILY,
+        corpus_dir=_write_corpus(tmp_path / "corpus"),
+        scratch=tmp_path / "scratch",
+        real_home=tmp_path / "home",
+        cases=[FIRST, FOURTH, THIRD],
+        reverse=True,
+    )
+    assert recorded == [FOURTH, THIRD, FIRST], "the reverse subset was not recorded in reverse"
+    assert [case.name for case in result.cases] == [FIRST, THIRD, FOURTH], (
+        "the recording is not returned in manifest order"
+    )
+
+
+def test_family_writer_forwards_the_named_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake(family: str, **kwargs: Any) -> pilot_replay.FamilyRecording:
+        calls.append({"family": family, **kwargs})
+        return pilot_replay.FamilyRecording()
+
+    monkeypatch.setattr(pilot_replay, "record_family", fake)
+    pilot_replay.record_family_to(
+        FAMILY,
+        out=tmp_path / "out",
+        corpus_dir=tmp_path / "corpus",
+        scratch=tmp_path / "scratch",
+        reverse=True,
+        cases=[SECOND],
+    )
+    assert [(call["family"], call["cases"], call["reverse"]) for call in calls] == [
+        (FAMILY, [SECOND], True)
+    ], "the family writer does not pass the named cases to the family recorder"
 
 
 def _family_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict[str, Any]]:

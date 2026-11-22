@@ -71,6 +71,68 @@
         "route": "/api/tasks/{task_id}/de-escalate"
       }
     ],
+    "tasks_http_preflight": [
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/comments",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/comments/{comment_id}",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/dependencies",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/dependencies/{depends_on_id}",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/claim",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/release-claim",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/escalate",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/close",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/reopen",
+        "reason": "CORS preflight of the tasks route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/tasks/{task_id}/de-escalate",
+        "reason": "CORS preflight of the tasks route"
+      }
+    ],
     "gateway": [
       {
         "method": "POST",
@@ -2180,6 +2242,11 @@
       "item": "A closure rule whose effect is not a block",
       "reason": "The definition is refused at storage, so closure never sees such a rule",
       "owner": "none: the storage refusal is the behaviour, and the rules corpus records rule validation"
+    },
+    {
+      "item": "release_task_claim's in-transaction authority recheck (claim_authority_required)",
+      "reason": "Reached only when the caller's authority changes between the pre-check and the locked recheck; no request sequence orders that race",
+      "owner": "the tasks family's native tests"
     }
   ],
   "path_arguments": [

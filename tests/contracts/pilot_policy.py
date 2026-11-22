@@ -23,6 +23,8 @@ from urllib.parse import unquote
 import httpx
 import yaml
 
+from tests.contracts import v3_pins
+
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
 HOME_NAME = ".gobby-home"
@@ -380,7 +382,7 @@ def check_send(
     path = canonical_path(request, origin=origin)
     declared_request = case.get("request") or {}
     declared_path = declared_request.get("path")
-    if declared_path is not None and declared_path != path:
+    if declared_path is not None and unquote(str(declared_path)) != path:
         raise _refuse(case, "the canonical path differs from the declared path")
     declared = str(case.get("credential", "none"))
     effective = effective_credential(request, run_root=run_root)
@@ -442,6 +444,12 @@ def _mcp_rest_route(invocation: Mapping[str, Any]) -> str:
     return f"/api/mcp/{invocation['server']}/tools/{invocation['tool']}"
 
 
+def landed_templates() -> list[Path]:
+    """The templates of the landed cases; a pilot family's templates are checked by its tests."""
+    landed = set(v3_pins.LANDED)
+    return [path for path in sorted(TEMPLATE_DIR.glob("*.json")) if path.name in landed]
+
+
 def landed_block() -> dict[str, Any]:
     """The inventory block generated from the landed templates."""
     cases: list[str] = []
@@ -450,7 +458,7 @@ def landed_block() -> dict[str, Any]:
     frame_types: set[str] = set()
     argv: list[list[str]] = []
     headers: set[str] = set()
-    for path in sorted(TEMPLATE_DIR.glob("*.json")):
+    for path in landed_templates():
         template = json.loads(path.read_text())
         cases.append(str(template["name"]))
         for step in template.get("seed", []) or []:

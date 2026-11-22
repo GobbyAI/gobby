@@ -39,7 +39,14 @@ from psycopg import sql
 from websockets.sync.client import connect
 
 from scripts.parity_waivers import Waiver
-from tests.contracts import corpus_v3, http_corpus, pilot_replay, pilot_send, pilot_writer
+from tests.contracts import (
+    corpus_v3,
+    http_corpus,
+    pilot_replay,
+    pilot_send,
+    pilot_writer,
+    recorder_v3_pins,
+)
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -875,7 +882,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     One provider edge serves the whole run, built before the first daemon and stopped after the
     last. Its test authority lives in the run's scratch directory. With ``--family`` the shared
     family driver records that family's manifest cases group by group instead, in reverse
-    manifest order with ``--reverse``.
+    manifest order with ``--reverse``, and only the comma-separated names of ``--cases``.
+    ``--pins`` with ``--family`` writes the family's pin module and starts no daemon. A run
+    without ``--family`` skips every template of a shared family, which its family run records.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--templates", type=Path, default=TEMPLATE_DIR)
@@ -885,22 +894,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cases")
     parser.add_argument("--pins", action="store_true")
     args = parser.parse_args(argv)
-    if args.reverse and args.family is None:
-        parser.error("--reverse needs --family")
+    given = {"--reverse": args.reverse, "--cases": args.cases is not None, "--pins": args.pins}
+    for flag in (flag for flag, used in given.items() if used and args.family is None):
+        parser.error(f"{flag} needs --family")
+    names = None if args.cases is None else [name for name in args.cases.split(",") if name]
+    if names == []:
+        parser.error("--cases names no case")
+    if args.pins:
+        recorder_v3_pins.write_pins(args.family)
+        return 0
     scratch = Path(tempfile.mkdtemp(prefix="recorder-v3-"))
     if args.family is not None:
         pilot_replay.record_family_to(
-            args.family, out=args.out, corpus_dir=V3_DIR, scratch=scratch, reverse=args.reverse
+            args.family,
+            out=args.out,
+            corpus_dir=V3_DIR,
+            scratch=scratch,
+            reverse=args.reverse,
+            cases=names,
         )
         return 0
-    templates = sorted(args.templates.glob("*.json"))
     manifest = corpus_v3.load_manifest(V3_DIR)
+    shared = set(manifest.get("shared_families", []))
+    documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
     edge = FakeEdge(scratch / "edge")
     (scratch / "edge").mkdir(parents=True, exist_ok=True)
     edge.start()
     try:
-        for template in templates:
-            document = read_template(template)
+        for document in (doc for doc in documents if doc.get("family") not in shared):
             startup = startup_for(str(document.get("family", "")), manifest)
             registry = SecretRegistry()
             case = record_in_own_run(
