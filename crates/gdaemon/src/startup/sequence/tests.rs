@@ -360,7 +360,7 @@ async fn rust_mode_readiness_failure_exits_and_prepares_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn no_worker_order_is_the_briefs() {
+async fn no_worker_runs_hub_config_readiness_content_then_start_hooks() {
     let rig = Rig::new();
     let family = rig.family(passes);
 

@@ -115,7 +115,7 @@ const INVOKE_ERROR_CODES: [&str; 8] = [
     OP_FAILED,
 ];
 
-/// Which runner the worker serves. The compiled default is Python until the cutover commit.
+/// Which runner the worker serves. The compiled default, [`RUNNER_DEFAULT`], is Python.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerMode {
     Python,

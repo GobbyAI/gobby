@@ -481,11 +481,6 @@ async fn row_shows_only_public_text_for_sentinel_failures() {
 async fn native_row_needs_no_credential() {
     let door = Door::starting();
     let request = Request::get(ROW).body(Body::empty()).expect("a request");
-    assert!(
-        request.headers().get("authorization").is_none(),
-        "the request carries no credential"
-    );
-
     let response = door
         .door
         .handle(request, "127.0.0.1:1234".parse().expect("a peer"), false)

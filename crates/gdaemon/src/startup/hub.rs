@@ -204,7 +204,10 @@ fn identity<T>(result: Result<T, IdentityError>) -> Result<T, HubOutcome<(), Hub
 fn take_runtime_role(client: &mut postgres::Client, role: &str) -> Result<()> {
     let quoted = role.replace('"', "\"\"");
     client.batch_execute(&format!("SET ROLE \"{quoted}\""))?;
-    let current: String = client.query_one("SELECT current_user::text", &[])?.get(0);
+    let current: String = client
+        .query_one("SELECT current_user::text", &[])?
+        .try_get(0)
+        .map_err(|error| anyhow!("PostgreSQL current user is not text: {error}"))?;
     anyhow::ensure!(current == role, "current_user is {current}");
     Ok(())
 }
