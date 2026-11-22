@@ -45,6 +45,41 @@ pub enum AdoptionError {
     /// The lock or the replace failed; the text names paths, never contents.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The publish failed and so did the readback that would show whether the file names the
+    /// minted key, so the key stays live. The `Display` is the publish error's; the caller warns
+    /// the readback failure.
+    #[error("{error}")]
+    ReadbackFailed {
+        readback: ReadbackFailure,
+        error: Box<AdoptionError>,
+    },
+}
+
+impl AdoptionError {
+    /// The failed readback after a failed publish, which the caller warns before this error.
+    pub fn readback_failure(&self) -> Option<&ReadbackFailure> {
+        match self {
+            Self::ReadbackFailed { readback, .. } => Some(readback),
+            _ => None,
+        }
+    }
+}
+
+/// A minted key left live because the bootstrap readback after its failed publish failed. Its
+/// `Display` is Python's warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadbackFailure {
+    key_id: Uuid,
+}
+
+impl std::fmt::Display for ReadbackFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Bootstrap readback failed after publishing API key {}; leaving it live",
+            self.key_id
+        )
+    }
 }
 
 impl From<postgres::Error> for AdoptionError {
@@ -93,7 +128,8 @@ impl std::fmt::Display for LegacySkip {
 
 /// Makes the bootstrap at `bootstrap_path` name a live API key bound to `machine_id`, minting one
 /// for the sole installed user when it names none. A legacy config is skipped and returned as
-/// [`AdoptionOutcome::LegacySkipped`], logging nothing.
+/// [`AdoptionOutcome::LegacySkipped`], and a failed readback after a failed publish is
+/// [`AdoptionError::ReadbackFailed`]; adoption logs nothing.
 pub fn adopt_local_api_key(
     client: &mut impl GenericClient,
     machine_id: &str,
@@ -154,16 +190,13 @@ fn adopt_bootstrap(
     };
     // The rename is the commit point: a key the file may name stays live, and one it provably
     // does not name is revoked (api_keys.py:160-173).
-    let committed = match read_bootstrap(bootstrap_path) {
-        Ok(readback) => string_at(&readback, "api_key_id") == Some(minted_id.as_str()),
-        Err(_) => {
-            log::warn!(
-                "Bootstrap readback failed after publishing API key {minted_id}; leaving it live"
-            );
-            true
-        }
+    let Ok(readback) = read_bootstrap(bootstrap_path) else {
+        return Err(AdoptionError::ReadbackFailed {
+            readback: ReadbackFailure { key_id: minted },
+            error: Box::new(error),
+        });
     };
-    if !committed {
+    if string_at(&readback, "api_key_id") != Some(minted_id.as_str()) {
         client.query_opt(
             "UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) \
              WHERE id = $1 AND user_id = $2 RETURNING id",

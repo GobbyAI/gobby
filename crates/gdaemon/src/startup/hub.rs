@@ -162,8 +162,9 @@ pub async fn run_hub_step<C: HubConnector<Client = postgres::Client>>(
 }
 
 /// The runtime role, then `_personal`, the sole user, this machine's row, the local API key and
-/// the system session, in that order. A key adoption failure or legacy-config skip is warned once
-/// and the start continues.
+/// the system session, in that order. A key adoption failure or legacy-config skip is warned once,
+/// a failed readback that leaves a minted key live is warned once before the failure, and the
+/// start continues.
 fn identity_steps(
     client: &mut postgres::Client,
     home: &Path,
@@ -192,6 +193,9 @@ fn identity_steps(
             tracing::warn!(target: "gobby.lifecycle", "{skip}");
         }
         Err(error) => {
+            if let Some(readback) = error.readback_failure() {
+                tracing::warn!(target: "gobby.lifecycle", "{readback}");
+            }
             tracing::warn!(target: "gobby.lifecycle", "Local API key adoption failed: {error}");
         }
     }
