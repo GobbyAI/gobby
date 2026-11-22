@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_foreign_project_get",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:plain",
+  "tags": [
+    "head:c07b808df415af427c0e96cec7fb4cfe546583e5"
+  ],
+  "ledger_key": "MCP gobby-tasks:get_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_task",
+    "arguments": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4d11"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "plain",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_authority_foreign_project_get.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ref": "#1",
+      "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4d11",
+      "seq_num": 1,
+      "title": "Synthetic peer get task",
+      "task_type": "task",
+      "category": "code",
+      "priority": 2,
+      "path_cache": "1",
+      "description": null,
+      "validation_criteria": null,
+      "labels": [],
+      "parent_task_id": null,
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "2026-01-01T00:00:00+00:00",
+      "state": {
+        "is_closed": false,
+        "closed_at": null,
+        "is_claimed": false,
+        "claimed_by_session_id": null,
+        "is_blocked": false,
+        "is_escalated": false
+      },
+      "dependencies": {
+        "blocked_by": [],
+        "blocking": []
+      },
+      "assigned_agent": null,
+      "implementation_domain": null,
+      "additional_skills": [],
+      "attestations": []
+    }
+  },
+  "mask": []
+}

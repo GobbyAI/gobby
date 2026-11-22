@@ -44,6 +44,11 @@
     "voice_mcp_clear_vocab.json",
     "tasks_http_close_commit_sha.json",
     "tasks_http_close_closure_rule_block.json",
+    "tasks_http_create_seq_reuse_after_delete.json",
+    "tasks_http_dependency_add_cross_project_blocker.json",
+    "tasks_http_reopen_active_run.json",
+    "tasks_http_authority_foreign_project_get.json",
+    "tasks_http_authority_foreign_project_update_patch.json",
     "tasks_mcp_list_tools_gobby_tasks.json",
     "tasks_mcp_list_tools_gobby_tasks_ops.json",
     "tasks_mcp_create_task_ok.json",
@@ -52,7 +57,14 @@
     "tasks_mcp_link_commit_ok.json",
     "tasks_mcp_record_attestation_claim_flow_advance.json",
     "tasks_mcp_land_commit_candidate_not_linked.json",
-    "tasks_mcp_land_commit_base_update_required.json"
+    "tasks_mcp_land_commit_base_update_required.json",
+    "tasks_mcp_list_cross_project_tasks_ok.json",
+    "tasks_mcp_claim_task_cross_project.json",
+    "tasks_mcp_authority_lineage_claim.json",
+    "tasks_mcp_authority_foreign_session_update.json",
+    "tasks_mcp_authority_foreign_session_close.json",
+    "tasks_mcp_authority_foreign_project_get.json",
+    "tasks_mcp_authority_foreign_project_update.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},

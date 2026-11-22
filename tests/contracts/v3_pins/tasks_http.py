@@ -3,4 +3,9 @@
 TASKS_HTTP: tuple[str, ...] = (
     "tasks_http_close_commit_sha.json",
     "tasks_http_close_closure_rule_block.json",
+    "tasks_http_create_seq_reuse_after_delete.json",
+    "tasks_http_dependency_add_cross_project_blocker.json",
+    "tasks_http_reopen_active_run.json",
+    "tasks_http_authority_foreign_project_get.json",
+    "tasks_http_authority_foreign_project_update_patch.json",
 )

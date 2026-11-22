@@ -10,4 +10,11 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_record_attestation_claim_flow_advance.json",
     "tasks_mcp_land_commit_candidate_not_linked.json",
     "tasks_mcp_land_commit_base_update_required.json",
+    "tasks_mcp_list_cross_project_tasks_ok.json",
+    "tasks_mcp_claim_task_cross_project.json",
+    "tasks_mcp_authority_lineage_claim.json",
+    "tasks_mcp_authority_foreign_session_update.json",
+    "tasks_mcp_authority_foreign_session_close.json",
+    "tasks_mcp_authority_foreign_project_get.json",
+    "tasks_mcp_authority_foreign_project_update.json",
 )
