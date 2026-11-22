@@ -491,11 +491,17 @@ def test_family_startup_sends_landed_and_pilot_keys_to_their_appliers(tmp_path: 
 def test_manifest_startup_accepts_definitions_and_refuses_unknown_kind(tmp_path: Path) -> None:
     case = _case("pilot_probe_startup")
     good = {FAMILY: {"definitions": PROBE_DEFINITIONS}}
-    _loads(tmp_path / "good", [case], "a startup with definitions", startup=good)
+    loaded = _load(tmp_path / "good", [case], startup=good)
+    assert isinstance(loaded, list), f"a startup with definitions is refused: {loaded}"
     wizard: dict[str, Any] = {FAMILY: {"definitions": {"wizards": []}}}
-    _refused(tmp_path / "kind", [case], "an unknown definition kind", startup=wizard)
+    kind = _load(tmp_path / "kind", [case], startup=wizard)
+    assert isinstance(kind, str) and "wizards" in kind, "an unknown definition kind is accepted"
     nameless = {FAMILY: {"definitions": {"rules": [{"definition": RULE_BODY}]}}}
-    _refused(tmp_path / "name", [case], "a definition without a name", startup=nameless)
+    name = _load(tmp_path / "name", [case], startup=nameless)
+    assert isinstance(name, str) and "name" in name, "a definition without a name is accepted"
+    grouped = {FAMILY: {"variant": {"definitions": {"wizards": []}}}}
+    group = _load(tmp_path / "group", [case], groups=grouped)
+    assert isinstance(group, str) and "wizards" in group, "a group's unknown kind is accepted"
 
 
 def test_group_startup_adds_its_definitions_to_the_family_startup() -> None:
