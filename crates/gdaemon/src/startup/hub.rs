@@ -15,7 +15,7 @@ use gobby_core::hub_identity::{
     IdentityError, IdentityNotice, NoticeLevel, ensure_personal_project, ensure_system_session,
     require_sole_user, upsert_machine_seen,
 };
-use gobby_core::local_api_key::{AdoptionOutcome, adopt_local_api_key};
+use gobby_core::local_api_key::{AdoptionError, AdoptionOutcome, adopt_local_api_key};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres::{
     InvalidDatabaseUrl, TlsConnectorUnavailable, connect_readwrite_without_grant,
@@ -114,14 +114,15 @@ impl HubRefusal {
 }
 
 /// How one identity step's result ends the hub step: a hub without exactly one user is a sticky
-/// refusal, and every other identity error, an ownership conflict included, exits with its text.
+/// refusal, and every other identity error, an ownership conflict included, exits with its text,
+/// a driver error as [`render_error`] renders it.
 pub fn identity_outcome<T>(result: Result<T, IdentityError>) -> HubOutcome<T, HubRefusal> {
     match result {
         Ok(value) => HubOutcome::Ready(value),
         Err(IdentityError::NoSoleUser(found)) => {
             HubOutcome::Refused(HubRefusal::NoSoleUser { found })
         }
-        Err(error) => HubOutcome::Exit(anyhow!(error)),
+        Err(error) => HubOutcome::Exit(DriverFailure::redact(error.into())),
     }
 }
 
@@ -197,16 +198,21 @@ fn identity_steps(
         Ok(AdoptionOutcome::LegacySkipped(skip)) => {
             tracing::warn!(target: "gobby.lifecycle", "{skip}");
         }
-        Err(error) => {
-            if let Some(readback) = error.readback_failure() {
-                tracing::warn!(target: "gobby.lifecycle", "{readback}");
-            }
-            tracing::warn!(target: "gobby.lifecycle", "Local API key adoption failed: {error}");
-        }
+        Err(error) => warn_adoption_failure(error),
     }
     let session = identity(ensure_system_session(client, machine))?;
     session.iter().for_each(log_notice);
     Ok(())
+}
+
+/// Warns a failed key adoption once, after the failed readback that left a minted key live; a
+/// driver error is rendered by [`render_error`].
+fn warn_adoption_failure(error: AdoptionError) {
+    if let Some(readback) = error.readback_failure() {
+        tracing::warn!(target: "gobby.lifecycle", "{readback}");
+    }
+    let error = DriverFailure::redact(error.into());
+    tracing::warn!(target: "gobby.lifecycle", "Local API key adoption failed: {error}");
 }
 
 /// Logs one identity step's line once through the startup logger, at Python's level.
@@ -236,7 +242,10 @@ fn take_runtime_role(client: &mut postgres::Client, role: &str) -> Result<()> {
         .query_one("SELECT current_user::text", &[])?
         .try_get(0)
         .map_err(|error| anyhow!("PostgreSQL current user is not text: {error}"))?;
-    anyhow::ensure!(current == role, "current_user is {current}");
+    anyhow::ensure!(
+        current == role,
+        "PostgreSQL current user is not the runtime role"
+    );
     Ok(())
 }
 
@@ -401,8 +410,9 @@ fn driver_error_text(error: &anyhow::Error) -> Option<String> {
 }
 
 /// A driver error's safe class: `SQLSTATE <code>` when the server reported a well-formed code,
-/// otherwise a fixed word for the error kind. The driver exposes a closed connection and an I/O
-/// cause; a timeout is an I/O cause of kind `TimedOut`, and every other kind is `other`.
+/// otherwise a fixed text for the error kind: `closed connection` when the connection closed,
+/// `timeout` for an I/O cause of kind `TimedOut`, `I/O error` for any other I/O cause, and
+/// `other driver error` when the driver error has no I/O cause.
 fn driver_error_class(driver: &postgres::Error) -> String {
     let code = driver.code().map(SqlState::code).filter(|code| {
         code.len() == 5

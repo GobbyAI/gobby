@@ -1,12 +1,15 @@
 //! A PostgreSQL error the hub step retains. The isolated test hub raises errors whose message,
 //! detail and hint each carry a marker, and every one reaches the hub step through the production
-//! classifiers. The server's text must never reach a retry warning, the exhausted-attempts error
-//! or the exit text; the SQLSTATE does, and the classification does not change.
+//! classifiers or the identity steps' error conversions. The server's text must never reach a
+//! retry warning, the exhausted-attempts error, the exit text or the key adoption warning; the
+//! SQLSTATE does, and the classification does not change.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
+use gobby_core::hub_identity::IdentityError;
+use gobby_core::local_api_key::AdoptionError;
 use gobby_core::schema::SchemaError;
 use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt;
@@ -15,7 +18,7 @@ use super::Warnings;
 use super::verify_loss::test_database_url;
 use crate::startup::hub::{
     ConnectError, HubConnector, HubOutcome, STARTUP_RETRY_DELAYS, apply_failure, connect_failure,
-    connect_with_retry, verify_disposition,
+    connect_with_retry, identity_outcome, verify_disposition, warn_adoption_failure,
 };
 
 /// The server text the raised error carries: its message, its detail and its hint.
@@ -271,4 +274,84 @@ fn a_server_error_that_ends_the_hub_step_prints_its_sqlstate_and_none_of_its_ser
         leaks.join("\n")
     );
     Ok(())
+}
+
+#[test]
+fn an_identity_step_driver_error_exits_with_its_sqlstate_and_none_of_its_server_text() -> Result<()>
+{
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let mut client = test_hub(&database_url)?;
+    let raised = raise(&mut client, ENDS)?;
+    // The identity steps' `?` turns a driver error into an identity error through this `From`.
+    let exit = match identity_outcome::<()>(Err(IdentityError::from(raised))) {
+        HubOutcome::Exit(error) => vec![
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ],
+        other => anyhow::bail!("an identity driver error ends the hub step, got {other:?}"),
+    };
+    let leaks = offending("identity exit text", &exit, ENDS, &[true, true, true]);
+    assert!(
+        leaks.is_empty(),
+        "an identity step's exit names SQLSTATE {ENDS} and none of the server's message, detail \
+         or hint:\n{}",
+        leaks.join("\n")
+    );
+    Ok(())
+}
+
+/// The warnings one failed key adoption logs.
+fn adoption_warnings(error: AdoptionError) -> Vec<String> {
+    let warnings = Warnings::default();
+    let _logs = tracing::subscriber::set_default(Registry::default().with(warnings.clone()));
+    warn_adoption_failure(error);
+    warnings.messages()
+}
+
+#[test]
+fn a_key_adoption_driver_error_warns_its_sqlstate_and_none_of_its_server_text() -> Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let mut client = test_hub(&database_url)?;
+    let statement = AdoptionError::from(raise(&mut client, ENDS)?);
+    let sole_user = AdoptionError::from(IdentityError::from(raise(&mut client, ENDS)?));
+    let mut leaks = Vec::new();
+    for (label, error) in [("statement", statement), ("sole user", sole_user)] {
+        let warnings = adoption_warnings(error);
+        assert_eq!(warnings.len(), 1, "{label}: one warning, got {warnings:?}");
+        leaks.extend(offending(
+            &format!("{label} adoption warning"),
+            &warnings,
+            ENDS,
+            &[true],
+        ));
+    }
+    assert!(
+        leaks.is_empty(),
+        "every adoption warning names SQLSTATE {ENDS} and none of the server's message, detail \
+         or hint:\n{}",
+        leaks.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_key_adoption_error_without_a_driver_error_warns_its_own_text() {
+    let refused = "credential state changed; reread bootstrap before writing";
+    assert_eq!(
+        adoption_warnings(AdoptionError::Refused(refused.to_owned())),
+        vec![format!("Local API key adoption failed: {refused}")]
+    );
+    assert_eq!(
+        adoption_warnings(AdoptionError::InvalidBootstrap),
+        vec![
+            "Local API key adoption failed: bootstrap.yaml is not a valid Gobby bootstrap; run \
+             gobby install"
+                .to_owned()
+        ]
+    );
 }

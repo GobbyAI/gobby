@@ -29,15 +29,13 @@ pub enum IdentityError {
     /// The hub holds `n` users where exactly one is required.
     #[error("Expected exactly one installed user, found {0}; run gobby install to repair identity")]
     NoSoleUser(i64),
+    /// A database statement failed. The text is fixed and the driver error stays typed as the
+    /// source, so the caller renders its class and never the server's text.
+    #[error("PostgreSQL identity statement failed")]
+    Database(#[from] postgres::Error),
     /// Any other failure; the text is shown unchanged.
     #[error("{0}")]
     Other(String),
-}
-
-impl From<postgres::Error> for IdentityError {
-    fn from(error: postgres::Error) -> Self {
-        Self::Other(error.to_string())
-    }
 }
 
 /// The level Python logs an [`IdentityNotice`] at.

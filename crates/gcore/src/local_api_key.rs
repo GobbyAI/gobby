@@ -39,9 +39,10 @@ pub enum AdoptionError {
     /// The sole-user step failed.
     #[error(transparent)]
     Identity(#[from] IdentityError),
-    /// A database statement failed.
-    #[error("{0}")]
-    Database(String),
+    /// A database statement failed. The text is fixed and the driver error stays typed as the
+    /// source, so the caller renders its class and never the server's text.
+    #[error("PostgreSQL key statement failed")]
+    Database(#[from] postgres::Error),
     /// The lock or the replace failed; the text names paths, never contents.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -79,12 +80,6 @@ impl std::fmt::Display for ReadbackFailure {
             "Bootstrap readback failed after publishing API key {}; leaving it live",
             self.key_id
         )
-    }
-}
-
-impl From<postgres::Error> for AdoptionError {
-    fn from(error: postgres::Error) -> Self {
-        Self::Database(error.to_string())
     }
 }
 
