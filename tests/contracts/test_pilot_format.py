@@ -499,7 +499,7 @@ def test_manifest_startup_accepts_definitions_and_refuses_unknown_kind(tmp_path:
     nameless = {FAMILY: {"definitions": {"rules": [{"definition": RULE_BODY}]}}}
     name = _load(tmp_path / "name", [case], startup=nameless)
     assert isinstance(name, str) and "name" in name, "a definition without a name is accepted"
-    grouped = {FAMILY: {"variant": {"definitions": {"wizards": []}}}}
+    grouped: dict[str, Any] = {FAMILY: {"variant": {"definitions": {"wizards": []}}}}
     group = _load(tmp_path / "group", [case], groups=grouped)
     assert isinstance(group, str) and "wizards" in group, "a group's unknown kind is accepted"
 
