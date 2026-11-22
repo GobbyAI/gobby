@@ -2,16 +2,16 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use anyhow::{Context, Result};
-use assert_cmd::Command;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::project::find_project_root;
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
 use tempfile::TempDir;
 
-use super::common::fixture_isolation::CHILD_PATH;
+use super::common::fixture_isolation::{CHILD_PATH, isolated_command};
 
 const TEST_HUB: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test";
 const LIVE_HUB: &str = "postgresql://gobby:gobby@localhost:60891/gobby";
@@ -26,9 +26,8 @@ const SCHEMA_CHILD_ALLOWLIST: [&str; 6] = [
     "TMPDIR",
 ];
 
-/// The text the grant-aware connect adds when a refused password finds no project to
-/// rehandshake from.
-const NO_PROJECT_REHANDSHAKE: &str = "grant rehandshake skipped: no project root above";
+/// The fixed text the schema CLI prints for any failed connect, in place of its cause.
+const SCHEMA_CONNECT_REFUSED: &str = "failed to connect to the Gobby PostgreSQL hub at";
 
 /// A private directory, outside any Gobby project, that one schema CLI child runs in.
 struct SchemaChildHome {
@@ -52,12 +51,22 @@ impl SchemaChildHome {
 /// directory.
 fn schema_child_command(
     program: &Path,
-    _home: &SchemaChildHome,
+    home: &SchemaChildHome,
     database_url: &str,
 ) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
+    let mut command = isolated_command(program, home.path());
     command.env("GOBBY_DATABASE_URL", database_url);
     command
+}
+
+/// Runs `gdaemon <args>` against `database_url` through [`schema_child_command`], after the
+/// static isolation check, in a private directory that lives until the child exits.
+fn schema_cli_output(args: &[&str], database_url: &str) -> Result<Output> {
+    let home = SchemaChildHome::new()?;
+    let mut command = schema_child_command(gdaemon_program(), &home, database_url);
+    command.args(args);
+    assert_schema_child_isolation(&home, &command, database_url);
+    command.output().context("run the schema CLI child")
 }
 
 fn gdaemon_program() -> &'static Path {
@@ -188,11 +197,41 @@ fn schema_child_with_a_refused_password_cannot_rehandshake_with_a_daemon() -> Re
         !output.status.success(),
         "the refused connect fails: {stderr}"
     );
+    // The schema CLI replaces the connect cause with this fixed text, so the cause is shown
+    // by the no-grant connect below and the working directory by the child that prints it.
     assert!(
-        stderr.contains(NO_PROJECT_REHANDSHAKE),
-        "the child finds no project to rehandshake from: {stderr}"
+        stderr.contains(SCHEMA_CONNECT_REFUSED),
+        "the child reports the refused connect: {stderr}"
+    );
+    let refused = connect_readwrite_without_grant(&wrong_password)
+        .err()
+        .expect("the test hub refuses the wrong password");
+    assert!(
+        is_invalid_password(&refused),
+        "the hub refuses the wrong password with SQLSTATE 28P01, the code that starts a grant \
+         rehandshake"
+    );
+
+    let printed = schema_child_command(Path::new("/bin/pwd"), &home, &wrong_password).output()?;
+    assert!(printed.status.success(), "{printed:?}");
+    let cwd = PathBuf::from(String::from_utf8(printed.stdout)?.trim_end());
+    assert_eq!(
+        find_project_root(&cwd),
+        None,
+        "no Gobby project lies above the directory the child ran in: {}",
+        cwd.display()
     );
     Ok(())
+}
+
+/// Whether `error`'s chain holds a server refusal of the password (SQLSTATE 28P01).
+fn is_invalid_password(error: &anyhow::Error) -> bool {
+    error.chain().any(|source| {
+        source
+            .downcast_ref::<postgres::Error>()
+            .and_then(postgres::Error::as_db_error)
+            .is_some_and(|db_error| db_error.code() == &postgres::error::SqlState::INVALID_PASSWORD)
+    })
 }
 
 /// The one environment read of this file: `DATABASE_URL` through the shared guard entry.
@@ -238,10 +277,10 @@ fn data_preflight_cli_preserves_initialized_schema_version() -> Result<()> {
     let mut admin = connect_readwrite_without_grant(&database_url)?;
     SchemaRunner::new(&mut admin, &scratch.name)?.apply()?;
     let before = SchemaRunner::new(&mut admin, &scratch.name)?.current_version()?;
-    let output = Command::cargo_bin("gdaemon")?
-        .args(["schema", "preflight", "--schema", &scratch.name])
-        .env("GOBBY_DATABASE_URL", &database_url)
-        .output()?;
+    let output = schema_cli_output(
+        &["schema", "preflight", "--schema", &scratch.name],
+        &database_url,
+    )?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("preflight:"), "{stdout}");
@@ -287,10 +326,10 @@ fn apply_builds_verified_baseline_in_named_schema() -> Result<()> {
         scratch.name
     ))?;
 
-    let output = Command::cargo_bin("gdaemon")?
-        .args(["schema", "apply", "--schema", &scratch.name])
-        .env("GOBBY_DATABASE_URL", &database_url)
-        .output()?;
+    let output = schema_cli_output(
+        &["schema", "apply", "--schema", &scratch.name],
+        &database_url,
+    )?;
     assert!(
         output.status.success(),
         "gdaemon apply failed: {}",
@@ -321,10 +360,7 @@ fn apply_uses_connection_current_schema_by_default() -> Result<()> {
     ))?;
     let scoped_url = scoped_database_url(&database_url, &scratch.name);
 
-    let output = Command::cargo_bin("gdaemon")?
-        .args(["schema", "apply"])
-        .env("GOBBY_DATABASE_URL", scoped_url)
-        .output()?;
+    let output = schema_cli_output(&["schema", "apply"], &scoped_url)?;
     assert!(
         output.status.success(),
         "gdaemon apply failed: {}",
@@ -375,10 +411,10 @@ fn sweep_drops_only_aged_unlocked_test_schemas() -> Result<()> {
     admin.query_one("SELECT pg_advisory_lock(hashtext($1))", &[&live.name])?;
 
     let scoped_url = scoped_database_url(&database_url, &authority.name);
-    let output = Command::cargo_bin("gdaemon")?
-        .args(["schema", "sweep-test-schemas", "--age-hours", "1"])
-        .env("GOBBY_DATABASE_URL", scoped_url)
-        .output()?;
+    let output = schema_cli_output(
+        &["schema", "sweep-test-schemas", "--age-hours", "1"],
+        &scoped_url,
+    )?;
 
     assert!(
         output.status.success(),
@@ -443,10 +479,10 @@ fn sweep_rejects_database_schema_identity_mismatch() -> Result<()> {
     )?;
 
     let scoped_url = scoped_database_url(&database_url, &scratch.name);
-    let output = Command::cargo_bin("gdaemon")?
-        .args(["schema", "sweep-test-schemas", "--age-hours", "1"])
-        .env("GOBBY_DATABASE_URL", scoped_url)
-        .output()?;
+    let output = schema_cli_output(
+        &["schema", "sweep-test-schemas", "--age-hours", "1"],
+        &scoped_url,
+    )?;
     let stderr = String::from_utf8(output.stderr)?;
 
     assert!(!output.status.success());
@@ -476,10 +512,10 @@ fn plan_reports_fresh_schema_without_creating_it() -> Result<()> {
         scratch.name
     ))?;
 
-    let output = Command::cargo_bin("gdaemon")?
-        .args(["schema", "plan", "--schema", &scratch.name])
-        .env("GOBBY_DATABASE_URL", &database_url)
-        .output()?;
+    let output = schema_cli_output(
+        &["schema", "plan", "--schema", &scratch.name],
+        &database_url,
+    )?;
     assert!(
         output.status.success(),
         "gdaemon plan failed: {}",
@@ -514,20 +550,20 @@ fn plan_after_apply_reports_no_pending() -> Result<()> {
         scratch.name
     ))?;
 
-    let applied = Command::cargo_bin("gdaemon")?
-        .args(["schema", "apply", "--schema", &scratch.name])
-        .env("GOBBY_DATABASE_URL", &database_url)
-        .output()?;
+    let applied = schema_cli_output(
+        &["schema", "apply", "--schema", &scratch.name],
+        &database_url,
+    )?;
     assert!(
         applied.status.success(),
         "gdaemon apply failed: {}",
         String::from_utf8_lossy(&applied.stderr)
     );
 
-    let output = Command::cargo_bin("gdaemon")?
-        .args(["schema", "plan", "--schema", &scratch.name])
-        .env("GOBBY_DATABASE_URL", &database_url)
-        .output()?;
+    let output = schema_cli_output(
+        &["schema", "plan", "--schema", &scratch.name],
+        &database_url,
+    )?;
     assert!(
         output.status.success(),
         "gdaemon plan failed: {}",

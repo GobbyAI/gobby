@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::time::Instant;
 
 use axum::body::Body;
 use bytes::Bytes;
+use common::fixture_isolation::isolated_command;
 use common::{
     TIMEOUT, frame, head_has, local_non_loopback_ipv4, read_exact_into, refused_addr, self_signed,
     self_signed_settings, start_front_door, start_front_door_on, start_tls_front_door, tls_connect,
@@ -319,9 +321,8 @@ async fn resolver_error_is_503_and_missing_authority_refuses_start() {
     .expect("bootstrap");
     let (reader, writer) = std::io::pipe().expect("pipe");
     drop(writer);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+    let output = isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home.path())
         .arg("serve")
-        .env("GOBBY_HOME", home.path())
         .env("GOBBY_PARENT_FD", "0")
         .stdin(std::process::Stdio::from(reader))
         .output()
@@ -1159,7 +1160,7 @@ fn stop_native_fixture(process: &mut std::process::Child) {
 /// and wait until both ports accept.
 #[cfg(unix)]
 fn spawn_serve(parent_fd: Option<&str>, reader: std::io::PipeReader) -> (ServeChild, [u16; 2]) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let mut ports = Vec::new();
@@ -1181,12 +1182,10 @@ fn spawn_serve(parent_fd: Option<&str>, reader: std::io::PipeReader) -> (ServeCh
         ),
     )
     .expect("write bootstrap");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gdaemon"));
+    let mut command = isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home.path());
     command
         .arg("serve")
-        .env("GOBBY_HOME", home.path())
         .env("GOBBY_BACKEND_COMMAND", r#"["/bin/sleep","600"]"#)
-        .env_remove("GOBBY_PARENT_FD")
         .stdin(Stdio::from(reader));
     if let Some(fd) = parent_fd {
         command.env("GOBBY_PARENT_FD", fd);
@@ -1905,7 +1904,7 @@ impl Drop for TlsServe {
 /// `log`, and wait until both public ports accept; returns the captured stderr.
 #[cfg(unix)]
 fn spawn_tls_serve(home: &std::path::Path, ports: [u16; 2], log: &str) -> (TlsServe, String) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let log = home.join(log);
     // TLS transport tests use a node's PID claim, without a hub lease.
@@ -1917,11 +1916,9 @@ fn spawn_tls_serve(home: &std::path::Path, ports: [u16; 2], log: &str) -> (TlsSe
     )
     .expect("node bootstrap");
     let mut child = TlsServe(
-        Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+        isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home)
             .arg("serve")
-            .env("GOBBY_HOME", home)
             .env("GOBBY_BACKEND_COMMAND", r#"["/bin/sleep","600"]"#)
-            .env_remove("GOBBY_PARENT_FD")
             .stdin(Stdio::null())
             .stderr(Stdio::from(std::fs::File::create(&log).expect("log file")))
             .spawn()

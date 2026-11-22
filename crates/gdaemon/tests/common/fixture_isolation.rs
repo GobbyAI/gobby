@@ -40,9 +40,10 @@ pub const ALLOWLIST: [&str; 6] = [
 /// The machine id the root's `machine_id` file holds.
 pub const MACHINE_ID: &str = "21000000-0000-4000-8000-0000000000a7";
 
-/// The command for `program` with the environment cleared, the allowlist set inside `root`, and
-/// `root` as its working directory.
-pub fn fixture_command(program: &Path, root: &Path) -> Command {
+/// The command for `program` with the environment cleared, then only `GOBBY_HOME` and `HOME` set
+/// to `root`, `TMPDIR` inside it, [`CHILD_PATH`] and `GOBBY_TEST_PROTECT=1`, and `root` as its
+/// working directory. Each caller adds the entries its child needs on top.
+pub fn isolated_command(program: &Path, root: &Path) -> Command {
     let tmp = root.join("tmp");
     std::fs::create_dir_all(&tmp).expect("create the child's TMPDIR inside the root");
     let mut command = Command::new(program);
@@ -53,8 +54,15 @@ pub fn fixture_command(program: &Path, root: &Path) -> Command {
         .env("TMPDIR", &tmp)
         .env("PATH", CHILD_PATH)
         .env("GOBBY_TEST_PROTECT", "1")
-        .env("GOBBY_BACKEND_COMMAND", BACKEND_COMMAND)
         .current_dir(root);
+    command
+}
+
+/// The command for `program` with the environment cleared, the allowlist set inside `root`, and
+/// `root` as its working directory.
+pub fn fixture_command(program: &Path, root: &Path) -> Command {
+    let mut command = isolated_command(program, root);
+    command.env("GOBBY_BACKEND_COMMAND", BACKEND_COMMAND);
     command
 }
 
