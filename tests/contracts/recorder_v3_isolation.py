@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any
 
 from psycopg import sql
 
+from tests.contracts import pilot_teardown
+
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
     from tests.contracts.recorder_v3 import RunDatabase
@@ -50,7 +52,9 @@ ROLE_PATTERN = re.compile(
     r"(gobby_agent_[0-9a-f]{32}|gobby_ix_([0-9a-f]{16}|[A-Za-z0-9]{1,8}_[0-9a-f]{8}_[0-9a-f]{8})"
     r"|gobby_mnt_[0-9a-f]{32})_[1-9][0-9]*"
 )
+# The operator-handshake class: the role class the recorder's own runtime grant mint issues.
 GRANT_MINT_ROLE_CLASS = "gobby_ix_"
+GRANT_CREDENTIAL_KINDS = frozenset({"grant", "grant_for"})
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 AUDIT_PATH_MARKER = ": ~/.gobby/"
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
@@ -282,7 +286,7 @@ def start_isolated_daemon(
         yield instance
     finally:
         if process.poll() is None:
-            e2e.terminate_process_tree(process.pid)
+            pilot_teardown.stop_daemon_tree(process.pid)
 
 
 @contextmanager
@@ -495,26 +499,46 @@ def check_role_issuers(
     """Refuse a case whose newly issued role names differ from the role issuer block.
 
     ``issuers`` maps a role class prefix to the cases that issue it (the policy's
-    ``role_issuers`` block by default). A case outside the block must issue nothing, a listed
-    case must issue at least one role, and every issued name must have the listed class.
-    Returns the classes issued. A refusal names the case and the classes, never a role name.
-    ``case`` is the case as sent, read for the credentials it and its seed steps present.
+    ``role_issuers`` block by default). ``case`` is the case as sent: when it or one of its seed
+    steps presents a grant credential, the class its grant mint issues is allowed. A case
+    outside the block may issue only allowed classes; a listed case must issue its listed class
+    and nothing outside the listed and allowed classes. Returns the classes issued. A refusal
+    names the case and the classes, never a role name.
     """
     if issuers is None:
         issuers = role_issuer_block()
     listed = {name: prefix for prefix, names in issuers.items() for name in names}
+    prefixes = tuple(dict.fromkeys((*issuers, GRANT_MINT_ROLE_CLASS)))
     names = list(issued)
     classes = tuple(
-        sorted({next((p for p in issuers if n.startswith(p)), "unclassified") for n in names})
+        sorted({next((p for p in prefixes if n.startswith(p)), "unclassified") for n in names})
     )
+    allowed = {GRANT_MINT_ROLE_CLASS} if case is not None and presents_grant(case) else set()
     expected = listed.get(case_name)
-    if expected is None and names:
-        raise RoleIssuerError(f"{case_name} issued roles of {classes} but is not a listed issuer")
-    if expected is not None and not names:
+    if expected is None:
+        if set(classes) - allowed:
+            raise RoleIssuerError(
+                f"{case_name} issued roles of {classes} but is not a listed issuer"
+            )
+        return classes
+    if not names:
         raise RoleIssuerError(f"{case_name} is a listed {expected} issuer and issued no role")
-    if expected is not None and classes != (expected,):
+    if expected not in classes or set(classes) - allowed - {expected}:
         raise RoleIssuerError(f"{case_name} issued roles of {classes}, the block lists {expected}")
     return classes
+
+
+def presents_grant(case: Mapping[str, Any]) -> bool:
+    """Whether ``case`` or one of its http seed steps sends a grant or grant_for credential."""
+    credentials = [case.get("credential")]
+    for step in case.get("seed", []) or []:
+        http = step.get("http") if isinstance(step, Mapping) else None
+        if isinstance(http, Mapping):
+            credentials.append(http.get("credential"))
+    return any(
+        isinstance(credential, str) and credential.partition(":")[0] in GRANT_CREDENTIAL_KINDS
+        for credential in credentials
+    )
 
 
 @contextmanager
@@ -535,4 +559,6 @@ def role_issuers_checked(
     yield
     with run.connect() as connection:
         after = _recorded_role_names(connection)
-    check_role_issuers(case_name, [name for name in after if name not in before], issuers)
+    check_role_issuers(
+        case_name, [name for name in after if name not in before], issuers, case=case
+    )

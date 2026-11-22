@@ -793,7 +793,9 @@ def observe_template(
     case = copy.deepcopy(dict(template))
     with ExitStack() as roles:
         if role_issuers is not None:
-            roles.enter_context(role_issuers_checked(run, str(case.get("name")), role_issuers))
+            roles.enter_context(
+                role_issuers_checked(run, str(case.get("name")), role_issuers, case=case)
+            )
         observation, _window = _run_case(
             run,
             daemon,

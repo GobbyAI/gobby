@@ -1035,6 +1035,7 @@
     {
       "kind": "pipeline_mcp_step",
       "pipeline": "synthetic-claim-flow",
+      "server": "synthetic",
       "tool": "admit_team"
     },
     {

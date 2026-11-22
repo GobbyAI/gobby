@@ -108,8 +108,9 @@ def check_daemon_side_calls(
 ) -> list[str]:
     """Every ``mcp_call``, pipeline mcp step and ``run_command`` not on the ``daemon_side`` list.
 
-    A listed entry admits a call when every key the entry names has the call's value, so the
-    admission step of a listed pipeline is named by its pipeline and tool, not by its server.
+    A listed entry admits a call when every key the entry names has the call's value. Every
+    call entry names at least its server and tool, and a pipeline step entry may also name its
+    pipeline, so a call that differs in any named key stays refused.
     """
     listed = [dict(item) for item in policy.get("daemon_side", [])]
     problems: list[str] = []
