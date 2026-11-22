@@ -32,18 +32,26 @@ const SCHEMA_CONNECT_REFUSED: &str = "failed to connect to the Gobby PostgreSQL 
 
 /// A private directory, outside any Gobby project, that one schema CLI child runs in.
 struct SchemaChildHome {
-    dir: TempDir,
+    _dir: TempDir,
+    /// The directory's physical path, the one the child runs at.
+    physical: PathBuf,
 }
 
 impl SchemaChildHome {
     fn new() -> Result<Self> {
+        let dir = TempDir::new().context("a private directory for the schema CLI child")?;
+        let physical = dir
+            .path()
+            .canonicalize()
+            .context("the private directory's physical path")?;
         Ok(Self {
-            dir: TempDir::new().context("a private directory for the schema CLI child")?,
+            _dir: dir,
+            physical,
         })
     }
 
     fn path(&self) -> &Path {
-        self.dir.path()
+        &self.physical
     }
 }
 
@@ -107,9 +115,9 @@ fn assert_schema_child_isolation(
         "the schema child runs in its private directory"
     );
     assert_eq!(
-        find_project_root(base),
-        None,
-        "no Gobby project lies above the schema child's working directory"
+        outside_any_project(base),
+        Ok(base.to_path_buf()),
+        "the schema child's working directory is a physical path with no Gobby project above it"
     );
     for key in ["GOBBY_HOME", "HOME"] {
         assert_eq!(

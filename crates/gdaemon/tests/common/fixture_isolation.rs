@@ -43,28 +43,51 @@ pub const MACHINE_ID: &str = "21000000-0000-4000-8000-0000000000a7";
 
 /// `dir` resolved to its physical path when no Gobby project lies above that path, otherwise
 /// the project root found above it.
+///
+/// The project search walks parents lexically, so it runs on the physical path: a symlink in
+/// `dir`'s lexical parents could otherwise hide a project above the directory a child runs in.
+///
+/// # Panics
+///
+/// When `dir` does not resolve to a physical path.
 pub fn outside_any_project(dir: &Path) -> Result<PathBuf, PathBuf> {
-    match find_project_root(dir) {
+    let physical = dir
+        .canonicalize()
+        .unwrap_or_else(|error| panic!("resolve {} to its physical path: {error}", dir.display()));
+    match find_project_root(&physical) {
         Some(project) => Err(project),
-        None => Ok(dir.to_path_buf()),
+        None => Ok(physical),
     }
 }
 
 /// The command for `program` with the environment cleared, then only `GOBBY_HOME` and `HOME` set
-/// to `root`, `TMPDIR` inside it, [`CHILD_PATH`] and `GOBBY_TEST_PROTECT=1`, and `root` as its
-/// working directory. Each caller adds the entries its child needs on top.
+/// to `root`'s physical path, `TMPDIR` inside it, [`CHILD_PATH`] and `GOBBY_TEST_PROTECT=1`, and
+/// that physical path as its working directory. Each caller adds the entries its child needs on
+/// top.
+///
+/// # Panics
+///
+/// When a Gobby project lies above `root`'s physical path, or the child's `TMPDIR` cannot be
+/// created.
 pub fn isolated_command(program: &Path, root: &Path) -> Command {
+    let root = outside_any_project(root).unwrap_or_else(|project| {
+        panic!(
+            "the child's directory {} lies under the Gobby project {}",
+            root.display(),
+            project.display()
+        )
+    });
     let tmp = root.join("tmp");
     std::fs::create_dir_all(&tmp).expect("create the child's TMPDIR inside the root");
     let mut command = Command::new(program);
     command
         .env_clear()
-        .env("GOBBY_HOME", root)
-        .env("HOME", root)
+        .env("GOBBY_HOME", &root)
+        .env("HOME", &root)
         .env("TMPDIR", &tmp)
         .env("PATH", CHILD_PATH)
         .env("GOBBY_TEST_PROTECT", "1")
-        .current_dir(root);
+        .current_dir(&root);
     command
 }
 
@@ -79,6 +102,8 @@ pub fn fixture_command(program: &Path, root: &Path) -> Command {
 /// A temporary Gobby home for one fixture child: its bootstrap, `machine_id` and free ports.
 pub struct FixtureRoot {
     pub dir: TempDir,
+    /// `dir`'s physical path, the one the child runs at.
+    physical: PathBuf,
     pub ports: DaemonPorts,
     /// The port the bootstrap's database URL must name.
     pub database_port: u16,
@@ -107,11 +132,16 @@ impl FixtureRoot {
         );
         let database_name = parsed.get_dbname().expect("the run URL names a database");
         let dir = TempDir::new().expect("a temporary root");
+        let physical = dir
+            .path()
+            .canonicalize()
+            .expect("the temporary root's physical path");
         let ports = daemon_ports(20)
             .expect("pick free ports")
             .expect("a free port layout");
         let root = Self {
             dir,
+            physical,
             ports,
             database_port: port,
             database_name: database_name.to_owned(),
@@ -124,8 +154,9 @@ impl FixtureRoot {
         root
     }
 
+    /// The root's physical path, which the builder gives the child.
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        &self.physical
     }
 
     pub fn files_home(&self) -> PathBuf {
