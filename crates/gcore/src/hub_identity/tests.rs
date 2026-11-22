@@ -145,10 +145,7 @@ fn a_symlinked_personal_directory_is_refused_before_its_target_mode_changes() {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_personal_directory_holding_a_valid_marker_is_refused_unchanged() {
-    let marker = format!(
-        "{{\n  \"id\": \"{}\",\n  \"name\": \"_personal\",\n  \"created_at\": \"{CREATED_AT}\"\n}}\n",
-        crate::project::PERSONAL_PROJECT_ID
-    );
+    let marker = valid_marker();
     let (_temp, home, outside) = linked_personal(|target| {
         std::fs::create_dir(target.join(".gobby")).expect("create the target's .gobby");
         std::fs::write(target.join(".gobby").join("project.json"), &marker)
@@ -163,6 +160,67 @@ fn a_symlinked_personal_directory_holding_a_valid_marker_is_refused_unchanged() 
         (result.is_err(), mode_of(&outside), kept),
         (true, 0o755, marker),
         "refused, the target's mode and marker unchanged: {result:?}"
+    );
+}
+
+/// A valid personal marker, in the bytes Python's writer leaves.
+#[cfg(unix)]
+fn valid_marker() -> String {
+    format!(
+        "{{\n  \"id\": \"{}\",\n  \"name\": \"_personal\",\n  \"created_at\": \"{CREATED_AT}\"\n}}\n",
+        crate::project::PERSONAL_PROJECT_ID
+    )
+}
+
+/// A real `_personal` whose `.gobby` is a symlink to a directory outside files_home holding a
+/// valid marker: the marker read does not follow the link, so the step is refused and the
+/// out-of-tree marker is unchanged.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_gobby_directory_holding_a_valid_marker_is_refused_unchanged() {
+    let temp = tempfile::tempdir().expect("a temp dir");
+    let home = temp.path().join("files");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(home.join("_personal")).expect("create _personal");
+    std::fs::create_dir(&outside).expect("create the link target");
+    std::fs::write(outside.join("project.json"), valid_marker())
+        .expect("write a valid marker in the target");
+    std::os::unix::fs::symlink(&outside, home.join("_personal").join(".gobby"))
+        .expect("plant the .gobby symlink");
+
+    let result = ensure_personal_marker(&home, CREATED_AT);
+    let kept =
+        std::fs::read_to_string(outside.join("project.json")).expect("read the target's marker");
+
+    assert_eq!(
+        (result.is_err(), kept),
+        (true, valid_marker()),
+        "a symlinked .gobby is refused and its target marker unchanged: {result:?}"
+    );
+}
+
+/// A real `_personal/.gobby` whose `project.json` is a symlink to a valid marker file outside
+/// files_home: the marker read opens it without following the link, so the step is refused and
+/// the out-of-tree marker is unchanged.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_project_json_naming_a_valid_marker_is_refused_unchanged() {
+    let temp = tempfile::tempdir().expect("a temp dir");
+    let home = temp.path().join("files");
+    let gobby = home.join("_personal").join(".gobby");
+    let outside = temp.path().join("outside.json");
+    std::fs::create_dir_all(&gobby).expect("create _personal/.gobby");
+    std::fs::write(&outside, valid_marker()).expect("write a valid marker outside files_home");
+    std::os::unix::fs::symlink(&outside, gobby.join("project.json"))
+        .expect("plant the project.json symlink");
+
+    let result = ensure_personal_marker(&home, CREATED_AT);
+    let kept = std::fs::read_to_string(&outside).expect("read the outside marker");
+
+    assert_eq!(
+        (result.is_err(), kept),
+        (true, valid_marker()),
+        "a symlinked project.json is refused and its target marker unchanged: {result:?}"
     );
 }
 
