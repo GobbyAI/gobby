@@ -162,14 +162,18 @@ fn schema_child_environment_is_cleared_to_the_allowlist() -> Result<()> {
 
     let output = schema_child_command(Path::new("/usr/bin/env"), &home, TEST_HUB).output()?;
 
-    assert!(output.status.success(), "{output:?}");
+    // Only the names are compared and shown: an inherited value may be a secret.
     let printed = String::from_utf8(output.stdout)?;
     let keys: BTreeSet<&str> = printed
         .lines()
         .filter_map(|line| line.split_once('=').map(|(key, _)| key))
         .collect();
+    assert!(
+        output.status.success(),
+        "the environment-printing child succeeds: {}, names {keys:?}",
+        output.status
+    );
     let allowed: BTreeSet<&str> = SCHEMA_CHILD_ALLOWLIST.into_iter().collect();
-    // Only the names are compared and shown: an inherited value may be a secret.
     assert_eq!(
         keys, allowed,
         "the schema child's environment is the allowlist"
@@ -178,7 +182,8 @@ fn schema_child_environment_is_cleared_to_the_allowlist() -> Result<()> {
 }
 
 #[test]
-fn schema_child_with_a_refused_password_cannot_rehandshake_with_a_daemon() -> Result<()> {
+fn schema_child_with_a_refused_password_fails_with_the_fixed_text_outside_any_project() -> Result<()>
+{
     let Some(database_url) = test_database_url() else {
         return Ok(());
     };
