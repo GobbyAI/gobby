@@ -537,7 +537,7 @@ fn legacy_bootstrap_adoption_skip_warns_once_through_the_startup_logger() -> Res
 /// Bootstrap bytes that are not UTF-8, so every read of the file fails.
 const CORRUPT_BOOTSTRAP: &[u8] = b"\xff\xfe not UTF-8\n";
 
-/// Whether a session waits for the row lock an `INSERT INTO api_keys` takes.
+/// Whether a session waits for the ROW EXCLUSIVE table lock an `INSERT INTO api_keys` takes.
 fn api_keys_insert_waits(client: &mut postgres::Client) -> Result<bool> {
     let waiting = count(
         client,
