@@ -1,0 +1,10 @@
+{
+  "family": "agent_wire",
+  "version": 1,
+  "clients": {
+    "claude": {"fake": "fakes/claude.py", "protocol": "claude-stream-json"},
+    "codex": {"fake": "fakes/codex.py", "protocol": "codex-app-server-jsonrpc"},
+    "grok": {"fake": "fakes/grok.py", "protocol": "acp-jsonrpc"}
+  },
+  "sessions": []
+}
