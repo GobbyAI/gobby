@@ -279,6 +279,7 @@ fn from_process_treats_blank_agent_token_as_absent() {
 #[test]
 fn acquire_with_explicit_project_id_needs_no_project_root() {
     let harness = Harness::new();
+    let _env = PoisonedEnv::apply(&harness.home.join("unused-bootstrap.json"));
     let grant = fixture_grant(PrincipalKind::Interactive);
     write_binding_for(&harness, "http://127.0.0.1:1", &grant.deployment.token);
     write_cache(&harness, &grant, None);
@@ -295,6 +296,7 @@ fn acquire_with_explicit_project_id_needs_no_project_root() {
     let process = AcquireRequest::from_process_for_project_id(PROJECT).unwrap();
     assert_eq!(process.project_id.as_deref(), Some(PROJECT));
     assert!(process.project_root.as_os_str().is_empty());
+    assert_eq!(process.daemon_url.as_deref(), Some("http://127.0.0.1:9"));
 }
 
 #[test]
