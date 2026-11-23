@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_bad_type",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:66721ab86af9e18d6ab663e179397e33021225e4"
+  ],
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "37e120b6-0f0a-5c8f-9f80-6c55c33d7680"
+    },
+    "body": {
+      "title": "Synthetic badly typed task",
+      "task_type": "synthetic-bogus",
+      "project_id": "37e120b6-0f0a-5c8f-9f80-6c55c33d7680"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "value_error",
+          "loc": [
+            "body",
+            "task_type"
+          ],
+          "msg": "Value error, Invalid task_type 'synthetic-bogus'. Expected one of: task, bug, feature, epic, chore, refactor, simple_fix, research_spike, architecture_doc, prd_doc.",
+          "input": "synthetic-bogus",
+          "ctx": {
+            "error": {}
+          }
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

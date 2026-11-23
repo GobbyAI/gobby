@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_minimal",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "0d93c4fc-5945-55d9-bbbd-9f5b73766880"},
+    "body": {"title": "Synthetic minimal task", "project_id": "0d93c4fc-5945-55d9-bbbd-9f5b73766880"}
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "path_cache", "parent_task_id", "state_bucket"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task_id": "uuid_ordinal",
+        "/task/id": "uuid_ordinal",
+        "/task/created_at": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}
