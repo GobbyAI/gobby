@@ -140,6 +140,15 @@ def _http_bound() -> tuple[Any, SimpleNamespace]:
     return runner, run_storage
 
 
+def _http_bound_running_run() -> tuple[Any, SimpleNamespace]:
+    # A live drain owns the lock and settles every residue hook, so the barrier queued
+    # behind it replays nothing of its own and finds no residue left.
+    run_storage = _storage(MagicMock(return_value=SimpleNamespace(id=_RUN_ID, status="running")))
+    runner = _runner(run_storage)
+    runner.http_bound_at_ms = _HORIZON_MS
+    return runner, run_storage
+
+
 def _lookup_failure() -> tuple[Any, SimpleNamespace]:
     run_storage = _storage(MagicMock(side_effect=RuntimeError("storage unavailable")))
     return _runner(run_storage), run_storage
@@ -253,6 +262,10 @@ BARRIER_CASES = [
     pytest.param(
         BarrierCase(_http_bound, _result(17, False), SAFE),
         id="progressing-backlog-settles",
+    ),
+    pytest.param(
+        BarrierCase(_http_bound_running_run, _result(0, False), SAFE),
+        id="replay-progress-behind-a-live-drain-settles-without-fencing",
     ),
     pytest.param(
         BarrierCase(
