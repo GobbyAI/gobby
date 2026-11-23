@@ -5,8 +5,9 @@
   "family": "tasks_mcp",
   "backend": "up",
   "credential": "session:indexer",
+  "daemon": "own",
   "tags": [
-    "head:6de551d3a9c2b4b30236ed52f7f1005e614e919b"
+    "head:22fe3577a3d11ecd42948ddda2c5f13bbf64865d"
   ],
   "ledger_key": "MCP gobby-tasks-ops:reindex_tasks",
   "invocation": {
@@ -37,7 +38,7 @@
       "stats": {
         "backend_type": "pg_search_bm25",
         "table": "tasks",
-        "document_count": "@mask@",
+        "document_count": 1,
         "fitted": true
       }
     }
@@ -53,7 +54,5 @@
       "recorded": []
     }
   ],
-  "mask": [
-    "/response/result/stats/document_count"
-  ]
+  "mask": []
 }
