@@ -2638,6 +2638,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-projects"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "gobby-runtime"
 version = "0.5.2"
 dependencies = [
