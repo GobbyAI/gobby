@@ -391,6 +391,8 @@ mod tests {
             operator_key: String::new(),
             ready_ceiling: Duration::from_secs(1),
             readiness_path: String::new(),
+            ready_file: None,
+            launch: None,
             watch: None,
             relays: None,
             root_canonical,
