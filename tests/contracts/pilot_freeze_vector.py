@@ -3,8 +3,9 @@
 ``landing_freeze_vector.json`` sits beside the schema 3 cases as a declared non-case vector. Each
 write row stores the freeze file the product writes for one set of arguments, parsed in key
 order, and the state ``read_freeze`` returns for it; within each row ``set_at`` is ranked
-(``ts_rank``) and the setting session is numbered (``uuid_ordinal``). Each read row stores the state ``read_freeze``
-returns for a missing file or for one raw file text. Everything is built in a temporary git
+(``ts_rank``) and the setting session is numbered (``uuid_ordinal``). Each read row stores the
+state ``read_freeze`` returns for a missing file or for one raw file text. Everything is built
+in a temporary git
 common directory; ``python -m tests.contracts.pilot_freeze_vector`` rewrites the committed file
 through the one writer.
 """
