@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_preflight_disallowed_origin",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/tasks",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks",
+    "query": {"project_id": "f3a97c5f-f584-5b61-8cdf-428a616261f9"},
+    "headers": {"Origin": "http://foreign.corpus.test", "Access-Control-Request-Method": "GET"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "cors_headers": true,
+  "mask": []
+}
