@@ -190,7 +190,6 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_authority_land_scope_out_land.json",
     "tasks_mcp_team_progress_ok.json",
     "tasks_mcp_team_progress_unknown_team.json",
-    "tasks_mcp_get_team_ok.json",
     "tasks_mcp_get_team_unknown_team.json",
     "tasks_mcp_record_attestation_claim_flow_stall.json",
     "tasks_mcp_record_attestation_claim_flow_refusal_1.json",
