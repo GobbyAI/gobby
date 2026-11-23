@@ -1,0 +1,247 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_close_no_body",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4768f1674d248ae4b31c509d4cba4741b95e22f4"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/close",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9001/close",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "6c490ca8-b855-535f-96ee-0ccbf845888d"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_close_no_body.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ref": "#1",
+      "project_id": "6c490ca8-b855-535f-96ee-0ccbf845888d",
+      "title": "Synthetic bodiless close task",
+      "state": {
+        "name": "closed",
+        "hold_state": null,
+        "follow_up_at": null,
+        "owner_session_id": null,
+        "is_claimed": false,
+        "is_closed": true,
+        "is_escalated": false,
+        "is_blocked": false,
+        "closed_at": "@ts:1@",
+        "closed_reason": "done",
+        "closed_in_session_id": null,
+        "closed_commit_sha": null,
+        "escalated_at": null,
+        "escalation_reason": null,
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": null
+      },
+      "priority": 2,
+      "task_type": "task",
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "@ts:1@",
+      "description": null,
+      "parent_task_id": null,
+      "created_in_session_id": null,
+      "claimed_by_session_id": null,
+      "delegated_to_session_id": null,
+      "delegated_by_session_id": null,
+      "delegation_reason": null,
+      "delegated_at": null,
+      "closed_in_session_id": null,
+      "closed_commit_sha": null,
+      "closed_at": "@ts:1@",
+      "labels": [],
+      "closed_reason": "done",
+      "review_status": "pending",
+      "review_feedback": null,
+      "category": "code",
+      "validation_criteria": null,
+      "review_fail_count": 0,
+      "review_epoch": 1,
+      "validation_override_reason": null,
+      "merge_in_progress": false,
+      "blocked_by_merge": false,
+      "commits": null,
+      "escalated_at": null,
+      "escalation_reason": null,
+      "is_escalated": false,
+      "seq_num": 1,
+      "path_cache": "1",
+      "start_date": null,
+      "due_date": null,
+      "assigned_agent": null,
+      "implementation_domain": null,
+      "additional_skills": null,
+      "id": "3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9001",
+      "owner_session_ref": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket",
+        "closed_reason",
+        "closed_in_session_id"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9001"
+            },
+            "column": "closed_reason",
+            "before": null,
+            "after": "done"
+          },
+          {
+            "key": {
+              "id": "3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9001"
+            },
+            "column": "state_bucket",
+            "before": "open",
+            "after": "closed"
+          },
+          {
+            "key": {
+              "id": "3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9001"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank",
+        "/task/closed_at": "ts_rank",
+        "/task/state/closed_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_closed",
+          "task_id": "3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9001",
+          "timestamp": "@ts:2@",
+          "task": {
+            "ref": "#1",
+            "project_id": "6c490ca8-b855-535f-96ee-0ccbf845888d",
+            "title": "Synthetic bodiless close task",
+            "state": {
+              "name": "closed",
+              "hold_state": null,
+              "follow_up_at": null,
+              "owner_session_id": null,
+              "is_claimed": false,
+              "is_closed": true,
+              "is_escalated": false,
+              "is_blocked": false,
+              "closed_at": "@ts:1@",
+              "closed_reason": "done",
+              "closed_in_session_id": null,
+              "closed_commit_sha": null,
+              "escalated_at": null,
+              "escalation_reason": null,
+              "assigned_agent": null,
+              "implementation_domain": null,
+              "additional_skills": null
+            },
+            "priority": 2,
+            "task_type": "task",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "@ts:1@",
+            "description": null,
+            "parent_task_id": null,
+            "created_in_session_id": null,
+            "claimed_by_session_id": null,
+            "delegated_to_session_id": null,
+            "delegated_by_session_id": null,
+            "delegation_reason": null,
+            "delegated_at": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "closed_at": "@ts:1@",
+            "labels": [],
+            "closed_reason": "done",
+            "review_status": "pending",
+            "review_feedback": null,
+            "category": "code",
+            "validation_criteria": null,
+            "review_fail_count": 0,
+            "review_epoch": 1,
+            "validation_override_reason": null,
+            "merge_in_progress": false,
+            "blocked_by_merge": false,
+            "commits": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "is_escalated": false,
+            "seq_num": 1,
+            "path_cache": "1",
+            "start_date": null,
+            "due_date": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null,
+            "id": "3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9001",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank",
+    "/response/body/closed_at": "ts_rank",
+    "/response/body/state/closed_at": "ts_rank"
+  },
+  "mask": []
+}
