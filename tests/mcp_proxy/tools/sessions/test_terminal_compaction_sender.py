@@ -28,7 +28,7 @@ from gobby.sessions.compact_continuation import CompactBoundaryWaiter
 from gobby.sessions.transcript_cursor import CodexRolloutCursor, DroidTranscriptCursor
 from gobby.terminals.composer import composer_clear_sequence
 from gobby.terminals.composer_ledger import ComposerLedger
-from gobby.terminals.pane_io import CODEX_WIPE_BACKSPACES, ComposerReader, RuntimePaneIO
+from gobby.terminals.pane_io import CODEX_WIPE_KEYS, ComposerReader, RuntimePaneIO
 from gobby.terminals.runtime import SnapshotMode
 from tests.agents.detection_test_support import BundledDetectionRegistry
 
@@ -49,9 +49,10 @@ def _tracked_seat(composer_ledger: ComposerLedger, monkeypatch: pytest.MonkeyPat
 
 
 def _wipe_pass(cli_source: str) -> list[str]:
-    """One wipe pass over a composer the ledger holds no text for, read empty or not."""
-    floor = ["backspace"] * CODEX_WIPE_BACKSPACES if cli_source == "codex" else []
-    return [*floor, *composer_clear_sequence(cli_source)]
+    """The one blind wipe pass over a composer the ledger holds no text for."""
+    if cli_source == "codex":
+        return ["delete"] * CODEX_WIPE_KEYS + ["backspace"] * CODEX_WIPE_KEYS
+    return list(composer_clear_sequence(cli_source))
 
 
 def _claude_frame(composer: str) -> str:
@@ -429,7 +430,8 @@ async def test_a_composer_the_enter_empties_is_submitted_once() -> None:
         pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
     )
 
-    assert result == (True, None, True, None)
+    # The wipe is blind, so only the provider boundary confirms the delivery.
+    assert result == (True, None, True, {"submit_unverified": True})
     # Escape may restore a prompt the ledger cannot see, so a drain precedes the command.
     assert pane.keys == ["escape", *_wipe_pass("claude"), "enter"]
     assert pane.typed == ["/compact\n"]
@@ -443,7 +445,7 @@ async def test_a_command_the_paste_kept_is_submitted_by_the_enter() -> None:
         pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
     )
 
-    assert result == (True, None, True, None)
+    assert result == (True, None, True, {"submit_unverified": True})
     assert pane.typed == ["/compact\n"]
     assert pane.keys == ["escape", *_wipe_pass("claude"), "enter"]
     clear.assert_not_called()
@@ -962,7 +964,7 @@ async def test_claude_compact_requested_mid_turn_is_sent_once_after_the_turn_set
 
     result, mark, clear = await _send_mid_turn(pane, _turn_settling_on_second_poll(pane))
 
-    assert result == (True, None, True, {"interrupted": False})
+    assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     assert pane.typed == ["/compact\n"]
     assert pane.typed_while_settled == [True]
     assert pane.keys == [*_wipe_pass("claude"), "enter"]
@@ -987,7 +989,7 @@ async def test_claude_draft_typed_while_the_turn_runs_is_wiped_before_the_comman
 
     result, mark, clear = await _send_mid_turn(pane, turn_settled)
 
-    assert result == (True, None, True, {"interrupted": False})
+    assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     assert pane.settled is True
     assert pane.typed == ["/compact\n"]
     assert pane.typed_while_settled == [True]
@@ -1066,14 +1068,17 @@ _CODEX_READ = IdleDetector(BundledDetectionRegistry(), "codex").composer_read
 @pytest.mark.asyncio
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("wrapped", [False, True])
-async def test_codex_placeholder_after_enter_proves_the_submit(newline: str, wrapped: bool) -> None:
+async def test_codex_placeholder_after_enter_ends_the_enter_retries(
+    newline: str, wrapped: bool
+) -> None:
+    """The placeholder read stops the Enter retries; the blind wipe still leaves the boundary."""
     pane = _CodexPlaceholderPane(newline=newline, wrapped=wrapped)
 
     result, _, _ = await _send(
         pane, lambda: True, cli_source="codex", command="/compact", composer_read=_CODEX_READ
     )
 
-    assert result == (True, None, True, None)
+    assert result == (True, None, True, {"submit_unverified": True})
     assert pane.typed == ["/compact\n"]
     assert pane.keys == ["escape", *_wipe_pass("codex"), "enter"]
 

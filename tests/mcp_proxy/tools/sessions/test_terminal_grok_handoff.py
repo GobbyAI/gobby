@@ -34,7 +34,7 @@ from gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery import (
 )
 from gobby.terminals.composer import composer_clear_sequence
 from gobby.terminals.composer_ledger import ComposerLedger
-from gobby.terminals.pane_io import CODEX_WIPE_BACKSPACES
+from gobby.terminals.pane_io import CODEX_WIPE_KEYS
 from gobby.terminals.runtime import SnapshotMode
 from gobby.utils.session_context import session_context_for_test
 
@@ -279,7 +279,7 @@ async def test_live_codex_turn_that_settles_is_compacted_without_interrupt(
     assert result["compacted"] is True
     assert result["interrupted"] is False
     assert result["command"] == "/compact"
-    codex_wipe = ["backspace"] * CODEX_WIPE_BACKSPACES + list(composer_clear_sequence("codex"))
+    codex_wipe = ["delete"] * CODEX_WIPE_KEYS + ["backspace"] * CODEX_WIPE_KEYS
     assert pane.keys == [*codex_wipe, "enter"]
     assert "ctrl_c" not in pane.keys
     assert pane.typed == ["/compact\n"]

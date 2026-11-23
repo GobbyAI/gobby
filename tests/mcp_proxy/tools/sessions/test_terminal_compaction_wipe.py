@@ -248,7 +248,7 @@ class _UnreadablePane(_WipePane):
 async def test_wipe_clears_blind_and_compacts_when_no_frame_can_be_read(
     composer_ledger: ComposerLedger, cli: str
 ) -> None:
-    """The handoff owns the composer: an unreadable frame gets the blind passes and the command."""
+    """The handoff owns the composer: an unreadable frame gets the blind wipe and the command."""
     composer_ledger.record_spawn(_TARGET, "")
     _operator_draft(composer_ledger, "operator draft")
     pane = _UnreadablePane(composer_ledger, cli, "operator draft")
@@ -262,19 +262,24 @@ async def test_wipe_clears_blind_and_compacts_when_no_frame_can_be_read(
 
 
 @pytest.mark.asyncio
-async def test_unreadable_codex_draft_longer_than_every_pass_stays_pending(
+async def test_codex_draft_longer_than_the_wipe_bound_on_one_side_survives(
     composer_ledger: ComposerLedger,
 ) -> None:
-    """A draft the blind passes cannot erase gets the command once and no delivered verdict."""
+    """The stated limit of a blind clear: text beyond the bound on one side of the cursor.
+
+    That text goes out with the command, and the delivery stays pending its provider
+    boundary rather than being reported delivered.
+    """
+    overflow = 200
     composer_ledger.record_spawn(_TARGET, "")
-    pane = _UnreadablePane(composer_ledger, "codex", "x" * 4000)
+    pane = _UnreadablePane(composer_ledger, "codex", "x" * (_CODEX_WIPE_KEYS + overflow))
 
     result = await _send(pane, _CODEX_READ)
 
     assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     assert pane.typed == ["/compact\n"]
     assert pane.submitted == []
-    assert len(pane.dirty) == 1
+    assert pane.dirty == ["x" * overflow + "/compact"]
 
 
 class _WrappedStatusPane(_WipePane):
@@ -318,7 +323,7 @@ async def test_wipe_compacts_an_idle_pane_whatever_its_status_rows_look_like(
 async def test_wipe_types_the_command_even_when_a_read_still_shows_text(
     composer_ledger: ComposerLedger,
 ) -> None:
-    """Text that survives every pass gets the command once, left pending its boundary.
+    """Text that survives the wipe gets the command once, left pending its boundary.
 
     The leftover text goes out with the command, and the empty frame after that submit
     proves nothing about the wipe, so the delivery is never reported confirmed.

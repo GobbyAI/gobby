@@ -648,7 +648,7 @@ async def test_grok_live_or_unknown_turn_is_interrupted_before_compaction(
 
 @pytest.mark.asyncio
 async def test_empty_composer_after_enter_compacts() -> None:
-    """An empty composer authorizes the compact command and it submits once."""
+    """An empty composer gets the command once; the blind wipe leaves it pending its boundary."""
     pane = _GrokPane()
     mark = MagicMock(return_value=True)
     ok, reason, _pending, detail = await _send_terminal_compaction_command(
@@ -663,7 +663,7 @@ async def test_empty_composer_after_enter_compacts() -> None:
     )
     assert ok is True
     assert reason is None
-    assert detail is None
+    assert detail == {"submit_unverified": True}
     assert pane.typed == [f"{_COMMAND}\n"]
 
 

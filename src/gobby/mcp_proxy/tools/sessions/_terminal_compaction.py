@@ -546,14 +546,15 @@ async def _send_terminal_compaction_command_locked(
     once, since it may have started. set_handoff owns the composer: an exact pending
     command gets bare Enter without another text write, and anything else it
     holds, an operator draft or stuck continuation text included, is wiped after
-    the interrupt. No pane read fails the wipe; only a key that cannot be written
-    does, with ``composer_not_clean`` and nothing typed. A wipe no frame confirmed
-    empty still types the command once, and the success detail then carries
-    ``submit_unverified`` so only the provider boundary proves it. ``composer_read`` then
-    reads the composer back after Enter. A frame that proves the submit reports
-    success; one that is unreadable, shows other text, or still shows the command
-    after every Enter retry is capture-only evidence, so the delivery succeeds with
-    ``submit_unverified`` and stays pending the provider boundary rather than failing.
+    the interrupt. The wipe is one blind pass that reads no frame (``wipe_composer``);
+    only a key that cannot be written fails it, with ``composer_not_clean`` and
+    nothing typed. The command is then typed once, and a delivery that needed a wipe
+    always carries ``submit_unverified`` in its success detail: only the provider
+    boundary proves it, never a frame read. ``composer_read`` still reads the composer
+    back after Enter to drive the Enter retries. With no wipe, a frame that proves the
+    submit reports success; one that is unreadable, shows other text, or still shows
+    the command after every Enter retry is capture-only evidence, so the delivery
+    succeeds with ``submit_unverified`` and stays pending the provider boundary.
     The ledger keeps the typed command meanwhile, so a retry sends a bare Enter and
     never types it twice. ``seat_left`` is checked
     immediately before every key and text write, including the first interrupt
@@ -648,16 +649,11 @@ async def _send_terminal_compaction_command_locked(
 
         # Text may have arrived during the settle wait and interrupt, so read
         # again: only an exact held command skips the wipe.
-        wipe_unconfirmed = False
-        if _holds_command(pane, command):
-            drain = DrainResult(True)
+        wiped = not _holds_command(pane, command)
+        if wiped:
+            drain = await wipe_composer(pane, cli_source)
         else:
-            drain = await wipe_composer(
-                pane, cli_source, composer_read, verify_seconds=verify_seconds
-            )
-            # Leftover text may go out with the command, and a frame read after that
-            # submit cannot tell, so only the provider boundary can prove this delivery.
-            wipe_unconfirmed = drain.ok and not drain.confirmed
+            drain = DrainResult(True)
         if not drain.ok:
             if continuation_pending:
                 clear_continuation_pending()
@@ -702,7 +698,10 @@ async def _send_terminal_compaction_command_locked(
             # provider's. Never retype it: confirm a modal if one shows, watch for a
             # rejection, and leave the provider boundary as the only proof.
             ok = True
-        elif ok and wipe_unconfirmed:
+        elif ok and wiped:
+            # The blind wipe proves nothing: text beyond its bound may have gone out
+            # with the command, and no frame read after that submit can tell, so only
+            # the provider's compact boundary confirms this delivery.
             submit_unverified = True
         if ok:
             submit_detail = None

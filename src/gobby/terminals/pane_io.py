@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from gobby.storage.terminals import Terminal
 
 __all__ = [
-    "CODEX_WIPE_BACKSPACES",
+    "CODEX_WIPE_KEYS",
     "COMPOSER_MATCH_CHARS",
     "COMPOSER_NOT_CLEAN_ERROR_CODE",
     "DEFAULT_SNAPSHOT_LINES",
@@ -94,13 +94,16 @@ COMPOSER_MATCH_CHARS = 24
 SUBMIT_VERIFY_SECONDS = 2.0
 SUBMIT_HELD_RETRY_SECONDS = 30.0
 _SUBMIT_VERIFY_POLL_SECONDS = 0.1
-#: Drain passes a wipe spends at most. A wrapped draft shows only its first
-#: row, so each pass sizes its backspaces to one row.
-_WIPE_PASSES = 8
-#: Backspaces every Codex wipe pass sends at least, whatever its frame shows. A stale
-#: empty frame ends the passes after one, so this plus the standard pass is the blind
-#: clear a wipe guarantees there. It is a Gobby-side bound, not a Codex limit.
-CODEX_WIPE_BACKSPACES = 256
+#: Forward deletes, then as many backspaces, that a Codex wipe sends. Delete erases
+#: right of the cursor and backspace left of it, joining lines, so the wipe clears up
+#: to this many characters on each side of the cursor wherever it sits. It is a
+#: Gobby-side bound, not a Codex limit.
+CODEX_WIPE_KEYS = 1024
+_DELETE: NamedKey = "delete"
+_BACKSPACE: NamedKey = "backspace"
+_CODEX_WIPE_SEQUENCE: tuple[NamedKey, ...] = (_DELETE,) * CODEX_WIPE_KEYS + (
+    _BACKSPACE,
+) * CODEX_WIPE_KEYS
 #: Gap held between the write and its Enter. Claude Code folds a newline into any
 #: single stdin read of 64 bytes or more and inserts the whole run literally (read
 #: from the 2.1.278 bundle), so a long text submits only when a Return arrives in a
@@ -334,11 +337,6 @@ class DrainResult:
     reason: str | None = None
     verdict: ComposerVerdict | None = None
 
-    @property
-    def confirmed(self) -> bool:
-        """Whether a polled frame showed the composer empty after the drain."""
-        return self.ok and self.verdict == "left"
-
 
 async def clear_composer(
     pane: PaneIO,
@@ -378,59 +376,29 @@ async def clear_composer(
     return DrainResult(True, verdict=verdict)
 
 
-async def wipe_composer(
-    pane: PaneIO,
-    cli_source: str | None,
-    composer_read: ComposerReader | None = None,
-    *,
-    verify_seconds: float | None = None,
-) -> DrainResult:
-    """Drain whatever the composer holds, an operator draft included, and start it clean.
+async def wipe_composer(pane: PaneIO, cli_source: str | None) -> DrainResult:
+    """Clear whatever the composer holds, an operator draft included, blind and in one pass.
 
     Only a caller that owns the composer outright uses this: set_handoff discards any
-    draft or stuck continuation text so its command lands alone. No pane read decides
-    the outcome, because every CLI redraws its screen between releases: a read is only
-    a hint, and a frame that reads empty may be stale. Every pass therefore sends its
-    keys, empty read or not: one backspace per character of the draft the frame shows,
-    then the standard drain (each key is a no-op on an empty buffer). Codex binds no
-    line kill, so its pass sends at least ``CODEX_WIPE_BACKSPACES`` backspaces before
-    its eight-backspace standard pass. A ``left`` read ends the passes, so after a stale
-    empty frame the clear Gobby guarantees on Codex is that one pass: 264 characters.
-    A frame that cannot be read, or that keeps showing text, gets every pass blind.
-
-    The ledger entry is then reset and the caller types its command; only a key that
-    fails to send fails the wipe. ``DrainResult.confirmed`` says whether a polled frame
-    showed the composer empty. Anything else -- text that survived, an unreadable
-    frame, no reader at all (one blind pass, as in ``clear_composer``) -- leaves the
-    wipe unconfirmed, and a caller must not report what it then submits as delivered.
+    draft or stuck continuation text so its command lands alone. No pane is read,
+    because every CLI redraws its screen between releases and a frame that reads empty
+    may be stale. Codex binds no line kill, so it gets ``CODEX_WIPE_KEYS`` forward
+    deletes and then as many backspaces: that clears any buffer of up to that many
+    characters on each side of the cursor, wherever the cursor sits. Longer text can
+    survive and go out with the caller's command. Every other CLI gets its standard
+    drain pass (``composer_drain_keys``) once. The ledger entry is then reset; only a
+    key that fails to send fails the wipe, and nothing here proves the composer empty.
     """
-    window = max(SUBMIT_VERIFY_SECONDS if verify_seconds is None else verify_seconds, 0.0)
-    floor = CODEX_WIPE_BACKSPACES if cli_source == "codex" else 0
-    verdict: ComposerVerdict | None = None
-    for _ in range(_WIPE_PASSES if composer_read is not None else 1):
-        shown = ""
-        drain = composer_drain_keys(pane.target, cli_source)
-        if composer_read is not None:
-            read = composer_read(await pane.snapshot(COMPOSER_PROBE_LINES, mode="ansi"))
-            shown = (read.line or "") if read.state == "draft" else ""
-        backspace: NamedKey = "backspace"
-        for key in (*(backspace,) * max(len(shown), floor), *drain):
-            ok, reason = await pane.send_key(key)
-            if not ok:
-                return DrainResult(False, reason)
-        if composer_read is not None:
-            verdict = await composer_verdict(pane, shown, composer_read, window_seconds=window)
-            if verdict == "left":
-                break
-    if verdict not in (None, "left"):
-        logger.info(
-            "Composer wipe on %s ended with an unconfirmed read (%s); typing anyway",
-            pane.target,
-            verdict,
-            extra={"event": "composer_wipe_unconfirmed", "verdict": verdict},
-        )
+    if cli_source == "codex":
+        keys = _CODEX_WIPE_SEQUENCE
+    else:
+        keys = composer_drain_keys(pane.target, cli_source)
+    for key in keys:
+        ok, reason = await pane.send_key(key)
+        if not ok:
+            return DrainResult(False, reason)
     record_composer_wipe(pane.target)
-    return DrainResult(True, verdict=verdict)
+    return DrainResult(True)
 
 
 async def composer_gate_for_write(
