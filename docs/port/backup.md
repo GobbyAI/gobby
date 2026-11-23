@@ -203,10 +203,14 @@ Two staging databases sit on the hub's own server (container `gobby-postgres`), 
      `has_schema_privilege` for each privilege must be equal in the two databases. So must
      their `pg_db_role_setting` rows and `datacl`. A difference is allowed only on an object
      the cut's own schema step changed, and each one is listed.
-   - It works for the daemon's role. Start an isolated daemon, with a temporary `GOBBY_HOME`,
-     its own ports, and a `database_url` that names `R` and the role the live daemon connects
-     as. It must reach healthy, read a task, its dependencies and comments, and read a
-     memory. Then stop it. These checks only read.
+   - It works for the daemon's role, without writing `R`. No daemon starts on `R` before the
+     swap, because daemon startup opens a read-write connection and applies the schema
+     (`crates/gdaemon/src/startup/hub.rs:271-297`). Instead, connect to `R` as the role the
+     live daemon connects as, and in one `BEGIN READ ONLY` transaction read one row of each of
+     the five tables, `sessions` and `projects`, plus one row of a table in each schema it holds
+     `USAGE` on (`gobby_agent_auth` among them). Then `ROLLBACK`. Every read must succeed.
+   - These checks are the last access to `R` before the swap. If anything writes `R` after
+     them, run all of step 7 again.
    - Any failure is reported to Josh, the live hub stays as it is, and the daemon stays
      stopped until he rules.
 8. **Swap.** On database `postgres`, end any connection to `gobby` or `$R` with
@@ -214,7 +218,10 @@ Two staging databases sit on the hub's own server (container `gobby-postgres`), 
    the second leaves the name `gobby` on the original database: `psql -X -d postgres -1 -v
    ON_ERROR_STOP=1 -c "ALTER DATABASE gobby RENAME TO gobby_failed_$TS; ALTER DATABASE $R
    RENAME TO gobby;"`. The failed hub is kept until Josh says to drop it.
-9. **Serve.** Start the daemon. Then drop `R2`, and report the five counts of `D1`, `D2` and
+9. **Serve.** Start only a daemon generation whose schema matches `R`, which is `D1`'s
+   schema: the generation installed before the cut, as Josh's recovery order names it. A
+   later generation would apply the cut's schema step to the recovered hub at startup. Then
+   drop `R2`, and report the five counts of `D1`, `D2` and
    the hub, and the row counts that step 6 recorded.
 
 Post-dump writes to the other tables (sessions, messages, runs) go back to `D1`, except the
