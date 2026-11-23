@@ -57,7 +57,7 @@ ROUTE_COUNTS = {
     "matrix_post_refusal_only": 8,
     "activation": 2,
     "hooks": 1,
-    "recipes": 2,
+    "recipes": 3,
     "a1_runtime": 4,
 }
 TOOL_COUNTS = {

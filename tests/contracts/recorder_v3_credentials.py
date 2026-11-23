@@ -13,7 +13,9 @@ import re
 import secrets
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +75,14 @@ FRONT_DOOR_HEADER = "X-Gobby-Front-Door"
 SIGNED_HEADERS = ("X-Gobby-Signed-Payload", "X-Gobby-Signed-Nonce", "X-Gobby-Signed-Mac")
 AGENT_PREFIX = "gobby-agent-v1."
 TOOL_TIMEOUT_SECONDS = 300.0
+COOKIE_NAME = "gobby_session"
+ORIGIN_HEADER = "Origin"
+# The web UI's development origin, inside the daemon's default ``http://localhost:*`` CORS list.
+ALLOWED_ORIGIN = "http://localhost:5173"
+SIGN_IN_LINK_PATH = "/api/auth/sign-in-link"
+SIGN_IN_PATH = "/api/auth/sign-in"
+LOGOUT_PATH = "/api/auth/logout"
+COOKIE_KINDS = frozenset({"cookie", "cookie_revoked", "browser"})
 
 
 class CredentialError(ValueError):
@@ -214,6 +224,90 @@ def _grant(context: RecipeContext) -> str:
     return header
 
 
+def _declared(
+    client: httpx.Client, method: str, path: str, credential: str
+) -> AbstractContextManager[None]:
+    """Check the recipe's own request as a declared step of the client's bound case."""
+    from tests.contracts.recorder_v3_support import declared_step
+
+    return declared_step(client, method, path, credential)
+
+
+def _set_cookie(response: httpx.Response) -> str:
+    """The session cookie value a response sets, or empty when it sets none."""
+    for header in response.headers.get_list("set-cookie"):
+        jar: SimpleCookie = SimpleCookie()
+        try:
+            jar.load(header)
+        except CookieError:
+            continue
+        morsel = jar.get(COOKIE_NAME)
+        if morsel is not None and morsel.value:
+            return morsel.value
+    return ""
+
+
+def _sign_in(context: RecipeContext, minting: Mapping[str, str], credential: str) -> str:
+    """Mint a sign-in link with ``minting``, exchange it and return the cookie it sets.
+
+    Both requests carry no Origin, as the daemon's loopback check requires, and the link's
+    path is requested on the recipe's own client, so its port is the one the policy pins. The
+    client's cookie jar is emptied afterwards: the recipe sends the cookie explicitly.
+    """
+    client = context.client
+    with _declared(client, "POST", SIGN_IN_LINK_PATH, credential):
+        minted = client.post(SIGN_IN_LINK_PATH, headers=dict(minting))
+    if minted.status_code != 200:
+        raise CredentialError(f"the sign-in link mint answered HTTP {minted.status_code}")
+    token = httpx.URL(str(minted.json().get("url", ""))).params.get("token", "")
+    if not token:
+        raise CredentialError("the sign-in link names no token")
+    context.registry.register(token, "sign_in_link")
+    with _declared(client, "GET", SIGN_IN_PATH, "none"):
+        exchanged = client.get(SIGN_IN_PATH, params={"token": token})
+    client.cookies.clear()
+    cookie = _set_cookie(exchanged)
+    if exchanged.status_code != 303 or not cookie:
+        raise CredentialError(f"the sign-in exchange answered HTTP {exchanged.status_code}")
+    context.registry.register(cookie, "session_cookie")
+    return cookie
+
+
+def _revoke(context: RecipeContext, cookie: str, credential: str) -> None:
+    """Log the cookie's session out, as the web UI's sign-out does."""
+    client = context.client
+    with _declared(client, "POST", LOGOUT_PATH, credential):
+        answer = client.post(
+            LOGOUT_PATH,
+            headers={"Cookie": f"{COOKIE_NAME}={cookie}", ORIGIN_HEADER: ALLOWED_ORIGIN},
+        )
+    client.cookies.clear()
+    if answer.status_code != 200:
+        raise CredentialError(f"the logout answered HTTP {answer.status_code}")
+
+
+def _cookie_headers(context: RecipeContext, credential: Credential) -> dict[str, str]:
+    """The cookie, revoked-cookie or browser recipe: a minted cookie sent with the allowed Origin.
+
+    ``cookie`` is minted with the operator key, so it is an ordinary signed-in session;
+    ``cookie_revoked`` is that cookie after its logout; ``browser`` is minted with the labelled
+    principal's bound session credential, which the daemon answers with a confined cookie.
+    """
+    if credential.kind == "browser":
+        principal = _principal(context, credential)
+        minting = {
+            **_bearer(_session_token(context, principal)),
+            SESSION_HEADER: principal.session_id,
+            CALLER_PROJECT_HEADER: principal.project_id or context.project_id,
+        }
+        cookie = _sign_in(context, minting, f"session:{credential.label}")
+    else:
+        cookie = _sign_in(context, _bearer(context.operator), "operator")
+        if credential.kind == "cookie_revoked":
+            _revoke(context, cookie, f"cookie_revoked:{credential.label}")
+    return {"Cookie": f"{COOKIE_NAME}={cookie}", ORIGIN_HEADER: ALLOWED_ORIGIN}
+
+
 def _invalid(context: RecipeContext, form: str) -> dict[str, str]:
     name = f"invalid:{form}"
     if form == "bearer_empty":
@@ -258,8 +352,8 @@ def credential_headers(credential: str, *, context: RecipeContext) -> dict[str, 
         return {BREAK_GLASS_HEADER: value}
     if kind == "invalid":
         return _invalid(context, parsed.form or "")
-    if kind in ("cookie", "cookie_revoked", "browser"):
-        return {}
+    if kind in COOKIE_KINDS:
+        return _cookie_headers(context, parsed)
     principal = _principal(context, parsed)
     # A bound credential names its caller project, as the hook and CLI clients send it: an
     # identity-binding route refuses a token whose caller project or session is not named.

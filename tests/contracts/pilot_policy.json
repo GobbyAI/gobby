@@ -352,6 +352,10 @@
       {
         "method": "GET",
         "route": "/api/auth/sign-in"
+      },
+      {
+        "method": "POST",
+        "route": "/api/auth/logout"
       }
     ],
     "a1_runtime": [

@@ -30,6 +30,7 @@ TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
 HOME_NAME = ".gobby-home"
 AGENT_PREFIX = "gobby-agent-v1."
 BROWSER_PREFIX = "browser-testing."
+SESSION_COOKIE = "gobby_session"
 GRANT_HEADER = "x-gobby-runtime-grant"
 BREAK_GLASS_HEADER = "x-gobby-break-glass"
 SIGNED_PREFIX = "x-gobby-signed-"
@@ -113,6 +114,15 @@ def _operator_key(run_root: Path) -> str | None:
     return key if isinstance(key, str) and key else None
 
 
+def _session_cookie(header: str) -> str | None:
+    """The ``gobby_session`` value of a Cookie header, or None when it sends no session cookie."""
+    for part in header.split(";"):
+        name, separator, value = part.strip().partition("=")
+        if separator and name == SESSION_COOKIE:
+            return value
+    return None
+
+
 def effective_credential(request: httpx.Request, *, run_root: Path) -> str:
     """Classify the credential the request's headers present; refuse a mixed or doubled one."""
     authorizations = request.headers.get_list("authorization")
@@ -137,8 +147,10 @@ def effective_credential(request: httpx.Request, *, run_root: Path) -> str:
                 primary.append("api_key")
             else:
                 primary.append("invalid")
-    if "gobby_session=" in request.headers.get("cookie", ""):
-        primary.append("cookie")
+    cookie = _session_cookie(request.headers.get("cookie", ""))
+    if cookie is not None:
+        # The daemon reads a confined browser credential from the session cookie's value.
+        primary.append("browser" if cookie.startswith(BROWSER_PREFIX) else "cookie")
     if BREAK_GLASS_HEADER in names:
         primary.append("break_glass")
     if any(name.startswith(SIGNED_PREFIX) for name in names):

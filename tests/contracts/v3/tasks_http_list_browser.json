@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_browser",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:b89d164076bfbb58343739f29c8bc78326f9cfd3"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "0a2ce890-56d0-53b9-bffc-be40203fd783"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "sql": "tasks_http_list_browser.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "tasks": [
+        {
+          "ref": "#1",
+          "title": "Synthetic browser listed task",
+          "state": {
+            "name": "open",
+            "hold_state": null,
+            "follow_up_at": null,
+            "owner_session_id": null,
+            "is_claimed": false,
+            "is_closed": false,
+            "is_escalated": false,
+            "is_blocked": false,
+            "closed_at": null,
+            "closed_reason": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null
+          },
+          "priority": 2,
+          "task_type": "task",
+          "parent_task_id": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "seq_num": 1,
+          "path_cache": "1",
+          "claimed_by_session_id": null,
+          "category": "code",
+          "closed_at": null,
+          "closed_in_session_id": null,
+          "review_fail_count": 0,
+          "review_epoch": 1,
+          "merge_in_progress": false,
+          "blocked_by_merge": false,
+          "escalated_at": null,
+          "is_escalated": false,
+          "start_date": null,
+          "due_date": null,
+          "assigned_agent": null,
+          "implementation_domain": null,
+          "additional_skills": null,
+          "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4e21",
+          "owner_session_ref": null
+        }
+      ],
+      "total": 1,
+      "stats": {
+        "open": 1
+      },
+      "limit": 50,
+      "offset": 0
+    }
+  },
+  "mask": []
+}

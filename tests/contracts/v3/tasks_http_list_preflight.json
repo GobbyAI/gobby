@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_preflight",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:b89d164076bfbb58343739f29c8bc78326f9cfd3"
+  ],
+  "ledger_key": "HTTP OPTIONS /api/tasks",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "056b8fa4-e462-5cc7-8201-4397449985ac"
+    },
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "GET"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8"
+    },
+    "body": "OK"
+  },
+  "mask": []
+}
