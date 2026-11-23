@@ -217,7 +217,11 @@ readline-style editors, and the Insert key is assumed to edit nothing there. The
 claim is limited to editor modes where delete, backspace, ctrl+k and ctrl+u have
 their usual editing meaning. Not covered: a Vim sub-mode other than resting Normal
 (a pending operator, a search, a visual selection), and a draft beyond 128 lines on
-one side of the cursor. Ctrl+C is never part of the pass, because on an empty
+one side of the cursor. For example, when the turn has already settled the sender
+sends no Escape, so a Vim search left open in the composer takes the Insert key as
+query text, the first Backspace on the emptied query closes the search back to Normal
+mode, and the draft survives and is submitted with `/compact`. Ctrl+C is never part
+of the pass, because on an empty
 Codex composer it exits the CLI. Each key re-reads seat ownership before it is
 written, at roughly 10 ms a key, so the pass holds the composer lock for about 5
 seconds (513 keys, computed from the measured ownership check).
