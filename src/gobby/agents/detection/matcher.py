@@ -208,18 +208,8 @@ def composer_region(pane_snapshot: str) -> str:
 def _bare_codex_composer(lines: list[str]) -> str:
     if len(lines) < 3 or _CODEX_FOOTER_RE.match(lines[-1]) is None:
         return ""
-    # The status area is the run of indented rows directly above the footer. A narrow
-    # pane wraps the status row (#26117), so behind the blank row Codex draws above it
-    # every row of that run is status. Without a blank row only one status row is.
-    status_start = len(lines) - 1
-    while status_start > 0 and _is_indented_row(lines[status_start - 1]):
-        status_start -= 1
-    if status_start > 0 and not lines[status_start - 1].strip():
-        status_rows = lines[status_start:-1]
-    else:
-        status_start = len(lines) - 2
-        status_rows = lines[-2:-1]
-    if not any(_CODEX_MODEL_RE.match(row) is not None for row in status_rows):
+    status_start = _codex_status_start(lines)
+    if status_start is None:
         return ""
     for prompt_index in range(status_start - 1, -1, -1):
         line = lines[prompt_index]
@@ -230,6 +220,42 @@ def _bare_codex_composer(lines: list[str]) -> str:
         if line.strip() and not line.startswith("  "):
             return ""
     return ""
+
+
+def _codex_status_start(lines: list[str]) -> int | None:
+    """Index of the first Codex status row above the footer, or None when there is none.
+
+    A narrow pane wraps the status row (#26117). Scanning up from the footer, the anchor
+    is the nearest model-shaped row, and the indented rows between it and the footer are
+    its continuation. The area extends up over each adjacent row that is model-shaped and
+    ends with the `` ·`` field separator, which is where Codex wraps. A multi-row area
+    counts only behind the blank row Codex draws above it; otherwise only the row above
+    the footer is status, so the other rows stay in the composer and read as a draft.
+    Every other indented row above the area is draft text. A draft row that is itself
+    model-shaped and ends with the separator cannot be told from a wrapped status row.
+    """
+    footer = len(lines) - 1
+    anchor = footer - 1
+    while anchor >= 0 and _is_indented_row(lines[anchor]):
+        if _CODEX_MODEL_RE.match(lines[anchor]) is not None:
+            break
+        anchor -= 1
+    if anchor < 0 or _CODEX_MODEL_RE.match(lines[anchor]) is None:
+        return None
+    start = anchor
+    while start > 0 and _is_wrapped_status_row(lines[start - 1]):
+        start -= 1
+    if start == footer - 1 or (start > 0 and not lines[start - 1].strip()):
+        return start
+    return footer - 1 if _CODEX_MODEL_RE.match(lines[footer - 1]) is not None else None
+
+
+def _is_wrapped_status_row(line: str) -> bool:
+    return (
+        _is_indented_row(line)
+        and _CODEX_MODEL_RE.match(line) is not None
+        and line.rstrip().endswith(" ·")
+    )
 
 
 def _is_indented_row(line: str) -> bool:

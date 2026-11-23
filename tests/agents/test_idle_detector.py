@@ -649,7 +649,8 @@ class TestComposerRead:
         assert manifest is not None
 
         assert codex.composer_read(pane) == ComposerRead("draft")
-        assert manifest.match_rule("composer_empty", composer_text(pane)).match is None
+        # The empty prompt row also satisfies composer_empty; the reader checks the draft first.
+        assert manifest.match_rule("composer_draft", composer_text(pane)).match is not None
 
     def test_codex_active_turn_marker_remains_visible(self) -> None:
         codex = IdleDetector(BundledDetectionRegistry(), "codex")
