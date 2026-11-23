@@ -13,10 +13,11 @@ pub struct ProjectServices {
 }
 
 impl ProjectServices {
-    /// Builds the service state from the context's handles.
+    /// Builds the service state from the context's handles. It opens no connection: the
+    /// pool is carried as the context holds it.
     pub fn from_context(ctx: &FamilyContext) -> Self {
         Self {
-            serve_pool: None,
+            serve_pool: ctx.serve_pool(),
             home: ctx.home().to_path_buf(),
         }
     }
