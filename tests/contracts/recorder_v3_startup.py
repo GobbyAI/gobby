@@ -211,6 +211,11 @@ def apply_family_startup(
         )
 
 
+def daemon_variables(entry: Mapping[str, Any] | None) -> dict[str, str]:
+    """The child-map variables a startup entry adds to its daemon's environment."""
+    return {}
+
+
 def definition_inventory(database: PostgresHubDatabase) -> dict[str, list[str]]:
     """The live definition names in the run database, by kind."""
     inventory: dict[str, list[str]] = {}
