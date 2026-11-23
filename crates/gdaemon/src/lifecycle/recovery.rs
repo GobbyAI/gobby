@@ -32,5 +32,142 @@ pub struct SlotSpec {
     pub node_only: bool,
 }
 
-/// The recovery order.
-pub static RECOVERY_ORDER: &[SlotSpec] = &[];
+/// An R3 slot with no mode skip.
+const fn r3(
+    slot: RecoverySlot,
+    python_op: Option<&'static str>,
+    census: &'static [&'static str],
+) -> SlotSpec {
+    SlotSpec {
+        slot,
+        python_op,
+        owner: SlotOwner::R3,
+        census,
+        hub_only: false,
+        node_only: false,
+    }
+}
+
+/// A slot a later chunk serves; it has no Python op.
+const fn reserved(
+    slot: RecoverySlot,
+    owner: &'static str,
+    census: &'static [&'static str],
+    hub_only: bool,
+    node_only: bool,
+) -> SlotSpec {
+    SlotSpec {
+        slot,
+        python_op: None,
+        owner: SlotOwner::Reserved(owner),
+        census,
+        hub_only,
+        node_only,
+    }
+}
+
+/// The recovery order: the pre-spawn slot, the construction steps, the worktree delete task,
+/// then the restart recovery chain in its runner order. The order itself takes the census's
+/// `task:restart-recovery`.
+pub static RECOVERY_ORDER: &[SlotSpec] = &[
+    r3(RecoverySlot::PendingInteractionExpire, None, &[]),
+    r3(RecoverySlot::FeedbackOrphanMark, None, &[]),
+    r3(RecoverySlot::MemoryDreamReconcile, None, &[]),
+    r3(
+        RecoverySlot::WorktreeDeleteRecovery,
+        None,
+        &["task:worktree-delete-recovery"],
+    ),
+    reserved(
+        RecoverySlot::CommunicationsStart,
+        "R5",
+        &["phase:communications_start"],
+        true,
+        false,
+    ),
+    r3(
+        RecoverySlot::HookInboxDrain,
+        Some("recovery.hook_inbox_drain"),
+        &["phase:hook_replay_barrier"],
+    ),
+    r3(
+        RecoverySlot::HookBarrierClassification,
+        Some("recovery.hook_barrier_classification"),
+        &["phase:hook_replay_barrier"],
+    ),
+    r3(
+        RecoverySlot::RestartSessionReconciliation,
+        None,
+        &["phase:restart_session_reconciliation"],
+    ),
+    r3(RecoverySlot::DeadHandoffResume, None, &[]),
+    r3(
+        RecoverySlot::WakeReplayOpen,
+        None,
+        &["phase:wake_replay_open", "service:wake_replay_coordinator"],
+    ),
+    r3(
+        RecoverySlot::AgentRunReconciliation,
+        None,
+        &["phase:agent_run_reconciliation"],
+    ),
+    r3(
+        RecoverySlot::SandboxReaping,
+        None,
+        &["phase:sandbox_reaping", "task:sandbox-run-root-sweep"],
+    ),
+    r3(
+        RecoverySlot::CompletionSubscriberRecovery,
+        None,
+        &["phase:completion_subscriber_recovery"],
+    ),
+    reserved(
+        RecoverySlot::CoreServices,
+        "R4",
+        &["phase:core_services"],
+        true,
+        false,
+    ),
+    reserved(
+        RecoverySlot::NodeMachineLocalLifecycle,
+        "R4",
+        &["phase:node_machine_local_lifecycle"],
+        false,
+        true,
+    ),
+    r3(
+        RecoverySlot::AgentLifecycleMonitor,
+        None,
+        &[
+            "phase:agent_lifecycle_monitor",
+            "service:agent_lifecycle_monitor",
+        ],
+    ),
+    reserved(
+        RecoverySlot::CronScheduler,
+        "R4",
+        &["phase:cron_scheduler"],
+        true,
+        false,
+    ),
+    SlotSpec {
+        slot: RecoverySlot::PipelineRecovery,
+        python_op: None,
+        owner: SlotOwner::R3,
+        census: &["phase:pipeline_recovery"],
+        hub_only: true,
+        node_only: false,
+    },
+    reserved(
+        RecoverySlot::SystemAutomationStart,
+        "R4",
+        &["phase:system_automation_start"],
+        true,
+        false,
+    ),
+    r3(
+        RecoverySlot::RecoveryReady,
+        Some("recovery.restart_recovery_ready"),
+        &[],
+    ),
+];
