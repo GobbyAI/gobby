@@ -325,7 +325,7 @@ fn prompt_detector_matches_python() {
 
 #[test]
 fn idle_detector_matches_python() {
-    assert_eq!(assert_detector_cases("idle."), 27);
+    assert_eq!(assert_detector_cases("idle."), 29);
 }
 
 #[test]

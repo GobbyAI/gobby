@@ -740,6 +740,35 @@ async def test_a_visible_draft_refuses_an_idle_agent_composer(
     assert refusal.code == "send_keys_composer_not_idle"
 
 
+_CODEX_FOOTER = "  gpt-5 · ~/repo\n? for shortcuts"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot", "refused"),
+    [
+        (f"done\n› \n\n{_CODEX_FOOTER}", False),
+        (f"done\n› \n\n  remaining draft\n{_CODEX_FOOTER}", True),
+    ],
+    ids=["empty-composer", "draft-row-above-one-row-status"],
+)
+async def test_codex_frame_check_refuses_a_draft_row_above_its_status_with_an_empty_ledger(
+    monkeypatch: pytest.MonkeyPatch, snapshot: str, refused: bool
+) -> None:
+    """An indented draft row is no status row, so the frame check sees the draft."""
+    manager = _scene(monkeypatch, foreground={TERMINAL_ID: "codex"}, snapshot=snapshot)
+
+    refusal = await gate.send_keys_target_refusal(
+        SESSION_ID, manager, object(), terminal_context=None
+    )
+
+    if refused:
+        assert isinstance(refusal, gate.SendKeysRefusal)
+        assert refusal.code == "send_keys_composer_not_idle"
+    else:
+        assert refusal is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("keys", "literal"),

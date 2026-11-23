@@ -633,6 +633,24 @@ class TestComposerRead:
         )
         assert codex.composer_read(f"› old prompt\nWorking...{tail}").state == "unknown"
 
+    @pytest.mark.parametrize(
+        "pane",
+        [
+            "done\n› \n\n  remaining draft\n  gpt-5 · ~/repo\n? for shortcuts",
+            "done\n\x1b[1m›\x1b[0m \n\n  second paragraph\n  gpt-5 · ~/repo\n? for shortcuts",
+        ],
+        ids=["plain", "ansi-prompt"],
+    )
+    def test_codex_indented_draft_row_above_a_one_row_status_is_a_draft(self, pane: str) -> None:
+        """A non-model indented row above the status row is draft text, never status."""
+        registry = BundledDetectionRegistry()
+        codex = IdleDetector(registry, "codex")
+        manifest = registry.for_provider("codex")
+        assert manifest is not None
+
+        assert codex.composer_read(pane) == ComposerRead("draft")
+        assert manifest.match_rule("composer_empty", composer_text(pane)).match is None
+
     def test_codex_active_turn_marker_remains_visible(self) -> None:
         codex = IdleDetector(BundledDetectionRegistry(), "codex")
         footer = "  GPT-6-Sol xhigh · ~/Projects/gobby · 0.5.0\n  ← for agents · ? for shortcuts"

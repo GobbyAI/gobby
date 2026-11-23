@@ -2732,6 +2732,26 @@
       }
     },
     {
+      "id": "codex.composer.draft_row_above_one_row_status",
+      "provider": "codex",
+      "detector": "idle.composer",
+      "pane": "done\n› \n\n  remaining draft\n  gpt-5 · ~/repo\n? for shortcuts",
+      "expect": {
+        "state": "draft",
+        "line": null
+      }
+    },
+    {
+      "id": "codex.composer.draft_paragraph_above_one_row_status",
+      "provider": "codex",
+      "detector": "idle.composer",
+      "pane": "done\n› fix it\n\n  and this too\n  gpt-5 · ~/repo\n? for shortcuts",
+      "expect": {
+        "state": "draft",
+        "line": "fix it\n\nand this too"
+      }
+    },
+    {
       "id": "droid.composer.reverse_cursor_placeholder",
       "provider": "droid",
       "detector": "idle.composer",
