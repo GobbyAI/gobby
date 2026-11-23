@@ -325,7 +325,10 @@ fn prompt_detector_matches_python() {
 
 #[test]
 fn idle_detector_matches_python() {
-    assert_eq!(assert_detector_cases("idle."), 29);
+    // `codex.composer.wrapped_status_fails_closed`: a wrapped Codex status area cannot be
+    // told from draft text, so it reads as a draft, never empty; handoff delivery does not
+    // depend on that read.
+    assert_eq!(assert_detector_cases("idle."), 23);
 }
 
 #[test]

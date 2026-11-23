@@ -105,16 +105,16 @@ pub(super) fn composer_region(pane: &str) -> String {
 
 fn bare_codex_composer(lines: &[&str]) -> String {
     let len = lines.len();
-    if len < 3 || !matches(codex_footer(), lines[len - 1]) {
+    if len < 3
+        || !matches(codex_footer(), lines[len - 1])
+        || !matches(codex_model(), lines[len - 2])
+    {
         return String::new();
     }
-    let Some(status_start) = codex_status_start(lines) else {
-        return String::new();
-    };
-    for index in (0..status_start).rev() {
+    for index in (0..=len - 3).rev() {
         let line = lines[index];
         if matches(codex_prompt(), line) {
-            return lines[index..status_start]
+            return lines[index..len - 2]
                 .join("\n")
                 .trim_end_matches('\n')
                 .to_owned();
@@ -126,49 +126,6 @@ fn bare_codex_composer(lines: &[&str]) -> String {
         }
     }
     String::new()
-}
-
-/// Index of the first Codex status row above the footer, as `_codex_status_start`.
-///
-/// A narrow pane wraps the status row (#26117). Scanning up from the footer, the anchor is
-/// the nearest model-shaped row, and the indented rows between it and the footer are its
-/// continuation. The area extends up over each adjacent row that is model-shaped and ends
-/// with the ` ·` field separator, which is where Codex wraps. A multi-row area counts only
-/// behind the blank row Codex draws above it; otherwise only the row above the footer is
-/// status, so the other rows stay in the composer and read as a draft. Every other indented
-/// row above the area is draft text. A draft row that is itself model-shaped and ends with
-/// the separator cannot be told from a wrapped status row.
-fn codex_status_start(lines: &[&str]) -> Option<usize> {
-    let footer = lines.len().checked_sub(1)?;
-    let mut anchor = footer.checked_sub(1)?;
-    loop {
-        let row = lines[anchor];
-        if !is_indented_row(row) {
-            return None;
-        }
-        if matches(codex_model(), row) {
-            break;
-        }
-        anchor = anchor.checked_sub(1)?;
-    }
-    let mut start = anchor;
-    while start > 0 && is_wrapped_status_row(lines[start - 1]) {
-        start -= 1;
-    }
-    if start == footer - 1 || (start > 0 && py_strip(lines[start - 1]).is_empty()) {
-        return Some(start);
-    }
-    matches(codex_model(), lines[footer - 1]).then_some(footer - 1)
-}
-
-fn is_wrapped_status_row(line: &str) -> bool {
-    is_indented_row(line)
-        && matches(codex_model(), line)
-        && line.trim_end_matches(py_isspace).ends_with(" ·")
-}
-
-fn is_indented_row(line: &str) -> bool {
-    !py_strip(line).is_empty() && line.starts_with("  ")
 }
 
 /// The last complete `╭ … ╰` box, as `_last_prompt_box`. Empty when none is visible.
