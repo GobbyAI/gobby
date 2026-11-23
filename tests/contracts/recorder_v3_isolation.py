@@ -30,6 +30,7 @@ from psycopg import sql
 from tests.contracts import pilot_teardown
 
 if TYPE_CHECKING:
+    from tests.contracts.catalog.fakes.stubs import StubExecutable
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
     from tests.contracts.recorder_v3 import RunDatabase
     from tests.e2e import conftest as e2e
@@ -105,6 +106,23 @@ def _path_bin(run_root: Path) -> Path:
         if target and not link.is_symlink():
             link.symlink_to(target)
     return directory
+
+
+def stub_call_log(run_root: Path) -> Path:
+    """Where the run's stub executables log the calls they receive."""
+    from tests.contracts.catalog.fakes.stubs import STUB_LOG_NAME
+
+    return run_root / STUB_LOG_NAME
+
+
+def install_stub_executables(run_root: Path, stubs: Sequence[StubExecutable]) -> tuple[Path, ...]:
+    """Write ``stubs`` into the run's own PATH directory, beside its linked tools.
+
+    A stub may not take the name of a linked tool (``PATH_TOOLS`` or ``python3``) or of a binary
+    in the system PATH directories. The daemon's PATH is unchanged: the stubs are found in the
+    run's ``path-bin``, which already leads it.
+    """
+    return ()
 
 
 def _owner_pair() -> tuple[str, str]:

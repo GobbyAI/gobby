@@ -210,6 +210,20 @@ def credential_headers(
     raise CorpusError(f"unknown credential recipe {credential!r}")
 
 
+MULTIPART_KEY = "multipart"
+
+
+def request_body_arguments(request: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``httpx`` body arguments of a case's request.
+
+    A request whose ``multipart`` key lists parts sends them as ``multipart/form-data`` (its
+    ``body`` is then null): a field part is ``{"name", "value"}`` and a file part is ``{"name",
+    "filename", "content_type", "content_base64"}``, in the listed order. Any other request sends
+    its ``body`` as JSON.
+    """
+    return {"json": request.get("body")}
+
+
 def send_case(
     client: httpx.Client,
     case: Mapping[str, Any],

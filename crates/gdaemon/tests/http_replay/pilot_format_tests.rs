@@ -343,3 +343,29 @@ fn a_case_without_the_key_keeps_only_its_allowlisted_headers() {
     let names: Vec<&str> = headers.keys().map(String::as_str).collect();
     assert_eq!(names, ["content-type"]);
 }
+
+/// `case` with `side_effects` placed between `response` and `mask`, as the key order requires.
+fn case_with_side_effects(name: &str, side_effects: Value) -> Value {
+    let mut object = case(name, "none", &[])
+        .as_object()
+        .expect("case object")
+        .clone();
+    let mask = object.remove("mask").expect("mask");
+    object.insert("side_effects".into(), side_effects);
+    object.insert("mask".into(), mask);
+    Value::Object(object)
+}
+
+#[test]
+fn a_catalog_case_may_name_the_provider_loopback_channel() {
+    // A loopback provider fake's request log is a case side effect (Python `corpus_v3.CHANNELS`).
+    let listed = case_with_side_effects(
+        "catalog_probe_loopback",
+        json!([{"channel": "provider_loopback", "match": {"fakes": ["synthetic_llm"]}}]),
+    );
+    let refusal = parse_case(&listed).err().map(|error| error.to_string());
+    assert!(
+        refusal.is_none(),
+        "the loader refused a provider_loopback side effect: {refusal:?}"
+    );
+}
