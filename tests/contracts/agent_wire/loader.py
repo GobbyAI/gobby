@@ -23,16 +23,24 @@ capture (the fixture shape plus ``complete``) when the script ends and when its 
 early, so a partial transcript and its exit status are never lost.
 
 The script and capture paths default to ``<binary>.script.json`` and ``<binary>.capture.json``
-beside the installed launcher, and ``SCRIPT_ENV``, ``CAPTURE_ENV`` and ``BASELINE_ENV`` override
-them for one process.
+beside the installed launcher, the baseline environment to ``baseline.json`` there, and
+``SCRIPT_ENV``, ``CAPTURE_ENV`` and ``BASELINE_ENV`` override them for one process.
 """
 
 from __future__ import annotations
 
+import copy
+import json
+import os
+import re
+import signal
+import sys
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from types import FrameType
+from typing import Any, TextIO, TypeGuard
 
 AGENT_WIRE_DIR = Path(__file__).resolve().parent
 FAKES_DIR = AGENT_WIRE_DIR / "fakes"
@@ -53,6 +61,22 @@ CONTROL_ENV = frozenset({SCRIPT_ENV, CAPTURE_ENV, BASELINE_ENV})
 # The version the fake ``claude`` prints for the SDK's ``-v`` probe (at least 2.0.0).
 CLAUDE_FAKE_VERSION = "2.1.0"
 EARLY_EOF_EXIT = 3
+# The exit status of a fake agent stopped by SIGTERM mid-script (the Codex client's close sends
+# SIGTERM without closing stdin first). A SIGKILL, or a Windows terminate, cannot be caught.
+TERMINATED_EXIT = 128 + signal.SIGTERM
+# The exit status of a fake agent that refuses its script or baseline, or cannot render a reply.
+SCRIPT_REFUSED_EXIT = 2
+BASELINE_FILE = "baseline.json"
+VERSION_PROBES = (["-v"], ["--version"])
+
+# Credential keys on the wire and the placeholder each is replaced with, wherever it appears.
+CREDENTIAL_MASKS = {"apiKey": CODEX_API_KEY_MASK}
+# The Claude SDK's control request id: ``req_<counter>_<4 random bytes as hex>``.
+CLAUDE_REQUEST_ID = re.compile(r"^(req_\d+_)[0-9a-f]{8}$")
+REPLY_REFERENCE = re.compile(r"^@stdin\[(\d+)\]((?:\.[^.@]+)+)@$")
+REPO_ROOT = AGENT_WIRE_DIR.parents[2]
+# The key a received stdin line is recorded under when it is not a JSON object.
+UNPARSED_KEY = "@unparsed@"
 
 
 class AgentWireError(ValueError):
@@ -77,29 +101,163 @@ class Manifest:
     sessions: tuple[str, ...] = ()
 
 
+def _read_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise AgentWireError(f"{path.name}: cannot read JSON: {error}") from error
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def load_manifest(root: Path = AGENT_WIRE_DIR) -> Manifest:
     """Read ``root/manifest.json``; raise ``AgentWireError`` when ``manifest_problems`` finds any."""
-    return Manifest(family="", version=0)
+    document = _read_json(root / "manifest.json")
+    problems = manifest_problems(document, root)
+    if problems:
+        raise AgentWireError("manifest.json: " + "; ".join(problems))
+    assert isinstance(document, dict)
+    clients = {
+        name: ClientEntry(fake=root / entry["fake"], protocol=entry["protocol"])
+        for name, entry in document["clients"].items()
+    }
+    return Manifest(
+        family=document["family"],
+        version=document["version"],
+        clients=clients,
+        sessions=tuple(document["sessions"]),
+    )
+
+
+def _client_problems(clients: object, root: Path) -> list[str]:
+    if not isinstance(clients, dict):
+        return ["clients is not a JSON object"]
+    problems = [f"client {name} is not one of {CLIENTS}" for name in clients if name not in CLIENTS]
+    problems += [f"client {name} is missing" for name in CLIENTS if name not in clients]
+    for name, entry in clients.items():
+        if not isinstance(entry, dict):
+            problems.append(f"client {name} is not a JSON object")
+            continue
+        fake = entry.get("fake")
+        if fake != f"fakes/{name}.py":
+            problems.append(f"client {name} names fake {fake!r}, not 'fakes/{name}.py'")
+        elif not (root / fake).is_file():
+            problems.append(f"client {name}'s fake {fake} is missing")
+        protocol = entry.get("protocol")
+        if not isinstance(protocol, str) or not protocol:
+            problems.append(f"client {name} has no protocol")
+    return problems
+
+
+def _session_problems(sessions: object, root: Path) -> list[str]:
+    if not isinstance(sessions, list) or not all(isinstance(name, str) for name in sessions):
+        return ["sessions is not a list of fixture names"]
+    problems = [
+        f"session {name} is listed twice"
+        for index, name in enumerate(sessions)
+        if name in sessions[:index]
+    ]
+    problems += [
+        f"session {name} has no fixture {name}.json"
+        for name in sessions
+        if not (root / f"{name}.json").is_file()
+    ]
+    problems += [
+        f"fixture {path.name} is not in the manifest sessions"
+        for path in sorted(root.glob("*.json"))
+        if path.name != "manifest.json" and path.stem not in sessions
+    ]
+    return problems
 
 
 def manifest_problems(document: object, root: Path) -> list[str]:
     """Every problem with a manifest document, one line each; empty when it is well formed."""
+    if not isinstance(document, dict):
+        return ["manifest is not a JSON object"]
+    problems: list[str] = []
+    if document.get("family") != FAMILY:
+        problems.append(f"family {document.get('family')!r} is not {FAMILY!r}")
+    version = document.get("version")
+    if not _is_int(version) or version < 1:
+        problems.append(f"version {version!r} is not a positive integer")
+    problems += _client_problems(document.get("clients"), root)
+    problems += _session_problems(document.get("sessions"), root)
+    return problems
+
+
+def _argv_problems(argv: object, client: object) -> list[str]:
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        return ["argv is not a non-empty list of strings"]
+    binary = client if client in CLIENTS else None
+    if argv[0] != binary and (binary is not None or argv[0] not in CLIENTS):
+        return [f"argv[0] {argv[0]!r} is not the binary name {binary!r}"]
     return []
+
+
+def _env_problems(env: object) -> list[str]:
+    if not isinstance(env, dict):
+        return ["env is not a JSON object"]
+    # A problem names the key only, so an unmasked value never reaches a log.
+    return [f"env {key} is not masked" for key, value in env.items() if value != ENV_MASK]
+
+
+def _lines_problems(lines: object) -> list[str]:
+    if not isinstance(lines, list) or not lines:
+        return ["lines is not a non-empty list"]
+    problems: list[str] = []
+    for index, entry in enumerate(lines):
+        if not isinstance(entry, dict) or set(entry) != {"dir", "json"}:
+            problems.append(f"lines[{index}] is not a dir and json object")
+            continue
+        if entry["dir"] not in LINE_DIRECTIONS:
+            problems.append(f"lines[{index}] dir {entry['dir']!r} is not one of {LINE_DIRECTIONS}")
+        if not isinstance(entry["json"], dict):
+            problems.append(f"lines[{index}] json is not a JSON object")
+        elif mask_credentials(entry["json"]) != entry["json"]:
+            problems.append(f"lines[{index}] carries an unmasked credential")
+    return problems
 
 
 def fixture_problems(document: object) -> list[str]:
     """Every problem with a session fixture document, one line each; empty when well formed."""
-    return []
+    if not isinstance(document, dict):
+        return ["fixture is not a JSON object"]
+    problems = [f"fixture has no {key}" for key in FIXTURE_KEYS if key not in document]
+    problems += [f"fixture has unknown key {key}" for key in document if key not in FIXTURE_KEYS]
+    session = document.get("session")
+    if "session" in document and (not isinstance(session, str) or not session):
+        problems.append("session is not a non-empty string")
+    client = document.get("client")
+    if "client" in document and client not in CLIENTS:
+        problems.append(f"client {client!r} is not one of {CLIENTS}")
+    if "argv" in document:
+        problems += _argv_problems(document["argv"], client)
+    if "env" in document:
+        problems += _env_problems(document["env"])
+    if "lines" in document:
+        problems += _lines_problems(document["lines"])
+    if "exit" in document and not _is_int(document["exit"]):
+        problems.append(f"exit {document['exit']!r} is not an integer")
+    return problems
 
 
 def load_fixture(path: Path) -> dict[str, Any]:
     """Read one session fixture; raise ``AgentWireError`` when ``fixture_problems`` finds any."""
-    return {}
+    document = _read_json(path)
+    problems = fixture_problems(document)
+    if isinstance(document, dict) and document.get("session") != path.stem:
+        problems.append(f"session {document.get('session')!r} is not the file stem {path.stem!r}")
+    if problems:
+        raise AgentWireError(f"{path.name}: " + "; ".join(problems))
+    assert isinstance(document, dict)
+    return document
 
 
 def normalize_argv(argv: list[str], binary: str) -> list[str]:
     """``argv`` with its first element replaced by the bare binary name."""
-    return list(argv)
+    return [binary, *argv[1:]]
 
 
 def added_env(
@@ -108,29 +266,256 @@ def added_env(
     ignore: frozenset[str] = CONTROL_ENV,
 ) -> dict[str, str]:
     """Keys the client added to or changed over ``baseline``, each value masked, sorted by key."""
-    return {}
+    return {
+        key: ENV_MASK
+        for key in sorted(child)
+        if key not in ignore and baseline.get(key) != child[key]
+    }
+
+
+def _mask(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: CREDENTIAL_MASKS[key]
+            if key in CREDENTIAL_MASKS and isinstance(item, str)
+            else _mask(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask(item) for item in value]
+    return value
 
 
 def mask_credentials(line: dict[str, Any]) -> dict[str, Any]:
     """A copy of one wire line with every credential on it replaced by its placeholder."""
-    return line
+    masked: dict[str, Any] = _mask(line)
+    return masked
+
+
+def _pin(value: Any) -> Any:
+    if isinstance(value, dict):
+        pinned: dict[str, Any] = {}
+        for key, item in value.items():
+            match = CLAUDE_REQUEST_ID.match(item) if isinstance(item, str) else None
+            if key == "request_id" and match is not None:
+                pinned[key] = match.group(1) + CLAUDE_REQUEST_HEX
+            else:
+                pinned[key] = _pin(item)
+        return pinned
+    if isinstance(value, list):
+        return [_pin(item) for item in value]
+    return value
 
 
 def normalize_line(line: dict[str, Any]) -> dict[str, Any]:
     """A copy of one wire line with its volatile values (Claude request ids) pinned."""
-    return line
+    normalized: dict[str, Any] = _pin(line)
+    return normalized
+
+
+def _resolve_reference(reference: str, index: int, path: str, received: list[Any]) -> Any:
+    if index >= len(received):
+        raise AgentWireError(f"{reference}: only {len(received)} stdin lines were received")
+    value = received[index]
+    for segment in path.split(".")[1:]:
+        if isinstance(value, dict) and segment in value:
+            value = value[segment]
+        elif isinstance(value, list) and segment.isdigit() and int(segment) < len(value):
+            value = value[int(segment)]
+        else:
+            raise AgentWireError(f"{reference}: stdin line {index} has no {segment!r}")
+    return copy.deepcopy(value)
 
 
 def render_reply(template: Any, received: list[dict[str, Any]]) -> Any:
     """``template`` with each ``"@stdin[<k>].<dotted.path>@"`` string replaced by that value."""
+    if isinstance(template, str):
+        match = REPLY_REFERENCE.match(template)
+        if match is None:
+            return template
+        return _resolve_reference(template, int(match.group(1)), match.group(2), received)
+    if isinstance(template, dict):
+        return {key: render_reply(item, received) for key, item in template.items()}
+    if isinstance(template, list):
+        return [render_reply(item, received) for item in template]
     return template
+
+
+def _launcher_source(launcher: Path, fake: Path) -> str:
+    """A Python launcher that runs ``fake``'s ``main`` with the repository importable.
+
+    ``runpy.run_path`` points ``sys.argv[0]`` at the fake while the module runs, so the launcher
+    loads the module, restores its own path as ``argv[0]`` and then calls ``main``. The fake then
+    finds its script, baseline and capture beside the launcher.
+    """
+    return (
+        f"#!{sys.executable}\n"
+        '"""Agent wire launcher: runs the scripted fake agent under this binary name."""\n'
+        "import runpy\n"
+        "import sys\n\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        f"fake = runpy.run_path({str(fake)!r})\n"
+        f"sys.argv[0] = {str(launcher)!r}\n"
+        "raise SystemExit(fake['main']())\n"
+    )
 
 
 def install_fakes(bin_dir: Path) -> dict[str, Path]:
     """Install a launcher for each client's fake agent in ``bin_dir``, keyed by binary name."""
-    return {}
+    launchers: dict[str, Path] = {}
+    for binary in CLIENTS:
+        launcher = bin_dir / binary
+        launcher.write_text(
+            _launcher_source(launcher, FAKES_DIR / f"{binary}.py"), encoding="utf-8"
+        )
+        launcher.chmod(0o755)
+        launchers[binary] = launcher
+        if os.name == "nt":
+            # Windows resolves a bare name through PATHEXT, so the name needs a .cmd beside it.
+            command = bin_dir / f"{binary}.cmd"
+            command.write_text(f'@"{sys.executable}" "{launcher}" %*\r\n', encoding="utf-8")
+            launchers[binary] = command
+    return launchers
+
+
+def _control_path(variable: str, default: Path) -> Path:
+    value = os.environ.get(variable)
+    return Path(value) if value else default
+
+
+def _parse_stdin_line(text: str) -> dict[str, Any]:
+    raw = text.rstrip("\r\n")
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        return {UNPARSED_KEY: raw}
+    return message if isinstance(message, dict) else {UNPARSED_KEY: raw}
+
+
+@dataclass
+class _Walk:
+    """What one walk of a script observed: the wire lines, completeness and exit status."""
+
+    lines: list[dict[str, Any]]
+    complete: bool
+    status: int
+
+
+class _Terminated(Exception):
+    """Raised in the fake agent's main thread when it receives SIGTERM."""
+
+
+# Whether a script walk is running, so a SIGTERM outside one never raises past the capture write.
+_WALKING = threading.Event()
+
+
+def _raise_terminated(signum: int, frame: FrameType | None) -> None:
+    # One SIGTERM ends the walk; a second one must not cut the capture write short.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if _WALKING.is_set():
+        raise _Terminated
+
+
+def _walk_script(script: dict[str, Any], stdin: TextIO, stdout: TextIO) -> _Walk:
+    walk = _Walk(lines=[], complete=True, status=script["exit"])
+    _WALKING.set()
+    try:
+        return _walk_lines(script, stdin, stdout, walk)
+    except _Terminated:
+        return _Walk(walk.lines, complete=False, status=TERMINATED_EXIT)
+    finally:
+        _WALKING.clear()
+
+
+def _walk_lines(script: dict[str, Any], stdin: TextIO, stdout: TextIO, walk: _Walk) -> _Walk:
+    received: list[dict[str, Any]] = []
+    for entry in script["lines"]:
+        if entry["dir"] == "stdin":
+            text = stdin.readline()
+            if not text:
+                return _Walk(walk.lines, complete=False, status=EARLY_EOF_EXIT)
+            message = _parse_stdin_line(text)
+            received.append(message)
+            walk.lines.append({"dir": "stdin", "json": message})
+            continue
+        try:
+            reply = render_reply(entry["json"], received)
+        except AgentWireError as error:
+            sys.stderr.write(f"agent wire fake: {error}\n")
+            return _Walk(walk.lines, complete=False, status=SCRIPT_REFUSED_EXIT)
+        try:
+            stdout.write(json.dumps(reply) + "\n")
+            stdout.flush()
+        except BrokenPipeError:
+            return _Walk(walk.lines, complete=False, status=EARLY_EOF_EXIT)
+        walk.lines.append({"dir": "stdout", "json": reply})
+    return walk
+
+
+def _load_script(binary: str, path: Path) -> dict[str, Any]:
+    script = _read_json(path)
+    problems = fixture_problems(script)
+    if isinstance(script, dict) and script.get("client") != binary:
+        problems.append(f"client {script.get('client')!r} is not {binary!r}")
+    if problems:
+        raise AgentWireError(f"{path.name}: " + "; ".join(problems))
+    assert isinstance(script, dict)
+    return script
+
+
+def _load_baseline(path: Path) -> dict[str, str]:
+    baseline = _read_json(path)
+    if not isinstance(baseline, dict) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in baseline.items()
+    ):
+        raise AgentWireError(f"{path.name}: the baseline is not a string-to-string object")
+    return baseline
 
 
 def run_fake(binary: str, argv: list[str], stdin: TextIO, stdout: TextIO) -> int:
     """Run one fake agent process: answer probes, walk the script, write the capture."""
-    return 1
+    if binary == "claude" and argv[1:] in VERSION_PROBES:
+        stdout.write(f"{CLAUDE_FAKE_VERSION} (Claude Code)\n")
+        stdout.flush()
+        return 0
+    home = Path(argv[0]).resolve().parent
+    try:
+        script = _load_script(binary, _control_path(SCRIPT_ENV, home / f"{binary}.script.json"))
+        baseline = _load_baseline(_control_path(BASELINE_ENV, home / BASELINE_FILE))
+    except AgentWireError as error:
+        sys.stderr.write(f"agent wire fake {binary}: {error}\n")
+        return SCRIPT_REFUSED_EXIT
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGTERM, _raise_terminated) if in_main_thread else None
+    try:
+        walk = _walk_script(script, stdin, stdout)
+        _write_capture(binary, argv, home, script, baseline, walk)
+    finally:
+        if in_main_thread:
+            signal.signal(signal.SIGTERM, previous)
+    return walk.status
+
+
+def _write_capture(
+    binary: str,
+    argv: list[str],
+    home: Path,
+    script: dict[str, Any],
+    baseline: dict[str, str],
+    walk: _Walk,
+) -> None:
+    capture = {
+        "session": script["session"],
+        "client": binary,
+        "argv": normalize_argv(argv, binary),
+        "env": added_env(baseline, os.environ),
+        "lines": [
+            {"dir": line["dir"], "json": mask_credentials(normalize_line(line["json"]))}
+            for line in walk.lines
+        ],
+        "exit": walk.status,
+        "complete": walk.complete,
+    }
+    capture_path = _control_path(CAPTURE_ENV, home / f"{binary}.capture.json")
+    capture_path.parent.mkdir(parents=True, exist_ok=True)
+    capture_path.write_text(json.dumps(capture, indent=2) + "\n", encoding="utf-8")

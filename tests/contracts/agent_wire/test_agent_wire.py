@@ -239,6 +239,37 @@ def test_install_fakes_puts_each_client_binary_on_a_path_dir(tmp_path: Path) -> 
         assert Path(found).parent == bin_dir, f"{binary} resolves to {found}"
 
 
+def test_installed_launcher_finds_its_script_and_capture_beside_it(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    loader.install_fakes(bin_dir)
+    baseline = {key: value for key, value in os.environ.items() if key not in loader.CONTROL_ENV}
+    baseline["PATH"] = f"{bin_dir}{os.pathsep}{baseline.get('PATH', '')}"
+    _write_json(bin_dir / loader.BASELINE_FILE, baseline)
+    script = _script_for("codex")
+    _write_json(bin_dir / "codex.script.json", script)
+    stdin_lines = [line["json"] for line in script["lines"] if line["dir"] == "stdin"]
+    # Resolved the way a client resolves a bare name, PATHEXT included on Windows.
+    launcher = shutil.which("codex", path=str(bin_dir))
+    assert launcher is not None, f"codex does not resolve on {bin_dir}"
+    completed = subprocess.run(
+        [launcher, *CLIENT_ARGV["codex"]],
+        input=_stdin_text(stdin_lines),
+        capture_output=True,
+        text=True,
+        env={**baseline, "GOBBY_HOOKS_DISABLED": "1"},
+        cwd=tmp_path,
+        timeout=FAKE_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert completed.returncode == 0, f"codex exited {completed.returncode}: {completed.stderr}"
+    recorded = json.loads((bin_dir / "codex.capture.json").read_text(encoding="utf-8"))
+    assert recorded["argv"] == ["codex", *CLIENT_ARGV["codex"]]
+    assert recorded["env"] == {"GOBBY_HOOKS_DISABLED": loader.ENV_MASK}
+    assert recorded["complete"] is True
+    assert [line["dir"] for line in recorded["lines"]] == ["stdin", "stdout", "stdin"]
+
+
 @pytest.mark.parametrize("binary", loader.CLIENTS)
 def test_fake_writes_scripted_stdout_and_captures_the_wire(binary: str, tmp_path: Path) -> None:
     script = _script_for(binary)
@@ -275,6 +306,42 @@ def test_fake_writes_its_capture_when_stdin_closes_early(tmp_path: Path) -> None
     assert recorded["exit"] == loader.EARLY_EOF_EXIT
     assert completed.returncode == loader.EARLY_EOF_EXIT
     assert [line["dir"] for line in recorded["lines"]] == ["stdin", "stdout"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a Windows terminate cannot be caught")
+def test_fake_writes_its_capture_when_terminated_mid_script(tmp_path: Path) -> None:
+    script = _script_for("codex")
+    capture = tmp_path / "codex.capture.json"
+    baseline = {key: value for key, value in os.environ.items() if key not in loader.CONTROL_ENV}
+    baseline["PYTHONPATH"] = str(REPO_ROOT)
+    env = {
+        **baseline,
+        loader.CAPTURE_ENV: str(capture),
+        loader.BASELINE_ENV: str(_write_json(tmp_path / "baseline.json", baseline)),
+        loader.SCRIPT_ENV: str(_write_json(tmp_path / "codex.script.json", script)),
+    }
+    # The Codex client's close sends SIGTERM while stdin is still open.
+    with subprocess.Popen(
+        [sys.executable, str(loader.FAKES_DIR / "codex.py"), *CLIENT_ARGV["codex"]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
+        process.stdin.write(_stdin_text([script["lines"][0]["json"]]))
+        process.stdin.flush()
+        reply = process.stdout.readline()
+        process.terminate()
+        returncode = process.wait(timeout=FAKE_TIMEOUT_SECONDS)
+    assert json.loads(reply)["id"] == 1, f"codex replied {reply!r}"
+    assert returncode == loader.TERMINATED_EXIT, f"codex exited {returncode}"
+    recorded = json.loads(capture.read_text(encoding="utf-8"))
+    assert recorded["complete"] is False
+    assert recorded["exit"] == loader.TERMINATED_EXIT
+    assert recorded["lines"][0] == script["lines"][0]
 
 
 def test_claude_fake_answers_the_version_probe_without_a_capture(tmp_path: Path) -> None:
