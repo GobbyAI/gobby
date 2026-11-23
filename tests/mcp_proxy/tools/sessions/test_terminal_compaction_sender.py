@@ -28,7 +28,7 @@ from gobby.sessions.compact_continuation import CompactBoundaryWaiter
 from gobby.sessions.transcript_cursor import CodexRolloutCursor, DroidTranscriptCursor
 from gobby.terminals.composer import composer_clear_sequence
 from gobby.terminals.composer_ledger import ComposerLedger
-from gobby.terminals.pane_io import CODEX_WIPE_KEYS, ComposerReader, RuntimePaneIO
+from gobby.terminals.pane_io import ComposerReader, RuntimePaneIO
 from gobby.terminals.runtime import SnapshotMode
 from tests.agents.detection_test_support import BundledDetectionRegistry
 
@@ -39,6 +39,8 @@ _CLAUDE_READ = IdleDetector(BundledDetectionRegistry(), "claude").composer_read
 _DELIVERY = "gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery"
 _COMPACTION = "gobby.mcp_proxy.tools.sessions._terminal_compaction"
 _RULE = "─" * 40
+# The Codex wipe: 512 (delete, ctrl_k) pairs, then 512 (backspace, ctrl_u) pairs.
+_CODEX_WIPE_PAIRS = 512
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +53,10 @@ def _tracked_seat(composer_ledger: ComposerLedger, monkeypatch: pytest.MonkeyPat
 def _wipe_pass(cli_source: str) -> list[str]:
     """The one blind wipe pass over a composer the ledger holds no text for."""
     if cli_source == "codex":
-        return ["delete"] * CODEX_WIPE_KEYS + ["backspace"] * CODEX_WIPE_KEYS
+        return ["delete", "ctrl_k"] * _CODEX_WIPE_PAIRS + [
+            "backspace",
+            "ctrl_u",
+        ] * _CODEX_WIPE_PAIRS
     return list(composer_clear_sequence(cli_source))
 
 
