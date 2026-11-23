@@ -1,0 +1,116 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_remove_cookie_foreign_origin",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:a51b12f7d6fa26257b11298e441a6b2ea7107fae"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000005801/dependencies/c0c0e512-4a1b-4c2d-8e3f-000000005802",
+    "query": {},
+    "headers": {
+      "Origin": "http://foreign.corpus.test",
+      "X-Gobby-Project-Id": "41faa2d2-d157-58e9-b366-89a1f0947b60"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependency_remove_cookie_foreign_origin.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "removed": true,
+      "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000005801",
+      "depends_on": "c0c0e512-4a1b-4c2d-8e3f-000000005802"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "c0c0e512-4a1b-4c2d-8e3f-000000005801"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    },
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000005801",
+            "depends_on": "c0c0e512-4a1b-4c2d-8e3f-000000005802",
+            "dep_type": "blocks"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
