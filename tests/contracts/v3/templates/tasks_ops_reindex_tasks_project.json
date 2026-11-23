@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_reindex_tasks_project",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:indexer",
+  "ledger_key": "MCP gobby-tasks-ops:reindex_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "reindex_tasks",
+    "arguments": {}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "indexer", "agent": "synthetic-plain"}},
+    {"sql": "tasks_ops_reindex_tasks_project.sql"}
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": ["/response/result/stats/document_count"]
+}

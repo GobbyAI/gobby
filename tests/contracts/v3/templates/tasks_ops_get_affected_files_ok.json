@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_get_affected_files_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "ledger_key": "MCP gobby-tasks-ops:get_affected_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "get_affected_files",
+    "arguments": {"task_id": "#1"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}},
+    {"sql": "tasks_ops_get_affected_files_ok.sql"}
+  ],
+  "mask": []
+}
