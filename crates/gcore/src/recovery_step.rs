@@ -47,12 +47,33 @@ pub enum RecoverySlot {
 impl RecoverySlot {
     /// The slot's snake_case name, as it appears on the wire.
     pub const fn name(self) -> &'static str {
-        ""
+        match self {
+            Self::PendingInteractionExpire => "pending_interaction_expire",
+            Self::FeedbackOrphanMark => "feedback_orphan_mark",
+            Self::MemoryDreamReconcile => "memory_dream_reconcile",
+            Self::WorktreeDeleteRecovery => "worktree_delete_recovery",
+            Self::CommunicationsStart => "communications_start",
+            Self::HookInboxDrain => "hook_inbox_drain",
+            Self::HookBarrierClassification => "hook_barrier_classification",
+            Self::RestartSessionReconciliation => "restart_session_reconciliation",
+            Self::DeadHandoffResume => "dead_handoff_resume",
+            Self::WakeReplayOpen => "wake_replay_open",
+            Self::AgentRunReconciliation => "agent_run_reconciliation",
+            Self::SandboxReaping => "sandbox_reaping",
+            Self::CompletionSubscriberRecovery => "completion_subscriber_recovery",
+            Self::CoreServices => "core_services",
+            Self::NodeMachineLocalLifecycle => "node_machine_local_lifecycle",
+            Self::AgentLifecycleMonitor => "agent_lifecycle_monitor",
+            Self::CronScheduler => "cron_scheduler",
+            Self::PipelineRecovery => "pipeline_recovery",
+            Self::SystemAutomationStart => "system_automation_start",
+            Self::RecoveryReady => "recovery_ready",
+        }
     }
 
     /// Whether the slot runs in the pre-spawn pass, with no worker alive.
     pub const fn pre_spawn(self) -> bool {
-        false
+        matches!(self, Self::PendingInteractionExpire)
     }
 }
 
@@ -94,8 +115,8 @@ impl BarrierOutcome {
     /// with nothing excluded and nothing queued.
     pub fn fail_closed() -> Self {
         Self {
-            settled: true,
-            session_recovery_safe: true,
+            settled: false,
+            session_recovery_safe: false,
             excluded_session_ids: Vec::new(),
             queued_run_ids: Vec::new(),
             queued_session_ids: Vec::new(),
@@ -113,8 +134,8 @@ pub enum BarrierProvenance {
 
 /// The one barrier predicate: the classification returned and no lookup failed. A queued run
 /// does not make the barrier incomplete, and `settled` is never read.
-pub fn barrier_complete(_provenance: BarrierProvenance, _outcome: &BarrierOutcome) -> bool {
-    true
+pub fn barrier_complete(provenance: BarrierProvenance, outcome: &BarrierOutcome) -> bool {
+    provenance == BarrierProvenance::Succeeded && outcome.session_recovery_safe
 }
 
 /// What a native step receives from the driver.
@@ -174,27 +195,49 @@ impl RecoveryRegistry {
     /// no once-per-process timing, and a registration after `freeze` is refused.
     pub fn register(
         &self,
-        _family: &'static str,
-        _slot: RecoverySlot,
-        _timing: StepTiming,
-        _step: Arc<dyn NativeRecoveryStep>,
+        family: &'static str,
+        slot: RecoverySlot,
+        timing: StepTiming,
+        step: Arc<dyn NativeRecoveryStep>,
     ) -> Result<(), RecoveryRefused> {
-        let state = self
+        let mut state = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.frozen {
             return Err(RecoveryRefused::Frozen);
         }
+        if timing == StepTiming::OncePerProcess
+            && matches!(
+                slot,
+                RecoverySlot::HookInboxDrain | RecoverySlot::HookBarrierClassification
+            )
+        {
+            return Err(RecoveryRefused::BarrierSlotOncePerProcess { slot });
+        }
+        if let Some(holder) = state.entries.iter().find(|entry| entry.slot == slot) {
+            return Err(RecoveryRefused::SlotTaken {
+                slot,
+                holder: holder.family,
+            });
+        }
+        state.entries.push(Registration {
+            family,
+            slot,
+            timing,
+            step,
+        });
         Ok(())
     }
 
     /// Returns the registrations in slot order; a later `register` is refused.
     pub fn freeze(&self) -> Vec<Registration> {
-        let state = self
+        let mut state = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.frozen = true;
+        state.entries.sort_by_key(|entry| entry.slot);
         state.entries.clone()
     }
 }
@@ -224,7 +267,29 @@ pub struct Reached {
     pub complete: bool,
 }
 
+impl Reached {
+    fn fresh(spawn: u64) -> Self {
+        Self {
+            spawn,
+            last: None,
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+            complete: false,
+        }
+    }
+
+    /// Whether this spawn has passed `slot`: its position is at or after it, or every slot
+    /// of its order was processed.
+    fn passed(&self, slot: RecoverySlot) -> bool {
+        self.complete || self.last.is_some_and(|last| last >= slot)
+    }
+}
+
 /// A clonable handle: every clone shares one sender.
+///
+/// The publishing calls name the spawn they publish for. A call for a spawn other than the
+/// current one is ignored, so a stale spawn's progress never reaches the current spawn's
+/// waiters.
 #[derive(Clone)]
 pub struct RecoveryProgress {
     tx: Arc<watch::Sender<Reached>>,
@@ -239,13 +304,7 @@ impl Default for RecoveryProgress {
 impl RecoveryProgress {
     /// Progress at spawn 0, with nothing reached.
     pub fn new() -> Self {
-        let (tx, _rx) = watch::channel(Reached {
-            spawn: 0,
-            last: None,
-            failed: Vec::new(),
-            succeeded: Vec::new(),
-            complete: false,
-        });
+        let (tx, _rx) = watch::channel(Reached::fresh(0));
         Self { tx: Arc::new(tx) }
     }
 
@@ -259,32 +318,75 @@ impl RecoveryProgress {
     }
 
     /// Always publishes a fresh `spawn`, even when `spawn` is current.
-    pub fn begin_attempt(&self, _spawn: u64) {}
+    pub fn begin_attempt(&self, spawn: u64) {
+        self.tx.send_replace(Reached::fresh(spawn));
+    }
 
     /// A no-op when `spawn` is current; otherwise publishes a fresh `spawn`.
-    pub fn begin_spawn(&self, _spawn: u64) {}
+    pub fn begin_spawn(&self, spawn: u64) {
+        self.tx.send_if_modified(|reached| {
+            if reached.spawn == spawn {
+                return false;
+            }
+            *reached = Reached::fresh(spawn);
+            true
+        });
+    }
 
     /// Publishes `last` as the spawn's position only.
-    pub fn publish(&self, _spawn: u64, _last: RecoverySlot) {}
+    pub fn publish(&self, spawn: u64, last: RecoverySlot) {
+        self.update(spawn, |reached| reached.last = Some(last));
+    }
 
     /// Publishes `slot` and adds it to `succeeded`.
-    pub fn succeed(&self, _spawn: u64, _slot: RecoverySlot) {}
+    pub fn succeed(&self, spawn: u64, slot: RecoverySlot) {
+        self.update(spawn, |reached| {
+            reached.last = Some(slot);
+            if !reached.succeeded.contains(&slot) {
+                reached.succeeded.push(slot);
+            }
+        });
+    }
 
     /// Publishes `slot` and adds it to `failed`.
-    pub fn fail(&self, _spawn: u64, _slot: RecoverySlot) {}
+    pub fn fail(&self, spawn: u64, slot: RecoverySlot) {
+        self.update(spawn, |reached| {
+            reached.last = Some(slot);
+            if !reached.failed.contains(&slot) {
+                reached.failed.push(slot);
+            }
+        });
+    }
 
     /// Every slot of the order was processed.
-    pub fn complete(&self, _spawn: u64) {}
+    pub fn complete(&self, spawn: u64) {
+        self.update(spawn, |reached| reached.complete = true);
+    }
+
+    /// Applies `change` to the published progress when `spawn` is the current spawn.
+    fn update(&self, spawn: u64, change: impl FnOnce(&mut Reached)) {
+        self.tx.send_if_modified(|reached| {
+            if reached.spawn != spawn {
+                return false;
+            }
+            change(reached);
+            true
+        });
+    }
 
     /// Returns the current spawn's progress once that spawn has passed `slot`. Progress from
     /// a spawn older than the current one never satisfies it.
-    pub async fn wait_reached(&self, _slot: RecoverySlot) -> Reached {
-        Reached {
-            spawn: 0,
-            last: None,
-            failed: vec![],
-            succeeded: vec![],
-            complete: false,
+    pub async fn wait_reached(&self, slot: RecoverySlot) -> Reached {
+        let mut rx = self.tx.subscribe();
+        loop {
+            let now = rx.borrow_and_update().clone();
+            if now.passed(slot) {
+                return now;
+            }
+            if rx.changed().await.is_err() {
+                // Unreachable while `self` holds the sender; report what is published.
+                return self.current();
+            }
         }
     }
 
@@ -294,9 +396,23 @@ impl RecoveryProgress {
     /// spawn's `Reached`. An empty `prerequisites` returns `Ok(self.current())` at once.
     pub async fn wait_satisfied(
         &self,
-        _prerequisites: &[RecoverySlot],
+        prerequisites: &[RecoverySlot],
     ) -> Result<Reached, Unsatisfied> {
-        Ok(self.current())
+        let Some(gate) = prerequisites.iter().copied().max() else {
+            return Ok(self.current());
+        };
+        let reached = self.wait_reached(gate).await;
+        match prerequisites
+            .iter()
+            .copied()
+            .find(|slot| !reached.succeeded.contains(slot))
+        {
+            Some(slot) => Err(Unsatisfied {
+                spawn: reached.spawn,
+                slot,
+            }),
+            None => Ok(reached),
+        }
     }
 }
 
