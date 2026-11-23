@@ -1,19 +1,26 @@
-"""Corpus v3 loader rules for ``cli`` cases: the multi-word ledger key and the argv-prefix rule.
+"""Corpus v3 loader rules for ``cli`` cases: the ledger key, the argv prefix and the native answer.
 
 A ledger row names a full Click command path, ``CLI gobby <word> [<word> ...]``, with its words
 separated by single spaces. A case filed under that row runs an argv whose leading items are the
 key's words, in order. The Rust loader pins the same rules in ``http_replay/cli_key_tests.rs``.
+
+A case that cites a waiver carries a ``native_response`` with its kind's response shape, and a
+case that cites none carries no ``native_response``. A re-record keeps the template's waiver and
+native answer. The Rust loader pins the native-answer rule in
+``http_replay/native_answer_tests.rs``.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from tests.contracts import corpus_v3
+from tests.contracts import corpus_v3, recorder_v3
 from tests.contracts.http_corpus import CorpusError
 
 FAMILIES: dict[str, dict[str, str]] = {"probe": {"parity": "proxy", "origin": "python"}}
@@ -88,4 +95,157 @@ def test_a_cli_argv_must_start_with_every_word_of_its_ledger_key(
     refusal = _load_or_refusal(tmp_path / "case", _cli("CLI gobby tasks list", argv))
     assert isinstance(refusal, str) and "argv" in refusal and "ledger_key" in refusal, (
         f"argv {argv} is not refused for its argv under 'CLI gobby tasks list': {refusal}"
+    )
+
+
+# The native-answer rule: a waiver and a native_response travel together.
+
+BEHAVIOUR_WAIVER = "probe.surface.waived"
+NATIVE_EXTENSION_WAIVER = "probe.surface.native-extension"
+CLI_NATIVE = {"exit": 0, "stdout": "native answer\n", "stderr": ""}
+HTTP_NATIVE = {"status": 200}
+
+
+def _http() -> dict[str, Any]:
+    """A schema 3 http case in the loader's key order."""
+    return {
+        "schema_version": 3,
+        "name": "probe_http",
+        "kind": "http",
+        "family": "probe",
+        "backend": "up",
+        "credential": "none",
+        "ledger_key": "HTTP GET /api/probe",
+        "request": {"method": "GET", "path": "/api/probe"},
+        "response": {"status": 200},
+        "mask": [],
+    }
+
+
+def _cli_tasks_list() -> dict[str, Any]:
+    return _cli("CLI gobby tasks list", ["tasks", "list"])
+
+
+def _cited(case: dict[str, Any], waiver: str, **native: Any) -> dict[str, Any]:
+    """``case`` citing ``waiver``; a ``native_response`` keyword adds the native answer.
+
+    A native-extension citation drops the Python response, as the loader requires.
+    """
+    cited = {key: value for key, value in case.items() if key != "response"}
+    if not waiver.endswith(".native-extension"):
+        cited["response"] = case["response"]
+    # Restore the key order: response sits before mask; waiver and native_response come last.
+    cited = {key: cited[key] for key in corpus_v3.V3_KEY_ORDER if key in cited}
+    cited["waiver"] = waiver
+    if "native_response" in native:
+        cited["native_response"] = native["native_response"]
+    return cited
+
+
+def _refused_for_native(refusal: Any) -> bool:
+    return isinstance(refusal, str) and "native_response" in refusal
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("waiver", [BEHAVIOUR_WAIVER, NATIVE_EXTENSION_WAIVER])
+@pytest.mark.parametrize(
+    ("build", "native"),
+    [
+        (_cli_tasks_list, CLI_NATIVE),
+        (_http, HTTP_NATIVE),
+    ],
+    ids=["cli", "http"],
+)
+def test_a_cited_case_loads_only_with_its_native_response(
+    tmp_path: Path,
+    waiver: str,
+    build: Callable[[], dict[str, Any]],
+    native: dict[str, Any],
+) -> None:
+    answered = _cited(build(), waiver, native_response=native)
+    assert _load_or_refusal(tmp_path / "answered", answered) == [answered], (
+        f"a case citing {waiver!r} with a well-formed native_response does not load"
+    )
+    unanswered = _cited(build(), waiver)
+    refusal = _load_or_refusal(tmp_path / "unanswered", unanswered)
+    assert _refused_for_native(refusal), (
+        f"a case citing {waiver!r} without a native_response is not refused for it: {refusal}"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("case", "native"),
+    [
+        (_cli_tasks_list(), CLI_NATIVE),
+        (_http(), HTTP_NATIVE),
+    ],
+    ids=["cli", "http"],
+)
+def test_an_uncited_case_cannot_carry_a_native_response(
+    tmp_path: Path, case: dict[str, Any], native: dict[str, Any]
+) -> None:
+    uncited = {**case, "native_response": native}
+    refusal = _load_or_refusal(tmp_path / "case", uncited)
+    assert _refused_for_native(refusal), (
+        f"a {case['kind']} case that cites no waiver loads with a native_response: {refusal}"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("waiver", [BEHAVIOUR_WAIVER, NATIVE_EXTENSION_WAIVER])
+@pytest.mark.parametrize(
+    "native",
+    [
+        {"exit": "0", "stdout": "", "stderr": ""},
+        {"exit": 0, "stdout": ""},
+        {"exit": 0, "stdout": "", "stderr": None},
+        {"status": 200},
+        ["exit", 0],
+        None,
+    ],
+    ids=["text-exit", "no-stderr", "null-stderr", "http-shape", "a-list", "null"],
+)
+def test_a_cited_cli_native_response_must_have_the_cli_response_shape(
+    tmp_path: Path, waiver: str, native: Any
+) -> None:
+    cited = _cited(_cli_tasks_list(), waiver, native_response=native)
+    refusal = _load_or_refusal(tmp_path / "case", cited)
+    assert _refused_for_native(refusal), (
+        f"a cli case citing {waiver!r} loads with the malformed native_response {native!r}"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("waiver", [BEHAVIOUR_WAIVER, NATIVE_EXTENSION_WAIVER])
+def test_a_re_record_keeps_the_templates_waiver_and_native_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waiver: str
+) -> None:
+    python_answer = {"exit": 0, "stdout": "python answer\n", "stderr": ""}
+
+    def observed_run(*_args: Any, **_kwargs: Any) -> tuple[recorder_v3.Observation, None]:
+        return recorder_v3.Observation(response=python_answer), None
+
+    monkeypatch.setattr(recorder_v3, "_run_case", observed_run)
+    unused: Any = SimpleNamespace()
+
+    def re_record(template: dict[str, Any]) -> dict[str, Any]:
+        return recorder_v3.record_template(
+            unused, unused, template, operator={}, scratch=tmp_path / "scratch"
+        )
+
+    case = _cli_tasks_list()
+    cited = _cited(case, waiver, native_response=CLI_NATIVE)
+    template = {key: value for key, value in cited.items() if key != "response"}
+    recorded = re_record(template)
+    assert (recorded.get("waiver"), recorded.get("native_response")) == (waiver, CLI_NATIVE), (
+        f"the re-record of a template citing {waiver!r} drops its waiver or native answer"
+    )
+    assert _load_or_refusal(tmp_path / "recorded", recorded) == [recorded], (
+        f"the re-recorded case citing {waiver!r} does not load"
+    )
+    unanswered = {key: value for key, value in template.items() if key != "native_response"}
+    refusal = _load_or_refusal(tmp_path / "unanswered", re_record(unanswered))
+    assert _refused_for_native(refusal), (
+        f"a re-record of a template citing {waiver!r} with no native answer loads: {refusal}"
     )
