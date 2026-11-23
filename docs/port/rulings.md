@@ -501,14 +501,22 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       Python-written and Rust-written rows. Every parity proof, the corpus replay, D13's live
       Compare day and the dormancy proof all stay too.
     - The hard requirement that replaces the guarantee: tasks and memories are never lost.
-      Before every cutover and before every schema step, the session takes three things. (1) A
-      backup of tasks. (2) A backup of memories. (3) A hub dump with pg_dump. Each one is
-      restore-tested before the cutover's first restart: it is restored into a scratch
-      database on the isolated test server 127.0.0.1:60892, and the restored task and memory
-      counts are checked against the live counts read at backup time. The test runs never
-      against the daemon's hub and never against the gobby_test database that workers' pytest
-      runs use. A cutover with no passing restore test does not start. Ruling 17's verified
-      backup is this backup.
+      Josh, same day, on how: "A full Postgres hub dump is sufficient to back up tasks and
+      memories."
+      - Before every cutover and before every schema step, the port session takes one full
+        pg_dump of the hub.
+      - Before the cutover's first restart, it restore-tests that dump into a scratch database
+        on the isolated test server 127.0.0.1:60892, and checks that the restored task and
+        memory row counts match the live hub's counts at dump time.
+      - The scratch database is never the gobby_test database that workers' pytest runs use,
+        and no restore test runs against the daemon's hub.
+      - That server keeps its data on a 3 GB tmpfs (docker-compose.test.yml:26-27). So the
+        restore test keeps every schema object but restores only the task and memory tables'
+        data whenever the full data set does not fit.
+      - A cutover with a failed restore test does not start.
+      - This dump is ruling 17's verified backup for tasks and memories. gobby hub-backup
+        still covers the other stores.
+      - docs/port/backup.md gives the commands.
     - SCHEMA-WINDOW is not built. Its task #25956 can be withdrawn. CP-RUNNER-REVIEW loses its
       edge to it.
     - Expand-only had two legs. The leg that served rollback goes: a pinned or retained
