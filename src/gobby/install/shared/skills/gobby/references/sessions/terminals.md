@@ -38,13 +38,14 @@ can be indeterminate; inspect the resulting state before risking duplicate input
 Automatic writes (wakes, continuations, watchdog reprompts) type only into a
 composer the input ledger reads empty. `set_handoff` compaction and `/clear` are
 the exception: the handoff owns the composer, so it wipes whatever is there,
-including an operator draft, before it types the command. No pane read decides
-that delivery: every clear pass sends its keys even when the frame reads empty
-(Codex gets backspaces only, at least 256 a pass), a frame that cannot be read gets
-every pass blind, and the command is typed once. Only a key that cannot be written
-fails it, with `composer_not_clean` and nothing typed. When no frame confirmed the
-wipe or the submit, the delivery stays pending the provider's compact boundary
-(`submit_unverified`) instead of failing. `release_composer` takes another
+including an operator draft, before it types the command. The wipe is one blind
+pass that reads no frame: Codex gets 1024 forward deletes then 1024 backspaces,
+which clears up to 1024 characters on each side of the cursor, and other CLIs get
+their standard drain once. Longer text can survive and go out with the command.
+The command is typed once; only a key that cannot be written fails the delivery,
+with `composer_not_clean` and nothing typed. A delivery that needed a wipe stays
+pending the provider's compact boundary (`submit_unverified`), never confirmed by a
+frame read. `release_composer` takes another
 session's reference and starts its live terminal clean in that ledger. Call it
 only after `capture_output` shows no draft and no provider menu: a seat spawned
 before the ledger existed reads unknown until released, and a usage-limit stop
@@ -75,6 +76,6 @@ until it lapses.
 
 Guide: [Terminal tools](../../../../../../../../docs/guides/sessions.md#terminal-tools).
 
-_Version: 3.2.0_
+_Version: 3.3.0_
 
 _Last verified: 2026-11-23_
