@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_reopen_task",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {"server_name": "gobby-tasks", "tool_name": "reopen_task", "project_id": "9e032f04-dd04-5b44-aafb-6e2f03630820"}
+  },
+  "mask": []
+}

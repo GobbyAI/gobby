@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_get_task",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "get_task",
+      "project_id": "867eb4dc-7049-5fd9-bbe6-c83eb1e041fa"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_task\",\n    \"description\": \"Get task details including dependencies. Task ID can be #N (e.g., #1), path (e.g., 1.2.3), or UUID. Returns an actionable card by default, including description, validation_criteria, labels, state, and dependency summaries; set brief=false for the full task record.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID\"\n        },\n        \"brief\": {\n          \"type\": \"boolean\",\n          \"description\": \"If true (default), return the actionable card: identity, description, validation_criteria, labels, state, execution settings, and dependency summaries. If false, also return project and session ids, commits, closure, validation, merge and dispatch details, escalation fields, GitHub/Linear links, dates, and full dependency rows.\",\n          \"default\": true\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_task",
+          "description": "Get task details including dependencies. Task ID can be #N (e.g., #1), path (e.g., 1.2.3), or UUID. Returns an actionable card by default, including description, validation_criteria, labels, state, and dependency summaries; set brief=false for the full task record.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"
+              },
+              "brief": {
+                "type": "boolean",
+                "description": "If true (default), return the actionable card: identity, description, validation_criteria, labels, state, execution settings, and dependency summaries. If false, also return project and session ids, commits, closure, validation, merge and dispatch details, escalation fields, GitHub/Linear links, dates, and full dependency rows.",
+                "default": true
+              }
+            },
+            "required": [
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

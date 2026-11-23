@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_backup_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "backup_tasks",
+      "project_id": "407ab6b5-f2cb-5b0e-b5f5-45985fe16106"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"backup_tasks\",\n    \"description\": \"Write current live project tasks to the deterministic JSONL backup at ~/.gobby/backups/<project-uuid>/tasks.jsonl.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {},\n      \"additionalProperties\": false\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "backup_tasks",
+          "description": "Write current live project tasks to the deterministic JSONL backup at ~/.gobby/backups/<project-uuid>/tasks.jsonl.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

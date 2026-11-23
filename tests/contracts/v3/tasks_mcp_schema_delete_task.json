@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_delete_task",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "delete_task",
+      "project_id": "9b1de659-2648-5f5a-a40d-d4fe5f50521c"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"delete_task\",\n    \"description\": \"Delete a task. By default (cascade=False), fails if the task has children or dependents. Set cascade=True to delete subtasks and dependent tasks. Use unlink=True to remove dependency links but preserve dependent tasks.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID\"\n        },\n        \"cascade\": {\n          \"type\": \"boolean\",\n          \"description\": \"If True, delete subtasks and dependent tasks. Defaults to False.\",\n          \"default\": false\n        },\n        \"unlink\": {\n          \"type\": \"boolean\",\n          \"description\": \"If True, remove dependency links but preserve dependent tasks. Ignored if cascade=True.\",\n          \"default\": false\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "delete_task",
+          "description": "Delete a task. By default (cascade=False), fails if the task has children or dependents. Set cascade=True to delete subtasks and dependent tasks. Use unlink=True to remove dependency links but preserve dependent tasks.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"
+              },
+              "cascade": {
+                "type": "boolean",
+                "description": "If True, delete subtasks and dependent tasks. Defaults to False.",
+                "default": false
+              },
+              "unlink": {
+                "type": "boolean",
+                "description": "If True, remove dependency links but preserve dependent tasks. Ignored if cascade=True.",
+                "default": false
+              }
+            },
+            "required": [
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}
