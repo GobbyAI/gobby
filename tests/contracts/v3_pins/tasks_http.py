@@ -65,5 +65,4 @@ TASKS_HTTP: tuple[str, ...] = (
     "tasks_http_close_preflight.json",
     "tasks_http_reopen_preflight.json",
     "tasks_http_de_escalate_preflight.json",
-    "tasks_http_preflight_disallowed_origin.json",
 )

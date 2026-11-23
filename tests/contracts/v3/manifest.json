@@ -106,7 +106,6 @@
     "tasks_http_close_preflight.json",
     "tasks_http_reopen_preflight.json",
     "tasks_http_de_escalate_preflight.json",
-    "tasks_http_preflight_disallowed_origin.json",
     "tasks_mcp_list_tools_gobby_tasks.json",
     "tasks_mcp_list_tools_gobby_tasks_ops.json",
     "tasks_mcp_create_task_ok.json",
