@@ -14,7 +14,6 @@ import pytest
 from gobby.agents.idle_detector import IdleDetector
 from gobby.mcp_proxy.tools.sessions import _terminal
 from gobby.mcp_proxy.tools.sessions._terminal_compaction import (
-    _COMMAND_NOT_SUBMITTED_ERROR_CODE,
     _INTERRUPT_ATTEMPTS,
     _INTERRUPT_UNCONFIRMED_ERROR_CODE,
     NO_TERMINAL_TARGET_ERROR_CODE,
@@ -450,7 +449,7 @@ async def test_a_command_the_paste_kept_is_submitted_by_the_enter() -> None:
     clear.assert_not_called()
 
 
-async def test_command_the_recovery_enter_cannot_submit_fails_without_retyping(
+async def test_command_the_recovery_enter_cannot_clear_awaits_its_boundary_without_retyping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("gobby.terminals.pane_io.SUBMIT_HELD_RETRY_SECONDS", 0.04)
@@ -460,62 +459,73 @@ async def test_command_the_recovery_enter_cannot_submit_fails_without_retyping(
         pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
     )
 
-    compacted, reason, continuation_pending, detail = result
-    assert compacted is False
-    assert continuation_pending is False
-    assert detail == {
-        "error_code": _COMMAND_NOT_SUBMITTED_ERROR_CODE,
-        "continuation_pending": False,
-    }
-    assert reason is not None and "/compact" in reason
+    assert result == (True, None, True, {"submit_unverified": True})
     assert pane.typed == ["/compact\n"]
     assert pane.keys == ["escape", *_wipe_pass("claude"), "enter", "enter"]
-    clear.assert_called_once()
+    clear.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_command_that_never_leaves_the_composer_fails_typed(
+async def test_stale_held_frame_after_every_enter_leaves_the_command_pending_its_boundary(
+    composer_ledger: ComposerLedger,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """A frame that still shows the command is capture-only evidence, not a provider refusal.
+
+    The Enter retries run out, yet the write and every Enter were delivered, so only the
+    provider boundary may settle the attempt: the continuation stays pending, and the
+    ledger keeps the command so a retry presses Enter alone and never types it again.
+    """
     monkeypatch.setattr("gobby.terminals.pane_io.SUBMIT_HELD_RETRY_SECONDS", 0.04)
     pane = _UnsubmittedPane()
 
-    with caplog.at_level(logging.ERROR, logger=_COMPACTION):
+    with caplog.at_level(logging.WARNING, logger=_COMPACTION):
         result, _mark, clear = await _send(
             pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
         )
 
-    compacted, reason, continuation_pending, detail = result
-    assert compacted is False
-    assert continuation_pending is False
-    assert detail == {
-        "error_code": _COMMAND_NOT_SUBMITTED_ERROR_CODE,
-        "continuation_pending": False,
-    }
-    assert reason is not None and "/compact" in reason
+    assert result == (True, None, True, {"submit_unverified": True})
+    clear.assert_not_called()
     records = [
         record
         for record in caplog.records
         if getattr(record, "event", None) == "handoff_continuation_not_submitted"
     ]
     assert len(records) == 1
-    assert records[0].levelno == logging.ERROR
+    assert records[0].levelno == logging.WARNING
     assert pane.typed == ["/compact\n"]
     assert pane.keys == ["escape", *_wipe_pass("claude"), "enter", "enter"]
-    clear.assert_called_once()
+    assert composer_ledger.read(pane.target).holds("/compact")
+
+    keys_before_retry = len(pane.keys)
+    retry, _mark, retry_clear = await _send(
+        pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
+    )
+
+    assert retry == (True, None, True, {"interrupted": False, "submit_unverified": True})
+    assert pane.typed == ["/compact\n"]
+    assert set(pane.keys[keys_before_retry:]) == {"enter"}
+    retry_clear.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_unsubmitted_command_records_no_handoff_delivery(
+async def test_unsubmitted_command_awaits_the_boundary_and_times_out_unconfirmed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(f"{_COMPACTION}._SUBMIT_VERIFY_SETTLE_SECONDS", _SETTLE)
+    monkeypatch.setattr(f"{_COMPACTION}._COMPACTION_CONFIRM_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(f"{_COMPACTION}._COMPACTION_REJECTION_SETTLE_SECONDS", 0.0)
     monkeypatch.setattr("gobby.terminals.pane_io.SUBMIT_HELD_RETRY_SECONDS", 0.04)
     pane = _UnsubmittedPane()
     session_manager = MagicMock()
     session_manager.get.return_value = SimpleNamespace(id="session-1", source="claude")
     record = MagicMock(return_value=True)
+    clear_pending = MagicMock(return_value=True)
+    boundary = MagicMock(return_value=_COMPACT_BOUNDARY_TIMEOUT_REASON)
+
+    async def boundary_never_arrives(*args: object, **kwargs: object) -> str:
+        return str(boundary(*args, **kwargs))
 
     with (
         patch(f"{_DELIVERY}._resolve_pane_io", return_value=(pane, None)),
@@ -523,7 +533,8 @@ async def test_unsubmitted_command_records_no_handoff_delivery(
         patch(f"{_DELIVERY}._turn_settled_observer", return_value=None),
         patch(f"{_DELIVERY}.composer_reader", return_value=_CLAUDE_READ),
         patch(f"{_DELIVERY}.mark_handoff_compact_continuation_pending", return_value=True),
-        patch(f"{_DELIVERY}.clear_handoff_compact_continuation_pending", return_value=True),
+        patch(f"{_DELIVERY}.clear_handoff_compact_continuation_pending", clear_pending),
+        patch(f"{_DELIVERY}._wait_for_compact_boundary", boundary_never_arrives),
         patch(f"{_DELIVERY}.clear_queued_context"),
         patch("gobby.sessions.compact_continuation.record_handoff_delivery", record),
     ):
@@ -536,9 +547,14 @@ async def test_unsubmitted_command_records_no_handoff_delivery(
             agent_run_manager=MagicMock(),
         )
 
+    # The attempt fails only once the boundary deadline passes, as an unconfirmed compact
+    # whose continuation stays pending for a late boundary to reconcile.
+    boundary.assert_called_once()
     assert result["compacted"] is False
-    assert result["error_code"] == _COMMAND_NOT_SUBMITTED_ERROR_CODE
+    assert result["error_code"] == "compact_unconfirmed"
+    clear_pending.assert_not_called()
     record.assert_not_called()
+    assert pane.typed == ["/compact\n"]
 
 
 @pytest.mark.asyncio
