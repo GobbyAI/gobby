@@ -194,14 +194,24 @@ the separate feedback submission. A staging failure can be retried without
 resubmitting feedback. `set_handoff` owns the composer: no composer state withholds
 the interrupt, and after it compact dispatch wipes whatever the composer holds, an
 operator draft or stuck continuation text included, and only then submits `/compact`.
-Each wipe pass sizes its backspaces to the draft the frame shows and sends nothing
-into a frame that reads empty. No pane read decides the delivery, because every CLI
-redraws its screen between releases: a polled frame showing the composer empty ends
-the passes early, and a frame that never reads, or that keeps showing text, gets
-every pass blind before `/compact` is typed once. Only a key that cannot be written
-fails the delivery, with `error_code: "composer_not_clean"` and nothing typed. A CLI
-with no composer reader (Grok) gets one blind drain pass. Other composer writers
-(`send_keys`, wakes, the continuation pull) keep refusing operator drafts.
+Every wipe pass sends its keys even into a frame that reads empty, because that
+frame may be stale: one backspace per character of the draft the frame shows, then
+the standard drain. Codex binds no line kill, so its passes send backspaces only, at
+least 256 per pass plus the eight of its standard drain. No pane read decides the
+delivery, because every CLI redraws its screen between releases: a polled frame
+showing the composer empty ends the passes, and a frame that never reads, or that
+keeps showing text, gets every pass blind before `/compact` is typed once. A stale
+empty frame therefore bounds the guaranteed Codex clear at one pass, 264 characters;
+that is a Gobby-side bound, not a verified Codex limit. Only a key that cannot be
+written fails the delivery, with `error_code: "composer_not_clean"` and nothing
+typed. A CLI with no composer reader (Grok) gets one blind drain pass. A wipe that no
+polled frame confirmed empty, and a command whose frame after Enter is unreadable,
+shows other text, or still shows the command once the Enter retries run out, leave
+delivery pending the provider boundary (`submit_unverified`) rather than failing it:
+that evidence is the screen's, not the provider's. The ledger keeps the typed
+command meanwhile, so a retry presses Enter alone and never types it twice; after an
+unconfirmed wipe that Enter also submits whatever text survived. Other composer
+writers (`send_keys`, wakes, the continuation pull) keep refusing operator drafts.
 A session whose recorded CLI process no longer owns its terminal gets no keys.
 Ownership is re-read immediately before every compact key and text write,
 so a CLI that exits during a settle wait, an interrupt
