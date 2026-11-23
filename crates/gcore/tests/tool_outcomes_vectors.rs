@@ -1,0 +1,400 @@
+//! `gobby_core::tool_outcomes` replays Python's `src/gobby/hooks/tool_outcomes.py`.
+//!
+//! Three sources pin the port:
+//! - the vectors in `tests/contracts/rules/normalize_vectors.json` whose entry is a
+//!   function of the module (the file belongs to P0-DECISIONS and is read, never edited);
+//! - [`PARITY_CASES`]: every case of `tests/hooks/test_tool_outcomes.py` plus the R11
+//!   pins and module branches the Python tests leave out. Each expectation, and each
+//!   `writes` block (the fields Python's call wrote into its event), was produced by
+//!   importing the module by path under `python3 -I -B`; the script is
+//!   `probe-commit1-cases.py` in the GW-1 workspace, and its `check` mode re-verifies
+//!   this table against Python;
+//! - [`DEBT_CASES`] and the D1 tests: the native answers R11 rules for Python's debt
+//!   (D1-D6), where Python crashes or answers differently.
+//!
+//! A case is `{name, fn, args, kwargs, expect}`, with `args` and `kwargs` in Python's
+//! call shape and `expect` in the `dataclasses.asdict` form of `ToolOutcome`.
+
+use gobby_core::tool_outcomes::{
+    ToolOutcome, ToolOutcomeStatus, classify_raw_tool_result, hook_event_tool_outcome,
+    normalize_tool_outcome, tool_outcome_from_data,
+};
+use serde_json::{Map, Value, json};
+
+const VECTORS: &str = include_str!("../../../tests/contracts/rules/normalize_vectors.json");
+const MODULE_ENTRY: &str = "gobby.hooks.tool_outcomes.";
+
+/// Python's answers, case by case, for `tests/hooks/test_tool_outcomes.py` and the module
+/// branches beyond it. `writes` lists the fields a `normalize_tool_outcome` call wrote.
+const PARITY_CASES: &str = r#"[
+{"name": "structured_exit_code_aliases_are_normalized[exitCode]", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 0}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exitCode"}, "writes": {"tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exitCode"}}},
+{"name": "structured_exit_code_aliases_are_normalized[exit_code]", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exit_code": 0}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exit_code"}, "writes": {"tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exit_code"}}},
+{"name": "structured_exit_code_aliases_are_normalized[returncode]", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"returncode": 0}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.returncode"}, "writes": {"tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.returncode"}}},
+{"name": "json_content_block_exposes_nested_exit_code", "fn": "normalize_tool_outcome", "args": [{"tool_name": "functions.exec", "tool_output": {"status": "completed", "content": [{"type": "inputText", "text": "{\"exit_code\": 9, \"output\": \"failed\"}"}]}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": 9, "provenance": "tool_output.content[0].text.json.exit_code"}, "writes": {"tool_outcome": {"status": "failed", "exit_code": 9, "provenance": "tool_output.content[0].text.json.exit_code"}}},
+{"name": "terminal_or_progress_status_without_result_is_unknown[complete]", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"status": "complete"}}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": "tool_output.status:complete"}, "writes": {"tool_outcome": {"status": "unknown", "provenance": "tool_output.status:complete"}}},
+{"name": "terminal_or_progress_status_without_result_is_unknown[completed]", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"status": "completed"}}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": "tool_output.status:completed"}, "writes": {"tool_outcome": {"status": "unknown", "provenance": "tool_output.status:completed"}}},
+{"name": "terminal_or_progress_status_without_result_is_unknown[inProgress]", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"status": "inProgress"}}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": "tool_output.status:inprogress"}, "writes": {"tool_outcome": {"status": "unknown", "provenance": "tool_output.status:inprogress"}}},
+{"name": "terminal_or_progress_status_without_result_is_unknown[running]", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"status": "running"}}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": "tool_output.status:running"}, "writes": {"tool_outcome": {"status": "unknown", "provenance": "tool_output.status:running"}}},
+{"name": "human_readable_exit_code_summary_is_ignored", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": "Process failed with exit code 7"}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": null}, "writes": {"tool_outcome": {"status": "unknown"}}},
+{"name": "functions_wrapper_ignores_outer_success_without_nested_result", "fn": "normalize_tool_outcome", "args": [{"_original_tool_name": "functions.exec", "tool_name": "Bash", "success": true, "status": "completed", "tool_output": "Script running with cell ID cell-7"}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": "event.status:completed"}, "writes": {"tool_outcome": {"status": "unknown", "provenance": "event.status:completed"}}},
+{"name": "functions_wrapper_preserves_definitive_outer_failure", "fn": "normalize_tool_outcome", "args": [{"tool_name": "functions.exec", "success": false, "tool_output": "wrapper execution failed"}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "event.success"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "event.success"}}},
+{"name": "explicit_provider_contract_wins_over_structured_signal", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 9}}], "kwargs": {"explicit_success": true, "provenance": "claude.hook:PostToolUse"}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "claude.hook:PostToolUse"}, "writes": {"_tool_outcome_trust": "provider_contract", "tool_outcome": {"status": "succeeded", "provenance": "claude.hook:PostToolUse"}}},
+{"name": "structured_signal_conflict_is_unknown", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "status": "failed", "tool_output": {"success": true, "exitCode": 7}}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": "conflicting_outcomes:tool_output.exitCode|tool_output.success"}, "writes": {"tool_outcome": {"status": "unknown", "provenance": "conflicting_outcomes:tool_output.exitCode|tool_output.success"}}},
+{"name": "direct_result_wins_over_nested_result", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 0, "content": {"isError": true}}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exitCode"}, "writes": {"tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exitCode"}}},
+{"name": "equal_trust_direct_result_conflict_is_unknown", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 0, "success": false}}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": "conflicting_outcomes:tool_output.success|tool_output.exitCode"}, "writes": {"tool_outcome": {"status": "unknown", "provenance": "conflicting_outcomes:tool_output.success|tool_output.exitCode"}}},
+{"name": "canonical_tool_output_precedes_response_envelope_status", "fn": "normalize_tool_outcome", "args": [{"tool_name": "mcp__gobby__call_tool", "tool_output": {"success": false, "error": "Invalid arguments"}, "tool_response": {"structuredContent": {"success": false, "error": "Invalid arguments"}, "isError": false}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.success"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "tool_output.success"}}},
+{"name": "null_tool_output_does_not_mask_later_result_alias", "fn": "normalize_tool_outcome", "args": [{"tool_name": "mcp__gobby__call_tool", "tool_output": null, "tool_result": {"success": true}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_result.success"}, "writes": {"tool_outcome": {"status": "succeeded", "provenance": "tool_result.success"}}},
+{"name": "present_error_value_fails_a_raw_result[0]", "fn": "classify_raw_tool_result", "args": [{"task_id": "t-1", "error": "Invalid or unresolved commit SHA"}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.error"}},
+{"name": "present_error_value_fails_a_raw_result[1]", "fn": "classify_raw_tool_result", "args": [{"task_id": "t-1", "error": {"code": "E1"}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.error"}},
+{"name": "absent_error_value_keeps_a_raw_result_successful[0]", "fn": "classify_raw_tool_result", "args": [{"task_id": "t-1", "error": null}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "absent_error_value_keeps_a_raw_result_successful[1]", "fn": "classify_raw_tool_result", "args": [{"task_id": "t-1", "error": ""}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "absent_error_value_keeps_a_raw_result_successful[2]", "fn": "classify_raw_tool_result", "args": [{"task_id": "t-1", "error": {}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "mcp_wrapped_wire_failure_is_failed[0]", "fn": "classify_raw_tool_result", "args": [{"success": false, "error": "Invalid or unresolved commit SHA"}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.success"}},
+{"name": "mcp_wrapped_wire_failure_is_failed[1]", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"error\": \"Invalid or unresolved commit SHA\"}"], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.success"}},
+{"name": "mcp_wrapped_wire_failure_is_failed[2]", "fn": "classify_raw_tool_result", "args": [{"content": [{"type": "text", "text": "{\"success\": false, \"error\": \"Invalid or unresolved commit SHA\"}"}]}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.content[0].text.json.success"}},
+{"name": "mcp_wrapped_wire_failure_is_failed[3]", "fn": "classify_raw_tool_result", "args": [{"structuredContent": {"success": false, "error": "Invalid or unresolved commit SHA"}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
+{"name": "mcp_wrapped_wire_failure_is_failed[4]", "fn": "classify_raw_tool_result", "args": [{"isError": false, "content": [{"type": "text", "text": "{\"success\": false, \"error\": \"Invalid or unresolved commit SHA\"}"}]}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
+{"name": "mcp_wrapped_wire_failure_is_failed[5]", "fn": "classify_raw_tool_result", "args": [{"isError": false, "structuredContent": {"error": "Invalid or unresolved commit SHA"}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
+{"name": "mcp_wrapped_wire_failure_is_failed[6]", "fn": "classify_raw_tool_result", "args": [{"_meta": null, "content": [{"type": "text", "text": "{\"success\": false, \"error\": \"Invalid or unresolved commit SHA\"}", "annotations": null, "_meta": null}], "structuredContent": null, "isError": true, "resultType": "complete"}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
+{"name": "mcp_success_wrapper_with_a_null_error_field_succeeds[content]", "fn": "classify_raw_tool_result", "args": [{"isError": false, "content": [{"type": "text", "text": "{\"task_id\": \"t-1\", \"commits\": [\"abc1234\"], \"error\": null}"}]}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.isError"}},
+{"name": "mcp_success_wrapper_with_a_null_error_field_succeeds[structuredContent]", "fn": "classify_raw_tool_result", "args": [{"isError": false, "structuredContent": {"task_id": "t-1", "commits": ["abc1234"], "error": null}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.isError"}},
+{"name": "explicit_success_true_wins_a_raw_result[0]", "fn": "classify_raw_tool_result", "args": [{"success": true, "status": "error", "error": "provider exited 1", "result": {"summary": "handoff"}, "run_id": "run-1", "dirty_paths": []}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "explicit_success_true_wins_a_raw_result[1]", "fn": "classify_raw_tool_result", "args": [{"success": true, "status": "failed", "execution_id": "pe-1"}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "explicit_success_true_wins_a_raw_result[2]", "fn": "classify_raw_tool_result", "args": [{"isError": false, "structuredContent": {"success": true, "status": "error", "error": "provider exited 1", "result": {"summary": "handoff"}, "run_id": "run-1", "dirty_paths": []}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.isError"}},
+{"name": "conflicting_signals_without_a_success_key_fail_a_raw_result", "fn": "classify_raw_tool_result", "args": [{"exit_code": 1, "status": "ok"}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "conflicting_outcomes:tool_output.exit_code|tool_output.status"}},
+{"name": "top_level_success_false_fails_a_raw_result[0]", "fn": "classify_raw_tool_result", "args": [{"success": false, "exit_code": 0, "stdout": "", "stderr": "", "error": "final verification failed: worktree is dirty", "dirty_files": [" M src/app.py"]}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.success"}},
+{"name": "top_level_success_false_fails_a_raw_result[1]", "fn": "classify_raw_tool_result", "args": [{"success": false, "status": "ok"}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.success"}},
+{"name": "top_level_success_false_fails_a_raw_result[2]", "fn": "classify_raw_tool_result", "args": [{"success": false, "isError": false, "error": "boom"}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.success"}},
+{"name": "hook_event_outcome_reads_read_only_rule_inputs[false]", "fn": "hook_event_tool_outcome", "args": [{"tool_name": "Bash", "tool_response": {"stdout": "ok", "stderr": ""}}, {"is_failure": false}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "hook_event.metadata.is_failure"}},
+{"name": "hook_event_outcome_reads_read_only_rule_inputs[true]", "fn": "hook_event_tool_outcome", "args": [{"tool_name": "Bash", "tool_response": {"stdout": "ok", "stderr": ""}}, {"is_failure": true}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "hook_event.metadata.is_failure"}},
+{"name": "r11_running_status_classifies_succeeded", "fn": "classify_raw_tool_result", "args": [{"status": "running"}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "r11_explicit_success_is_not_a_signal", "fn": "classify_raw_tool_result", "args": [{"success": true, "exit_code": 1}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "raw_result_missing", "fn": "classify_raw_tool_result", "args": [null], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.missing"}},
+{"name": "raw_result_empty_string_default_success", "fn": "classify_raw_tool_result", "args": [""], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "raw_result_json_string_success_false", "fn": "classify_raw_tool_result", "args": ["{\"success\": false}"], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.success"}},
+{"name": "raw_result_top_is_error_true_text_block", "fn": "classify_raw_tool_result", "args": [{"isError": true, "content": [{"type": "text", "text": "boom"}]}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.isError"}},
+{"name": "raw_result_error_zero_is_an_error", "fn": "classify_raw_tool_result", "args": [{"error": 0}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.error"}},
+{"name": "raw_result_error_empty_list_is_an_error", "fn": "classify_raw_tool_result", "args": [{"error": []}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.error"}},
+{"name": "raw_result_error_false_is_an_error", "fn": "classify_raw_tool_result", "args": [{"error": false}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.error"}},
+{"name": "raw_result_explicit_success_beats_nested_failure", "fn": "classify_raw_tool_result", "args": [{"success": true, "result": {"success": false}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.success"}},
+{"name": "raw_result_bool_exit_code_is_not_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": true}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "raw_result_min_i64_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854775808}], "kwargs": {}, "expect": {"status": "failed", "exit_code": -9223372036854775808, "provenance": "tool_output.exit_code"}},
+{"name": "raw_result_balanced_100_deep_json_has_no_signal", "fn": "classify_raw_tool_result", "args": ["[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "raw_result_depth_bound_skips_depth_ten", "fn": "classify_raw_tool_result", "args": [{"result": {"result": {"result": {"result": {"result": {"result": {"result": {"result": {"result": {"result": {"success": false}}}}}}}}}}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "raw_result_depth_nine_is_read", "fn": "classify_raw_tool_result", "args": [{"result": {"result": {"result": {"result": {"result": {"result": {"result": {"result": {"result": {"exit_code": 4}}}}}}}}}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": 4, "provenance": "tool_output.result.result.result.result.result.result.result.result.result.exit_code"}},
+{"name": "raw_result_wrapped_failure_from_single_text_block", "fn": "classify_raw_tool_result", "args": [{"isError": false, "content": [{"type": "text", "text": "{\"isError\": true}"}]}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
+{"name": "normalize_canonical_status_with_exit_code", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"status": "Failed", "exit_code": 3, "provenance": "provider.final"}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": 3, "provenance": "provider.final"}, "writes": {"tool_outcome": {"status": "failed", "exit_code": 3, "provenance": "provider.final"}}},
+{"name": "normalize_canonical_status_falsy_provenance_uses_path", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"status": "succeeded", "provenance": ""}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.status"}, "writes": {"tool_outcome": {"status": "succeeded", "provenance": "tool_output.status"}}},
+{"name": "normalize_failure_prefers_signal_with_exit_code", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "success": false, "tool_output": {"returncode": 2}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": 2, "provenance": "tool_output.returncode"}, "writes": {"tool_outcome": {"status": "failed", "exit_code": 2, "provenance": "tool_output.returncode"}}},
+{"name": "normalize_is_error_snake_case_field_name", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "is_error": true}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "event.is_error"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "event.is_error"}}},
+{"name": "normalize_output_field_order_prefers_tool_output", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_response": {"success": false}, "tool_output": {"success": true}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.success"}, "writes": {"tool_outcome": {"status": "succeeded", "provenance": "tool_output.success"}}},
+{"name": "normalize_content_items_output_field", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "contentItems": [{"type": "input_text", "text": "{\"exitCode\": 0}"}]}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": 0, "provenance": "contentItems[0].text.json.exitCode"}, "writes": {"tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "contentItems[0].text.json.exitCode"}}},
+{"name": "normalize_wrapper_output_is_nested_trust", "fn": "normalize_tool_outcome", "args": [{"tool_name": "wait", "tool_output": {"exit_code": 0}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exit_code"}, "writes": {"tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exit_code"}}},
+{"name": "normalize_wrapper_event_failure_beats_nested_success", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Functions.Wait", "exit_code": 1, "tool_output": {"exit_code": 0}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": 1, "provenance": "event.exit_code"}, "writes": {"tool_outcome": {"status": "failed", "exit_code": 1, "provenance": "event.exit_code"}}},
+{"name": "normalize_original_tool_name_precedes_tool_name", "fn": "normalize_tool_outcome", "args": [{"original_tool_name": "exec", "tool_name": "Bash", "success": true}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": null}, "writes": {"tool_outcome": {"status": "unknown"}}},
+{"name": "normalize_empty_original_tool_name_falls_through", "fn": "normalize_tool_outcome", "args": [{"_original_tool_name": "", "tool_name": "exec", "success": true}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": null}, "writes": {"tool_outcome": {"status": "unknown"}}},
+{"name": "normalize_locked_outcome_is_returned_unchanged", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "exit_code": 1, "_tool_outcome_locked": true, "tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "locked.source"}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": 0, "provenance": "locked.source"}, "writes": {}},
+{"name": "normalize_existing_outcome_is_a_direct_signal", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_outcome": {"status": "failed", "provenance": "earlier.pass"}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "earlier.pass"}, "writes": {}},
+{"name": "normalize_provider_trust_marker_is_sticky", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "exit_code": 0, "_tool_outcome_trust": "provider_contract", "tool_outcome": {"status": "failed", "provenance": "provider.hook"}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "provider.hook"}, "writes": {}},
+{"name": "normalize_explicit_failure_takes_matching_exit_code", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "exit_code": 5}], "kwargs": {"explicit_success": false}, "expect": {"status": "failed", "exit_code": 5, "provenance": "adapter.explicit_tool_outcome"}, "writes": {"_tool_outcome_trust": "provider_contract", "tool_outcome": {"status": "failed", "exit_code": 5, "provenance": "adapter.explicit_tool_outcome"}}},
+{"name": "normalize_explicit_success_default_provenance", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash"}], "kwargs": {"explicit_success": true}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "adapter.explicit_tool_outcome"}, "writes": {"_tool_outcome_trust": "provider_contract", "tool_outcome": {"status": "succeeded", "provenance": "adapter.explicit_tool_outcome"}}},
+{"name": "normalize_gobby_mcp_payload_failure_overrides_explicit_success", "fn": "normalize_tool_outcome", "args": [{"tool_name": "mcp__gobby__call_tool", "tool_output": {"success": false, "error": "x"}}], "kwargs": {"explicit_success": true, "provenance": "claude.hook:PostToolUse"}, "expect": {"status": "failed", "exit_code": null, "provenance": "claude.hook:PostToolUse.mcp_payload_failure"}, "writes": {"_tool_outcome_trust": "provider_contract", "tool_outcome": {"status": "failed", "provenance": "claude.hook:PostToolUse.mcp_payload_failure"}}},
+{"name": "normalize_call_tool_payload_failure_default_provenance", "fn": "normalize_tool_outcome", "args": [{"tool_name": "call_tool", "tool_output": "{\"success\": false, \"error\": \"Invalid or unresolved commit SHA\"}"}], "kwargs": {"explicit_success": true}, "expect": {"status": "failed", "exit_code": null, "provenance": "adapter.explicit_tool_outcome.mcp_payload_failure"}, "writes": {"_tool_outcome_trust": "provider_contract", "tool_outcome": {"status": "failed", "provenance": "adapter.explicit_tool_outcome.mcp_payload_failure"}}},
+{"name": "normalize_third_party_payload_failure_keeps_explicit_success", "fn": "normalize_tool_outcome", "args": [{"tool_name": "mcp__other__query", "tool_output": {"success": false}}], "kwargs": {"explicit_success": true}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "adapter.explicit_tool_outcome"}, "writes": {"_tool_outcome_trust": "provider_contract", "tool_outcome": {"status": "succeeded", "provenance": "adapter.explicit_tool_outcome"}}},
+{"name": "normalize_unicode_whitespace_strips_like_python", "fn": "normalize_tool_outcome", "args": [{"tool_name": "　exec\u0085", "success": true}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": null}, "writes": {"tool_outcome": {"status": "unknown"}}},
+{"name": "from_data_reads_a_stored_outcome", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "failed", "exit_code": 2, "provenance": "p"}}], "kwargs": {}, "expect": {"status": "failed", "exit_code": 2, "provenance": "p"}},
+{"name": "from_data_non_mapping_is_unknown", "fn": "tool_outcome_from_data", "args": [["tool_outcome"]], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": null}},
+{"name": "from_data_null_is_unknown", "fn": "tool_outcome_from_data", "args": [null], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": null}},
+{"name": "from_data_status_is_case_sensitive", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "FAILED"}}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": null}},
+{"name": "from_data_non_string_status_is_unknown", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": 1}}], "kwargs": {}, "expect": {"status": "unknown", "exit_code": null, "provenance": null}},
+{"name": "from_data_bool_exit_code_and_non_string_provenance_drop", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "succeeded", "exit_code": false, "provenance": 7}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": null}},
+{"name": "hook_event_non_mapping_data_with_failure_flag", "fn": "hook_event_tool_outcome", "args": ["event", {"is_failure": true}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "hook_event.metadata.is_failure"}},
+{"name": "hook_event_non_bool_failure_flag_is_no_flag", "fn": "hook_event_tool_outcome", "args": [{"tool_name": "Bash", "exit_code": 3}, {"is_failure": 1}], "kwargs": {}, "expect": {"status": "failed", "exit_code": 3, "provenance": "event.exit_code"}},
+{"name": "hook_event_non_mapping_metadata", "fn": "hook_event_tool_outcome", "args": [{"tool_name": "Bash", "exit_code": 0}, null], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": 0, "provenance": "event.exit_code"}},
+{"name": "hook_event_gobby_payload_failure_overrides_success", "fn": "hook_event_tool_outcome", "args": [{"tool_name": "mcp__gobby__list_tools", "tool_output": {"success": false}}, {"is_failure": false}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "hook_event.metadata.is_failure.mcp_payload_failure"}}
+]"#;
+
+/// R11's native answers for Python's debt D2-D5. D3's expectations equal Python's (the
+/// debt is that Rust's `str::trim` keeps U+001C to U+001F); D2, D4 and D5 differ from
+/// Python by ruling. D1 needs inputs too long for this table; its tests build them.
+const DEBT_CASES: &str = r#"[
+{"name": "null_camel_case_is_error_falls_through_in_a_raw_result", "fn": "classify_raw_tool_result", "args": [{"isError": null, "is_error": true, "content": [{"type": "text", "text": "x"}]}], "kwargs": {}, "debt": "D2", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.is_error"}},
+{"name": "null_camel_case_is_error_falls_through_in_a_wrapped_body", "fn": "classify_raw_tool_result", "args": [{"isError": false, "structuredContent": {"isError": null, "is_error": true}}], "kwargs": {}, "debt": "D2", "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
+{"name": "null_camel_case_is_error_falls_through_on_an_event", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "isError": null, "is_error": true}], "kwargs": {}, "debt": "D2", "expect": {"status": "failed", "exit_code": null, "provenance": "event.is_error"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "event.is_error"}}},
+{"name": "status_strip_removes_file_separator_controls", "fn": "classify_raw_tool_result", "args": [{"status": "\u001cfailed\u001f"}], "kwargs": {}, "debt": "D3", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
+{"name": "json_container_strip_removes_file_separator_controls", "fn": "classify_raw_tool_result", "args": ["\u001d{\"success\": false}\u001e"], "kwargs": {}, "debt": "D3", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.success"}},
+{"name": "tool_name_strip_removes_file_separator_controls", "fn": "normalize_tool_outcome", "args": [{"tool_name": "\u001dfunctions.exec\u001e", "success": true}], "kwargs": {}, "debt": "D3", "expect": {"status": "unknown", "exit_code": null, "provenance": null}, "writes": {"tool_outcome": {"status": "unknown"}}},
+{"name": "exit_code_beyond_u64_is_no_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 1180591620717411303424}], "kwargs": {}, "debt": "D4", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "exit_code_above_i64_max_is_no_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 9223372036854775808}], "kwargs": {}, "debt": "D4", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "out_of_range_exit_code_lets_the_next_alias_decide", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 1180591620717411303424, "exit_code": 0}}], "kwargs": {}, "debt": "D4", "expect": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exit_code"}, "writes": {"tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exit_code"}}},
+{"name": "stored_out_of_range_exit_code_reads_as_none", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "failed", "exit_code": 9223372036854775808, "provenance": "p"}}], "kwargs": {}, "debt": "D4", "expect": {"status": "failed", "exit_code": null, "provenance": "p"}},
+{"name": "nan_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"x\": NaN}"], "kwargs": {}, "debt": "D5", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "infinity_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"x\": Infinity}"], "kwargs": {}, "debt": "D5", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "negative_infinity_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["[{\"exit_code\": 1}, -Infinity]"], "kwargs": {}, "debt": "D5", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}}
+]"#;
+
+fn cases(table: &str) -> Vec<Value> {
+    serde_json::from_str(table).expect("case table is JSON")
+}
+
+fn object(value: &Value) -> &Map<String, Value> {
+    value.as_object().expect("argument is a JSON object")
+}
+
+fn text<'a>(case: &'a Value, key: &str) -> &'a str {
+    case[key].as_str().expect("case field is a string")
+}
+
+/// The `dataclasses.asdict` form of an outcome, as the vectors and case tables write it.
+fn replay_form(outcome: &ToolOutcome) -> Value {
+    let status = match outcome.status {
+        ToolOutcomeStatus::Succeeded => "succeeded",
+        ToolOutcomeStatus::Failed => "failed",
+        ToolOutcomeStatus::Unknown => "unknown",
+    };
+    json!({
+        "status": status,
+        "exit_code": outcome.exit_code,
+        "provenance": outcome.provenance,
+    })
+}
+
+/// A call in Python's shape, through the port. A normalize call also returns the event
+/// as Python's mutating call would have left it, with the port's writes applied to a copy.
+fn call(
+    function: &str,
+    args: &[Value],
+    kwargs: &Map<String, Value>,
+) -> (ToolOutcome, Option<Value>) {
+    let explicit_success = kwargs.get("explicit_success").and_then(Value::as_bool);
+    let provenance = kwargs.get("provenance").and_then(Value::as_str);
+    let known = kwargs
+        .keys()
+        .all(|key| key == "explicit_success" || key == "provenance");
+    assert!(known, "unexpected kwargs for {function}: {kwargs:?}");
+    if function != "normalize_tool_outcome" {
+        assert!(kwargs.is_empty(), "{function} takes no kwargs: {kwargs:?}");
+    }
+    match function {
+        "classify_raw_tool_result" => (classify_raw_tool_result(&args[0]), None),
+        "tool_outcome_from_data" => (tool_outcome_from_data(&args[0]), None),
+        "hook_event_tool_outcome" => (hook_event_tool_outcome(&args[0], &args[1]), None),
+        "normalize_tool_outcome" => {
+            let data = object(&args[0]);
+            let normalized = normalize_tool_outcome(data, explicit_success, provenance);
+            let mut written = data.clone();
+            normalized.writes.apply(&mut written);
+            (normalized.outcome, Some(Value::Object(written)))
+        }
+        other => panic!("not a tool_outcomes function: {other}"),
+    }
+}
+
+/// Each case whose outcome differs from its `expect`, as `name: got .. want ..`.
+fn outcome_mismatches(table: &[Value]) -> Vec<String> {
+    table
+        .iter()
+        .filter_map(|case| {
+            let args = case["args"].as_array().expect("args is a list");
+            let (outcome, _) = call(text(case, "fn"), args, object(&case["kwargs"]));
+            let got = replay_form(&outcome);
+            (got != case["expect"])
+                .then(|| format!("{}: got {got} want {}", text(case, "name"), case["expect"]))
+        })
+        .collect()
+}
+
+fn debt_cases(debt: &str) -> Vec<Value> {
+    cases(DEBT_CASES)
+        .into_iter()
+        .filter(|case| case["debt"] == debt)
+        .collect()
+}
+
+#[test]
+fn normalize_vectors_for_the_module_replay_through_the_port() {
+    let file: Value = serde_json::from_str(VECTORS).expect("normalize_vectors.json is JSON");
+    let vectors = file["vectors"].as_array().expect("vectors is a list");
+    let module: Vec<&Value> = vectors
+        .iter()
+        .filter(|vector| text(vector, "entry").starts_with(MODULE_ENTRY))
+        .collect();
+    let mut mismatches = Vec::new();
+    for vector in &module {
+        let function = &text(vector, "entry")[MODULE_ENTRY.len()..];
+        let args = vector["input"]["args"].as_array().expect("args is a list");
+        let (outcome, written) = call(function, args, object(&vector["input"]["kwargs"]));
+        let result = outcome.to_replay_value();
+        let got = match written {
+            Some(data) if data != args[0] => json!({"result": result, "mutated_args": {"0": data}}),
+            _ => result,
+        };
+        if got != vector["expect"] {
+            mismatches.push(format!(
+                "{}: got {got} want {}",
+                text(vector, "id"),
+                vector["expect"]
+            ));
+        }
+    }
+    assert_eq!(
+        (vectors.len(), module.len(), mismatches),
+        (922, 8, Vec::<String>::new()),
+        "922 vectors, 8 of them for tool_outcomes, each replayed equal"
+    );
+}
+
+#[test]
+fn python_tool_outcomes_cases_replay_through_the_port() {
+    let table = cases(PARITY_CASES);
+    let mismatches = outcome_mismatches(&table);
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} Python cases differ:\n{}",
+        mismatches.len(),
+        table.len(),
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn d1_deep_json_is_not_a_container_and_never_a_crash() {
+    let depth = 100_000;
+    let unterminated = Value::String("[".repeat(depth));
+    let balanced_beside_failure = Value::String(format!(
+        r#"{{"success": false, "x": {}{}}}"#,
+        "[".repeat(depth),
+        "]".repeat(depth)
+    ));
+    let event = json!({"tool_name": "Bash", "tool_output": balanced_beside_failure.clone()});
+    let got = [
+        replay_form(&classify_raw_tool_result(&unterminated)),
+        replay_form(&classify_raw_tool_result(&balanced_beside_failure)),
+        replay_form(&normalize_tool_outcome(object(&event), None, None).outcome),
+    ];
+    let default_success = json!({"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"});
+    let no_signal = json!({"status": "unknown", "exit_code": null, "provenance": null});
+    assert_eq!(
+        got,
+        [default_success.clone(), default_success, no_signal],
+        "100,000-deep JSON text reads as a plain string where Python raises RecursionError"
+    );
+}
+
+#[test]
+fn d2_null_camel_case_is_error_falls_through_to_snake_case() {
+    let mismatches = outcome_mismatches(&debt_cases("D2"));
+    assert!(
+        mismatches.is_empty(),
+        "D2 cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn d3_strip_keeps_pythons_whitespace_set() {
+    let mismatches = outcome_mismatches(&debt_cases("D3"));
+    assert!(
+        mismatches.is_empty(),
+        "D3 cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn d4_exit_code_outside_i64_is_no_exit_code() {
+    let mismatches = outcome_mismatches(&debt_cases("D4"));
+    assert!(
+        mismatches.is_empty(),
+        "D4 cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn d5_nan_and_infinity_are_not_json_numbers() {
+    let mismatches = outcome_mismatches(&debt_cases("D5"));
+    assert!(
+        mismatches.is_empty(),
+        "D5 cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+/// D6: the port takes the event by reference and returns Python's writes. Applying them
+/// to a copy must leave exactly the event Python's mutating call left.
+#[test]
+fn d6_normalize_returns_pythons_writes_for_the_caller_to_apply() {
+    let normalize_cases: Vec<Value> = cases(PARITY_CASES)
+        .into_iter()
+        .chain(cases(DEBT_CASES))
+        .filter(|case| case["fn"] == "normalize_tool_outcome")
+        .collect();
+    let mismatches: Vec<String> = normalize_cases
+        .iter()
+        .filter_map(|case| {
+            let args = case["args"].as_array().expect("args is a list");
+            let (_, written) = call(text(case, "fn"), args, object(&case["kwargs"]));
+            let mut want = object(&args[0]).clone();
+            want.extend(object(&case["writes"]).clone());
+            let want = Value::Object(want);
+            (written.as_ref() != Some(&want))
+                .then(|| format!("{}: left {written:?} want {want}", text(case, "name")))
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} normalize cases write differently from Python:\n{}",
+        mismatches.len(),
+        normalize_cases.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// D10: the stored form omits absent fields (`to_dict`); the replay form keeps them null
+/// (`dataclasses.asdict`). `succeeded` is the tri-state Python property.
+#[test]
+fn outcome_encodes_its_stored_and_replay_forms() {
+    let failed = ToolOutcome {
+        status: ToolOutcomeStatus::Failed,
+        exit_code: Some(2),
+        provenance: Some("tool_output.exit_code".to_string()),
+    };
+    let unknown = ToolOutcome {
+        status: ToolOutcomeStatus::Unknown,
+        exit_code: None,
+        provenance: None,
+    };
+    let succeeded = ToolOutcome {
+        status: ToolOutcomeStatus::Succeeded,
+        exit_code: None,
+        provenance: Some("event.success".to_string()),
+    };
+    let got = (
+        [failed.to_value(), unknown.to_value(), succeeded.to_value()],
+        [
+            failed.to_replay_value(),
+            unknown.to_replay_value(),
+            succeeded.to_replay_value(),
+        ],
+        [
+            failed.succeeded(),
+            unknown.succeeded(),
+            succeeded.succeeded(),
+        ],
+    );
+    let want = (
+        [
+            json!({"status": "failed", "exit_code": 2, "provenance": "tool_output.exit_code"}),
+            json!({"status": "unknown"}),
+            json!({"status": "succeeded", "provenance": "event.success"}),
+        ],
+        [
+            json!({"status": "failed", "exit_code": 2, "provenance": "tool_output.exit_code"}),
+            json!({"status": "unknown", "exit_code": null, "provenance": null}),
+            json!({"status": "succeeded", "exit_code": null, "provenance": "event.success"}),
+        ],
+        [Some(false), None, Some(true)],
+    );
+    assert_eq!(got, want);
+}

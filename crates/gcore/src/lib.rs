@@ -40,6 +40,7 @@ pub mod session_credential;
 pub mod startup_step;
 pub mod telemetry;
 pub mod token_budget;
+pub mod tool_outcomes;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
 pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {
