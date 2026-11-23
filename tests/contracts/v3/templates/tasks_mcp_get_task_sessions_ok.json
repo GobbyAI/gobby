@@ -17,5 +17,5 @@
     {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}},
     {"sql": "tasks_mcp_get_task_sessions_ok.sql"}
   ],
-  "mask": ["/response/result/sessions/0/id", "/response/result/sessions/1/id"]
+  "mask": []
 }

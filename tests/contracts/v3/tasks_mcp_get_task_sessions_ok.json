@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:reader",
   "tags": [
-    "head:4a16dd39fcc337d2e68709053afa170098d63efd"
+    "head:33b81c6c03de517fd02d4a3bd0a52479401497fd"
   ],
   "ledger_key": "MCP gobby-tasks:get_task_sessions",
   "invocation": {
@@ -39,14 +39,14 @@
       "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c41",
       "sessions": [
         {
-          "id": "@mask@",
+          "id": 904102,
           "session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e05",
           "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c41",
           "action": "discovered",
           "created_at": "2026-01-02T00:00:00+00:00"
         },
         {
-          "id": "@mask@",
+          "id": 904101,
           "session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e04",
           "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c41",
           "action": "worked_on",
@@ -55,8 +55,5 @@
       ]
     }
   },
-  "mask": [
-    "/response/result/sessions/0/id",
-    "/response/result/sessions/1/id"
-  ]
+  "mask": []
 }
