@@ -16,6 +16,8 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
 
+pub use crate::libpq::{InvalidDatabaseUrl, TlsConnectorUnavailable};
+
 const GOBBY_APPLICATION_NAME: &str = "gobby-cli";
 const MANAGED_APPLICATION_NAME_PREFIX: &str = "gobby-agent-";
 /// Bound for one whole connect attempt when the URL sets no `connect_timeout`.
@@ -35,6 +37,12 @@ pub fn connect_readonly(database_url: &str) -> anyhow::Result<Client> {
 /// Connect to the PostgreSQL hub with write access.
 pub fn connect_readwrite(database_url: &str) -> anyhow::Result<Client> {
     connect(database_url)
+}
+
+/// [`connect_readwrite`] with the URL's own credentials only: a refused password is returned
+/// as it is, with no grant rehandshake against a running daemon.
+pub fn connect_readwrite_without_grant(database_url: &str) -> anyhow::Result<Client> {
+    connect_once(database_url)
 }
 
 /// Read a raw config value from the Gobby `config_store` table.
@@ -122,7 +130,7 @@ fn connection_config(database_url: &str) -> anyhow::Result<postgres::Config> {
     let normalized_url = normalize_sslmode_for_parser(database_url);
     let mut config = normalized_url
         .parse::<postgres::Config>()
-        .context("failed to parse PostgreSQL connection URL")?;
+        .context(InvalidDatabaseUrl)?;
     let managed_name = config
         .get_application_name()
         .and_then(|name| name.strip_prefix(MANAGED_APPLICATION_NAME_PREFIX))
@@ -549,7 +557,7 @@ struct TlsConnectorBuilder {
 }
 
 pub(crate) fn tls_connector(mode: TlsConnectorMode) -> anyhow::Result<MakeTlsConnector> {
-    let builder = tls_connector_builder(mode)?;
+    let builder = tls_connector_builder(mode).context(TlsConnectorUnavailable)?;
     let disables_hostname_verification = builder.disables_hostname_verification;
     let mut connector = MakeTlsConnector::new(builder.builder.build());
     if disables_hostname_verification {
@@ -562,8 +570,7 @@ pub(crate) fn tls_connector(mode: TlsConnectorMode) -> anyhow::Result<MakeTlsCon
 }
 
 fn tls_connector_builder(mode: TlsConnectorMode) -> anyhow::Result<TlsConnectorBuilder> {
-    let mut builder = SslConnector::builder(SslMethod::tls())
-        .context("failed to build PostgreSQL TLS connector")?;
+    let mut builder = SslConnector::builder(SslMethod::tls())?;
     if mode.uses_default_verify_paths() {
         builder
             .set_default_verify_paths()

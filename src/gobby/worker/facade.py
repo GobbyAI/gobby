@@ -17,8 +17,10 @@ from typing import Any, cast
 
 from pydantic import JsonValue, ValidationError
 
+from gobby.paths import get_install_dir
 from gobby.worker.decode import DecodeError
 from gobby.worker.encode import UnencodableValue, canonical_bytes, encode_value
+from gobby.worker.gate import ContentSteps
 from gobby.worker.identity import schema_identity
 from gobby.worker.ops import OPS, DomainOp, OpRegistrationError, resolve
 from gobby.worker.phase_ids import InitPhase
@@ -124,7 +126,8 @@ class WorkerFacade:
     async def _initialize(self, request: Request) -> Response:
         body = parse_body(InitializeBody, request.body, **_echo_of(request))
         phase = InitPhase(body.phase)
-        outcome = await self._driver.initialize(phase)
+        steps = ContentSteps(sync_bundled=body.sync_bundled, import_landed=body.import_landed)
+        outcome = await self._driver.initialize(phase, steps)
         if not isinstance(outcome, PhaseOutcome):
             if outcome is UNUSABLE:
                 raise _refusal(request, ErrorCode.WORKER_UNUSABLE)
@@ -136,7 +139,11 @@ class WorkerFacade:
             message=None if outcome.message is None else _text(outcome.message),
             error_type=outcome.error_type,
         )
-        return result_response(result.model_dump(mode="json"), **_echo_of(request))
+        payload = result.model_dump(mode="json")
+        if phase is InitPhase.STORAGE_AND_CONFIG:
+            # The first phase's reply reports the worker's install directory, whatever its status.
+            payload["install_dir"] = str(get_install_dir())
+        return result_response(payload, **_echo_of(request))
 
     async def _invoke(self, request: Request) -> Response:
         body = parse_body(InvokeBody, request.body, **_echo_of(request))

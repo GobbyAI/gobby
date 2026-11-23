@@ -30,7 +30,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
 #[cfg(unix)]
-use crate::family_start::{ActiveConfigSource, Disposition, disposition};
+use crate::family_start::ActiveConfigSource;
 use crate::front_door::auth::AuthState;
 #[cfg(unix)]
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
@@ -47,9 +47,18 @@ use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendConfig;
 use crate::nodes::NativeRoutes;
+use crate::startup::StartForm;
+#[cfg(unix)]
+use crate::startup::hub::PgHubConnector;
+#[cfg(unix)]
+use crate::startup::readiness::{ReadinessProbes, StoredConfigReader};
+#[cfg(unix)]
+use crate::startup::sequence::{BeforeBind, NativeContentSteps, PgHubStep, StartOutcome};
 #[cfg(unix)]
 use crate::websocket::broker::BroadcastBrokerPublisher;
 use crate::websocket::transport::NativeWs;
+#[cfg(unix)]
+use gobby_runtime::secrets::SecretStore;
 
 /// How long an accepted connection may take to send its first byte and, for
 /// TLS, finish the handshake before it is dropped.
@@ -140,8 +149,22 @@ pub struct PublicListener {
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
 #[cfg(unix)]
 pub fn run() -> Result<()> {
+    run_form(
+        crate::startup::START_FORM,
+        crate::startup::readiness::ProductionProbes::new,
+    )
+}
+
+/// `gdaemon serve` in `form`, with readiness probes that `probes` builds over the serve pool.
+#[cfg(unix)]
+pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<()>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
+    crate::startup::progress::shared();
     let path = bootstrap_path().context("cannot resolve the Gobby home directory")?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     match raise_nofile_limit(NOFILE_TARGET) {
@@ -199,7 +222,7 @@ pub fn run() -> Result<()> {
         .enable_all()
         .build()
         .context("failed to start the tokio runtime")?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, families)) = native else {
             let Some((node, claim)) = crate::state::NodeServices::prepare(&bootstrap, &path, home)?
@@ -286,52 +309,57 @@ pub fn run() -> Result<()> {
             return Ok(());
         };
         let pool = pool.context("backend requires database_url")?;
+        let database_url = bootstrap
+            .database_url
+            .clone()
+            .context("backend requires database_url")?;
         let broker = crate::websocket::broker::BroadcastBroker::default();
-        let started = crate::family_start::prepare(crate::family_start::PrepareInputs {
-            serve_pool: Some(Arc::clone(&pool)),
+        let hub = PgHubStep {
+            connector: Arc::new(PgHubConnector::new(database_url)),
             home: home.to_owned(),
-            routes: bootstrap.front_door.routes.clone(),
-            publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
-            backend: Some(state.backend.clone()),
-            lease: state.lease_state.clone(),
-            epoch_source: Arc::new(ActiveConfigSource {
-                pool: Arc::clone(&pool),
-                token: gobby_core::grant::deployment_token(home),
-            }),
-            cpu_count: std::thread::available_parallelism()
-                .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
-            families: families.to_vec(),
-            extensions: Extensions::new(),
-            startup: None,
-        })
-        .await;
-        let started = match started {
-            Ok(started) => Ok(started),
-            Err(failure) => match disposition(&failure) {
-                Disposition::Exit => anyhow::bail!(
-                    "family {} failed to start: {}",
-                    failure.family,
-                    failure.message
-                ),
-                Disposition::Refuse { reason } => {
-                    tracing::warn!(
-                        target: TARGET,
-                        "gdaemon serve: family {} refused the start: {}",
-                        failure.family,
-                        failure.message
-                    );
-                    Err(reason)
-                }
-            },
+            bootstrap_path: path.clone(),
+            runtime_role: PgHubStep::RUNTIME_ROLE,
         };
+        let secrets = SecretStore::new(Arc::clone(&pool), home.to_owned());
+        let reader = StoredConfigReader::new(Arc::clone(&pool), secrets);
+        let probes = probes(Arc::clone(&pool));
+        let outcome = crate::startup::sequence::before_bind(
+            form,
+            BeforeBind {
+                mode: supervisor.runner_mode(),
+                hub: &hub,
+                config: &reader,
+                probes: &probes,
+                content: &NativeContentSteps(Vec::new()),
+                prepare: crate::family_start::PrepareInputs {
+                    serve_pool: Some(Arc::clone(&pool)),
+                    home: home.to_owned(),
+                    routes: bootstrap.front_door.routes.clone(),
+                    publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
+                    backend: Some(state.backend.clone()),
+                    lease: state.lease_state.clone(),
+                    epoch_source: Arc::new(ActiveConfigSource {
+                        pool: Arc::clone(&pool),
+                        token: gobby_core::grant::deployment_token(home),
+                    }),
+                    cpu_count: std::thread::available_parallelism()
+                        .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
+                    families: families.to_vec(),
+                    extensions: Extensions::new(),
+                    startup: None,
+                },
+                progress: crate::startup::progress::shared(),
+                bootstrap_path: path.clone(),
+            },
+        )
+        .await?;
+        // A decided refusal is published before any listener serves.
+        let started = publish_start_outcome(&supervisor, outcome);
         let (applier, mut first_read) = match &started {
             Ok(started) => {
-                // The backend worker's handler rotates the files it shares with gdaemon.
-                let command = BackendConfig::from_environment(home)?.command;
-                let command: Vec<_> = command.iter().map(|part| part.to_string_lossy()).collect();
                 let routed = RoutedActivation {
                     settings: crate::logging::LogSettings::for_home(home),
-                    backend_command: command.join(" "),
+                    backend_command: routed_backend_command(form, home)?,
                     start_warnings: started.start_warnings.clone(),
                     config: started.ctx.subscribe_config(),
                 };
@@ -385,7 +413,7 @@ pub fn run() -> Result<()> {
         let native_ws = NativeWs::new(
             broker,
             secret.clone(),
-            Some(state.write_token.clone()),
+            (form == StartForm::Worker).then(|| state.write_token.clone()),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
         );
         let retire = tokio::spawn({
@@ -399,7 +427,10 @@ pub fn run() -> Result<()> {
                 Some(Arc::new(started.ctx.clone())),
                 tokio::spawn(owner_run(
                     state.clone(),
-                    supervisor,
+                    match form {
+                        StartForm::Worker => supervisor,
+                        StartForm::NoWorker => supervisor.without_child(),
+                    },
                     shutdown,
                     bootstrap.clone(),
                     terminals,
@@ -407,11 +438,9 @@ pub fn run() -> Result<()> {
                     started,
                 )),
             ),
-            Err(reason) => (
+            Err(_) => (
                 None,
-                tokio::spawn(crate::state::RuntimeState::hold_refused(
-                    supervisor, reason, shutdown,
-                )),
+                tokio::spawn(crate::state::RuntimeState::hold_refused(supervisor, shutdown)),
             ),
         };
         let mut owner_result = None;
@@ -427,6 +456,7 @@ pub fn run() -> Result<()> {
                 families,
                 native_ws: Some(native_ws),
                 context,
+                start_form: Some(form),
             },
             async {
                 tokio::select! {
@@ -448,7 +478,23 @@ pub fn run() -> Result<()> {
         }
         .context("runtime owner task failed")??;
         result
-    })
+    });
+    drop(runtime);
+    exit_on_readiness_failure(&result);
+    result
+}
+
+/// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on
+/// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
+/// returns to the caller.
+#[cfg(unix)]
+fn exit_on_readiness_failure(result: &Result<()>) {
+    if let Err(error) = result
+        && let Some(failure) = error.downcast_ref::<crate::startup::readiness::ReadinessFailure>()
+    {
+        crate::logging::raw_stderr(&format!("Fatal error: {failure}"));
+        std::process::exit(1);
+    }
 }
 
 #[cfg(not(unix))]
@@ -456,6 +502,33 @@ pub fn run() -> Result<()> {
     anyhow::bail!(
         "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
     )
+}
+
+/// Publishes a decided refusal on `supervisor` before any listener serves, and hands an
+/// admitted start's families on.
+#[cfg(unix)]
+pub fn publish_start_outcome(
+    supervisor: &crate::lifecycle::backend::BackendSupervisor,
+    outcome: StartOutcome,
+) -> std::result::Result<crate::family_start::ProcessFamilies, String> {
+    match outcome {
+        StartOutcome::Admitted(families) => Ok(families),
+        StartOutcome::Refused(reason) => {
+            supervisor.refuse(reason.clone());
+            Err(reason)
+        }
+    }
+}
+
+/// The backend command whose handler rotates the log files it shares with gdaemon, if any.
+#[cfg(unix)]
+fn routed_backend_command(form: StartForm, home: &Path) -> Result<Option<String>> {
+    if form == StartForm::NoWorker {
+        return Ok(None);
+    }
+    let command = BackendConfig::from_environment(home)?.command;
+    let command: Vec<_> = command.iter().map(|part| part.to_string_lossy()).collect();
+    Ok(Some(command.join(" ")))
 }
 
 #[cfg(unix)]
@@ -478,7 +551,7 @@ async fn owner_run(
 #[cfg(unix)]
 struct RoutedActivation {
     settings: crate::logging::LogSettings,
-    backend_command: String,
+    backend_command: Option<String>,
     start_warnings: Vec<String>,
     config: tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
 }
@@ -508,7 +581,11 @@ impl RoutedActivation {
         // The files open under the epoch current at activation; the applier then applies
         // that epoch from the same channel and reports its rejected settings.
         let activate = move |current: gobby_core::family::ConfigEpoch| {
-            crate::logging::activate_at(settings, Some(&backend_command), &current.active_values)
+            crate::logging::activate_at(
+                settings,
+                backend_command.as_deref(),
+                &current.active_values,
+            )
         };
         if config_read {
             crate::family_start::activate_after_first_read(None, config.clone(), activate).await?;
@@ -664,6 +741,8 @@ struct ListenerShared {
     native_ws: Option<NativeWs>,
     /// The process's family context; without one each door keeps the unconfigured one.
     context: Option<Arc<FamilyContext>>,
+    /// The start form each listener's proxy client is built for; `None` keeps the worker's.
+    start_form: Option<StartForm>,
 }
 
 async fn serve_with_runtime(
@@ -694,6 +773,9 @@ async fn serve_with_runtime(
         }
         if let Some(context) = &shared.context {
             state.context = Arc::clone(context);
+        }
+        if let Some(form) = shared.start_form {
+            state.client = crate::front_door::proxy::client_for(form);
         }
         let table = RouteTable::new(shared.families, routes, &state);
         doors.push((listener, FrontDoor::new(state, table)));

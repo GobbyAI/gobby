@@ -1,0 +1,119 @@
+{
+  "schema": "startup-progress-corpus",
+  "schema_version": 1,
+  "route": "GET /api/admin/startup-progress",
+  "python_source": "src/gobby/servers/routes/admin/_health.py:393-410",
+  "recorder": "scripts/port/record_startup_progress.py",
+  "sanitized_fields": [
+    "errors[].error"
+  ],
+  "cases": [
+    {
+      "name": "starting",
+      "source": "python",
+      "inputs": {
+        "completed": [],
+        "scheduled": [],
+        "errors": [],
+        "done": false,
+        "elapsed_raw": 1.24,
+        "recovery_ready": false
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json",
+        "body_bytes": "{\"steps_completed\":[],\"steps_scheduled\":[],\"errors\":[],\"done\":false,\"elapsed_seconds\":1.2,\"restart_recovery_pending\":true}"
+      }
+    },
+    {
+      "name": "steps_and_error",
+      "source": "python",
+      "inputs": {
+        "completed": [
+          "PostgreSQL hub initialized",
+          "storage_and_config"
+        ],
+        "scheduled": [
+          "runtime_services"
+        ],
+        "errors": [
+          {
+            "subsystem": "config_runtime",
+            "error": "config runtime unavailable"
+          }
+        ],
+        "done": false,
+        "elapsed_raw": 3.05,
+        "recovery_ready": false
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json",
+        "body_bytes": "{\"steps_completed\":[\"PostgreSQL hub initialized\",\"storage_and_config\"],\"steps_scheduled\":[\"runtime_services\"],\"errors\":[{\"subsystem\":\"config_runtime\",\"error\":\"config runtime unavailable\"}],\"done\":false,\"elapsed_seconds\":3.0,\"restart_recovery_pending\":true}"
+      }
+    },
+    {
+      "name": "done_recovery_ready",
+      "source": "python",
+      "inputs": {
+        "completed": [
+          "PostgreSQL hub initialized",
+          "storage_and_config",
+          "content_refusal",
+          "startup_content",
+          "config_runtime"
+        ],
+        "scheduled": [
+          "runtime_services"
+        ],
+        "errors": [],
+        "done": true,
+        "elapsed_raw": 2.25,
+        "recovery_ready": true
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json",
+        "body_bytes": "{\"steps_completed\":[\"PostgreSQL hub initialized\",\"storage_and_config\",\"content_refusal\",\"startup_content\",\"config_runtime\"],\"steps_scheduled\":[\"runtime_services\"],\"errors\":[],\"done\":true,\"elapsed_seconds\":2.2,\"restart_recovery_pending\":false}"
+      }
+    },
+    {
+      "name": "error_text_encoding",
+      "source": "python",
+      "inputs": {
+        "completed": [
+          "PostgreSQL hub initialized"
+        ],
+        "scheduled": [],
+        "errors": [
+          {
+            "subsystem": "storage_and_config",
+            "error": "quote \" backslash \\ newline\nnon-ASCII café"
+          }
+        ],
+        "done": false,
+        "elapsed_raw": 0.5,
+        "recovery_ready": false
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json",
+        "body_bytes": "{\"steps_completed\":[\"PostgreSQL hub initialized\"],\"steps_scheduled\":[],\"errors\":[{\"subsystem\":\"storage_and_config\",\"error\":\"quote \\\" backslash \\\\ newline\\nnon-ASCII café\"}],\"done\":false,\"elapsed_seconds\":0.5,\"restart_recovery_pending\":true}"
+      }
+    },
+    {
+      "name": "refused_503",
+      "source": "gdaemon",
+      "inputs": {
+        "reason": "database schema does not match this binary; see the daemon log",
+        "target": "127.0.0.1:1"
+      },
+      "response": {
+        "status": 503,
+        "content_type": "application/json",
+        "retry_after": "1",
+        "body_bytes": "{\"error\":\"backend_refused\",\"status\":\"unavailable\",\"backend\":{\"state\":\"refused\",\"refusal\":\"database schema does not match this binary; see the daemon log\",\"target\":\"127.0.0.1:1\"}}"
+      }
+    }
+  ]
+}

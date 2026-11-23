@@ -14,6 +14,8 @@ use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_test_support::corpus_v2::{load_all_cases, load_manifest};
 use serde_json::{Map, Value, json};
 
+use crate::common::fixture_isolation::isolated_command;
+
 use super::backend::{PROBE, read_records};
 use super::corpus::{Case, Kind, parse_case};
 use super::soak::{SIDECAR_FILE, Soak, SoakRun};
@@ -59,11 +61,10 @@ pub struct Summary {
 
 /// Runs `gdaemon compare-report --since <since>` with `GOBBY_HOME` set to `home`.
 pub fn compare_report(home: &Path, since: i64) -> Result<CompareReport, SummaryError> {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+    let output = isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home)
         .arg("compare-report")
         .arg("--since")
         .arg(since.to_string())
-        .env("GOBBY_HOME", home)
         .output()
         .map_err(|error| SummaryError::Report(format!("cannot start gdaemon: {error}")))?;
     let report = serde_json::from_slice(&output.stdout).map_err(|error| {
@@ -264,7 +265,7 @@ async fn summary_json_has_the_documented_fields() {
         serde_json::to_value(&run.expected).expect("counts")
     );
     assert_eq!(json["recorded"]["health"]["match"], 4);
-    assert_eq!(json["excluded"].as_array().map(Vec::len), Some(14));
+    assert_eq!(json["excluded"].as_array().map(Vec::len), Some(15));
     assert!(json["failures"].is_array());
     assert!(
         json["elapsed_seconds"]

@@ -433,7 +433,7 @@ async def run_gobby(
         # A marked start serves the worker and owns no lifecycle: no PID claim, no runner.
         from gobby.worker.channel import serve_worker
 
-        await serve_worker(worker)
+        await serve_worker(worker, config_path=config_path, verbose=verbose)
         return
     if ownership_resolution is None:
         if supervisor_fd() is not None:

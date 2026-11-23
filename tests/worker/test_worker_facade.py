@@ -1,7 +1,7 @@
-"""Facade tests for initialize, invoke and the ordering rules (WP-2, R2a red).
+"""Facade tests for initialize, invoke and the ordering rules.
 
 Every test drives WorkerFacade.handle with bytes, as the Rust client does. The runner
-is a fake create coroutine that runs the five phase scopes of design section 5.7 and
+is a fake create coroutine that runs one phase scope per InitPhase, in order, and
 records what happened, so no real GobbyRunner is started.
 """
 
@@ -18,6 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from gobby.hub.caller_scope import current_caller, require_machine_owned
+from gobby.paths import get_install_dir
 from gobby.runner_init import StartRefusal
 from gobby.utils.session_context import is_daemon_execution
 from gobby.worker.decode import Int, IsoDatetime, Str
@@ -76,7 +77,7 @@ def make_create(
     steps: Mapping[InitPhase, Step] | None = None,
     rollback: Step | None = None,
 ) -> Create:
-    """A stand-in for GobbyRunner.create with the same phase-scope shape as section 5.8."""
+    """A stand-in for GobbyRunner.create: one phase scope per InitPhase, in order."""
 
     async def create() -> object:
         owner = object()
@@ -139,6 +140,11 @@ async def send(facade: WorkerFacade, raw: bytes) -> dict[str, Any]:
 
 def error_code(reply: Mapping[str, Any]) -> str:
     return str(reply["error"]["code"])
+
+
+def install_dir_of(phase: str) -> dict[str, str]:
+    """The install_dir key the first phase's reply carries; other phases carry none."""
+    return {"install_dir": str(get_install_dir())} if phase == "storage_and_config" else {}
 
 
 async def bind(facade: WorkerFacade, generation: int = GENERATION) -> None:
@@ -250,6 +256,7 @@ async def test_initialize_runs_phases_without_run_daemon() -> None:
             "next_phase": following,
             "message": None,
             "error_type": None,
+            **install_dir_of(phase),
         }
     # The create coroutine returns after the last phase; no serve step runs in between.
     assert trace.events == [*PHASES, "returned"]
@@ -475,7 +482,7 @@ async def test_unusable_is_set_before_rollback_starts() -> None:
     await initialize_through(facade, ["storage_and_config"])
     reply = await send(facade, initialize_bytes("content_refusal"))
     assert reply["result"]["status"] == "refused"
-    # The gate was already unusable when the rollback began (R5).
+    # The gate was already unusable when the rollback began.
     assert trace.unusable_at_rollback == [True]
     assert trace.rollback_done
 
@@ -668,7 +675,7 @@ async def test_base_exception_propagates() -> None:
 
 async def test_create_that_returns_early_is_a_failed_initialize() -> None:
     async def create() -> object:
-        # No phase scope runs, so the first phase has nothing to report as ready (R55).
+        # No phase scope runs, so the first phase has nothing to report as ready.
         return object()
 
     facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=create)
@@ -686,7 +693,7 @@ async def test_create_that_returns_early_is_a_failed_initialize() -> None:
 
 
 async def test_create_that_skips_a_phase_scope_is_a_failed_initialize() -> None:
-    # R63: a create that parks at a phase scope the order does not allow answers failed, and the
+    # A create that parks at a phase scope the order does not allow answers failed, and the
     # facade is unusable after it. The timeouts turn a regression into a failure, not a hang.
     async def create() -> object:
         owner = object()
@@ -705,6 +712,7 @@ async def test_create_that_skips_a_phase_scope_is_a_failed_initialize() -> None:
         "next_phase": None,
         "message": "create entered a phase out of order",
         "error_type": "PhaseOrderViolation",
+        "install_dir": str(get_install_dir()),
     }
     later = await asyncio.wait_for(send(facade, initialize_bytes("content_refusal")), timeout=5)
     assert error_code(later) == "worker_unusable"
@@ -745,3 +753,41 @@ async def test_datetime_param_decoded() -> None:
     assert isinstance(_RECEIVED[0], datetime)
     bad = await send(facade, invoke_bytes("when", {"at": "not-a-date"}))
     assert error_code(bad) == "invalid_request"
+
+
+async def refuse_storage() -> None:
+    raise StartRefusal("storage is refused")
+
+
+@pytest.mark.parametrize(
+    ("steps", "status", "following", "message"),
+    [
+        ({}, "ready", "content_refusal", None),
+        ({InitPhase.STORAGE_AND_CONFIG: refuse_storage}, "refused", None, "storage is refused"),
+    ],
+    ids=["ready", "refused"],
+)
+async def test_first_phase_reply_reports_install_dir(
+    steps: Mapping[InitPhase, Step], status: str, following: str | None, message: str | None
+) -> None:
+    facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=make_create(Trace(), steps=steps))
+    await bind(facade)
+    reply = await send(facade, initialize_bytes("storage_and_config"))
+
+    assert reply.get("result") == {
+        "phase": "storage_and_config",
+        "status": status,
+        "next_phase": following,
+        "message": message,
+        "error_type": None,
+        "install_dir": str(get_install_dir()),
+    }
+
+
+async def test_other_phase_replies_have_no_install_dir() -> None:
+    facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=make_create(Trace()))
+    await bind(facade)
+    await initialize_through(facade, ["storage_and_config"])
+    for phase in PHASES[1:]:
+        reply = await send(facade, initialize_bytes(phase))
+        assert set(reply["result"]) == {"phase", "status", "next_phase", "message", "error_type"}

@@ -6,15 +6,19 @@ use tokio::sync::watch;
 use super::{BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal};
 use crate::lifecycle::{
     worker_channel::WorkerAttachment,
-    worker_handshake::{HandshakeOutcome, WorkerCallError, handshake_outcome},
+    worker_handshake::{
+        CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerHandshake, handshake_outcome,
+    },
+    worker_phases::{WorkerStartError, initialize_phases, public_refusal_reason},
 };
+use crate::startup::progress::shared;
 
 /// How a child's handshake ended.
 pub(super) enum HandshakeStep {
     /// The worker answered, and its session is bound.
     Ready,
-    /// The handshake failed. Its classification decides what the supervisor does next.
-    Failed(WorkerCallError),
+    /// The start failed. Its classification decides what the supervisor does next.
+    Failed(WorkerStartError),
     /// A shutdown was requested before the handshake ended.
     Shutdown,
     /// The lease was lost before the handshake ended.
@@ -22,25 +26,39 @@ pub(super) enum HandshakeStep {
 }
 
 impl BackendSupervisor {
-    /// Runs the handshake over the child's attachment. While it runs, the supervisor keeps
-    /// heartbeating and watches for shutdown, so a stalled worker cannot hold either.
+    /// Runs the handshake over the child's attachment, then the initialize phases once it answers
+    /// Ready. While they run, the supervisor keeps heartbeating and watches for shutdown, so a
+    /// stalled worker cannot hold either. The startup-progress state's spawn records are reset
+    /// first, because each worker process starts its phases afresh.
     pub(super) async fn await_handshake(
         &self,
         attachment: &mut WorkerAttachment,
         shutdown: &mut watch::Receiver<bool>,
         pulse: &mut Pulse<'_>,
     ) -> HandshakeStep {
-        let handshake = self.handshake_worker(
-            &mut attachment.link,
-            &mut attachment.session,
-            &attachment.credential,
-        );
-        tokio::pin!(handshake);
+        let progress = shared();
+        progress.begin_spawn();
+        let start = async {
+            let WorkerAttachment {
+                link,
+                session,
+                credential,
+            } = attachment;
+            let handshake = self
+                .handshake_worker(link, session, credential)
+                .await
+                .map_err(WorkerStartError::Handshake)?;
+            if let WorkerHandshake::Ready(_) = handshake {
+                initialize_phases(link, session, CONTENT_STEPS, progress).await?;
+            }
+            Ok::<(), WorkerStartError>(())
+        };
+        tokio::pin!(start);
         loop {
             tokio::select! { biased;
-                outcome = &mut handshake => {
+                outcome = &mut start => {
                     return match outcome {
-                        Ok(_) => HandshakeStep::Ready,
+                        Ok(()) => HandshakeStep::Ready,
                         Err(error) => HandshakeStep::Failed(error),
                     };
                 }
@@ -59,14 +77,31 @@ impl BackendSupervisor {
     /// and returns the exit; a crash returns None, and the supervisor respawns the child.
     pub(super) fn handle_handshake_failure(
         &self,
-        error: &WorkerCallError,
+        error: &WorkerStartError,
     ) -> Option<SupervisorExit> {
-        if handshake_outcome(error) == HandshakeOutcome::Crash {
-            return None;
-        }
-        self.state.send_replace(BackendStatus::Refused {
-            reason: format!("worker handshake failed: {}", sticky_class(error)),
-        });
+        let reason = match error {
+            WorkerStartError::Handshake(error) | WorkerStartError::Initialize(error)
+                if handshake_outcome(error) == HandshakeOutcome::Crash =>
+            {
+                return None;
+            }
+            WorkerStartError::Handshake(error) => {
+                format!("worker handshake failed: {}", sticky_class(error))
+            }
+            WorkerStartError::Initialize(error) => {
+                format!("worker initialize failed: {}", sticky_class(error))
+            }
+            WorkerStartError::PhaseRefused { phase, message } => {
+                tracing::warn!(
+                    target: "gobby.lifecycle",
+                    "worker phase {phase} refused the start: {message}"
+                );
+                public_refusal_reason(phase)
+            }
+            // The phase sequence logged it and recorded the fixed error.
+            WorkerStartError::PhaseFailed { .. } => return None,
+        };
+        self.state.send_replace(BackendStatus::Refused { reason });
         Some(SupervisorExit::Refused)
     }
 }

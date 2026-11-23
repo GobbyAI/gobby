@@ -27,6 +27,10 @@ pub fn is_upgrade(headers: &HeaderMap) -> bool {
 /// answers 101, both legs are upgraded and bytes are copied verbatim until either
 /// side closes, so extensions, ping/pong, close codes and backpressure pass through.
 pub async fn splice(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
+    if !state.client.forwards() {
+        let wait = state.backend_wait();
+        return unavailable_waiting(state.target, state.backend_state, wait.as_deref());
+    }
     let target = state.target;
     let stream = match TcpStream::connect(target).await {
         Ok(stream) => stream,

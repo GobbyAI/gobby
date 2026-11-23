@@ -1,0 +1,140 @@
+//! The bootstrap file's sidecar lock and its durable replace, as Python's
+//! `gobby.utils.durable_file` takes and writes them (`exclusive_file_lock`, `durable_replace`).
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+
+/// An exclusive lock on a file's `.<name>.lock` sidecar, released when dropped.
+#[derive(Debug)]
+pub struct FileLock {
+    _file: File,
+}
+
+/// Takes the exclusive sidecar lock for `path`: `.<name>.lock` in the same directory, created
+/// 0600, held with `flock(LOCK_EX)` and no timeout, so it interlocks with Python's lock.
+#[cfg(unix)]
+pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
+    use std::os::fd::AsRawFd as _;
+
+    let lock_path = sibling(path, ".", ".lock")?;
+    fs::create_dir_all(parent_of(path))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    loop {
+        // SAFETY: `flock` reads only the descriptor, which `file` owns and keeps open here.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(FileLock { _file: file });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// The bootstrap lock is unix-only; every other target refuses before the file is read.
+#[cfg(not(unix))]
+pub fn exclusive_file_lock(_path: &Path) -> io::Result<FileLock> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the bootstrap lock is not supported on this platform",
+    ))
+}
+
+/// Atomically replaces `path` with `bytes` at `mode` and verifies the result: an exclusive
+/// `.<name>.<uuid>.tmp` sibling is written and synced, renamed over `path` (a symlink there is
+/// replaced, never written through), the directory is synced, and the file is read back.
+pub fn durable_replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let temp = sibling(
+        path,
+        ".",
+        &format!(".{}.tmp", uuid::Uuid::new_v4().simple()),
+    )?;
+    replace_through(path, bytes, mode, &temp)
+}
+
+/// [`durable_replace`] through a fixed temp-file name in `path`'s directory.
+#[cfg(test)]
+pub(crate) fn durable_replace_with_temp_name(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    temp_name: &str,
+) -> io::Result<()> {
+    replace_through(path, bytes, mode, &parent_of(path).join(temp_name))
+}
+
+fn replace_through(path: &Path, bytes: &[u8], mode: u32, temp: &Path) -> io::Result<()> {
+    fs::create_dir_all(parent_of(path))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    // An existing entry, a symlink included, fails here; it is not ours, so no guard removes it.
+    let mut file = options.open(temp)?;
+    let _guard = TempGuard(temp);
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    fs::rename(temp, path)?;
+    #[cfg(unix)]
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent_of(path))?
+        .sync_all()?;
+
+    if fs::read(path)? != bytes {
+        return Err(io::Error::other(format!(
+            "Durable replacement readback mismatch for {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Unlinks the temp file on every exit path; a missing file is the renamed success case.
+struct TempGuard<'a>(&'a Path);
+
+impl Drop for TempGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
+    }
+}
+
+/// `path`'s directory; a bare file name lives in the current directory.
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// `<dir>/<prefix><name><suffix>` for `path`'s file name.
+fn sibling(path: &Path, prefix: &str, suffix: &str) -> io::Result<PathBuf> {
+    let name: &OsStr = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a path names no file"))?;
+    let mut sibling = OsString::from(prefix);
+    sibling.push(name);
+    sibling.push(suffix);
+    Ok(parent_of(path).join(sibling))
+}
+
+#[cfg(all(test, unix))]
+mod tests;

@@ -184,7 +184,7 @@ impl Drop for Fixture {
         let schema = self.schema.clone();
         let pid = self.admin_pid;
         let _ = std::thread::spawn(move || {
-            if let Ok(mut client) = gobby_core::postgres::connect_readwrite(&url) {
+            if let Ok(mut client) = gobby_core::postgres::connect_readwrite_without_grant(&url) {
                 let _ = client.execute("SELECT pg_terminate_backend($1)", &[&pid]);
                 let _ = client.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
             }

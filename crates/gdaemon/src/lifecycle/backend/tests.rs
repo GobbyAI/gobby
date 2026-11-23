@@ -4,7 +4,10 @@ use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::worker_channel::{
     WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV,
 };
-use crate::lifecycle::worker_handshake::{ProtocolViolation, WorkerCallError, WorkerHandshake};
+use crate::lifecycle::worker_handshake::{
+    ErrorBody, INIT_PHASES, ProtocolViolation, WorkerCallError, WorkerHandshake,
+};
+use crate::lifecycle::worker_phases::{WorkerStartError, public_refusal_reason};
 use gobby_core::schema::SchemaIdentityContract;
 use std::{collections::BTreeSet, sync::Mutex as StdMutex, time::Duration};
 use tokio::time::timeout;
@@ -342,8 +345,9 @@ fn rust_mode_supervisor(home: &tempfile::TempDir) -> BackendSupervisor {
 fn handshake_sticky_failure_refuses_the_supervisor() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let supervisor = rust_mode_supervisor(&home);
-    let exit = supervisor
-        .handle_handshake_failure(&WorkerCallError::Protocol(ProtocolViolation::Malformed));
+    let exit = supervisor.handle_handshake_failure(&WorkerStartError::Handshake(
+        WorkerCallError::Protocol(ProtocolViolation::Malformed),
+    ));
     assert_eq!(exit, Some(SupervisorExit::Refused));
     let state = supervisor.subscribe();
     assert_eq!(
@@ -351,6 +355,256 @@ fn handshake_sticky_failure_refuses_the_supervisor() -> anyhow::Result<()> {
         BackendStatus::Refused {
             reason: "worker handshake failed: protocol".to_owned(),
         }
+    );
+    Ok(())
+}
+
+/// Text no public body may carry: a path, a user id, a credential, a key and a URL with userinfo
+/// and query.
+const SENTINELS: [&str; 5] = [
+    "/Users/sentinel-home/.gobby/x",
+    "sentinel-user-6f1c",
+    "sentinel-pass-91ab",
+    "qdrant-key-sentinel-7f3a",
+    "postgresql://u:sentinel-pass-91ab@h/db?sslpassword=sentinel-query-3d",
+];
+
+/// Records the message of every warn event.
+#[derive(Clone, Default)]
+struct Warnings(Arc<StdMutex<Vec<String>>>);
+
+impl Warnings {
+    fn messages(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The `message` field of one event.
+#[derive(Default)]
+struct MessageOf(String);
+
+impl tracing::field::Visit for MessageOf {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut message = MessageOf::default();
+        event.record(&mut message);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(message.0);
+    }
+}
+
+/// Applies `error` with every warn event captured; returns the exit and the warnings.
+fn fail_capturing(
+    supervisor: &BackendSupervisor,
+    error: &WorkerStartError,
+) -> (Option<SupervisorExit>, Vec<String>) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::Registry::default().with(warnings.clone());
+    let exit = tracing::subscriber::with_default(subscriber, || {
+        supervisor.handle_handshake_failure(error)
+    });
+    (exit, warnings.messages())
+}
+
+fn refused_reason(supervisor: &BackendSupervisor) -> Option<String> {
+    match supervisor.subscribe().borrow().clone() {
+        BackendStatus::Refused { reason } => Some(reason),
+        _ => None,
+    }
+}
+
+/// A worker refusal at a phase refuses the supervisor with the phase's fixed reason; the worker's
+/// message reaches only the log.
+#[test]
+fn phase_refusal_publishes_only_the_fixed_reason() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let message = SENTINELS.join(" ");
+    let error = WorkerStartError::PhaseRefused {
+        phase: "config_runtime",
+        message: message.clone(),
+    };
+    let (exit, warnings) = fail_capturing(&supervisor, &error);
+    assert_eq!(
+        exit,
+        Some(SupervisorExit::Refused),
+        "a phase refusal is sticky"
+    );
+    let reason = refused_reason(&supervisor);
+    assert_eq!(
+        reason.as_deref(),
+        Some("worker phase config_runtime refused the start; see the daemon log"),
+        "the reason is the phase's fixed text"
+    );
+    let reason = reason.unwrap_or_default();
+    for sentinel in SENTINELS {
+        assert!(
+            !reason.contains(sentinel),
+            "the reason holds {sentinel}: {reason}"
+        );
+    }
+    assert!(
+        warnings.iter().any(|line| line.contains(&message)),
+        "no warning holds the worker's message: {warnings:?}"
+    );
+    Ok(())
+}
+
+/// The public refusal reason depends only on the phase Rust sent.
+#[test]
+fn phase_refusal_reason_never_comes_from_the_reply() {
+    for phase in INIT_PHASES {
+        assert_eq!(
+            public_refusal_reason(phase),
+            format!("worker phase {phase} refused the start; see the daemon log"),
+            "{phase}"
+        );
+    }
+    assert_eq!(
+        public_refusal_reason("not_a_phase"),
+        "worker refused the start; see the daemon log",
+        "a phase outside INIT_PHASES gets the generic text"
+    );
+}
+
+/// A phase refusal ends the lifetime: the exit is sticky, the status is Refused with the fixed
+/// reason, and the next `run` returns at entry without spawning a worker. The kill and reap
+/// before this mapping are backend.rs's `Failed` arm; no respawn and the kept PID claim are pinned
+/// by `start_refusal_is_not_respawned` (tests/lifecycle.rs), the lease release by
+/// `refused_daemon_releases_lease_to_standby`, and the service stop by `RuntimeState::run`, which
+/// stops services after every supervisor exit.
+#[tokio::test]
+async fn phase_refusal_ends_the_lifetime_and_spawns_no_worker_again() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut supervisor = rust_mode_supervisor(&home);
+    let exit = supervisor.handle_handshake_failure(&WorkerStartError::PhaseRefused {
+        phase: "storage_and_config",
+        message: "database schema does not match".to_owned(),
+    });
+    assert_eq!(
+        exit,
+        Some(SupervisorExit::Refused),
+        "a phase refusal is sticky"
+    );
+    assert_eq!(
+        refused_reason(&supervisor).as_deref(),
+        Some("worker phase storage_and_config refused the start; see the daemon log"),
+    );
+    let (_stop, stop) = watch::channel(false);
+    let next = timeout(Duration::from_secs(10), supervisor.run(stop)).await?;
+    assert_eq!(
+        next?,
+        SupervisorExit::Refused,
+        "a refused lifetime returns at entry"
+    );
+    assert_eq!(
+        supervisor.issued_generations(),
+        0,
+        "no worker is spawned again"
+    );
+    Ok(())
+}
+
+/// A failed phase takes the crash path: no sticky exit and no refused status.
+#[test]
+fn phase_failure_is_a_crash() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let exit = supervisor.handle_handshake_failure(&WorkerStartError::PhaseFailed {
+        phase: "config_runtime",
+        message: "boom".to_owned(),
+        error_type: "RuntimeError".to_owned(),
+    });
+    assert_eq!(exit, None, "a failed phase respawns");
+    assert_eq!(
+        refused_reason(&supervisor),
+        None,
+        "a failed phase never refuses"
+    );
+    Ok(())
+}
+
+fn refused_body() -> ErrorBody {
+    ErrorBody {
+        code: "phase_out_of_order".to_owned(),
+        message: "phase is not the next phase".to_owned(),
+    }
+}
+
+/// An initialize refusal names initialize, not the handshake, in its fixed reason.
+#[test]
+fn initialize_refusal_reason_differs_from_handshake() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let exit = supervisor.handle_handshake_failure(&WorkerStartError::Initialize(
+        WorkerCallError::Refused(refused_body()),
+    ));
+    assert_eq!(
+        exit,
+        Some(SupervisorExit::Refused),
+        "an initialize refusal is sticky"
+    );
+    assert_eq!(
+        refused_reason(&supervisor).as_deref(),
+        Some("worker initialize failed: refused"),
+    );
+    Ok(())
+}
+
+/// A handshake refusal keeps today's text.
+#[test]
+fn handshake_refusal_text_is_unchanged() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let exit = supervisor.handle_handshake_failure(&WorkerStartError::Handshake(
+        WorkerCallError::Refused(refused_body()),
+    ));
+    assert_eq!(exit, Some(SupervisorExit::Refused));
+    assert_eq!(
+        refused_reason(&supervisor).as_deref(),
+        Some("worker handshake failed: refused"),
+    );
+    Ok(())
+}
+
+/// The Python default draws no generation and its child has no worker attachment, so no
+/// handshake and no phase runs.
+#[tokio::test]
+async fn python_mode_runs_no_phase() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let pid_file = home.path().join("gobby.pid");
+    let claim = claim_pid_file(&pid_file, Role::Daemon)?.expect("fresh pid file is claimable");
+    let config =
+        BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sh","-c","exit 0"]"#))?;
+    let supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+    assert!(
+        supervisor.spawn_generations().is_none(),
+        "a Python-mode spawn draws no generation"
+    );
+    let child = BackendChild::spawn(&supervisor.config, supervisor.spawn_generations()).await?;
+    assert!(
+        child.worker.is_none(),
+        "a Python-mode child has no attachment"
     );
     Ok(())
 }

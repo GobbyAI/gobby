@@ -16,7 +16,8 @@
     "hooks_execute_ok.json",
     "hooks_execute_replay.json",
     "hooks_execute_below_floor.json",
-    "hooks_execute_bad_schema.json"
+    "hooks_execute_bad_schema.json",
+    "startup_progress_backend_down.json"
   ],
   "families": {
     "hooks": {
@@ -54,6 +55,10 @@
     "front_door": {
       "parity": "native",
       "origin": "gdaemon"
+    },
+    "startup_progress": {
+      "parity": "native",
+      "origin": "python"
     }
   }
 }

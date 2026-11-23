@@ -25,8 +25,9 @@ from gobby.app_context import clear_app_context
 from gobby.config.app import DaemonConfig
 from gobby.config.bootstrap import BootstrapConfig
 from gobby.runner import GobbyRunner
+from gobby.runner_init import StartRefusal
 from gobby.worker.gate import phase_scope
-from gobby.worker.phase_ids import InitPhase
+from gobby.worker.phase_ids import InitPhase, PhaseStatus
 from gobby.worker.phases import UNUSABLE, PhaseDriver, PhaseOutcome
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +35,8 @@ INVENTORY = ROOT / "tests/contracts/runner_lifecycle.json"
 CENSUS = ROOT / "tests/contracts/runner_census.json"
 BUNDLED_WORKFLOWS = ROOT / "src/gobby/install/shared/workflows"
 BUNDLED_KINDS = ("agents", "pipelines", "rules")
+# The branch the port lands on. The rule-16 scan measures from its merge base with HEAD.
+INTEGRATION_BRANCH = "0.9.0"
 # Every .py and .rs file the port owns or adds to. The rule-16 scan reads only the lines the
 # port adds under these paths.
 SCAN_PATHS = (
@@ -210,6 +213,76 @@ async def test_create_passes_config_path_and_verbose(monkeypatch: pytest.MonkeyP
     assert seams.storage_args == [(config_path, True)]
 
 
+async def test_worker_storage_refusal_is_reported_refused() -> None:
+    async def refusing_create() -> object:
+        owner = object()
+        async with phase_scope(InitPhase.STORAGE_AND_CONFIG, owner):
+            raise StartRefusal("schema refused")
+        return owner
+
+    driver = PhaseDriver(refusing_create)
+    outcome = await asyncio.wait_for(driver.initialize(InitPhase.STORAGE_AND_CONFIG), timeout=5)
+
+    assert outcome == PhaseOutcome(PhaseStatus.REFUSED, None, "schema refused", None)
+    assert driver.unusable
+
+
+async def test_config_epoch_precedes_service_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seams = _Seams()
+    _patch_phase_seams(monkeypatch, seams)
+    driver = PhaseDriver(functools.partial(GobbyRunner.create, None, False))
+
+    for phase in InitPhase:
+        outcome = await driver.initialize(phase)
+        assert isinstance(outcome, PhaseOutcome)
+        assert outcome.status == "ready"
+
+    # The initial config epoch is read before any runtime service is constructed.
+    assert [event for event in seams.events if event in ("runtime.start", "services")] == [
+        "runtime.start",
+        "services",
+    ]
+
+
+async def test_invalid_build_root_refuses_in_config_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seams = _Seams()
+    _patch_phase_seams(monkeypatch, seams)
+
+    def refused_build_root(_value: object) -> None:
+        seams.events.append("build_root")
+        raise ValueError("build root refused by test")
+
+    monkeypatch.setattr("gobby.agents.build_root.configure_build_root", refused_build_root)
+    driver = PhaseDriver(functools.partial(GobbyRunner.create, None, False))
+    seams.probe = lambda: driver.unusable
+
+    first_three = [await driver.initialize(phase) for phase in list(InitPhase)[:3]]
+    refused = await driver.initialize(InitPhase.CONFIG_RUNTIME)
+
+    assert [outcome.next_phase for outcome in first_three if isinstance(outcome, PhaseOutcome)] == [
+        InitPhase.CONTENT_REFUSAL,
+        InitPhase.STARTUP_CONTENT,
+        InitPhase.CONFIG_RUNTIME,
+    ]
+    assert {outcome.status for outcome in first_three if isinstance(outcome, PhaseOutcome)} == {
+        PhaseStatus.READY
+    }
+    assert refused == PhaseOutcome(PhaseStatus.REFUSED, None, "build root refused by test", None)
+    assert seams.events == [
+        "storage",
+        "refusal",
+        "content",
+        "runtime.start",
+        "build_root",
+        "runtime.close",
+        "rollback",
+    ]
+
+
 async def test_create_that_skips_a_phase_scope_fails_without_waiting_forever() -> None:
     # A create that parks at a phase scope that is neither the requested phase nor the
     # following one answers failed at once. The timeouts turn a regression into a failure.
@@ -324,8 +397,11 @@ def _worker_imports(tree: ast.Module, package: str) -> Iterator[tuple[str, str]]
     yield from visit(tree, "<module>")
 
 
+STORAGE_MODULE = "src/gobby/runner_init/storage.py"
+
+
 def _may_import_worker(rel: str) -> bool:
-    return rel == "src/gobby/runner.py" or rel.startswith("src/gobby/worker/")
+    return rel in ("src/gobby/runner.py", STORAGE_MODULE) or rel.startswith("src/gobby/worker/")
 
 
 def test_only_runner_imports_worker() -> None:
@@ -351,6 +427,13 @@ def test_only_runner_imports_worker() -> None:
         # attributes these names are read from, so they stay out of module scope.
         ("gobby.worker.channel", "main"),
         ("gobby.worker.channel", "run_gobby"),
+    }
+    # The storage phase reads the stdlib-only gate at call time: the content steps of the
+    # initialize request, and whether a worker gate is active for the schema verify.
+    storage_hits = {(module, scope) for rel, module, scope in hits if rel == STORAGE_MODULE}
+    assert storage_hits == {
+        ("gobby.worker.gate", "run_startup_content_sync"),
+        ("gobby.worker.gate", "_verify_worker_schema"),
     }
 
 
@@ -439,24 +522,82 @@ def _bundled_definition_names() -> set[str]:
     return names
 
 
-def _git(*args: str) -> str:
+def _git(*args: str, root: Path = ROOT) -> str:
+    """Run git in `root` with path quoting off, so a non-ASCII path prints as itself."""
     return subprocess.run(
-        ["git", "-C", str(ROOT), *args],
+        ["git", "-c", "core.quotepath=off", "-C", str(root), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     ).stdout
 
 
-def _added_lines(base: str) -> Iterator[tuple[str, str]]:
+def _lines(text: str) -> list[str]:
+    """Split `text` on newlines only, so a form feed or other separator stays inside its line."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _scan_base() -> str:
+    """The commit the rule-16 scan measures from, computed on every run.
+
+    Every integration ref that resolves (the local branch and origin's remote-tracking ref) goes
+    into one `git merge-base HEAD <refs...>`, so the base is the newest commit HEAD shares with
+    either ref, and a local branch that lags origin cannot pull the base back over lines other
+    work landed. When that merge base is HEAD itself (HEAD is on, or behind, the integration
+    branch), the scan measures from HEAD's first parent instead, so the commit at HEAD is still
+    scanned: for a merge commit that is the whole merged branch, otherwise only that one commit.
+    """
+    tips: list[str] = []
+    for ref in (INTEGRATION_BRANCH, f"refs/remotes/origin/{INTEGRATION_BRANCH}"):
+        probe = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            tips.append(probe.stdout.strip())
+    if not tips:
+        raise AssertionError(
+            f"neither {INTEGRATION_BRANCH} nor origin/{INTEGRATION_BRANCH} resolves"
+        )
+    base = _git("merge-base", "HEAD", *tips).strip()
+    if base == _git("rev-parse", "HEAD").strip():
+        return _git("rev-parse", "HEAD^1").strip()
+    return base
+
+
+def _tracked_added_counts(base: str, root: Path = ROOT) -> dict[str, int]:
+    """Added-line count per tracked .py or .rs file under SCAN_PATHS, from `git diff --numstat`."""
+    counts: dict[str, int] = {}
+    numstat = _git("diff", "--numstat", "--no-renames", base, "--", *SCAN_PATHS, root=root)
+    for row in _lines(numstat):
+        added, _deleted, rel = row.split("\t", 2)
+        if rel.endswith((".py", ".rs")) and int(added) > 0:
+            counts[rel] = int(added)
+    return counts
+
+
+def _untracked_scan_files(root: Path = ROOT) -> set[str]:
+    """Untracked .py and .rs files under SCAN_PATHS."""
+    listed = _git("ls-files", "--others", "--exclude-standard", "--", *SCAN_PATHS, root=root)
+    return {rel for rel in _lines(listed) if rel.endswith((".py", ".rs"))}
+
+
+def _added_lines(base: str, root: Path = ROOT) -> Iterator[tuple[str, str]]:
     """Yield (path, text) for each line the port adds to a .py or .rs file under SCAN_PATHS.
 
-    Tracked changes come from `git diff --unified=0 <base>`. Untracked new files count in full.
+    Tracked changes come from `git diff --unified=0 --no-renames <base>`. Untracked new files
+    count in full. Both are split on newlines only, so no added text escapes the scan.
     """
-    diff = _git("diff", "--unified=0", base, "--", *SCAN_PATHS)
+    diff = _git("diff", "--unified=0", "--no-renames", base, "--", *SCAN_PATHS, root=root)
     current: str | None = None
     in_hunk = False
-    for line in diff.splitlines():
+    for line in _lines(diff):
         if line.startswith("diff --git "):
             current = None
             in_hunk = False
@@ -468,26 +609,75 @@ def _added_lines(base: str) -> Iterator[tuple[str, str]]:
         elif in_hunk and line.startswith("+") and current is not None:
             if current.endswith((".py", ".rs")):
                 yield current, line[1:]
-    untracked = _git("ls-files", "--others", "--exclude-standard", "--", *SCAN_PATHS)
-    for rel in untracked.splitlines():
-        if rel.endswith((".py", ".rs")):
-            for text in (ROOT / rel).read_text(encoding="utf-8").splitlines():
-                yield rel, text
+    for rel in sorted(_untracked_scan_files(root)):
+        for text in _lines((root / rel).read_text(encoding="utf-8")):
+            yield rel, text
 
 
 def test_no_bundled_definition_names_in_added_lines() -> None:
     names = _bundled_definition_names()
     assert names, "no bundled definition names were collected"
     assert "default" not in names
-    # Whole words, case-sensitive: a name must not touch another identifier character.
+    # Whole tokens, case-sensitive: a name must not touch another identifier character. Bundled
+    # names are kebab-case, so a hyphen joins a token: a name inside a longer hyphenated word
+    # (a URL slug such as webhooks-<name>) is another token, not a mention of the definition.
     alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    matcher = re.compile(rf"(?<![A-Za-z0-9_])(?:{alternatives})(?![A-Za-z0-9_])")
-    # Self-check: the matcher flags a collected name placed in a line.
+    matcher = re.compile(rf"(?<![A-Za-z0-9_-])(?:{alternatives})(?![A-Za-z0-9_-])")
+    # Self-check: the matcher flags a collected name standing alone, and a hyphenated name in
+    # full, and does not flag a name embedded in a longer hyphenated token.
     sample = sorted(names)[0]
     assert matcher.search(f"x {sample} y") is not None
+    assert matcher.search(f"rules/{sample}.yaml") is not None
+    hyphenated = sorted(name for name in names if "-" in name)[0]
+    found = matcher.search(f'"{hyphenated}"')
+    assert found is not None and found.group(0) == hyphenated
+    assert matcher.search(f"x pre-{sample}-post y") is None
 
-    base = _load_json(INVENTORY)["base"]["commit"]
+    base = _scan_base()
     added = list(_added_lines(base))
-    assert added, "the scan paths carry no added lines, so the scan is vacuous"
+    # Not vacuous: the parser read every added line git counts for the tracked scan files, so an
+    # empty scan means the change adds no .py or .rs line under SCAN_PATHS, not a parse miss.
+    assert _tracked_parse_counts(added, _untracked_scan_files()) == _tracked_added_counts(base)
     violations = [f"{rel}: {text.strip()}" for rel, text in added if matcher.search(text)]
     assert violations == []
+
+
+def _tracked_parse_counts(added: list[tuple[str, str]], untracked: set[str]) -> dict[str, int]:
+    """Added lines the parser yielded per tracked file, to compare with `git diff --numstat`."""
+    parsed: dict[str, int] = {}
+    for rel, _text in added:
+        if rel not in untracked:
+            parsed[rel] = parsed.get(rel, 0) + 1
+    return parsed
+
+
+@pytest.mark.parametrize(
+    ("rel", "content"),
+    [
+        ("tests/worker/form_feed.py", "x = 1\x0cz = sentinel_after_form_feed\n"),
+        ("tests/worker/café.py", "sentinel_in_non_ascii_name = 1\n"),
+    ],
+    ids=["form-feed-inside-an-added-line", "non-ascii-file-name"],
+)
+def test_added_line_parser_reads_every_added_line_whole(
+    tmp_path: Path, rel: str, content: str
+) -> None:
+    """A synthetic repository: the parser yields the added file's path and line as written, and
+    its per-file count matches `git diff --numstat`."""
+    identity = (
+        *("-c", "user.name=fixture", "-c", "user.email=fixture@example.test"),
+        *("-c", "commit.gpgsign=false", "-c", f"core.hooksPath={tmp_path / 'no-hooks'}"),
+    )
+    _git("init", "-q", root=tmp_path)
+    _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", root=tmp_path)
+    base = _git("rev-parse", "HEAD", root=tmp_path).strip()
+    target = tmp_path / rel
+    target.parent.mkdir(parents=True)
+    target.write_bytes(content.encode("utf-8"))
+    _git("add", "--", rel, root=tmp_path)
+    _git(*identity, "commit", "-q", "-m", "add", root=tmp_path)
+
+    added = list(_added_lines(base, root=tmp_path))
+    counts = _tracked_added_counts(base, root=tmp_path)
+
+    assert (added, counts) == ([(rel, content.removesuffix("\n"))], {rel: 1})

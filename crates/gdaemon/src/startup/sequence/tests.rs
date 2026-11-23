@@ -1,0 +1,585 @@
+//! The start sequence in process, with no database: every fake appends to one test-owned log, the
+//! probes are always injected and the families are synthetic. Time is paused.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use axum::Router;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext, FramePublisher, PublishRefused};
+use gobby_core::hub_identity::IdentityError;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::startup_step::{self, StepOutcome};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::family_start::ConfigEpochSource;
+use crate::front_door::FrontDoorState;
+use crate::startup::hub::{VERIFY_REFUSED, VerifyRefusal, identity_outcome};
+use crate::startup::progress::shared;
+use crate::startup::readiness::{ProbeError, ReadinessConfig, RedactedSecret};
+
+/// The synthetic family every case starts.
+const FAMILY: &str = "fixture_sequence_family";
+
+/// The public text of a no-sole-user refusal over two users.
+const TWO_USERS: &str =
+    "Expected exactly one installed user, found 2; run gobby install to repair identity";
+
+/// The ordered record every fake appends to.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Log {
+    fn push(&self, entry: impl Into<String>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry.into());
+    }
+
+    fn entries(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// A hub step whose outcome the case scripts; a ready step records itself on the progress state.
+struct FakeHub {
+    log: Log,
+    outcome: Box<dyn Fn() -> HubOutcome<(), HubRefusal> + Send + Sync>,
+}
+
+impl HubStep for FakeHub {
+    async fn run(&self, progress: &StartupProgress) -> HubOutcome<(), HubRefusal> {
+        self.log.push("hub");
+        let outcome = (self.outcome)();
+        if matches!(outcome, HubOutcome::Ready(())) {
+            progress.record_hub_step();
+        }
+        outcome
+    }
+}
+
+/// A configuration reader that counts its reads and fails when `fails`.
+struct FakeReader {
+    log: Log,
+    fails: bool,
+    reads: AtomicUsize,
+}
+
+impl ReadinessConfigReader for FakeReader {
+    async fn read(&self) -> anyhow::Result<ReadinessConfig> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.log.push("config");
+        anyhow::ensure!(!self.fails, "the fixture refuses the configuration read");
+        Ok(ReadinessConfig {
+            test_mode: false,
+            qdrant_url: Some("http://127.0.0.1:1".to_owned()),
+            falkor_host: "127.0.0.1".to_owned(),
+            falkor_port: 1,
+            falkor_password: Some(RedactedSecret::new("fixture-password".to_owned())),
+            graph: "fixture_graph".to_owned(),
+        })
+    }
+}
+
+/// Probes that count their calls and answer at once; the PostgreSQL probe returns no row unless
+/// `passes`.
+struct FakeProbes {
+    log: Log,
+    passes: bool,
+    calls: AtomicUsize,
+}
+
+impl ReadinessProbes for FakeProbes {
+    async fn postgres(&self) -> Result<bool, ProbeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.log.push("readiness");
+        Ok(self.passes)
+    }
+
+    async fn qdrant(&self, _url: &str) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    async fn falkor(&self, _config: &ReadinessConfig, _graph: &str) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+/// A content phase that only records that it ran.
+struct FakeContent {
+    log: Log,
+}
+
+impl ContentPhase for FakeContent {
+    async fn run(&self) -> anyhow::Result<()> {
+        self.log.push("content");
+        Ok(())
+    }
+}
+
+/// An epoch source that counts its reads and finds no stored row.
+struct CountingEpoch {
+    log: Log,
+    reads: AtomicUsize,
+}
+
+impl ConfigEpochSource for CountingEpoch {
+    fn read(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<ConfigEpoch>> + Send + '_>> {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.log.push("epoch");
+            Ok(ConfigEpoch::unpublished())
+        })
+    }
+}
+
+/// A frame publisher with no subscribers.
+struct NoFrames;
+
+impl FramePublisher for NoFrames {
+    fn publish_frames(&self, _filter: &Value, _frames: Vec<String>) -> Result<(), PublishRefused> {
+        Err(PublishRefused)
+    }
+}
+
+type Hook = Box<dyn Fn(&FamilyContext) -> Result<(), HookError> + Send + Sync>;
+
+/// The synthetic family; its start records `hook` and then runs the case's hook.
+struct Hooked {
+    log: Log,
+    hook: Hook,
+}
+
+impl RouteFamily<FrontDoorState> for Hooked {
+    fn name(&self) -> &'static str {
+        FAMILY
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            self.log.push("hook");
+            (self.hook)(ctx)
+        })
+    }
+}
+
+/// One case's fakes over one log.
+struct Rig {
+    log: Log,
+    hub: FakeHub,
+    reader: FakeReader,
+    probes: FakeProbes,
+    content: FakeContent,
+    epoch: Arc<CountingEpoch>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::scripted(|| HubOutcome::Ready(()))
+    }
+
+    fn scripted(outcome: impl Fn() -> HubOutcome<(), HubRefusal> + Send + Sync + 'static) -> Self {
+        let log = Log::default();
+        Self {
+            hub: FakeHub {
+                log: log.clone(),
+                outcome: Box::new(outcome),
+            },
+            reader: FakeReader {
+                log: log.clone(),
+                fails: false,
+                reads: AtomicUsize::new(0),
+            },
+            probes: FakeProbes {
+                log: log.clone(),
+                passes: true,
+                calls: AtomicUsize::new(0),
+            },
+            content: FakeContent { log: log.clone() },
+            epoch: Arc::new(CountingEpoch {
+                log: log.clone(),
+                reads: AtomicUsize::new(0),
+            }),
+            log,
+        }
+    }
+
+    /// The synthetic family, with `hook` after its log entry.
+    fn family(
+        &self,
+        hook: impl Fn(&FamilyContext) -> Result<(), HookError> + Send + Sync + 'static,
+    ) -> &'static Hooked {
+        Box::leak(Box::new(Hooked {
+            log: self.log.clone(),
+            hook: Box::new(hook),
+        }))
+    }
+
+    /// The start's inputs with no database, the family routed native so its hook runs.
+    fn inputs(&self, family: &'static Hooked) -> PrepareInputs {
+        PrepareInputs {
+            serve_pool: None,
+            home: PathBuf::from("/nonexistent/gobby-home"),
+            routes: BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]),
+            publisher: Arc::new(NoFrames),
+            backend: None,
+            lease: None,
+            epoch_source: Arc::clone(&self.epoch) as Arc<dyn ConfigEpochSource>,
+            cpu_count: 8,
+            families: vec![family],
+            extensions: Extensions::new(),
+            startup: None,
+        }
+    }
+
+    /// Runs `before_bind` for `form` and `mode` over this rig's fakes and `content`.
+    async fn start_with<K: ContentPhase>(
+        &self,
+        form: StartForm,
+        mode: RunnerMode,
+        family: &'static Hooked,
+        content: &K,
+    ) -> anyhow::Result<StartOutcome> {
+        before_bind(
+            form,
+            BeforeBind {
+                mode,
+                hub: &self.hub,
+                config: &self.reader,
+                probes: &self.probes,
+                content,
+                prepare: self.inputs(family),
+                progress: shared(),
+                bootstrap_path: PathBuf::from("/nonexistent/gobby-home/bootstrap.yaml"),
+            },
+        )
+        .await
+    }
+
+    async fn start(
+        &self,
+        form: StartForm,
+        mode: RunnerMode,
+        family: &'static Hooked,
+    ) -> anyhow::Result<StartOutcome> {
+        self.start_with(form, mode, family, &self.content).await
+    }
+}
+
+/// A hook that only lets the start continue.
+fn passes(_ctx: &FamilyContext) -> Result<(), HookError> {
+    Ok(())
+}
+
+fn describe(result: &anyhow::Result<StartOutcome>) -> String {
+    match result {
+        Ok(StartOutcome::Admitted(_)) => "Admitted".to_owned(),
+        Ok(StartOutcome::Refused(reason)) => format!("Refused({reason})"),
+        Err(error) => format!("Err({error:#})"),
+    }
+}
+
+fn entries(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+fn body() -> Value {
+    serde_json::from_slice(&shared().body()).expect("the progress body is JSON")
+}
+
+#[tokio::test(start_paused = true)]
+async fn python_mode_start_reads_no_config() {
+    let mut rig = Rig::new();
+    rig.reader.fails = true;
+    let family = rig.family(passes);
+
+    let result = rig
+        .start(StartForm::Worker, RunnerMode::Python, family)
+        .await;
+
+    assert_eq!(rig.reader.reads.load(Ordering::SeqCst), 0, "no config read");
+    assert_eq!(rig.probes.calls.load(Ordering::SeqCst), 0, "no probe");
+    assert!(
+        matches!(result, Ok(StartOutcome::Admitted(_))),
+        "a Python-mode start is admitted: {}",
+        describe(&result)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rust_mode_worker_start_runs_readiness_once_before_prepare() {
+    let rig = Rig::new();
+    let family = rig.family(passes);
+
+    let result = rig.start(StartForm::Worker, RunnerMode::Rust, family).await;
+
+    assert_eq!(
+        rig.log.entries(),
+        entries(&["config", "readiness", "epoch", "hook"]),
+        "readiness runs once, before the family start: {}",
+        describe(&result)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rust_mode_readiness_failure_exits_and_prepares_nothing() {
+    let mut rig = Rig::new();
+    rig.probes.passes = false;
+    let family = rig.family(passes);
+
+    let result = rig.start(StartForm::Worker, RunnerMode::Rust, family).await;
+
+    assert_eq!(
+        result.as_ref().err().map(ToString::to_string).as_deref(),
+        Some("Managed PostgreSQL readiness check returned no result"),
+        "a readiness failure exits with the probe's message: {}",
+        describe(&result)
+    );
+    let log = rig.log.entries();
+    assert!(
+        !log.iter().any(|entry| entry == "epoch" || entry == "hook"),
+        "nothing is prepared after a readiness failure: {log:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_worker_runs_hub_config_readiness_content_then_start_hooks() {
+    let rig = Rig::new();
+    let family = rig.family(passes);
+
+    let result = rig
+        .start(StartForm::NoWorker, RunnerMode::Python, family)
+        .await;
+
+    assert_eq!(
+        rig.log.entries(),
+        entries(&["hub", "config", "readiness", "content", "epoch", "hook"]),
+        "the no-worker order: {}",
+        describe(&result)
+    );
+    assert_eq!(body()["done"], json!(true), "the start finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_hook_runs_after_hub_and_content_and_records_steps() {
+    let rig = Rig::new();
+    let seen = rig.log.clone();
+    let family = rig.family(move |ctx| {
+        let shown = String::from_utf8_lossy(&shared().body()).into_owned();
+        if shown.contains("PostgreSQL hub initialized") {
+            seen.push("hook saw the hub step");
+        }
+        if let Some(recorder) = ctx.startup() {
+            startup_step::record(
+                &*recorder,
+                FAMILY,
+                "startup_content",
+                StepOutcome::Completed,
+            );
+            startup_step::record(&*recorder, FAMILY, "config_runtime", StepOutcome::Failed);
+        }
+        Ok(())
+    });
+
+    let result = rig
+        .start(StartForm::NoWorker, RunnerMode::Python, family)
+        .await;
+
+    let log = rig.log.entries();
+    let position = |name: &str| log.iter().position(|entry| entry == name);
+    assert!(
+        log.iter().any(|entry| entry == "hook saw the hub step"),
+        "the hook saw the hub step on the body: {log:?} ({})",
+        describe(&result)
+    );
+    assert!(
+        position("hub") < position("hook") && position("content") < position("hook"),
+        "the hook runs after the hub step and the content phase: {log:?}"
+    );
+    let body = body();
+    assert!(
+        body["steps_completed"]
+            .as_array()
+            .is_some_and(|steps| steps.contains(&json!("startup_content"))),
+        "the completed step is on the body: {body}"
+    );
+    assert!(
+        body["errors"]
+            .as_array()
+            .is_some_and(|errors| errors.contains(
+                &json!({"subsystem": "config_runtime", "error": "failed; see the daemon log"})
+            )),
+        "the failed step is on the body with the fixed text: {body}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_refusal_skips_readiness_content_and_hooks() {
+    let detail = "binary-embedded schema identity v1 does not match database schema v2";
+    let rig = Rig::scripted(move || {
+        HubOutcome::Refused(HubRefusal::Verify(VerifyRefusal::drift(detail.to_owned())))
+    });
+    let family = rig.family(passes);
+
+    let result = rig
+        .start(StartForm::NoWorker, RunnerMode::Python, family)
+        .await;
+
+    assert_eq!(
+        describe(&result),
+        format!("Refused({VERIFY_REFUSED})"),
+        "a verify refusal refuses with its public reason, never its detail"
+    );
+    assert_eq!(rig.log.entries(), entries(&["hub"]));
+
+    let rig = Rig::scripted(|| HubOutcome::Refused(HubRefusal::NoSoleUser { found: 2 }));
+    let family = rig.family(passes);
+
+    let result = rig
+        .start(StartForm::NoWorker, RunnerMode::Python, family)
+        .await;
+
+    assert_eq!(describe(&result), format!("Refused({TWO_USERS})"));
+    assert_eq!(rig.log.entries(), entries(&["hub"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_exit_is_an_error() {
+    let rig = Rig::scripted(|| HubOutcome::Exit(anyhow::anyhow!("fixture hub step exit")));
+    let family = rig.family(passes);
+
+    let result = rig
+        .start(StartForm::NoWorker, RunnerMode::Python, family)
+        .await;
+
+    assert!(
+        result.is_err(),
+        "a hub step exit is an error: {}",
+        describe(&result)
+    );
+    assert_eq!(rig.log.entries(), entries(&["hub"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn machine_ownership_conflict_exits() {
+    // machines.py's text for a conflict, over two sentinel user ids.
+    let conflict = "Machine 21000000-0000-4000-8000-000000000002 is owned by user \
+                    31000000-0000-4000-8000-000000000001; user \
+                    31000000-0000-4000-8000-000000000002 cannot claim it";
+    let rig = Rig::scripted(move || {
+        identity_outcome::<()>(Err(IdentityError::Other(conflict.to_owned())))
+    });
+    let family = rig.family(passes);
+
+    let result = rig
+        .start(StartForm::NoWorker, RunnerMode::Python, family)
+        .await;
+
+    assert_eq!(
+        result.as_ref().err().map(ToString::to_string).as_deref(),
+        Some(conflict),
+        "an ownership conflict exits with its text and is never a refusal: {}",
+        describe(&result)
+    );
+    assert_eq!(rig.log.entries(), entries(&["hub"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn content_steps_run_in_list_order() {
+    let rig = Rig::new();
+    let family = rig.family(passes);
+    let step = |log: Log, name: &'static str| -> ContentStep {
+        Box::new(move || {
+            let log = log.clone();
+            Box::pin(async move {
+                log.push(name);
+                Ok(())
+            })
+        })
+    };
+    let content = NativeContentSteps(vec![step(rig.log.clone(), "a"), step(rig.log.clone(), "b")]);
+
+    let result = rig
+        .start_with(StartForm::NoWorker, RunnerMode::Python, family, &content)
+        .await;
+
+    assert_eq!(
+        rig.log.entries(),
+        entries(&["hub", "config", "readiness", "a", "b", "epoch", "hook"]),
+        "the content steps run in list order between readiness and the epoch read: {}",
+        describe(&result)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn epoch_is_read_before_any_start_hook() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let epoch = Arc::clone(&rig.epoch);
+        let seen = rig.log.clone();
+        let family = rig.family(move |_ctx| {
+            seen.push(format!(
+                "epoch reads {}",
+                epoch.reads.load(Ordering::SeqCst)
+            ));
+            Ok(())
+        });
+
+        let result = rig.start(form, RunnerMode::Python, family).await;
+
+        assert!(
+            rig.log.entries().contains(&"epoch reads 1".to_owned()),
+            "{form:?}: the hook saw one epoch read: {:?} ({})",
+            rig.log.entries(),
+            describe(&result)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fatal_hook_refuses_or_exits_as_its_form_says() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        for relaunch_could_clear in [false, true] {
+            let rig = Rig::new();
+            let family = rig.family(move |_ctx| {
+                Err(HookError::Fatal {
+                    message: "the fixture refuses to start".into(),
+                    relaunch_could_clear,
+                })
+            });
+
+            let result = rig.start(form, RunnerMode::Python, family).await;
+
+            if relaunch_could_clear {
+                assert!(
+                    result.is_err(),
+                    "{form:?}: a fatal hook a relaunch could clear exits: {}",
+                    describe(&result)
+                );
+            } else {
+                assert_eq!(
+                    describe(&result),
+                    format!("Refused({FAMILY})"),
+                    "{form:?}: a fatal hook no relaunch clears refuses with the family name"
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,1050 @@
+//! The no-worker form end to end. Each test boots the `no_worker_serve_fixture` example in a child
+//! built by the shared isolation builder, on its own run database on the isolated test hub, and
+//! checks the built command's isolation before the child starts. Every wait is bounded, and every
+//! child is stopped when its test ends.
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use gobby_core::bootstrap::read_hub_database_bootstrap_file;
+use gobby_core::hub_identity::system_session_id;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::schema::{
+    BASELINE_CHECKSUM, BASELINE_SQL, BASELINE_VERSION, SchemaIdentityContract, SchemaRunner,
+    split_sql_statements,
+};
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::full_daemon::checkout_python;
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::ports::ephemeral_port;
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::common::fixture_isolation::{
+    ALLOWLIST, FixtureRoot, MACHINE_ID, TEST_HUB_PORT, assert_fixture_isolation, fixture_command,
+};
+use super::common::{assert_never_dialed, recording_listener};
+
+const USER: &str = "31000000-0000-4000-8000-0000000000c1";
+const NO_USER: &str =
+    "Expected exactly one installed user, found 0; run gobby install to repair identity";
+const VERIFY_REFUSED: &str = "database schema does not match this binary; see the daemon log";
+const QDRANT_MISSING: &str = "Qdrant configuration is missing; run `gobby install`";
+/// A run database URL that is never dialed, for the tests that start no hub.
+const UNDIALED_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test_undialed";
+/// How long a boot may take to bind or to exit.
+const BOOT_WAIT: Duration = Duration::from_secs(20);
+/// How long a failing boot may take to exit.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
+
+/// A fresh run database on the test hub, or `None` after printing a skip line.
+fn run_database() -> Option<RunDatabase> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    Some(start_run_database(&guard).expect("start a run database"))
+}
+
+fn head() -> i32 {
+    SchemaIdentityContract::embedded().latest_version
+}
+
+fn client(url: &str) -> Result<postgres::Client> {
+    connect_readwrite_without_grant(url)
+}
+
+/// The run database's schema version, or the error that reading it hit.
+fn current_version(run: &RunDatabase) -> Result<i32> {
+    let mut client = client(run.url())?;
+    Ok(SchemaRunner::new(&mut client, "public")?.current_version()?)
+}
+
+fn applied(run: &RunDatabase) -> Result<postgres::Client> {
+    let mut client = client(run.url())?;
+    SchemaRunner::new(&mut client, "public")?.apply()?;
+    Ok(client)
+}
+
+/// The run database holding the baseline only, so every migration is pending: the runner's own
+/// baseline step for a fresh lineage, under the same catalog lock.
+fn baseline_only(run: &RunDatabase) -> Result<postgres::Client> {
+    let mut client = client(run.url())?;
+    let mut transaction = client.transaction()?;
+    transaction.batch_execute(
+        "SET LOCAL lock_timeout = '30s'; \
+         LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE",
+    )?;
+    for statement in split_sql_statements(BASELINE_SQL)? {
+        transaction.batch_execute(&statement)?;
+    }
+    transaction.execute(
+        "INSERT INTO schema_migrations(version, filename, checksum, applied_at) \
+         VALUES ($1, $2, $3, NOW())",
+        &[
+            &BASELINE_VERSION,
+            &format!("baseline@{BASELINE_VERSION}"),
+            &BASELINE_CHECKSUM,
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(client)
+}
+
+/// One installed user and, unless `readiness` runs, the stored `test_mode` that skips it.
+fn seed(client: &mut postgres::Client, skip_readiness: bool) -> Result<()> {
+    client.execute(
+        "INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'Fixture', 'fixture')",
+        &[&id(USER), &format!("{USER}@example.test")],
+    )?;
+    if skip_readiness {
+        client.execute(
+            "INSERT INTO config_store (key, value) VALUES ('test_mode', 'true') \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+fn id(text: &str) -> Uuid {
+    Uuid::parse_str(text).expect("a fixture id parses")
+}
+
+fn count(run: &RunDatabase, query: &str) -> Result<i64> {
+    Ok(client(run.url())?.query_one(query, &[])?.get(0))
+}
+
+/// The machine row's first_seen (as text) and ref, if it exists.
+fn machine_row(run: &RunDatabase) -> Result<Option<(String, Option<i32>)>> {
+    Ok(client(run.url())?
+        .query_opt(
+            "SELECT first_seen::text, ref FROM machines WHERE id = $1",
+            &[&id(MACHINE_ID)],
+        )?
+        .map(|row| (row.get(0), row.get(1))))
+}
+
+/// The machine's live key ids.
+fn api_key_ids(run: &RunDatabase) -> Result<Vec<Uuid>> {
+    Ok(client(run.url())?
+        .query(
+            "SELECT id FROM api_keys WHERE machine_id = $1 AND revoked_at IS NULL ORDER BY id",
+            &[&id(MACHINE_ID)],
+        )?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+fn system_session_exists(run: &RunDatabase) -> Result<bool> {
+    Ok(client(run.url())?
+        .query_opt(
+            "SELECT 1 FROM sessions WHERE id = $1",
+            &[&system_session_id(id(MACHINE_ID))],
+        )?
+        .is_some())
+}
+
+fn fixture_path() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_gdaemon"))
+        .parent()
+        .expect("the target directory")
+        .join("examples/no_worker_serve_fixture")
+}
+
+/// A running fixture child; stopped with SIGTERM, then killed, when it is dropped.
+struct Boot {
+    child: Child,
+    stderr: PathBuf,
+}
+
+impl Boot {
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().expect("poll the fixture")
+    }
+}
+
+impl Drop for Boot {
+    fn drop(&mut self) {
+        if self.exited().is_none() {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.exited().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Boots the fixture in `root`, its isolation checked first; `name` names its output files.
+fn boot(root: &FixtureRoot, name: &str) -> Boot {
+    let fixture = fixture_path();
+    assert!(
+        fixture.is_file(),
+        "build the no_worker_serve_fixture example first"
+    );
+    let mut command = fixture_command(&fixture, root.path());
+    assert_fixture_isolation(root, &command);
+    let stderr = root.path().join(format!("{name}.stderr"));
+    let stdout = File::create(root.path().join(format!("{name}.stdout"))).expect("stdout file");
+    command
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(File::create(&stderr).expect("stderr file"));
+    Boot {
+        child: command.spawn().expect("spawn the fixture"),
+        stderr,
+    }
+}
+
+fn accepts(port: u16) -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
+}
+
+/// What a bounded wait on a boot saw.
+#[derive(Debug, Default)]
+struct Watched {
+    exited: Option<ExitStatus>,
+    accepted: bool,
+    refused_answer: bool,
+    elapsed: Duration,
+}
+
+/// Watches `boot` until it exits, until its port accepts when `until_accept`, or for `within`.
+/// While the port accepts, each pass also records whether `/api/tasks` answered refused.
+fn watch(boot: &mut Boot, port: u16, within: Duration, until_accept: bool) -> Watched {
+    let started = Instant::now();
+    let mut seen = Watched::default();
+    loop {
+        if accepts(port) {
+            seen.accepted = true;
+            if until_accept {
+                break;
+            }
+            if get(port, "/api/tasks").is_some_and(|(_, body)| body["error"] == "backend_refused") {
+                seen.refused_answer = true;
+            }
+        }
+        if let Some(status) = boot.exited() {
+            seen.exited = Some(status);
+            break;
+        }
+        if started.elapsed() >= within {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    seen.elapsed = started.elapsed();
+    seen
+}
+
+fn wait_accept(boot: &mut Boot, port: u16) -> Watched {
+    watch(boot, port, BOOT_WAIT, true)
+}
+
+/// An unauthenticated GET over a fresh connection: the status and JSON body, if any answered.
+fn get(port: u16, path: &str) -> Option<(u16, Value)> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let split = raw.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    let mut body = raw[split + 4..].to_vec();
+    if head.contains("transfer-encoding: chunked") {
+        body = dechunk(&body);
+    }
+    Some((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+}
+
+fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    while let Some(line) = raw.windows(2).position(|window| window == b"\r\n") {
+        let size = std::str::from_utf8(&raw[..line])
+            .ok()
+            .and_then(|text| usize::from_str_radix(text.trim(), 16).ok())
+            .unwrap_or(0);
+        if size == 0 || raw.len() < line + 2 + size {
+            break;
+        }
+        body.extend_from_slice(&raw[line + 2..line + 2 + size]);
+        raw = &raw[(line + 4 + size).min(raw.len())..];
+    }
+    body
+}
+
+/// Asserts that `path` answers the typed refusal with `reason`.
+fn assert_refused(port: u16, path: &str, reason: &str, stderr: &str) {
+    let answer = get(port, path);
+    let refusal = answer
+        .as_ref()
+        .and_then(|(_, body)| body["backend"]["refusal"].as_str());
+    assert_eq!(
+        refusal,
+        Some(reason),
+        "{path} answers the refusal: {answer:?}\nfixture stderr:\n{stderr}"
+    );
+    let (status, body) = answer.expect("an answer");
+    assert_eq!(status, 503, "{path}");
+    assert_eq!(body["error"], "backend_refused", "{path}");
+    assert_eq!(body["backend"]["state"], "refused", "{path}");
+}
+
+/// Asserts that an admitted boot runs no worker: the native row answers done, gobby start's poll
+/// passes, no backend child is spawned while the lease is held, and a proxied row answers the
+/// down 503 that names the backend target.
+fn assert_admitted_without_a_worker(
+    root: &FixtureRoot,
+    port: u16,
+    run: &RunDatabase,
+) -> Result<()> {
+    let started = Instant::now();
+    let mut answers: Vec<String> = Vec::new();
+    let row = loop {
+        match get(port, "/api/admin/startup-progress") {
+            Some((200, body)) => break Some(body),
+            Some(answer) => {
+                let answer = format!("{answer:?}");
+                if !answers.contains(&answer) {
+                    answers.push(answer);
+                }
+            }
+            None => {}
+        }
+        if started.elapsed() >= BOOT_WAIT {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let Some(row) = row else {
+        panic!("the native row answers 200 within {BOOT_WAIT:?}; it answered: {answers:?}");
+    };
+    assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
+
+    let poll = run_poll(&poll_python(), root)?;
+    assert_eq!(
+        poll.status.code(),
+        Some(0),
+        "gobby start's poll passes\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&poll.stdout),
+        String::from_utf8_lossy(&poll.stderr)
+    );
+
+    std::thread::sleep(Duration::from_secs(2));
+    let tasks = get(port, "/api/tasks");
+    assert!(
+        !root.path().join("backend-started").exists(),
+        "no backend child was spawned; /api/tasks answered {tasks:?}"
+    );
+    assert_eq!(
+        count(run, "SELECT count(*) FROM deployment_runtime")?,
+        1,
+        "the lease's row is held"
+    );
+    let target = format!("127.0.0.1:{}", root.ports.http_backend());
+    let down = serde_json::json!({
+        "status": "unavailable",
+        "backend": {"state": "down", "target": target},
+    });
+    assert_eq!(
+        tasks,
+        Some((503, down)),
+        "a proxied row answers the down 503"
+    );
+    Ok(())
+}
+
+/// Asserts that the watched boot exited with status 1.
+fn assert_exit_1(seen: &Watched) {
+    let code = seen.exited.and_then(|status| status.code());
+    assert_eq!(code, Some(1), "the boot exits 1: {seen:?}");
+}
+
+/// Asserts that the sticky refusal started no worker and holds no database authority.
+fn assert_no_authority(root: &FixtureRoot, run: &RunDatabase) -> Result<()> {
+    assert!(
+        !root.path().join("backend-started").exists(),
+        "no worker was started"
+    );
+    assert_eq!(
+        count(run, "SELECT count(*) FROM deployment_runtime")?,
+        0,
+        "no lease row is held"
+    );
+    Ok(())
+}
+
+#[test]
+fn fixture_isolation_refuses_a_leaking_command() {
+    let program = Path::new("/usr/bin/true");
+    let refuses = |root: &FixtureRoot, command: &Command| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| assert_fixture_isolation(root, command)))
+            .is_err()
+    };
+    let root = FixtureRoot::new(UNDIALED_URL);
+    assert!(
+        !refuses(&root, &fixture_command(program, root.path())),
+        "the builder's own command passes"
+    );
+
+    let mut extra = fixture_command(program, root.path());
+    extra.env("EXTRA_KEY_SENTINEL", "1");
+    assert!(refuses(&root, &extra), "an extra explicit entry is refused");
+
+    let mut outside_home = fixture_command(program, root.path());
+    outside_home.env("HOME", "/tmp/outside-the-fixture-root");
+    assert!(
+        refuses(&root, &outside_home),
+        "a HOME outside the root is refused"
+    );
+
+    let other_database = FixtureRoot::new(UNDIALED_URL);
+    other_database.write_bootstrap(
+        &UNDIALED_URL.replace(&format!(":{TEST_HUB_PORT}/"), ":5432/"),
+        &other_database.files_home(),
+    );
+    assert!(
+        refuses(
+            &other_database,
+            &fixture_command(program, other_database.path())
+        ),
+        "a database other than the test hub's is refused"
+    );
+
+    let outside_files = FixtureRoot::new(UNDIALED_URL);
+    outside_files.write_bootstrap(UNDIALED_URL, Path::new("/tmp/outside-the-fixture-root"));
+    assert!(
+        refuses(
+            &outside_files,
+            &fixture_command(program, outside_files.path())
+        ),
+        "a files_home outside the root is refused"
+    );
+}
+
+/// The parent-only variable, its name and value unique to this test.
+const PARENT_ONLY_NAME: &str = "GOBBY_PARENT_ONLY_SENTINEL";
+const PARENT_ONLY_VALUE: &str = "parent-only-5d7e";
+
+#[test]
+fn fixture_builder_gives_the_child_only_the_allowlist() {
+    // SAFETY: nextest runs this test alone in its own process, and a plain test starts no other
+    // thread, so nothing reads the environment while it changes.
+    unsafe { std::env::set_var(PARENT_ONLY_NAME, PARENT_ONLY_VALUE) };
+    assert_eq!(
+        std::env::var(PARENT_ONLY_NAME).as_deref(),
+        Ok(PARENT_ONLY_VALUE)
+    );
+    let root = FixtureRoot::new(UNDIALED_URL);
+
+    let output = fixture_command(Path::new("/usr/bin/env"), root.path())
+        .output()
+        .expect("run env in the child");
+
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !printed.contains(PARENT_ONLY_NAME) && !printed.contains(PARENT_ONLY_VALUE),
+        "the parent's variable reached the child: {printed}"
+    );
+    let keys: BTreeSet<&str> = printed
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+        .collect();
+    let allowed: BTreeSet<&str> = ALLOWLIST.into_iter().collect();
+    assert_eq!(keys, allowed, "the child's environment is the allowlist");
+}
+
+#[test]
+fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+
+    let seen = wait_accept(&mut boot, root.ports.http);
+
+    assert_eq!(
+        current_version(&run).ok(),
+        Some(head()),
+        "the empty hub is applied to head ({seen:?})\nfixture stderr:\n{}",
+        boot.stderr()
+    );
+    assert_eq!(
+        count(
+            &run,
+            "SELECT count(*) FROM projects WHERE name = '_personal' AND deleted_at IS NULL"
+        )?,
+        1,
+        "the _personal project exists"
+    );
+    for path in ["/api/admin/startup-progress", "/api/tasks"] {
+        assert_refused(root.ports.http, path, NO_USER, &boot.stderr());
+    }
+    let held = watch(&mut boot, root.ports.http, Duration::from_secs(3), false);
+    assert_eq!(held.exited, None, "the refused daemon stays up: {held:?}");
+    assert_no_authority(&root, &run)
+}
+
+#[test]
+fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut applied(&run)?, true)?;
+    let root = FixtureRoot::new(run.url());
+
+    let mut first = boot(&root, "first");
+    let seen = wait_accept(&mut first, root.ports.http);
+    let machine = machine_row(&run)?;
+    let keys = api_key_ids(&run)?;
+    let session = system_session_exists(&run)?;
+    assert!(
+        machine
+            .as_ref()
+            .is_some_and(|(_, node_ref)| node_ref.is_some()),
+        "the machine row and its ref exist when the port first accepts ({seen:?}): {machine:?}\n\
+         fixture stderr:\n{}",
+        first.stderr()
+    );
+    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert_eq!(keys.len(), 1, "the machine's key exists before admission");
+    assert!(session, "the system session exists before admission");
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+    drop(first);
+
+    let mut second = boot(&root, "second");
+    let again = wait_accept(&mut second, root.ports.http);
+
+    assert!(again.accepted, "the second boot is admitted: {again:?}");
+    assert_eq!(machine_row(&run)?, machine, "first_seen and ref are kept");
+    assert_eq!(api_key_ids(&run)?, keys, "the key is kept");
+    assert!(system_session_exists(&run)?, "the system session is kept");
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+}
+
+#[test]
+fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut baseline_only(&run)?, true)?;
+    assert!(current_version(&run)? < head(), "a migration is pending");
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+
+    let seen = wait_accept(&mut boot, root.ports.http);
+
+    assert_eq!(
+        current_version(&run).ok(),
+        Some(head()),
+        "the pending hub is applied to head ({seen:?})\nfixture stderr:\n{}",
+        boot.stderr()
+    );
+    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+}
+
+#[test]
+fn hub_ahead_by_destructive_receipt_stays_up_refusing_every_row() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let mut seeded = applied(&run)?;
+    seed(&mut seeded, true)?;
+    let ahead = head() + 1;
+    seeded.execute(
+        "INSERT INTO schema_migrations(version, filename, checksum, applied_at) \
+         VALUES ($1, $2, 'fixture', NOW())",
+        &[&ahead, &format!("{ahead}_fixture_destructive.sql")],
+    )?;
+    let root = FixtureRoot::new(run.url());
+    let paths = ["/api/admin/startup-progress", "/api/tasks", "/api/sessions"];
+
+    let mut first = boot(&root, "first");
+    wait_accept(&mut first, root.ports.http);
+    for path in paths {
+        assert_refused(root.ports.http, path, VERIFY_REFUSED, &first.stderr());
+    }
+    let detail = format!(
+        "binary-embedded schema identity v{} does not match database schema v{ahead}",
+        head()
+    );
+    assert!(
+        first.stderr().contains(&detail),
+        "the detail is logged: {}",
+        first.stderr()
+    );
+    let held = watch(&mut first, root.ports.http, Duration::from_secs(2), false);
+    assert_eq!(held.exited, None, "the refusing daemon stays up: {held:?}");
+    assert_refused(
+        root.ports.http,
+        "/api/tasks",
+        VERIFY_REFUSED,
+        &first.stderr(),
+    );
+    assert_no_authority(&root, &run)?;
+    drop(first);
+
+    let mut second = boot(&root, "second");
+    wait_accept(&mut second, root.ports.http);
+    assert_refused(
+        root.ports.http,
+        "/api/tasks",
+        VERIFY_REFUSED,
+        &second.stderr(),
+    );
+    drop(second);
+
+    seeded.execute(
+        "DELETE FROM schema_migrations WHERE version = $1",
+        &[&ahead],
+    )?;
+    let mut third = boot(&root, "third");
+    let seen = wait_accept(&mut third, root.ports.http);
+    assert!(
+        seen.accepted,
+        "the boot after the receipt is deleted binds: {seen:?}"
+    );
+    let answer = get(root.ports.http, "/api/tasks");
+    assert!(
+        answer
+            .as_ref()
+            .is_some_and(|(_, body)| body["error"] != "backend_refused"),
+        "the hub at head is not refused: {answer:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn apply_time_error_exits_and_is_not_sticky() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let mut seeded = applied(&run)?;
+    seed(&mut seeded, true)?;
+    seeded.execute(
+        "DELETE FROM schema_migrations WHERE version = $1",
+        &[&head()],
+    )?;
+    seeded.execute(
+        "UPDATE schema_migrations SET checksum = 'drifted' WHERE version = $1",
+        &[&(BASELINE_VERSION + 1)],
+    )?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, EXIT_WAIT, false);
+
+    assert!(
+        boot.stderr()
+            .contains("receipt mismatch for schema asset v"),
+        "the apply error is printed ({seen:?}):\n{}",
+        boot.stderr()
+    );
+    assert_exit_1(&seen);
+    assert!(!seen.refused_answer, "the port never answered refused");
+    Ok(())
+}
+
+/// Refuses connections on `port` for `delay`, then relays each one to the test hub.
+fn relay_after(port: u16, delay: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind the relay");
+        for inbound in listener.incoming().flatten() {
+            let Ok(outbound) = TcpStream::connect(("127.0.0.1", TEST_HUB_PORT)) else {
+                continue;
+            };
+            for (mut from, mut to) in [
+                (inbound.try_clone(), outbound.try_clone()),
+                (outbound.try_clone(), inbound.try_clone()),
+            ]
+            .into_iter()
+            .filter_map(|(from, to)| Some((from.ok()?, to.ok()?)))
+            {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn postgres_up_during_retry_delays_still_starts() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut baseline_only(&run)?, true)?;
+    let port = ephemeral_port()?;
+    let root = FixtureRoot::through(run.url(), port);
+    relay_after(port, Duration::from_millis(600));
+    let mut boot = boot(&root, "boot");
+
+    let seen = wait_accept(&mut boot, root.ports.http);
+
+    assert_eq!(
+        current_version(&run).ok(),
+        Some(head()),
+        "the hub that came up during the delays is applied ({seen:?})\nfixture stderr:\n{}",
+        boot.stderr()
+    );
+    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+}
+
+#[test]
+fn unreachable_postgres_exits_nonzero() -> Result<()> {
+    let port = ephemeral_port()?;
+    let root = FixtureRoot::through(UNDIALED_URL, port);
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, EXIT_WAIT, false);
+
+    assert!(
+        boot.stderr()
+            .contains("PostgreSQL hub unavailable during startup (attempt 4)"),
+        "the retry warnings are printed ({seen:?}):\n{}",
+        boot.stderr()
+    );
+    assert_exit_1(&seen);
+    Ok(())
+}
+
+#[test]
+fn readiness_failure_exits_nonzero_with_the_message_in_the_log() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut applied(&run)?, false)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, BOOT_WAIT, false);
+
+    assert!(
+        boot.stderr().contains(QDRANT_MISSING),
+        "the readiness message is printed ({seen:?}):\n{}",
+        boot.stderr()
+    );
+    assert_exit_1(&seen);
+    assert!(!seen.accepted, "the port never accepted");
+    Ok(())
+}
+
+/// A failed readiness check ends the native start with exit 1 and one stderr line,
+/// `Fatal error: {message}`, and no other line repeats the message. The prefix follows Python
+/// (runner_lifecycle.py:342-348); the one-line rule is the native contract, since Python's
+/// `logger.exception` may repeat the message in its traceback.
+#[test]
+fn readiness_failure_prints_fatal_error_and_the_message_on_stderr_and_exits_1() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut applied(&run)?, false)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, BOOT_WAIT, false);
+
+    let stderr = boot.stderr();
+    let mentions: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains(QDRANT_MISSING))
+        .collect();
+    assert_eq!(
+        mentions.len(),
+        1,
+        "one stderr line carries the readiness message ({seen:?}):\n{stderr}"
+    );
+    assert!(
+        mentions[0].contains(&format!("Fatal error: {QDRANT_MISSING}")),
+        "the readiness message is printed after `Fatal error: ` ({seen:?}):\n{stderr}"
+    );
+    assert_exit_1(&seen);
+    assert!(!seen.accepted, "the port never accepted");
+    Ok(())
+}
+
+/// Runs the checkout's `_poll_startup_progress` against `port` with `max_wait=20`.
+const POLL_SCRIPT: &str = "import sys\n\
+from gobby.cli.daemon_start import _poll_startup_progress\n\
+sys.exit(0 if _poll_startup_progress(int(sys.argv[1]), max_wait=20) else 1)\n";
+
+/// The checkout's interpreter, which the poll child runs.
+fn poll_python() -> PathBuf {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let python = checkout_python(&repo_root);
+    assert!(python.is_file(), "run uv sync first");
+    python
+}
+
+/// Runs the poll against the root's port in a child with a cleared environment inside the root.
+fn run_poll(python: &Path, root: &FixtureRoot) -> Result<std::process::Output> {
+    Ok(Command::new(python)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.path())
+        .env("GOBBY_HOME", root.path())
+        .env("GOBBY_TEST_PROTECT", "1")
+        .current_dir(root.path())
+        .args(["-I", "-c", POLL_SCRIPT, &root.ports.http.to_string()])
+        .output()?)
+}
+
+#[test]
+fn pythons_poll_fails_fast_on_the_live_typed_refusal() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let python = poll_python();
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+    wait_accept(&mut boot, root.ports.http);
+
+    let started = Instant::now();
+    let poll = run_poll(&python, &root)?;
+    let elapsed = started.elapsed();
+
+    let stderr = String::from_utf8_lossy(&poll.stderr);
+    let line = format!("  ! Backend unavailable: {NO_USER}");
+    assert!(
+        stderr.lines().any(|printed| printed == line),
+        "the poll shows the typed refusal: {stderr}\nfixture stderr:\n{}",
+        boot.stderr()
+    );
+    assert_eq!(poll.status.code(), Some(1), "the poll fails");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the poll failed fast: {elapsed:?}"
+    );
+    Ok(())
+}
+
+/// Polls the startup-progress row until it answers 200, the boot exits, or `within` passes. A
+/// 503, standby included, is retried. Gives the 200 body, or every distinct answer seen.
+fn wait_for_row(boot: &mut Boot, port: u16, within: Duration) -> Result<Value, String> {
+    let started = Instant::now();
+    let mut seen: Vec<String> = Vec::new();
+    while started.elapsed() < within {
+        match get(port, "/api/admin/startup-progress") {
+            Some((200, body)) => return Ok(body),
+            Some((status, body)) => {
+                let answer = format!("{status} {body}");
+                if !seen.contains(&answer) {
+                    seen.push(answer);
+                }
+            }
+            None => {}
+        }
+        if let Some(status) = boot.exited() {
+            seen.push(format!("the boot exited: {status}"));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(seen.join("\n"))
+}
+
+#[test]
+fn hub_step_shows_on_the_live_row() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut applied(&run)?, true)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+    wait_accept(&mut boot, root.ports.http);
+
+    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT);
+
+    let body = match row {
+        Ok(body) => body,
+        Err(seen) => panic!(
+            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+             fixture stderr:\n{}",
+            boot.stderr()
+        ),
+    };
+    let completed = body["steps_completed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        completed.contains(&Value::from("PostgreSQL hub initialized")),
+        "the hub step is on the row: {body}"
+    );
+    assert_eq!(body["done"], Value::Bool(true), "the start is done: {body}");
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+}
+
+#[test]
+fn pythons_poll_passes_against_the_live_native_row() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let python = poll_python();
+    seed(&mut applied(&run)?, true)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+    wait_accept(&mut boot, root.ports.http);
+    if let Err(seen) = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT) {
+        panic!(
+            "the native row answers 200 before the poll starts; it answered:\n{seen}\n\
+             fixture stderr:\n{}",
+            boot.stderr()
+        );
+    }
+
+    let poll = run_poll(&python, &root)?;
+
+    let stdout = String::from_utf8_lossy(&poll.stdout);
+    let stderr = String::from_utf8_lossy(&poll.stderr);
+    assert_eq!(
+        poll.status.code(),
+        Some(0),
+        "the poll passes\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for line in [
+        "Subsystem initialization:",
+        "  + PostgreSQL hub initialized",
+    ] {
+        assert!(
+            stdout.lines().any(|printed| printed == line),
+            "stdout has {line:?}: {stdout}"
+        );
+    }
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+}
+
+/// The header lines of a WebSocket upgrade, each ending in CRLF.
+const UPGRADE_HEADERS: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n";
+
+/// Sends `GET path` with the `extra` header lines (each ending in CRLF) over a fresh connection to
+/// `port` and reads one answer by its content length, without waiting for the connection to
+/// close: its status and body, the body as JSON when it parses and as text otherwise. `None` when
+/// nothing answered or the answer carries no content length.
+fn send_get(port: u16, path: &str, extra: &str) -> Option<(u16, Value)> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\n"
+    )
+    .ok()?;
+    let mut raw = Vec::new();
+    loop {
+        if let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))?
+                .trim()
+                .parse()
+                .ok()?;
+            let body_start = split + 4;
+            if raw.len() >= body_start + length {
+                let status = head.split_whitespace().nth(1)?.parse().ok()?;
+                let body = &raw[body_start..body_start + length];
+                let body = serde_json::from_slice(body)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
+                return Some((status, body));
+            }
+        }
+        let mut chunk = [0_u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(read) if read > 0 => raw.extend_from_slice(&chunk[..read]),
+            _ => return None,
+        }
+    }
+}
+
+#[test]
+fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    seed(&mut applied(&run)?, true)?;
+    let root = FixtureRoot::new(run.url());
+    // A multi-thread runtime keeps the recorder accepting while this thread blocks.
+    let runtime = tokio::runtime::Runtime::new()?;
+    let target = SocketAddr::from(([127, 0, 0, 1], root.ports.http_backend()));
+    let (_, dialed) = runtime.block_on(recording_listener(target));
+    let mut boot = boot(&root, "boot");
+    wait_accept(&mut boot, root.ports.http);
+
+    let row = match wait_for_row(&mut boot, root.ports.http, BOOT_WAIT) {
+        Ok(body) => body,
+        Err(seen) => panic!(
+            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+             fixture stderr:\n{}",
+            boot.stderr()
+        ),
+    };
+    assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
+    let key = read_hub_database_bootstrap_file(&root.bootstrap_path())?
+        .and_then(|bootstrap| bootstrap.api_key)
+        .expect("the boot adopted a local API key into the bootstrap");
+    let authorization = format!("Authorization: Bearer {key}\r\n");
+    let down = serde_json::json!({
+        "status": "unavailable",
+        "backend": {"state": "down", "target": target.to_string()},
+    });
+
+    assert_eq!(
+        send_get(root.ports.http, "/api/tasks", &authorization),
+        Some((503, down.clone())),
+        "an authenticated proxied row answers the down 503 without dialing\nfixture stderr:\n{}",
+        boot.stderr()
+    );
+    let upgrade = format!("{authorization}{UPGRADE_HEADERS}");
+    assert_eq!(
+        send_get(root.ports.http, "/api/upgrade-probe", &upgrade),
+        Some((503, down)),
+        "an authenticated upgrade answers the down 503 without dialing"
+    );
+    for port in [root.ports.http, root.ports.websocket] {
+        let _ = send_get(port, "/ws", &upgrade);
+    }
+    assert_eq!(
+        get(root.ports.http, "/api/admin/startup-progress").map(|(status, _)| status),
+        Some(200),
+        "the native row still answers"
+    );
+    runtime.block_on(assert_never_dialed(&dialed, Duration::from_secs(1)));
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+}

@@ -20,6 +20,36 @@ from gobby.cli.runtime import CliRuntime
 from gobby.config.app import DaemonConfig
 from gobby.utils.env import E2E_ISOLATED_HOME_ENV
 
+STARTUP_PROGRESS_CORPUS = (
+    Path(__file__).resolve().parents[1] / "contracts" / "startup_progress.json"
+)
+
+
+def recorded_response(name: str) -> httpx.Response:
+    """Serve one recorded startup-progress response byte for byte."""
+    cases = json.loads(STARTUP_PROGRESS_CORPUS.read_text(encoding="utf-8"))["cases"]
+    response = next(case["response"] for case in cases if case["name"] == name)
+    headers = {"content-type": response["content_type"]}
+    if "retry_after" in response:
+        headers["retry-after"] = response["retry_after"]
+    return httpx.Response(
+        response["status"], content=response["body_bytes"].encode("utf-8"), headers=headers
+    )
+
+
+@pytest.fixture
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the poll's clock: sleeping advances monotonic time instead of waiting."""
+    elapsed = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(
+        daemon_start, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+    )
+
 
 @dataclass
 class RestartDaemon:
@@ -31,7 +61,9 @@ class RestartDaemon:
 
 
 @pytest.fixture
-def restart_daemon(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[RestartDaemon]:
+def restart_daemon(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: None
+) -> Iterator[RestartDaemon]:
     state = RestartDaemon()
 
     class Handler(BaseHTTPRequestHandler):
@@ -88,15 +120,6 @@ def restart_daemon(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[
     )
     monkeypatch.setattr(lifecycle, "daemon_auth_headers", lambda: {})
     monkeypatch.setattr(lifecycle, "_is_process_alive", lambda _pid: False)
-    elapsed = 0.0
-
-    def advance(seconds: float) -> None:
-        nonlocal elapsed
-        elapsed += seconds
-
-    monkeypatch.setattr(
-        daemon_start, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
-    )
     poll = daemon_start._poll_startup_progress
     monkeypatch.setattr(
         daemon_start,
@@ -193,6 +216,44 @@ def test_startup_poll_fails_fast_on_native_refusal(
     get.assert_called_once()
     captured = capsys.readouterr()
     assert f"Backend unavailable: {reason}" in captured.out + captured.err
+
+
+@pytest.mark.usefixtures("fake_clock")
+def test_poll_prints_steps_errors_and_background_tasks_from_recorded_rows(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    starting = recorded_response("steps_and_error")
+    done = recorded_response("done_recovery_ready")
+    get = MagicMock(side_effect=[starting, done])
+    monkeypatch.setattr(httpx, "get", get)
+
+    assert daemon_start._poll_startup_progress(1, max_wait=5) is True
+    assert get.call_count == 2
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    starting_row, done_row = starting.json(), done.json()
+    assert starting_row["errors"] and done_row["steps_scheduled"]
+    for step in [*starting_row["steps_completed"], *done_row["steps_completed"]]:
+        assert f"  + {step}" in output
+    for error in starting_row["errors"]:
+        assert f"  ! {error['subsystem']}: {error['error']}" in captured.err
+    assert "Background tasks:" in captured.out
+    for task in done_row["steps_scheduled"]:
+        assert f"  ~ {task}" in captured.out
+
+
+@pytest.mark.usefixtures("fake_clock")
+def test_poll_fails_fast_on_recorded_native_refusal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refused = recorded_response("refused_503")
+    get = MagicMock(return_value=refused)
+    monkeypatch.setattr(httpx, "get", get)
+
+    assert daemon_start._poll_startup_progress(1, max_wait=5) is False
+    get.assert_called_once()
+    reason = refused.json()["backend"]["refusal"]
+    assert f"  ! Backend unavailable: {reason}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

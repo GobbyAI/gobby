@@ -692,6 +692,298 @@ fn collection_listing_rejects_missing_collections_field() {
     assert!(request.starts_with("GET /collections HTTP/1.1"));
 }
 
+#[test]
+fn display_url_never_prints_userinfo_query_or_fragment() {
+    let inputs = [
+        "http://u:pa?ss@q:6333/",
+        "http://u:pa#ss@q:6333/",
+        "http://u:sentinel-pass-91ab@q:6333/x?k=sentinel-query-3d",
+    ];
+    let shown: Vec<String> = inputs.iter().map(|url| display_url(url)).collect();
+    let leaks: Vec<&String> = shown
+        .iter()
+        .filter(|text| {
+            ["pa", "ss@", "sentinel-pass-91ab", "sentinel-query-3d"]
+                .iter()
+                .any(|part| text.contains(part))
+        })
+        .collect();
+
+    assert!(
+        leaks.is_empty(),
+        "a shown URL holds part of the userinfo, query or fragment: {leaks:?}"
+    );
+    assert_eq!(
+        shown[2], "http://q:6333/x",
+        "a parsable URL keeps its scheme, host, port and path"
+    );
+}
+
+#[test]
+fn healthz_does_not_follow_redirects() {
+    let second = TcpListener::bind("127.0.0.1:0").expect("bind the redirect target");
+    let target = format!(
+        "http://{}/healthz",
+        second.local_addr().expect("local addr")
+    );
+    let (base, first) = serve_statuses(vec![(302, Some(target))]);
+
+    let status = healthz(&format!("{base}/"), Duration::from_secs(5)).map(|s| s.as_u16());
+
+    assert_eq!(
+        status.ok(),
+        Some(302),
+        "the redirect is returned, not followed"
+    );
+    second.set_nonblocking(true).expect("nonblocking");
+    assert!(
+        matches!(second.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "the redirect target saw no request"
+    );
+    let requests = first.join().expect("join the first listener");
+    assert_eq!(requests.len(), 1, "one request reached the first listener");
+}
+
+#[test]
+fn healthz_returns_the_status() {
+    let (base, server) = serve_statuses(vec![(200, None), (503, None)]);
+    let url = format!("{base}/");
+
+    let statuses = [
+        healthz(&url, Duration::from_secs(5))
+            .map(|s| s.as_u16())
+            .ok(),
+        healthz(&url, Duration::from_secs(5))
+            .map(|s| s.as_u16())
+            .ok(),
+    ];
+
+    assert_eq!(statuses, [Some(200), Some(503)], "each status is returned");
+    let requests = server.join().expect("join the listener");
+    assert_eq!(requests.len(), 2, "two requests reached the listener");
+    for request in &requests {
+        assert!(
+            request.starts_with("GET /healthz HTTP/1.1\r\n"),
+            "the request path is /healthz: {request}"
+        );
+    }
+}
+
+#[test]
+fn healthz_strips_every_trailing_slash_before_joining_the_path() {
+    let (base, server) = serve_statuses(vec![(200, None), (200, None)]);
+
+    for url in [format!("{base}/a//"), format!("{base}///")] {
+        let status = healthz(&url, Duration::from_secs(5)).map(|s| s.as_u16());
+        assert_eq!(status.ok(), Some(200), "{url} answered");
+    }
+
+    let requests = server.join().expect("join the listener");
+    let lines: Vec<&str> = requests
+        .iter()
+        .map(|request| request.lines().next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        lines,
+        ["GET /a/healthz HTTP/1.1", "GET /healthz HTTP/1.1"],
+        "every trailing slash is removed before healthz is joined"
+    );
+}
+
+#[test]
+fn healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url() {
+    const PROXY_VARS: [&str; 9] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "REQUEST_METHOD",
+    ];
+    let _lock = crate::config::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> = PROXY_VARS
+        .iter()
+        .map(|name| (*name, std::env::var_os(name)))
+        .collect();
+    let (origin_port, origin) = recording_listener();
+    let (proxy_port, proxy) = recording_listener();
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    // SAFETY: env mutation is serialized through TEST_ENV_LOCK and restored before the lock is
+    // released.
+    unsafe {
+        for name in PROXY_VARS {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("HTTP_PROXY", &proxy_url);
+        std::env::set_var("http_proxy", &proxy_url);
+    }
+    let urls = [
+        format!("http://sentinel-user:sentinel-pass-91ab@127.0.0.1:{origin_port}/"),
+        format!("http://127.0.0.1:{origin_port}/?k=sentinel-query-3d"),
+        format!("http://127.0.0.1:{origin_port}/"),
+    ];
+    let statuses: Vec<Option<u16>> = urls
+        .iter()
+        .map(|url| {
+            healthz(url, Duration::from_secs(5))
+                .map(|s| s.as_u16())
+                .ok()
+        })
+        .collect();
+    // SAFETY: still holding TEST_ENV_LOCK; restores the original values.
+    unsafe {
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+    let origin_requests = recorded(&origin);
+    let proxy_requests = recorded(&proxy);
+
+    assert_eq!(statuses, [Some(200); 3], "each probe answers 200");
+    assert_eq!(
+        origin_requests.len(),
+        2,
+        "the credential-bearing URLs went to the origin directly: {origin_requests:?}"
+    );
+    assert!(
+        origin_requests[0].starts_with("GET /healthz HTTP/1.1\r\n")
+            && origin_requests[0]
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: basic "),
+        "the userinfo URL reached the origin with its Authorization header: {}",
+        origin_requests[0]
+    );
+    assert!(
+        origin_requests[1].starts_with("GET /healthz?k=sentinel-query-3d HTTP/1.1\r\n"),
+        "the query is kept apart from the path: {}",
+        origin_requests[1]
+    );
+    assert_eq!(
+        proxy_requests.len(),
+        1,
+        "only the credential-free URL went through the proxy: {proxy_requests:?}"
+    );
+    assert!(
+        proxy_requests[0].starts_with(&format!(
+            "GET http://127.0.0.1:{origin_port}/healthz HTTP/1.1\r\n"
+        )),
+        "the proxy got the credential-free request: {}",
+        proxy_requests[0]
+    );
+    for request in &proxy_requests {
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            !request.contains("sentinel-user")
+                && !request.contains("sentinel-pass-91ab")
+                && !request.contains("sentinel-query-3d")
+                && !lower.contains("\r\nauthorization:"),
+            "the proxy saw a credential: {request}"
+        );
+    }
+}
+
+/// Accepts on `listener` until `deadline`, so a test whose client never connects fails on its
+/// assertion instead of hanging.
+fn accept_before(
+    listener: &TcpListener,
+    deadline: std::time::Instant,
+) -> Option<std::net::TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    while std::time::Instant::now() < deadline {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).ok()?;
+                return Some(stream);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Answers one request per entry with its status and optional `Location`, each within 10 s, and
+/// returns the requests it read.
+fn serve_statuses(
+    responses: Vec<(u16, Option<String>)>,
+) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the health listener");
+    let base = format!("http://{}", listener.local_addr().expect("local addr"));
+    let handle = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut requests = Vec::new();
+        for (status, location) in responses {
+            let Some(mut stream) = accept_before(&listener, deadline) else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Ok(request) = read_http_request(&mut stream) else {
+                break;
+            };
+            requests.push(request);
+            let location = location
+                .map(|target| format!("location: {target}\r\n"))
+                .unwrap_or_default();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} {}\r\n{location}content-length: 0\r\nconnection: close\r\n\r\n",
+                StatusCode::from_u16(status)
+                    .ok()
+                    .and_then(|status| status.canonical_reason())
+                    .unwrap_or("OK")
+            );
+        }
+        requests
+    });
+    (base, handle)
+}
+
+type Recorded = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A loopback listener that answers 200 to every request for 10 s and records each request
+/// before it answers.
+fn recording_listener() -> (u16, Recorded) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a recording listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let requests = Recorded::default();
+    let recorder = requests.clone();
+    thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while let Some(mut stream) = accept_before(&listener, deadline) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Ok(request) = read_http_request(&mut stream) else {
+                continue;
+            };
+            recorder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+    });
+    (port, requests)
+}
+
+fn recorded(requests: &Recorded) -> Vec<String> {
+    requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 fn spawn_qdrant_response(status: u16, body: Value) -> (String, RequestHandle) {
     spawn_json_response_with_status(status, body.to_string()).expect("spawn qdrant test server")
 }

@@ -67,11 +67,14 @@ def run_startup_content_sync(runner: GobbyRunner) -> None:
         sync_bundled_content_to_db,
     )
     from gobby.utils.dev import is_dev_mode
+    from gobby.worker.gate import current_content_steps
     from gobby.workflows.delivery_disposition import RuleDispositionMigrationError
     from gobby.workflows.imports import sync_imported_workflows
 
+    # A worker initialize request may skip the two optional steps; with no gate both run.
+    steps = current_content_steps()
     runner._dev_mode = is_dev_mode(Path.cwd())
-    if runner._dev_mode:
+    if runner._dev_mode and steps.sync_bundled:
         sync_result = sync_bundled_content_to_db(runner.database)
         total = sync_result["total_synced"]
         if total > 0:
@@ -79,7 +82,8 @@ def run_startup_content_sync(runner: GobbyRunner) -> None:
 
     # Files landed in registered main checkouts become active on restart in
     # both dev and installed mode. The importer logs and skips malformed files.
-    sync_imported_workflows(runner.database)
+    if steps.import_landed:
+        sync_imported_workflows(runner.database)
     # Skill folders under registered checkouts follow the same startup rule.
     sync_project_skills(runner.database)
 
@@ -191,6 +195,7 @@ def open_storage_and_config(
     runner._pending_tasks = set()
 
     runner.database = init_hub_database(runner.bootstrap_config)
+    _verify_worker_schema(runner.bootstrap_config.database_url)
     # Runs receive DB-default timestamps. Freeze eligibility on that same clock,
     # before services or HTTP admission, even when the daemon host clock differs.
     startup_clock = runner.database.fetchone("SELECT clock_timestamp() AS started_at")
@@ -293,6 +298,26 @@ def open_storage_and_config(
 
         add_span_storage_exporter(runner.span_storage, broadcast_callback=_broadcast_proxy)
         logger.debug("Local span storage exporter wired to OTel")
+
+
+def _verify_worker_schema(database_url: str | None) -> None:
+    """In the worker form, verify the schema the storage phase just applied.
+
+    The full runner verifies before create and runs this phase with no gate, so it returns at
+    once there. A verify refusal is a StartRefusal; any other schema contract error propagates.
+    """
+    from gobby.worker.gate import worker_gate_active
+
+    if not worker_gate_active():
+        return
+    from gobby.storage.schema_contract import SchemaVerifyRefusal, verify_schema
+
+    if database_url is None:
+        raise RuntimeError("bootstrap database_url is required for runtime authority")
+    try:
+        verify_schema(database_url)
+    except SchemaVerifyRefusal as exc:
+        raise StartRefusal(str(exc)) from exc
 
 
 def init_startup_content(runner: GobbyRunner) -> None:

@@ -2,7 +2,7 @@
 
 Each case runs a fresh interpreter. The driver patches the start's external dependencies
 and records which owner the entry point constructs. A marked start runs only the worker.
-An unmarked start runs only the full runner; that is the pre CP-RUNNER-CUT behavior.
+An unmarked start runs only the full runner.
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ DRIVER = textwrap.dedent(
         raise StartRefusal("driver stopped the full runner before it started")
 
 
-    async def serve_worker_only(boot):
+    async def serve_worker_only(boot, **_kwargs):
         record("worker-serve")
 
 
@@ -200,7 +200,7 @@ def test_marker_without_descriptor_exits_78_before_any_owner(tmp_path: Path) -> 
 
 
 def test_marker_absent_runs_only_the_full_runner(tmp_path: Path) -> None:
-    """pre CP-RUNNER-CUT: with no marker, the full runner is the one owner that is constructed."""
+    """With no marker, the full runner is the one owner that is constructed."""
     home, database_url = _write_home(tmp_path)
     result = _run_start(home, database_url, {}, pass_fds=())
     assert result.returncode == REFUSED_EXIT_CODE, result.stderr

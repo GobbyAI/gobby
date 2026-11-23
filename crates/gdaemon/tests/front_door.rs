@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::time::Instant;
 
 use axum::body::Body;
 use bytes::Bytes;
+use common::fixture_isolation::isolated_command;
 use common::{
     TIMEOUT, frame, head_has, local_non_loopback_ipv4, read_exact_into, refused_addr, self_signed,
     self_signed_settings, start_front_door, start_front_door_on, start_tls_front_door, tls_connect,
@@ -24,10 +26,12 @@ use gobby_daemon::front_door::auth::{
     AuthState, KeyIdentity, KeyResolver, PostgresKeyResolver, ResolveFuture,
 };
 use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::proxy;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::tls;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::serve::{bind, companion_addr, plaintext_allowed};
+use gobby_daemon::startup::StartForm;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1 as server_http1;
@@ -317,9 +321,8 @@ async fn resolver_error_is_503_and_missing_authority_refuses_start() {
     .expect("bootstrap");
     let (reader, writer) = std::io::pipe().expect("pipe");
     drop(writer);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+    let output = isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home.path())
         .arg("serve")
-        .env("GOBBY_HOME", home.path())
         .env("GOBBY_PARENT_FD", "0")
         .stdin(std::process::Stdio::from(reader))
         .output()
@@ -1157,7 +1160,7 @@ fn stop_native_fixture(process: &mut std::process::Child) {
 /// and wait until both ports accept.
 #[cfg(unix)]
 fn spawn_serve(parent_fd: Option<&str>, reader: std::io::PipeReader) -> (ServeChild, [u16; 2]) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let mut ports = Vec::new();
@@ -1179,12 +1182,10 @@ fn spawn_serve(parent_fd: Option<&str>, reader: std::io::PipeReader) -> (ServeCh
         ),
     )
     .expect("write bootstrap");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gdaemon"));
+    let mut command = isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home.path());
     command
         .arg("serve")
-        .env("GOBBY_HOME", home.path())
         .env("GOBBY_BACKEND_COMMAND", r#"["/bin/sleep","600"]"#)
-        .env_remove("GOBBY_PARENT_FD")
         .stdin(Stdio::from(reader));
     if let Some(fd) = parent_fd {
         command.env("GOBBY_PARENT_FD", fd);
@@ -1903,7 +1904,7 @@ impl Drop for TlsServe {
 /// `log`, and wait until both public ports accept; returns the captured stderr.
 #[cfg(unix)]
 fn spawn_tls_serve(home: &std::path::Path, ports: [u16; 2], log: &str) -> (TlsServe, String) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let log = home.join(log);
     // TLS transport tests use a node's PID claim, without a hub lease.
@@ -1915,11 +1916,9 @@ fn spawn_tls_serve(home: &std::path::Path, ports: [u16; 2], log: &str) -> (TlsSe
     )
     .expect("node bootstrap");
     let mut child = TlsServe(
-        Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+        isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home)
             .arg("serve")
-            .env("GOBBY_HOME", home)
             .env("GOBBY_BACKEND_COMMAND", r#"["/bin/sleep","600"]"#)
-            .env_remove("GOBBY_PARENT_FD")
             .stdin(Stdio::null())
             .stderr(Stdio::from(std::fs::File::create(&log).expect("log file")))
             .spawn()
@@ -2226,5 +2225,282 @@ async fn terminal_write_route_requires_loopback_and_the_current_token() {
         status,
         StatusCode::PAYLOAD_TOO_LARGE,
         "a body over the bound is refused"
+    );
+}
+
+/// Door A's routes: native health and the native startup-progress row.
+const NATIVE_DOOR_ROUTES: [(&str, RouteBackend); 2] = [
+    ("health", RouteBackend::Native),
+    ("startup_progress", RouteBackend::Native),
+];
+/// Door B's routes: health in Compare mode, whose native and proxied legs each forward.
+const COMPARE_DOOR_ROUTES: [(&str, RouteBackend); 1] = [("health", RouteBackend::Compare)];
+
+/// One request on a path that reaches the backend target, and how many dials it makes when the
+/// door forwards.
+struct ForwardingCase {
+    compare_door: bool,
+    path: &'static str,
+    upgrade: bool,
+    dials: usize,
+}
+
+/// Every forwarding path: a row with no entry, native health, the native router's fallback,
+/// Compare's two legs, and the upgrade fallback.
+const FORWARDING_CASES: [ForwardingCase; 5] = [
+    ForwardingCase {
+        compare_door: false,
+        path: "/api/tasks",
+        upgrade: false,
+        dials: 1,
+    },
+    ForwardingCase {
+        compare_door: false,
+        path: "/api/health",
+        upgrade: false,
+        dials: 1,
+    },
+    ForwardingCase {
+        compare_door: false,
+        path: "/api/health/unrouted-probe",
+        upgrade: false,
+        dials: 1,
+    },
+    ForwardingCase {
+        compare_door: true,
+        path: "/api/health",
+        upgrade: false,
+        dials: 2,
+    },
+    ForwardingCase {
+        compare_door: false,
+        path: "/api/upgrade-probe",
+        upgrade: true,
+        dials: 1,
+    },
+];
+
+/// A door on `target` with `routes` and `client`, whose resolver accepts [`TEST_API_KEY`].
+fn forwarding_door(
+    target: SocketAddr,
+    routes: &[(&str, RouteBackend)],
+    client: proxy::ProxyClient,
+) -> FrontDoor {
+    let resolver: Arc<dyn KeyResolver> = Arc::new(FixedResolver {
+        calls: Mutex::new(Vec::new()),
+        identity: Some(KeyIdentity {
+            user_id: "operator-user".into(),
+            machine_id: "node-machine".into(),
+            key_id: "operator-key".into(),
+        }),
+    });
+    let mut state = FrontDoorState::new(
+        target,
+        BackendState::Down,
+        Arc::new(
+            AuthState::new("boot-secret".into(), Some(resolver), Default::default())
+                .expect("auth state"),
+        ),
+    );
+    state.client = client;
+    let routes: BTreeMap<String, RouteBackend> = routes
+        .iter()
+        .map(|(name, backend)| ((*name).to_owned(), *backend))
+        .collect();
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    FrontDoor::new(state, table)
+}
+
+/// An authenticated GET of `path`, asking to upgrade to WebSocket when `upgrade`.
+fn forwarding_request(path: &str, upgrade: bool) -> Request<Body> {
+    let mut request = Request::get(path).header("authorization", format!("Bearer {TEST_API_KEY}"));
+    if upgrade {
+        request = request
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .header("sec-websocket-key", "AAAAAAAAAAAAAAAAAAAAAA==")
+            .header("sec-websocket-version", "13");
+    }
+    request.body(Body::empty()).expect("request")
+}
+
+/// The status, headers and collected body `door` answers `request` with.
+async fn door_answer(
+    door: &FrontDoor,
+    request: Request<Body>,
+) -> (StatusCode, hyper::HeaderMap, Bytes) {
+    let response = door
+        .handle(request, "127.0.0.1:1234".parse().expect("peer"), false)
+        .await;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, headers, body)
+}
+
+#[tokio::test]
+async fn no_worker_door_dials_nothing_on_any_forwarding_path() {
+    let (target, dialed) =
+        common::recording_listener("127.0.0.1:0".parse().expect("an ephemeral address")).await;
+    let native = forwarding_door(
+        target,
+        &NATIVE_DOOR_ROUTES,
+        proxy::client_for(StartForm::NoWorker),
+    );
+    let compare = forwarding_door(
+        target,
+        &COMPARE_DOOR_ROUTES,
+        proxy::client_for(StartForm::NoWorker),
+    );
+    let down = serde_json::json!({
+        "status": "unavailable",
+        "backend": {"state": "down", "target": target.to_string()},
+    });
+
+    for case in FORWARDING_CASES {
+        let door = if case.compare_door { &compare } else { &native };
+        let (status, headers, body) =
+            door_answer(door, forwarding_request(case.path, case.upgrade)).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{} (compare door: {}) answers the down 503 without dialing; it answered {:?}",
+            case.path,
+            case.compare_door,
+            String::from_utf8_lossy(&body)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+        assert_eq!(body, down, "{}", case.path);
+        if !case.compare_door && case.path == "/api/health" {
+            assert_eq!(headers["x-gobby-served-by"], "gdaemon");
+        }
+    }
+    let (status, _, body) = door_answer(
+        &native,
+        forwarding_request("/api/admin/startup-progress", false),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the native row answers: {:?}",
+        String::from_utf8_lossy(&body)
+    );
+
+    common::assert_never_dialed(&dialed, Duration::from_millis(200)).await;
+}
+
+#[tokio::test]
+async fn worker_door_still_forwards_on_every_path() {
+    let (target, dialed) =
+        common::recording_listener("127.0.0.1:0".parse().expect("an ephemeral address")).await;
+    let native = forwarding_door(target, &NATIVE_DOOR_ROUTES, proxy::client());
+    let compare = forwarding_door(target, &COMPARE_DOOR_ROUTES, proxy::client());
+
+    let mut expected = 0;
+    for case in FORWARDING_CASES {
+        let door = if case.compare_door { &compare } else { &native };
+        let (status, _, body) =
+            door_answer(door, forwarding_request(case.path, case.upgrade)).await;
+        expected += case.dials;
+        assert_eq!(
+            (status, body.as_ref()),
+            (StatusCode::OK, b"recorded".as_slice()),
+            "{} (compare door: {}) answers the backend target's answer",
+            case.path,
+            case.compare_door
+        );
+        assert_eq!(
+            dialed.load(std::sync::atomic::Ordering::SeqCst),
+            expected,
+            "{} (compare door: {}) dialed the target {} time(s)",
+            case.path,
+            case.compare_door,
+            case.dials
+        );
+    }
+}
+
+/// The text of the item `signature` opens in `source`, through the first closing brace at
+/// column zero after it.
+fn item_text<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("the source has {signature}"));
+    let rest = &source[start..];
+    let end = rest.find("\n}\n").map_or(rest.len(), |end| end + 3);
+    &rest[..end]
+}
+
+#[test]
+fn backend_dials_follow_the_start_form_check() {
+    for (source, signature, dial) in [
+        (
+            include_str!("../src/front_door/proxy.rs"),
+            "pub async fn try_forward(",
+            ".http.request(",
+        ),
+        (
+            include_str!("../src/front_door/ws.rs"),
+            "pub async fn splice(",
+            "TcpStream::connect(",
+        ),
+    ] {
+        let text: String = item_text(source, signature).split_whitespace().collect();
+        let dialed = text
+            .find(dial)
+            .unwrap_or_else(|| panic!("{signature} dials the target with {dial}"));
+        let checked = text.find("state.client.forwards()");
+        assert!(
+            checked.is_some_and(|checked| checked < dialed),
+            "{signature} checks the client's start form before {dial}"
+        );
+    }
+}
+
+/// The parenthesized argument list `source` opens with, through its matching close.
+fn call_arguments(source: &str) -> &str {
+    let mut depth = 0_usize;
+    for (index, character) in source.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[..=index];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("the argument list closes")
+}
+
+#[test]
+fn no_worker_transport_gets_no_backend_token() {
+    let source = include_str!("../src/serve.rs");
+    let calls: Vec<usize> = source
+        .match_indices("NativeWs::new(")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "serve.rs builds one native WebSocket transport"
+    );
+    let arguments: String = call_arguments(&source[calls[0] + "NativeWs::new".len()..])
+        .split_whitespace()
+        .collect();
+    let token: String = "(form == StartForm::Worker).then(|| state.write_token.clone())"
+        .split_whitespace()
+        .collect();
+    assert!(
+        arguments.contains(&token),
+        "the transport holds the backend token only in the worker form: NativeWs::new{arguments}"
     );
 }

@@ -97,45 +97,42 @@ where
     serializer.serialize_str(&redact_database_url(database_url))
 }
 
+const REDACTED_DATABASE_URL: &str = "<redacted database url>";
+
+/// Prints a `postgres`/`postgresql` URI as scheme, host part and path; anything else (keyword
+/// DSNs, whitespace, an `@` past the authority, a host part not `host[:port]`) is the marker.
 pub fn redact_database_url(database_url: &str) -> String {
-    let without_fragment = database_url
-        .split_once('#')
-        .map_or(database_url, |(head, _)| head);
-    let without_query = without_fragment
-        .split_once('?')
-        .map_or(without_fragment, |(head, _)| head);
-    if let Some((scheme, rest)) = without_query.split_once("://") {
-        let host_and_path = rest
-            .rsplit_once('@')
-            .map_or(rest, |(_, host_and_path)| host_and_path);
-        format!("{scheme}://{host_and_path}")
-    } else {
-        redact_keyword_database_url(without_query)
-    }
+    printable_postgres_uri(database_url.trim()).unwrap_or_else(|| REDACTED_DATABASE_URL.into())
 }
 
-fn redact_keyword_database_url(database_url: &str) -> String {
-    crate::libpq::split_keyword_dsn_tokens(database_url)
-        .into_iter()
-        .map(|token| {
-            let Some((key, _value)) = token.split_once('=') else {
-                return token.to_string();
-            };
-            if is_sensitive_keyword_dsn_key(key) {
-                format!("{key}=<redacted>")
-            } else {
-                token.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+fn printable_postgres_uri(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let postgres = ["postgres", "postgresql"].contains(&scheme.to_ascii_lowercase().as_str());
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host_part = authority.rsplit('@').next().unwrap_or_default();
+    let path = tail.split(['?', '#']).next().unwrap_or_default();
+    let clean = !uri.contains(char::is_whitespace) && !tail.contains('@');
+    let printable = postgres && clean && is_host_port(host_part);
+    printable.then(|| format!("{scheme}://{host_part}{path}"))
 }
 
-fn is_sensitive_keyword_dsn_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "password" | "passfile" | "sslpassword"
-    )
+/// `host` or `host:digits`, where `host` is a name run or a bracketed IPv6 literal.
+fn is_host_port(host_part: &str) -> bool {
+    let host_end = host_part.find(':').unwrap_or(host_part.len());
+    let (host_ok, port) = match host_part.strip_prefix('[').and_then(|b| b.split_once(']')) {
+        Some((ip6, port)) => (is_run(ip6, char::is_ascii_hexdigit, ":."), port),
+        None => {
+            let (host, port) = host_part.split_at(host_end);
+            (is_run(host, char::is_ascii_alphanumeric, "-._%"), port)
+        }
+    };
+    let is_port = |digits: &str| is_run(digits, char::is_ascii_digit, "");
+    host_ok && (port.is_empty() || port.strip_prefix(':').is_some_and(is_port))
+}
+
+/// Non-empty, with every char matching `base` or listed in `extra`.
+fn is_run(text: &str, base: fn(&char) -> bool, extra: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| base(&c) || extra.contains(c))
 }
 
 /// Why a modality capability (transcription, translation, vision, or a daemon
@@ -164,7 +161,7 @@ pub enum ModalityDegradationReason {
     TranscriptionError,
     /// Translation was attempted and failed.
     TranslationError,
-    /// Translation support is not compiled in or configured.
+    /// Translation is not compiled in or configured.
     TranslationUnavailable,
     /// Vision extraction was attempted and failed.
     VisionError,
@@ -381,19 +378,122 @@ mod tests {
         assert!(!encoded.contains("frag"));
     }
 
-    #[test]
-    fn keyword_database_url_redacts_sensitive_values_case_insensitively() {
-        let redacted = redact_database_url(
-            "host=localhost user=app PASSWORD='secret value' dbname=gobby sslpassword=topsecret",
-        );
+    /// Each input that does not redact to exactly `marker`, or whose output holds a sentinel.
+    fn marker_misses(inputs: &[&str], marker: &str, sentinels: &[&str]) -> Vec<String> {
+        inputs
+            .iter()
+            .map(|input| (input, redact_database_url(input)))
+            .filter(|(_, out)| out != marker || sentinels.iter().any(|s| out.contains(s)))
+            .map(|(input, out)| format!("{input:?} gave {out:?}"))
+            .collect()
+    }
 
-        assert!(redacted.contains("host=localhost"));
-        assert!(redacted.contains("user=app"));
-        assert!(redacted.contains("dbname=gobby"));
-        assert!(redacted.contains("PASSWORD=<redacted>"));
-        assert!(redacted.contains("sslpassword=<redacted>"));
-        assert!(!redacted.contains("secret value"));
-        assert!(!redacted.contains("topsecret"));
+    /// Each `(input, expected)` pair that does not redact to exactly `expected`.
+    fn print_misses(cases: &[(&str, &str)]) -> Vec<String> {
+        cases
+            .iter()
+            .map(|(input, expected)| (input, expected, redact_database_url(input)))
+            .filter(|(_, expected, out)| out != *expected)
+            .map(|(input, _, out)| format!("{input:?} gave {out:?}"))
+            .collect()
+    }
+
+    #[test]
+    fn database_url_redaction_never_echoes_combined_sentinels() {
+        let guards = [
+            (
+                "postgresql://gobby@db.internal:5432/gobby",
+                "postgresql://db.internal:5432/gobby",
+            ),
+            ("POSTGRES://u:pw@db/gobby", "POSTGRES://db/gobby"),
+        ];
+        assert_eq!(print_misses(&guards), Vec::<String>::new());
+        let inputs = [
+            "postgresql://u:pw@db/gobby?sslpassword=left@right",
+            "host=db password=left://right",
+            "password = left=right",
+        ];
+        let misses = marker_misses(&inputs, "<redacted database url>", &["left", "right", "pw"]);
+        assert_eq!(misses, Vec::<String>::new());
+    }
+
+    #[test]
+    fn database_url_with_an_at_after_the_authority_is_the_marker() {
+        let inputs = [
+            "postgresql://u:p@ss/word@h/db",
+            "postgresql://u:p@a?b@h/db",
+            "postgresql://h/db#frag@x",
+        ];
+        let misses = marker_misses(&inputs, "<redacted database url>", &["word", "ss", "frag"]);
+        assert_eq!(misses, Vec::<String>::new());
+    }
+
+    #[test]
+    fn database_url_whose_host_is_not_host_or_host_port_is_the_marker() {
+        let inputs = ["postgresql://gobby:secretpw/gobby", "postgresql://u:pa/ss"];
+        let misses = marker_misses(&inputs, "<redacted database url>", &["secretpw", "pa"]);
+        assert_eq!(misses, Vec::<String>::new());
+    }
+
+    #[test]
+    fn database_url_host_forms_that_print() {
+        let cases = [
+            ("postgres://u:p@ss@h/db", "postgres://h/db"),
+            ("POSTGRESQL://u:pw@h", "POSTGRESQL://h"),
+            ("postgresql://h:5432/db", "postgresql://h:5432/db"),
+            (
+                "postgresql://u:pw@[::1]:5432/db",
+                "postgresql://[::1]:5432/db",
+            ),
+            ("  postgresql://u:pw@h/db", "postgresql://h/db"),
+        ];
+        assert_eq!(print_misses(&cases), Vec::<String>::new());
+    }
+
+    #[test]
+    fn database_url_with_a_userinfo_that_does_not_split_cleanly_is_the_marker() {
+        let inputs = [
+            "postgresql://u:pa?ss@h/db",
+            "postgresql://u:pa#ss@h/db",
+            "postgresql://u:pa/ss@h/db",
+        ];
+        let misses = marker_misses(&inputs, "<redacted database url>", &["pa", "ss"]);
+        assert_eq!(misses, Vec::<String>::new());
+    }
+
+    #[test]
+    fn database_url_of_another_shape_is_the_marker() {
+        let inputs = [
+            "mysql://u:pw@h/db",
+            "postgresqlx://h/db",
+            "postgresql:///gobby",
+            "postgresql://u:pw@/gobby",
+            "host=h dbname=gobby",
+            "",
+        ];
+        let misses = marker_misses(&inputs, "<redacted database url>", &[]);
+        assert_eq!(misses, Vec::<String>::new());
+    }
+
+    #[test]
+    fn database_url_with_whitespace_is_the_marker() {
+        let inputs = [
+            "postgresql://u:pw@h/db password=secret",
+            "postgresql://h/db password='a b'",
+            "postgresql://h/db sslpassword=topsecret",
+        ];
+        let sentinels = ["pw", "password", "secret"];
+        let misses = marker_misses(&inputs, "<redacted database url>", &sentinels);
+        assert_eq!(misses, Vec::<String>::new());
+    }
+
+    #[test]
+    fn keyword_database_url_is_the_marker() {
+        let inputs =
+            ["host=localhost user=app PASSWORD='secret value' dbname=gobby sslpassword=topsecret"];
+        let sentinels = ["secret value", "topsecret"];
+        let misses = marker_misses(&inputs, "<redacted database url>", &sentinels);
+        assert_eq!(misses, Vec::<String>::new());
     }
 
     #[test]
@@ -408,11 +508,13 @@ mod tests {
         };
 
         let encoded = serde_json::to_string(&conflict).expect("serialize hub conflict");
+        let value: serde_json::Value = serde_json::from_str(&encoded).expect("parse hub conflict");
 
-        assert!(encoded.contains("host=standalone"));
-        assert!(encoded.contains("password=<redacted>"));
-        assert!(encoded.contains("PASSFILE=<redacted>"));
-        assert!(!encoded.contains("secret"));
-        assert!(!encoded.contains("/tmp/pgpass"));
+        let urls = &value["HubConflict"];
+        assert_eq!(urls["existing_database_url"], "<redacted database url>");
+        assert_eq!(urls["daemon_database_url"], "<redacted database url>");
+        for sentinel in ["secret", "/tmp/pgpass", "standalone", "HOST=daemon"] {
+            assert!(!encoded.contains(sentinel), "{encoded} leaked {sentinel:?}");
+        }
     }
 }

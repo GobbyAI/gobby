@@ -1,8 +1,8 @@
-"""Private worker wire protocol, version 1 (R0 design 5.1 to 5.5, 5.13).
+"""Private worker wire protocol, version 1 (docs/contracts/worker-protocol.md).
 
 Every request and response is UTF-8 JSON bytes. ``decode_request`` reads a request and
-checks its envelope (guard steps 1 to 4 of design 5.6). ``encode_response`` writes a
-response in canonical form (design 5.3). The facade applies the rest of the guard order.
+checks its envelope (the first four steps of the guard order). ``encode_response`` writes a
+response in canonical form. The facade applies the rest of the guard order.
 
 This module imports ``phase_ids`` and ``encode`` only, so the live runner never loads it.
 """
@@ -78,7 +78,7 @@ CONSTRUCTION_COMMANDS: Final[tuple[Command, ...]] = (Command.HANDSHAKE, Command.
 
 
 class ErrorCode(StrEnum):
-    """The ten error codes. ``op_failed`` is the server-fault code (R31)."""
+    """The ten error codes. ``op_failed`` is the server-fault code."""
 
     INVALID_REQUEST = "invalid_request"
     PROTOCOL_MISMATCH = "protocol_mismatch"
@@ -92,7 +92,7 @@ class ErrorCode(StrEnum):
     OP_FAILED = "op_failed"
 
 
-# Fixed text per code (design 5.13). ``op_failed`` has no entry: it carries the failure text.
+# Fixed text per code. ``op_failed`` has no entry: it carries the failure text.
 MESSAGES: Mapping[ErrorCode, str] = MappingProxyType(
     {
         ErrorCode.INVALID_REQUEST: "invalid request",
@@ -111,7 +111,7 @@ _PHASE_VALUES: Final = frozenset(phase.value for phase in InitPhase)
 
 
 def cap_message(text: str) -> str:
-    """Truncate a message to ``MAX_MESSAGE_CHARS`` (GF-10)."""
+    """Truncate a message to ``MAX_MESSAGE_CHARS``."""
     return text[:MAX_MESSAGE_CHARS]
 
 
@@ -149,7 +149,7 @@ class ProtocolError(Exception):
 
 
 class Request(BaseModel):
-    """The request envelope (design 5.2). Strict and closed: any other key is refused."""
+    """The request envelope. Strict and closed: any other key is refused."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -161,7 +161,7 @@ class Request(BaseModel):
 
 
 class HandshakeBody(BaseModel):
-    """Body of ``handshake``: exactly one non-empty credential (design 5.5)."""
+    """Body of ``handshake``: exactly one non-empty credential."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -169,11 +169,17 @@ class HandshakeBody(BaseModel):
 
 
 class InitializeBody(BaseModel):
-    """Body of ``initialize``: exactly one known phase value (design 5.6, step 10)."""
+    """Body of ``initialize``: one known phase value.
+
+    ``sync_bundled`` and ``import_landed`` select the optional startup_content steps; an
+    absent member runs its step. Either member on another phase is refused.
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     phase: str
+    sync_bundled: bool = True
+    import_landed: bool = True
 
     @field_validator("phase")
     @classmethod
@@ -182,9 +188,16 @@ class InitializeBody(BaseModel):
             raise ValueError("not an init phase")
         return value
 
+    @model_validator(mode="after")
+    def _members_on_startup_content_only(self) -> InitializeBody:
+        members = self.model_fields_set & {"sync_bundled", "import_landed"}
+        if members and self.phase != InitPhase.STARTUP_CONTENT:
+            raise ValueError("a startup_content member on another phase")
+        return self
+
 
 class InvokeBody(BaseModel):
-    """Body of ``invoke``: an op name and its parameters (design 5.9)."""
+    """Body of ``invoke``: an op name and its parameters."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -202,7 +215,7 @@ class ErrorBody(BaseModel):
 
 
 class InitializeResult(BaseModel):
-    """The ``result`` of a phase response (design 5.7). Every key is always present."""
+    """The ``result`` of a phase response. Every key is always present."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -214,7 +227,7 @@ class InitializeResult(BaseModel):
 
 
 class HandshakeResult(BaseModel):
-    """The ``result`` of a handshake response (design 5.5)."""
+    """The ``result`` of a handshake response."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -225,7 +238,7 @@ class HandshakeResult(BaseModel):
 
 
 class Response(BaseModel):
-    """A response envelope: exactly one of ``result`` or ``error`` (design 5.3).
+    """A response envelope: exactly one of ``result`` or ``error``.
 
     Presence is decided on the input keys, so a ``result`` of ``0`` or ``null`` is valid.
     An ``error`` of ``null`` counts as absent.
@@ -275,7 +288,7 @@ def error_response(
 
 
 def encode_response(response: Response) -> bytes:
-    """Canonical bytes of ``response`` (design 5.3).
+    """Canonical bytes of ``response``.
 
     The payload is already JSON-compatible, so it goes through ``canonical_bytes`` only.
     ``encode_value`` is not applied here: it refuses the ``_type`` keys that encoded results
@@ -312,7 +325,7 @@ def echo_fields(parsed: Mapping[str, object]) -> tuple[int | None, str | None]:
 
 
 def decode_request(raw: bytes) -> Request:
-    """Read ``raw`` as a request envelope (design 5.6, steps 1 to 4).
+    """Read ``raw`` as a request envelope: the first four steps of the guard order.
 
     Raises ``ProtocolError(INVALID_REQUEST)`` when the bytes exceed ``DOMAIN_OP_MAX_REQUEST_BYTES``
     (nothing is parsed, so no echo), when they are not UTF-8 JSON with an object at the top

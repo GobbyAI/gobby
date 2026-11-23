@@ -1,0 +1,31 @@
+{
+  "schema": "startup-content-corpus",
+  "schema_version": 1,
+  "python_source": "src/gobby/runner_init/storage.py:62-91, :298-308",
+  "recorder": "scripts/port/record_startup_progress.py",
+  "cases": [
+    {
+      "name": "dev_on",
+      "dev_mode": true,
+      "calls": [
+        "bundled",
+        "import",
+        "project_skills",
+        "migration",
+        "prompt_manager(dev_mode=true)",
+        "skill_manager"
+      ]
+    },
+    {
+      "name": "dev_off",
+      "dev_mode": false,
+      "calls": [
+        "import",
+        "project_skills",
+        "migration",
+        "prompt_manager(dev_mode=false)",
+        "skill_manager"
+      ]
+    }
+  ]
+}

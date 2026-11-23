@@ -1,8 +1,8 @@
-"""Protocol tests for the private worker wire format (WP-2, R2a red).
+"""Protocol tests for the private worker wire format.
 
 Every request and response is bytes, as the Rust client sends and reads them.
-The corpus in tests/contracts/worker_protocol.json is the frozen contract
-(design section 5.13). The 16 MiB and 64 KiB bounds are built here, not stored.
+The corpus in tests/contracts/worker_protocol.json is the frozen contract for
+those bytes. The 16 MiB and 64 KiB bounds are built here, not stored.
 """
 
 from __future__ import annotations
@@ -180,7 +180,10 @@ def placeholder_text() -> str:
 
 
 def expected_bytes(response: str) -> bytes:
-    """Substitute the R9 placeholder. A corpus with a literal identity object fails here."""
+    """Substitute the ``$schema_identity`` placeholder.
+
+    A corpus with a literal identity object fails here.
+    """
     assert '"schema_identity":{' not in response, "corpus carries a literal schema identity"
     return response.replace('"$schema_identity"', placeholder_text()).encode("utf-8")
 
@@ -286,7 +289,7 @@ async def test_construction_over_64k_is_refused() -> None:
     refused = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=fake_create())
     reply = await send(refused, pad(handshake, MAX_REQUEST_BYTES + 1))
     assert error_code(reply) == "invalid_request"
-    # The refusal still echoes the valid generation and operation id (R43).
+    # The refusal still echoes the valid generation and operation id.
     assert reply["generation"] == GENERATION
     assert reply["operation_id"] == "7:1"
     # The refused handshake bound nothing, so a normal one still binds.
@@ -473,7 +476,7 @@ async def test_generation_zero_refused() -> None:
 
 async def test_envelope_integers_are_wire_bounded() -> None:
     # A generation past the wire range is invalid_request: no generation is echoed, and
-    # nothing binds (R54).
+    # nothing binds.
     facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=fake_create())
     too_big = envelope(
         "handshake", {"credential": CREDENTIAL}, generation=2**64, operation_id="7:1"
@@ -558,3 +561,35 @@ def test_canonical_response_bytes() -> None:
         texts += [vector["response_bytes"] for vector in version["responses"]]
         for text in texts:
             assert canonical(json.loads(text)) == text, text
+
+
+INVALID_REQUEST_ERROR = {"code": "invalid_request", "message": FIXED_MESSAGES["invalid_request"]}
+CONTENT_MEMBERS = ("sync_bundled", "import_landed")
+
+
+async def _bound_facade() -> WorkerFacade:
+    facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=fake_create())
+    bound = await send(facade, handshake_bytes())
+    assert "result" in bound, bound
+    return facade
+
+
+@pytest.mark.parametrize("member", CONTENT_MEMBERS)
+@pytest.mark.parametrize("phase", [phase for phase in PHASES if phase != "startup_content"])
+async def test_member_on_other_phase_is_invalid_request(phase: str, member: str) -> None:
+    facade = await _bound_facade()
+    reply = await send(facade, envelope("initialize", {"phase": phase, member: False}))
+
+    assert reply.get("error") == INVALID_REQUEST_ERROR, reply
+    assert "result" not in reply
+
+
+@pytest.mark.parametrize("member", CONTENT_MEMBERS)
+@pytest.mark.parametrize("value", [0, "false", None], ids=["zero", "string", "null"])
+async def test_members_must_be_strict_booleans(member: str, value: object) -> None:
+    facade = await _bound_facade()
+    body = {"phase": "startup_content", member: value}
+    reply = await send(facade, envelope("initialize", body))
+
+    assert reply.get("error") == INVALID_REQUEST_ERROR, reply
+    assert "result" not in reply

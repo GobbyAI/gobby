@@ -1,4 +1,4 @@
-"""Runner side of the in-frame phase gate (R0 design 5.7).
+"""Runner side of the in-frame phase gate (docs/contracts/worker-protocol.md, phases).
 
 Stdlib only, because the live runner imports this module from GobbyRunner.create. With no
 gate active in the current context, every phase_scope returns at once and changes nothing,
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
+from dataclasses import dataclass
 from types import TracebackType
 
 from gobby.worker.phase_ids import InitPhase
@@ -16,11 +17,20 @@ from gobby.worker.phase_ids import InitPhase
 _ACTIVE: ContextVar[PhaseGate | None] = ContextVar("gobby_worker_phase_gate", default=None)
 
 
+@dataclass(frozen=True, slots=True)
+class ContentSteps:
+    """The optional startup_content steps an initialize request runs. Both run by default."""
+
+    sync_bundled: bool = True
+    import_landed: bool = True
+
+
 class PhaseGate:
     """State shared by one PhaseDriver and the single create task it runs."""
 
     def __init__(self) -> None:
         loop = asyncio.get_running_loop()
+        self.content_steps = ContentSteps()
         self.owner: object | None = None
         self.parked: InitPhase | None = None
         self.completed: list[InitPhase] = []
@@ -66,7 +76,8 @@ class _PhaseScope:
         if exc is None:
             gate.completed.append(self._phase)
         else:
-            # Set before the exception reaches create's rollback (ruling R5).
+            # Set before the exception reaches create's rollback, so the rollback sees the
+            # gate already unusable.
             gate.failure = (self._phase, exc)
             gate.unusable = True
         gate.changed.set()
@@ -76,3 +87,14 @@ class _PhaseScope:
 def phase_scope(phase: InitPhase, owner: object) -> _PhaseScope:
     """Wrap one phase body of GobbyRunner.create. A no-op unless a gate is active."""
     return _PhaseScope(phase, owner)
+
+
+def current_content_steps() -> ContentSteps:
+    """The startup_content steps of the active gate. With no gate, both steps run."""
+    gate = _ACTIVE.get()
+    return ContentSteps() if gate is None else gate.content_steps
+
+
+def worker_gate_active() -> bool:
+    """Whether a worker phase gate is active in the current context."""
+    return _ACTIVE.get() is not None

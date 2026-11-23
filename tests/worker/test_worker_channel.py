@@ -21,7 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from gobby.agents.constants import GOBBY_AGENT_API_TOKEN, IDENTITY_ENV_VARS
-from gobby.runner import main
+from gobby.runner import main, run_gobby
 from gobby.runner_init import StartRefusal
 from gobby.storage.schema_contract import expected_schema_identity
 from gobby.worker.channel import (
@@ -150,7 +150,7 @@ def _serve_only(
 ) -> Coroutine[None, None, None]:
     """Stand in for run_gobby: a marked start goes straight to serving its channel."""
     assert worker is not None, "a marked start reached run_gobby without its worker boot"
-    return serve_worker(worker)
+    return serve_worker(worker, config_path=config_path, verbose=verbose)
 
 
 @UNIX_MARKED_START
@@ -265,6 +265,81 @@ async def test_serve_worker_answers_a_handshake_over_the_channel() -> None:
     assert reply is not None, "the channel closed before a reply frame arrived"
     envelope = json.loads(reply)
     assert envelope["result"]["protocol_version"] == 1
+
+
+class _FactoryResultRan(RuntimeError):
+    """Raised by the create a recording factory returns, so its reply names that create."""
+
+
+def _initialize_request(phase: str) -> bytes:
+    envelope = {
+        "protocol_version": 1,
+        "generation": 7,
+        "operation_id": "7:2",
+        "command": "initialize",
+        "body": {"phase": phase},
+    }
+    return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+
+
+async def test_serve_worker_builds_the_runner_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[tuple[Path | None, bool]] = []
+
+    async def recorded_create() -> object:
+        raise _FactoryResultRan("the recorded factory's create ran")
+
+    def recording_factory(
+        config_path: Path | None, verbose: bool
+    ) -> Callable[[], Coroutine[None, None, object]]:
+        built.append((config_path, verbose))
+        return recorded_create
+
+    monkeypatch.setattr("gobby.worker.facade.runner_create_factory", recording_factory)
+    parent, child = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=parent)
+    serve = asyncio.create_task(
+        serve_worker(WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL))
+    )
+    try:
+        bound = await _send_and_read_reply(reader, writer, _handshake_request(CREDENTIAL))
+        reply = await _send_and_read_reply(
+            reader, writer, _initialize_request("storage_and_config")
+        )
+    finally:
+        writer.close()
+        async with asyncio.timeout(REPLY_TIMEOUT_SECONDS):
+            await serve
+
+    assert bound is not None and reply is not None, "the channel closed before a reply frame"
+    assert built == [(None, False)]
+    result = json.loads(reply)["result"]
+    assert result["message"] == "the recorded factory's create ran"
+    assert result["error_type"] == "_FactoryResultRan"
+
+
+async def test_run_gobby_passes_config_path_and_verbose(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    served: list[tuple[WorkerBoot, Path | None, bool]] = []
+
+    async def recording_serve(
+        boot: WorkerBoot, *, config_path: Path | None = None, verbose: bool = False
+    ) -> None:
+        served.append((boot, config_path, verbose))
+
+    # run_gobby reads this temporary bootstrap before its worker branch, never the real one.
+    config_path = tmp_path / "bootstrap.yaml"
+    config_path.write_text(
+        f"database_url: postgresql://localhost/gobby\nfiles_home: {tmp_path / 'files'}\n",
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", recording_serve)
+    boot = WorkerBoot(channel_fd=UNUSED_DESCRIPTOR, credential=CREDENTIAL)
+
+    await run_gobby(config_path=config_path, verbose=True, worker=boot)
+
+    assert served == [(boot, config_path, True)]
 
 
 def _recording_integers(values: list[int]) -> Callable[[str], int]:

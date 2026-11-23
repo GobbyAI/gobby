@@ -11,3 +11,5 @@ pub mod worker_handshake;
 
 #[cfg(unix)]
 pub mod backend;
+#[cfg(unix)]
+pub mod worker_phases;

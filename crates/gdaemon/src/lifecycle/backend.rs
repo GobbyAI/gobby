@@ -133,6 +133,8 @@ pub struct BackendSupervisor {
     generations: GenerationSource,
     /// A test's hold on the marker read after each exit; production sets none.
     exit_read_hold: Option<ExitReadHold>,
+    /// False when the lifetime holds the lease and runs its services with no backend child.
+    spawns: bool,
 }
 
 impl BackendSupervisor {
@@ -167,6 +169,7 @@ impl BackendSupervisor {
             mode,
             generations: GenerationSource::default(),
             exit_read_hold: None,
+            spawns: true,
         }
     }
 
@@ -330,6 +333,9 @@ impl BackendSupervisor {
             !self.config.report_interval.is_zero(),
             "report interval must be positive"
         );
+        if !self.spawns {
+            return self.hold_without_child(shutdown, pulse).await;
+        }
         let mut markers =
             IntentMarker::new(&self.config.home).with_hold(self.exit_read_hold.clone());
         let mut crashes = 0u32;

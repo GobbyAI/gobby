@@ -1,6 +1,6 @@
 """Facade side of the phase gate: PhaseDriver runs GobbyRunner.create one phase at a time.
 
-create runs as one task whose context carries the gate (R0 design 5.7). Each initialize call
+create runs as one task whose context carries the gate. Each initialize call
 releases one phase's permit, then waits until create parks at the next phase scope, finishes,
 or fails. Importing this module loads no runner code: gobby.runner and gobby.runner_init load
 only inside the functions that need them.
@@ -16,22 +16,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from gobby.worker.gate import _ACTIVE, PhaseGate
+from gobby.worker.gate import _ACTIVE, ContentSteps, PhaseGate
 from gobby.worker.phase_ids import PHASE_ORDER, InitPhase, PhaseStatus
 
 _MESSAGE_LIMIT: Final = 2048
-# A create that returns before every phase scope ran (R55). No exception exists for it, so its
+# A create that returns before every phase scope ran. No exception exists for it, so its
 # error type is this fixed name.
 _EARLY_RETURN_MESSAGE: Final = "create returned before every phase ran"
 _EARLY_RETURN_TYPE: Final = "IncompleteCreate"
-# A create that parks at a phase scope the order does not allow (R63).
+# A create that parks at a phase scope the order does not allow.
 _OUT_OF_ORDER_MESSAGE: Final = "create entered a phase out of order"
 _OUT_OF_ORDER_TYPE: Final = "PhaseOrderViolation"
 
 
 @dataclass(frozen=True, slots=True)
 class PhaseOutcome:
-    """The answer to an initialize call that ran a phase (design 5.7)."""
+    """The answer to an initialize call that ran a phase."""
 
     status: PhaseStatus
     next_phase: InitPhase | None
@@ -54,7 +54,7 @@ OUT_OF_ORDER: Final = _Sentinel("OUT_OF_ORDER")
 def runner_create_factory(
     config_path: Path | None, verbose: bool
 ) -> Callable[[], Coroutine[Any, Any, object]]:
-    """Return the zero-argument factory that runs the real GobbyRunner.create (GF-20).
+    """Return the zero-argument factory that runs the real GobbyRunner.create.
 
     The runner import happens here, so importing the worker package never loads the runner.
     """
@@ -91,8 +91,13 @@ class PhaseDriver:
     def owner(self) -> object | None:
         return self._gate.owner
 
-    async def initialize(self, phase: InitPhase) -> PhaseOutcome | _Sentinel:
-        """Run one phase. Returns a PhaseOutcome, or UNUSABLE, or OUT_OF_ORDER."""
+    async def initialize(
+        self, phase: InitPhase, steps: ContentSteps = ContentSteps()
+    ) -> PhaseOutcome | _Sentinel:
+        """Run one phase. Returns a PhaseOutcome, or UNUSABLE, or OUT_OF_ORDER.
+
+        ``steps`` selects the optional startup_content steps; it is read only by that phase.
+        """
         async with self._lock:
             if self._gate.unusable:
                 return UNUSABLE
@@ -101,6 +106,9 @@ class PhaseDriver:
             if self._task is None:
                 self._task = self._start_create()
             task = self._task
+            if phase is InitPhase.STARTUP_CONTENT:
+                # Set before the permit is released, so the phase body reads these steps.
+                self._gate.content_steps = steps
             permit = self._gate.permits[phase]
             if not permit.done():
                 permit.set_result(None)
@@ -143,7 +151,7 @@ class PhaseDriver:
                     if phase is PHASE_ORDER[-1] and gate.completed == list(PHASE_ORDER):
                         self._next += 1
                         return PhaseOutcome(PhaseStatus.READY, None, None, None)
-                    # create returned before every phase scope ran (R55): this phase fails, and
+                    # create returned before every phase scope ran: this phase fails, and
                     # the facade is unusable from here on.
                     gate.unusable = True
                     return PhaseOutcome(
@@ -161,7 +169,7 @@ class PhaseDriver:
             await gate.changed.wait()
 
     async def _settle_out_of_order(self, task: asyncio.Task[object]) -> PhaseOutcome:
-        """Stop a create that parked at a phase scope the order does not allow (R63).
+        """Stop a create that parked at a phase scope the order does not allow.
 
         The create is cancelled while it waits at that scope, so its rollback runs before the
         failure is reported. Nothing else would ever release that scope, so initialize would
@@ -178,7 +186,7 @@ class PhaseDriver:
     async def _settle_failure(
         self, task: asyncio.Task[object], original: BaseException
     ) -> PhaseOutcome:
-        """Report a failed phase once create's rollback has finished (design 5.7)."""
+        """Report a failed phase once create's rollback has finished."""
         await asyncio.wait({task})
         if task.cancelled():
             raise asyncio.CancelledError

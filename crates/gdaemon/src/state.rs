@@ -277,15 +277,13 @@ impl RuntimeState {
         }
     }
 
-    /// Holds a supervisor whose start was refused before any lease: it publishes the
-    /// sticky refusal and keeps the machine claim, starts no services, and returns at
-    /// shutdown. Only a full process restart retries.
+    /// Holds a supervisor whose start was refused before any lease. Its caller published
+    /// the sticky refusal before any listener served; this keeps the machine claim, starts
+    /// no services, and returns at shutdown. Only a full process restart retries.
     pub async fn hold_refused(
         supervisor: BackendSupervisor,
-        reason: String,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        supervisor.refuse(reason);
         wait_for_shutdown(&mut shutdown).await;
         drop(supervisor);
         Ok(())

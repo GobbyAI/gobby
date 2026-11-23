@@ -501,7 +501,7 @@ fn expected_counts_are_the_case_list_minus_the_excluded_set() {
 fn excluded_cases_are_listed_with_their_reason() {
     let cases = corpus();
     let (_, excluded) = partition(&cases, FAMILIES);
-    assert_eq!(excluded.len(), 14, "16 v2 cases minus the two health cases");
+    assert_eq!(excluded.len(), 15, "17 v2 cases minus the two health cases");
     let by_name: BTreeMap<&str, &Excluded> = excluded
         .iter()
         .map(|entry| (entry.case.as_str(), entry))
@@ -509,6 +509,10 @@ fn excluded_cases_are_listed_with_their_reason() {
     assert_eq!(by_name["tasks_list"].reason, REASON_NO_NATIVE);
     assert_eq!(by_name["terminal_backend_down"].reason, REASON_NO_NATIVE);
     assert_eq!(by_name["hooks_execute_ok"].reason, REASON_NON_GET);
+    assert_eq!(
+        by_name["startup_progress_backend_down"].reason,
+        REASON_NON_GET
+    );
 }
 
 #[test]

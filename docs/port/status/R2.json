@@ -1,0 +1,10 @@
+{
+  "chunk": "R2",
+  "rows": [
+    {
+      "row": "HTTP GET /api/admin/startup-progress",
+      "status": "done",
+      "evidence": "red fddfba74b7acca4200b2dc6f51ee6a508e2880e6 green 6c47d8e0fa0509ab9fc92c213a443ba0851786f3 test cargo nextest run -p gobby-daemon --test suite -E 'test(/^startup_progress_row::/)'"
+    }
+  ]
+}

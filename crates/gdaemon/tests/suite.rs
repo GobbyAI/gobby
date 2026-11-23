@@ -98,6 +98,27 @@ mod run_modes;
 #[path = "schema_cli.rs"]
 mod schema_cli;
 
+#[path = "startup_hub.rs"]
+mod startup_hub;
+
+#[path = "startup_identity.rs"]
+mod startup_identity;
+
+#[path = "startup_no_worker.rs"]
+#[cfg(unix)]
+mod startup_no_worker;
+
+#[path = "startup_progress_row.rs"]
+#[cfg(unix)]
+mod startup_progress_row;
+
+#[path = "startup_readiness_config.rs"]
+mod startup_readiness_config;
+
+#[path = "startup_sequence.rs"]
+#[cfg(unix)]
+mod startup_sequence;
+
 #[path = "waivers.rs"]
 mod waivers;
 

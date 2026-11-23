@@ -56,7 +56,7 @@ const ENVELOPE_KEYS: [&str; 5] = [
 /// The handshake result's `commands`, sorted (contract 5.5).
 const HANDSHAKE_COMMANDS: [&str; 3] = [HANDSHAKE, INITIALIZE, INVOKE];
 /// The initialize phases in declaration order (contract 5.4).
-const INIT_PHASES: [&str; 5] = [
+pub(crate) const INIT_PHASES: [&str; 5] = [
     "storage_and_config",
     "content_refusal",
     "startup_content",
@@ -115,15 +115,34 @@ const INVOKE_ERROR_CODES: [&str; 8] = [
     OP_FAILED,
 ];
 
-/// Which runner the worker serves. The compiled default is Python until the cutover commit.
+/// Which runner the worker serves. The compiled default, [`RUNNER_DEFAULT`], is Python.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerMode {
     Python,
     Rust,
 }
 
-/// The compiled runner default. Its activation commit sets it to `Rust`.
+/// The compiled runner default, `Python`. It is the mode of a supervisor built without one and
+/// picks the startup-progress row's default backend.
 pub const RUNNER_DEFAULT: RunnerMode = RunnerMode::Python;
+
+/// Which steps the `startup_content` phase runs. A false member is sent on that phase's request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentSteps {
+    pub sync_bundled: bool,
+    pub import_landed: bool,
+}
+
+impl ContentSteps {
+    /// Every step runs: the full runner's content phase.
+    pub const ALL: Self = Self {
+        sync_bundled: true,
+        import_landed: true,
+    };
+}
+
+/// The compiled content steps the supervisor passes. Each member's activation flips it.
+pub const CONTENT_STEPS: ContentSteps = ContentSteps::ALL;
 
 /// Assigns worker generations. The first value is 1, so a generation is never 0.
 #[derive(Debug)]
@@ -301,6 +320,9 @@ pub struct PhaseReply {
     pub next_phase: Option<String>,
     pub message: Option<String>,
     pub error_type: Option<String>,
+    /// The worker's install directory, which only the first phase's reply may carry.
+    #[serde(default)]
+    pub install_dir: Option<String>,
 }
 
 /// The outcome of the supervisor's handshake for a runner mode.
@@ -369,17 +391,35 @@ pub async fn perform_handshake<C: WorkerChannel>(
     Ok(result)
 }
 
+/// The body of the initialize request for `phase`. Only `startup_content` carries members, each
+/// only when false, in the order `sync_bundled`, `import_landed`.
+fn initialize_body(phase: &str, steps: ContentSteps) -> Value {
+    let mut body = json!({ "phase": phase });
+    if phase == INIT_PHASES[2] {
+        for (member, on) in [
+            ("sync_bundled", steps.sync_bundled),
+            ("import_landed", steps.import_landed),
+        ] {
+            if !on {
+                body[member] = Value::Bool(false);
+            }
+        }
+    }
+    body
+}
+
 /// Sends the construction command for one initialize phase.
 pub async fn perform_initialize<C: WorkerChannel>(
     channel: &mut C,
     session: &mut WorkerSession,
     phase: &str,
+    steps: ContentSteps,
 ) -> Result<PhaseReply, WorkerCallError> {
     let (call, reply) = exchange(
         channel,
         session,
         INITIALIZE,
-        json!({ "phase": phase }),
+        initialize_body(phase, steps),
         MAX_WORKER_REQUEST_BYTES,
         MAX_WORKER_REPLY_BYTES,
     )
@@ -611,12 +651,15 @@ fn check_handshake(call: &Call, result: &HandshakeResult) -> Result<(), Protocol
     Ok(())
 }
 
-/// Decodes an initialize result. It must carry exactly the five keys, the optional ones included.
+/// Decodes an initialize result. It must carry exactly the five keys, the optional ones included,
+/// and the first phase's result may also carry a string `install_dir`.
 fn decode_phase_reply(value: Value) -> Result<PhaseReply, ProtocolViolation> {
     let Value::Object(fields) = &value else {
         return Err(ProtocolViolation::Malformed);
     };
-    let complete = fields.len() == PHASE_REPLY_KEYS.len()
+    let first_phase = fields.get("phase").and_then(Value::as_str) == Some(INIT_PHASES[0]);
+    let install_dir = first_phase && fields.get("install_dir").is_some_and(Value::is_string);
+    let complete = fields.len() == PHASE_REPLY_KEYS.len() + usize::from(install_dir)
         && PHASE_REPLY_KEYS.iter().all(|key| fields.contains_key(*key));
     if !complete {
         return Err(ProtocolViolation::Malformed);

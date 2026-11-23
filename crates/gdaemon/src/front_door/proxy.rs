@@ -1,5 +1,6 @@
 //! Streaming HTTP proxy to the Python backend.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -14,8 +15,23 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use super::FrontDoorState;
 use super::health::{bad_gateway, unavailable_waiting};
+use crate::startup::StartForm;
 
-pub type ProxyClient = Client<HttpConnector, Body>;
+/// A listener's HTTP client to its backend target, built for the daemon's start form.
+/// The client sits behind an `Arc` so the door state stays small; clones share one pool.
+#[derive(Clone)]
+pub struct ProxyClient {
+    http: Arc<Client<HttpConnector, Body>>,
+    form: StartForm,
+}
+
+impl ProxyClient {
+    /// Whether requests through this client may dial the backend target: only a
+    /// daemon started with a worker has one to dial.
+    pub fn forwards(&self) -> bool {
+        self.form == StartForm::Worker
+    }
+}
 
 /// RFC 9110 section 7.6.1 connection-specific fields, removed in both directions.
 const HOP_BY_HOP: [&str; 6] = [
@@ -31,11 +47,22 @@ const HOP_BY_HOP: [&str; 6] = [
 /// expiry, so the proxy never reuses a connection the backend is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The worker form's client, which every door built without a start form keeps.
 pub fn client() -> ProxyClient {
-    Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .pool_timer(TokioTimer::new())
-        .build_http()
+    client_for(StartForm::Worker)
+}
+
+/// The proxy client for a listener of a daemon started in `form`.
+pub fn client_for(form: StartForm) -> ProxyClient {
+    ProxyClient {
+        http: Arc::new(
+            Client::builder(TokioExecutor::new())
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                .pool_timer(TokioTimer::new())
+                .build_http(),
+        ),
+        form,
+    }
 }
 
 /// Forward `request` to the listener's backend. Bodies stream in both directions;
@@ -75,6 +102,9 @@ pub async fn try_forward(
     state: &FrontDoorState,
     request: Request<Body>,
 ) -> Result<Response<Body>, ForwardError> {
+    if !state.client.forwards() {
+        return Err(ForwardError::Unavailable);
+    }
     let target = state.target;
     let (mut parts, body) = request.into_parts();
     let removed = strip_hop_by_hop(&mut parts.headers);
@@ -94,7 +124,8 @@ pub async fn try_forward(
     };
     parts.version = Version::HTTP_11;
 
-    match state.client.request(Request::from_parts(parts, body)).await {
+    let request = Request::from_parts(parts, body);
+    match state.client.http.request(request).await {
         Ok(response) => Ok(filter_response(response)),
         Err(error) if error.is_connect() => Err(ForwardError::Unavailable),
         Err(error) => Err(ForwardError::BadGateway(error.into())),
