@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comments_list_limit_501",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e1801/comments",
+    "query": {"limit": "501"},
+    "headers": {"X-Gobby-Project-Id": "a424d52c-9d81-5949-b00d-66df779f4f8b"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_comments_list_limit_501.sql"}
+  ],
+  "mask": []
+}

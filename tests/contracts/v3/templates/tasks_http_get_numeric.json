@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_numeric",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/2",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "424ffcfd-f130-52e3-9337-b01ec22b9dd7"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_get_numeric.sql"}
+  ],
+  "mask": []
+}
