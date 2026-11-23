@@ -58,6 +58,17 @@ class Anything:
         return value
 
 
+class StrArray:
+    """A JSON array of strings, decoded to ``tuple[str, ...]``."""
+
+    def decode(self, value: object) -> object:
+        if not isinstance(value, list):
+            raise DecodeError("expected an array of strings")
+        if not all(isinstance(item, str) for item in value):
+            raise DecodeError("expected an array of strings")
+        return tuple(value)
+
+
 @dataclasses.dataclass(frozen=True)
 class Optional:
     """``null`` decodes to ``None``; any other value decodes by ``inner``."""

@@ -1,7 +1,8 @@
 """Allow-listed domain-invocation op table (R0 design 5.9, 5.10).
 
-R0 registers no op (R11). A later chunk adds one ``DomainOp(...)`` line to
-``_REGISTRATIONS`` for each op it serves.
+R0 registered no op (R11). Each later chunk adds one ``DomainOp(...)`` entry to
+``_REGISTRATIONS`` for each op it serves; R3 adds the recovery ops of
+``gobby.worker.recovery``.
 
 Caller ownership (R19, design 5.20). A worker op binds no caller and no daemon-owned
 execution. ``require_machine_owned`` returns at once because no caller scope is bound
@@ -23,7 +24,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Spec
+from gobby.worker.decode import Bool, Int, Spec, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -49,7 +50,30 @@ def _build(ops: tuple[DomainOp, ...]) -> Mapping[str, DomainOp]:
 
 
 _REGISTRATIONS: tuple[DomainOp, ...] = (
-    # One DomainOp(name=..., func="module:qualname", params={...}) line per op. R0 has none.
+    # One DomainOp(name=..., func="module:qualname", params={...}) line per op.
+    DomainOp(
+        name="recovery.hook_inbox_drain",
+        func="gobby.worker.recovery:hook_inbox_drain",
+        params={"restart_horizon_ms": Int()},
+    ),
+    DomainOp(
+        name="recovery.hook_barrier_classification",
+        func="gobby.worker.recovery:hook_barrier_classification",
+        params={
+            "replayed": Int(),
+            "timed_out": Bool(),
+            "unresolved_run_ids": StrArray(),
+            "unresolved_session_ids": StrArray(),
+            "residue_hook_count": Int(),
+            "live_hook_count": Int(),
+            "receipt_count": Int(),
+        },
+    ),
+    DomainOp(
+        name="recovery.restart_recovery_ready",
+        func="gobby.worker.recovery:restart_recovery_ready",
+        params={"failed_steps": StrArray()},
+    ),
 )
 
 OPS: Mapping[str, DomainOp] = _build(_REGISTRATIONS)
