@@ -2682,6 +2682,56 @@
       }
     },
     {
+      "id": "codex.composer.wrapped_status_empty",
+      "provider": "codex",
+      "detector": "idle.composer",
+      "pane": "  Worked for 13s • 2:40 AM\n\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·\n  weekly 97% left\n  ← for agents · ? for shortcuts",
+      "expect": {
+        "state": "empty",
+        "line": null
+      }
+    },
+    {
+      "id": "codex.composer.wrapped_status_separated_empty",
+      "provider": "codex",
+      "detector": "idle.composer",
+      "pane": "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·\n  weekly 97% left · Main [default]\n  ← for agents · ? for shortcuts",
+      "expect": {
+        "state": "empty",
+        "line": null
+      }
+    },
+    {
+      "id": "codex.composer.wrapped_status_compacted_empty",
+      "provider": "codex",
+      "detector": "idle.composer",
+      "pane": "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  GPT-6.2-Sol medium · 0.9.0 · Context 0% used · weekly 97% left ·\n  Main [default]\n  ← for agents · ? for shortcuts",
+      "expect": {
+        "state": "empty",
+        "line": null
+      }
+    },
+    {
+      "id": "codex.composer.wrapped_status_draft",
+      "provider": "codex",
+      "detector": "idle.composer",
+      "pane": "done\n› half-typed reply\n\n  GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·\n  weekly 97% left · Main [default]\n  ← for agents · ? for shortcuts",
+      "expect": {
+        "state": "draft",
+        "line": "half-typed reply"
+      }
+    },
+    {
+      "id": "codex.composer.wrapped_status_wrapped_draft",
+      "provider": "codex",
+      "detector": "idle.composer",
+      "pane": "done\n› fix the failing test in the\n  matcher module\n\n  GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·\n  weekly 97% left\n  ← for agents · ? for shortcuts",
+      "expect": {
+        "state": "draft",
+        "line": "fix the failing test in the\nmatcher module"
+      }
+    },
+    {
       "id": "droid.composer.reverse_cursor_placeholder",
       "provider": "droid",
       "detector": "idle.composer",

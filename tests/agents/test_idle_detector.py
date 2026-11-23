@@ -594,6 +594,45 @@ class TestComposerRead:
             ComposerRead("draft", "half-typed reply")
         )
 
+    @pytest.mark.parametrize(
+        "status",
+        [
+            (
+                "GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·",
+                "weekly 97% left",
+            ),
+            (
+                "GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·",
+                "weekly 97% left · Main [default]",
+            ),
+            (
+                "GPT-6.2-Sol medium · 0.9.0 · Context 0% used · weekly 97% left ·",
+                "Main [default]",
+            ),
+        ],
+        ids=["second-row-without-separator", "second-row-with-separator", "after-compaction"],
+    )
+    def test_codex_wrapped_status_area_stays_out_of_the_composer(
+        self, status: tuple[str, str]
+    ) -> None:
+        """A half-width Codex pane wraps its status row onto two rows (#26117)."""
+        codex = IdleDetector(BundledDetectionRegistry(), "codex")
+        secondary = "\x1b[38;2;150;150;150m"
+        tail = "".join(f"\n  {secondary}{row}\x1b[0m" for row in status)
+        tail = f"\n{tail}\n  {secondary}← for agents · ? for shortcuts\x1b[0m"
+        placeholder = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"
+        head = "  Worked for 13s • 2:40 AM\n\n\n"
+        assert codex.composer_read(f"{head}{placeholder}{tail}") == ComposerRead("empty")
+        assert codex.composer_read(f"{placeholder}{tail}") == ComposerRead("empty")
+        assert codex.composer_read(f"{head}\x1b[1m›\x1b[0m half-typed reply{tail}") == (
+            ComposerRead("draft", "half-typed reply")
+        )
+        wrapped = "\x1b[1m›\x1b[0m fix the failing test in the\n  matcher module"
+        assert codex.composer_read(f"{head}{wrapped}{tail}") == (
+            ComposerRead("draft", "fix the failing test in the\nmatcher module")
+        )
+        assert codex.composer_read(f"› old prompt\nWorking...{tail}").state == "unknown"
+
     def test_codex_active_turn_marker_remains_visible(self) -> None:
         codex = IdleDetector(BundledDetectionRegistry(), "codex")
         footer = "  GPT-6-Sol xhigh · ~/Projects/gobby · 0.5.0\n  ← for agents · ? for shortcuts"

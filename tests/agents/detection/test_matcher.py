@@ -189,6 +189,29 @@ def test_codex_bare_composer_requires_current_footer() -> None:
     assert matcher.composer_region(f"{_CLAUDE_FRAME}\n› \n\n{footer}") == "› "
 
 
+def test_codex_bare_composer_excludes_a_wrapped_status_area() -> None:
+    """Codex wraps a long status row in a narrow pane; no status row joins the region (#26117)."""
+    status = (
+        "  GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·\n"
+        "  weekly 97% left · Main [default]\n"
+        "  ← for agents · ? for shortcuts"
+    )
+    assert matcher.composer_region(f"done\n› \n\n{status}") == "› "
+    assert matcher.composer_region(f"done\n› draft\n  wrapped\n\n{status}") == (
+        "› draft\n  wrapped"
+    )
+    assert matcher.composer_region(f"› old prompt\nWorking...\n\n{status}") == ""
+    no_model = "  weekly 97% left\n  Main [default]\n  ? for shortcuts"
+    assert matcher.composer_region(f"done\n› \n\n{no_model}") == ""
+
+
+def test_codex_bare_composer_without_a_blank_row_keeps_one_status_row() -> None:
+    footer = "  gpt-5 · ~/repo\n? for shortcuts"
+    assert matcher.composer_region(f"› fix the\n  failing test\n{footer}") == (
+        "› fix the\n  failing test"
+    )
+
+
 @pytest.mark.parametrize(
     "footer_line",
     [
