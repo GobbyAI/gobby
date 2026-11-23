@@ -10,24 +10,75 @@ on 26379, Qdrant on 26333) with names unique to the run, and the store password 
 uses. ``apply_engine_startup`` writes the result before the daemon starts, after the e2e seed,
 so the family's values override the seed's (which turns dream and code index off).
 
+Each switch is applied on its own, so a family names only the switches it needs. Embeddings
+point at the edge when memory or the code index is on, and Qdrant is configured for either.
+The memory and tool-embedding collections are named by a completed embedding switch record,
+because ``databases.qdrant.collection_prefix`` names only the code-symbol collections; the record
+binds the run's physical names (``<kind>@<run id>``) to the edge embedding values, written with
+them in one revision as the switch owner does. The graph is on only when a FalkorDB password
+resolves, so the graph switch stores the test stack's password as the ``databases.falkordb``
+secret, under the run home the daemon decrypts with.
+
 Nothing here reaches a live store: the ports are the test stack's, and every graph name,
 collection prefix and collection name carries the run token.
 """
 
 from __future__ import annotations
 
+import os
+import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gobby.config.embedding_keys import (
+    AI_EMBEDDING_API_BASE_KEY,
+    AI_EMBEDDING_CATALOG_KEY,
+    AI_EMBEDDING_DIM_KEY,
+    AI_EMBEDDING_MODEL_KEY,
+    AI_EMBEDDING_QUERY_PREFIX_KEY,
+    EMBEDDING_SWITCH_COMPLETED_KEY,
+)
+from gobby.config.persistence import QdrantConfig
+from gobby.memory.collection_names import CollectionNameResolver
+from gobby.storage.config_mutations import ConfigMutations, ConfigPatch, SecretUpdate
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.secrets import SecretStore
 
 TEST_STACK_HOST = "127.0.0.1"
 FALKOR_TEST_PORT = 26379
 QDRANT_TEST_PORT = 26333
 ENGINES_KEY = "engines"
 ENGINE_SWITCHES = ("memory", "graph", "dream", "code_index", "web_chat_sandbox")
+# The run-time values ``engine_startup_entry`` adds; never in a manifest, stripped before the
+# family's own startup keys are applied.
+ENGINE_RUN_KEY = "engine_run"
+EDGE_EMBEDDING_MODEL = "corpus-embed"
+# The test stack's FalkorDB password: docker-compose.test.yml's default, or the override the
+# stack was started with (CONTRIBUTING.md, isolated test services).
+FALKOR_PASSWORD_VARIABLES = ("GOBBY_TEST_FALKOR_PASSWORD", "GOBBY_FALKORDB_TEST_PASSWORD")
+FALKOR_TEST_PASSWORD_DEFAULT = "gobby_test"
+FALKOR_PASSWORD_KEY = "databases.falkordb.password"
+_TOKEN = re.compile(r"[a-z0-9_]+")
+_SWITCH_CONFIG = {
+    "memory": "memory.enabled",
+    "dream": "memory.dream.enabled",
+    "code_index": "code_index.enabled",
+    "web_chat_sandbox": "web_chat_sandbox.enabled",
+}
+# Keys the engines own; a family's own config naming one is refused, so one source sets each.
+_ENGINE_CONFIG_PREFIXES = (
+    "ai.embeddings.",
+    "databases.falkordb.",
+    "databases.qdrant.",
+    *_SWITCH_CONFIG.values(),
+)
+
+
+class EngineStartupError(ValueError):
+    """An engines block is malformed, or a family's config names a key the engines own."""
 
 
 @dataclass(frozen=True)
@@ -44,18 +95,52 @@ class RunStores:
     tool_collection: str
 
 
+def new_run_token() -> str:
+    """A fresh run token: ``run_`` and 12 hex digits."""
+    return f"run_{secrets.token_hex(6)}"
+
+
+def _embedding_run_id(token: str) -> str:
+    return f"corpus_{token}"
+
+
 def run_stores(token: str) -> RunStores:
     """The run-unique store names for the run ``token`` (lower-case letters, digits, ``_``)."""
+    if not _TOKEN.fullmatch(token):
+        raise EngineStartupError(f"run token {token!r} is not lower-case letters, digits and _")
+    resolver = CollectionNameResolver()
+    run_id = _embedding_run_id(token)
+    qdrant_url = QdrantConfig(url=f"http://{TEST_STACK_HOST}:{QDRANT_TEST_PORT}").url
+    assert qdrant_url is not None
     return RunStores(
         token=token,
         falkor_host=TEST_STACK_HOST,
-        falkor_port=16379,
-        graph_name="gobby_kg",
-        qdrant_url="",
-        collection_prefix="code_symbols_",
-        memory_collection="memories",
-        tool_collection="tool_embeddings",
+        falkor_port=FALKOR_TEST_PORT,
+        graph_name=f"corpus_kg_{token}",
+        qdrant_url=qdrant_url,
+        collection_prefix=f"code_symbols_{token}_",
+        memory_collection=resolver.physical_name("memories", run_id),
+        tool_collection=resolver.physical_name("tool_embeddings", run_id),
     )
+
+
+def _switches(value: Any) -> dict[str, bool]:
+    if not isinstance(value, Mapping) or not value:
+        raise EngineStartupError("engines must be a non-empty object of switches")
+    unknown = sorted(set(value) - set(ENGINE_SWITCHES))
+    if unknown:
+        raise EngineStartupError(f"engines has unknown switch {unknown[0]!r}")
+    if not all(isinstance(flag, bool) for flag in value.values()):
+        raise EngineStartupError("each engines switch is true or false")
+    return {str(name): bool(flag) for name, flag in value.items()}
+
+
+def _falkor_test_password() -> str:
+    for variable in FALKOR_PASSWORD_VARIABLES:
+        value = os.environ.get(variable)
+        if value:
+            return value
+    return FALKOR_TEST_PASSWORD_DEFAULT
 
 
 def engine_startup_entry(
@@ -70,7 +155,82 @@ def engine_startup_entry(
     The ``engines`` key is replaced by the config, secrets and store values it implies; every
     other key of the block is kept as it is.
     """
-    return dict(block)
+    entry = {key: value for key, value in block.items() if key != ENGINES_KEY}
+    if ENGINES_KEY not in block:
+        return entry
+    if ENGINE_RUN_KEY in block:
+        raise EngineStartupError(f"{ENGINE_RUN_KEY} is added at run time, never declared")
+    switches = _switches(block[ENGINES_KEY])
+    config: dict[str, Any] = dict(block.get("config", {}) or {})
+    owned = sorted(key for key in config if key.startswith(_ENGINE_CONFIG_PREFIXES))
+    if owned:
+        raise EngineStartupError(f"the family config names {owned[0]!r}, which the engines own")
+    for switch, key in _SWITCH_CONFIG.items():
+        if switch in switches:
+            config[key] = switches[switch]
+    run: dict[str, Any] = {}
+    if switches.get("memory") or switches.get("code_index"):
+        config["databases.qdrant.url"] = stores.qdrant_url
+        config["databases.qdrant.collection_prefix"] = stores.collection_prefix
+        run["embeddings"] = {
+            "api_base": edge_base_url,
+            "model": EDGE_EMBEDDING_MODEL,
+            "dim": embedding_dim,
+            "run_id": _embedding_run_id(stores.token),
+            "physical_names": {
+                "memories": stores.memory_collection,
+                "tool_embeddings": stores.tool_collection,
+            },
+        }
+    if switches.get("graph"):
+        config["databases.falkordb.host"] = stores.falkor_host
+        config["databases.falkordb.port"] = stores.falkor_port
+        config["databases.falkordb.graph_name"] = stores.graph_name
+        run["falkordb_password"] = _falkor_test_password()
+    entry["config"] = config
+    if run:
+        entry[ENGINE_RUN_KEY] = run
+    return entry
+
+
+def _apply_engine_run(run: Mapping[str, Any], *, database: PostgresHubDatabase, home: Path) -> None:
+    """Write the run-time engine values in one revision, secrets under the run home."""
+    mutations = ConfigMutations(database, secret_store=SecretStore(database, gobby_home=home))
+    revision = mutations.repository.current_revision()
+    values: dict[str, object] = {}
+    secret_updates: dict[str, SecretUpdate] = {}
+    embeddings = run.get("embeddings")
+    if isinstance(embeddings, Mapping):
+        current = mutations.repository.read().values
+        values.update(
+            {
+                AI_EMBEDDING_API_BASE_KEY: embeddings["api_base"],
+                AI_EMBEDDING_MODEL_KEY: embeddings["model"],
+                AI_EMBEDDING_DIM_KEY: embeddings["dim"],
+                EMBEDDING_SWITCH_COMPLETED_KEY: {
+                    "run_id": embeddings["run_id"],
+                    "committed_revision": revision + 1,
+                    "physical_names": dict(embeddings["physical_names"]),
+                    "old_physical_names": {},
+                    "caught_up_watermark": 0,
+                    "catalog_key": current.get(AI_EMBEDDING_CATALOG_KEY),
+                    "target_dim": embeddings["dim"],
+                    "target_model": embeddings["model"],
+                    "target_query_prefix": current.get(AI_EMBEDDING_QUERY_PREFIX_KEY),
+                    "target_api_base": embeddings["api_base"],
+                },
+            }
+        )
+    password = run.get("falkordb_password")
+    if isinstance(password, str):
+        secret_updates[FALKOR_PASSWORD_KEY] = SecretUpdate(password)
+    if not values and not secret_updates:
+        return
+    mutations.patch_internal(
+        expected_revision=revision,
+        patch=ConfigPatch(values=values, secrets=secret_updates),
+        source="corpus-startup",
+    )
 
 
 def apply_engine_startup(
@@ -81,13 +241,25 @@ def apply_engine_startup(
     project_root: Path,
     machine_id: str,
 ) -> None:
-    """Apply a run's engine startup entry, then the family's other startup keys."""
+    """Apply a run's engine startup entry: the family's other startup keys, then the engines.
+
+    The family's own keys go first through ``apply_family_startup``, whose config patch reads
+    no secret this run stores; the run-time engine values follow in one revision of their own.
+    An ``engines`` key that ``engine_startup_entry`` has not turned into run values is refused,
+    so no switch is silently dropped.
+    """
     from tests.contracts.recorder_v3_startup import apply_family_startup
 
+    if ENGINES_KEY in entry:
+        raise EngineStartupError("an engines block is applied through engine_startup_entry")
+    family = {key: value for key, value in entry.items() if key != ENGINE_RUN_KEY}
     apply_family_startup(
-        entry,
+        family,
         database=database,
         home=home,
         project_root=project_root,
         machine_id=machine_id,
     )
+    run = entry.get(ENGINE_RUN_KEY)
+    if isinstance(run, Mapping):
+        _apply_engine_run(run, database=database, home=home)

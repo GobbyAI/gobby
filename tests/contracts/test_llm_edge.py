@@ -189,6 +189,40 @@ def test_completion_script_file_loads_its_routes(tmp_path: Path) -> None:
     assert load_completions(script) == list(ROUTES)
 
 
+def test_a_route_whose_pages_are_used_up_is_refused(edge: LlmEdge) -> None:
+    with _client(edge) as client:
+        statuses = [
+            client.post(COMPLETIONS_PATH, content=_chat_body(DREAM_MARKER, "text")).status_code
+            for _ in range(2)
+        ]
+    assert statuses == [200, 404], "an exhausted route answered a page it was never given"
+    assert [(hit["route"], hit["page"]) for hit in edge.hits()] == [
+        ("dream_plan", 0),
+        ("dream_plan", None),
+    ]
+
+
+def test_engine_startup_entry_maps_each_switch_on_its_own() -> None:
+    stores = recorder_v3_stores.run_stores("run_d4")
+    block = {"engines": {"code_index": True}, "config": {"test_mode": True}}
+    entry = recorder_v3_stores.engine_startup_entry(
+        block, stores=stores, edge_base_url="http://127.0.0.1:47012/v1", embedding_dim=DIM
+    )
+    config = entry["config"]
+    assert (config["code_index.enabled"], config["test_mode"]) == (True, True)
+    assert "memory.dream.enabled" not in config, "an undeclared switch was written"
+    assert not any(key.startswith("databases.falkordb.") for key in config), (
+        "the graph is configured although the family left it off"
+    )
+    assert "falkordb_password" not in entry[recorder_v3_stores.ENGINE_RUN_KEY]
+    assert "engines" not in entry
+    owned = {"engines": {"memory": True}, "config": {"databases.qdrant.url": "http://x:1"}}
+    with pytest.raises(recorder_v3_stores.EngineStartupError, match="the engines own"):
+        recorder_v3_stores.engine_startup_entry(
+            owned, stores=stores, edge_base_url="http://127.0.0.1:47012/v1", embedding_dim=DIM
+        )
+
+
 def test_run_stores_are_unique_per_run_on_the_test_stack() -> None:
     first = recorder_v3_stores.run_stores("run_a1")
     second = recorder_v3_stores.run_stores("run_b2")
