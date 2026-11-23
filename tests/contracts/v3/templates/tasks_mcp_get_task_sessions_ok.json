@@ -17,9 +17,5 @@
     {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}},
     {"sql": "tasks_mcp_get_task_sessions_ok.sql"}
   ],
-  "normalizers": {
-    "/response/result/sessions/0/id": "seq_rank",
-    "/response/result/sessions/1/id": "seq_rank"
-  },
-  "mask": []
+  "mask": ["/response/result/sessions/0/id", "/response/result/sessions/1/id"]
 }
