@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_create_protected_task_claim_flow",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d461b1f5fa62ebd1cb0cefac8aabab9dc38b010a"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c1001/comments",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "26a25a99-2b53-59a0-b623-56fe9f396b11"
+    },
+    "body": {
+      "body": "Synthetic claim flow record.",
+      "author": "synthetic-author",
+      "author_type": "task_claim_flow"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comment_create_protected_task_claim_flow.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Claim flow records are daemon-owned"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "parent_comment_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
