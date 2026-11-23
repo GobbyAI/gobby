@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_remove_browser",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000004201/dependencies/c0c0e512-4a1b-4c2d-8e3f-000000004202",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "294ab9e0-5e7e-5ff4-a913-6ec53fe0e584"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller"}},
+    {"sql": "tasks_http_dependency_remove_browser.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "task_dependencies",
+      "key": ["task_id", "depends_on", "dep_type"],
+      "columns": ["task_id", "depends_on", "dep_type"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

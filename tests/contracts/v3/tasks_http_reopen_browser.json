@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_reopen_browser",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:34fc1ad5c62d29fff2e2a0374fc284d7e32c0529"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/reopen",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000004701/reopen",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "128e84e7-29ee-54a2-b596-792d48571a7e"
+    },
+    "body": {
+      "reason": "Synthetic browser reopen reason."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "sql": "tasks_http_reopen_browser.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "description",
+        "state_bucket",
+        "closed_reason",
+        "closed_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

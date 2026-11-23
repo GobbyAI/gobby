@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_browser_confinement_project_mismatch",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "c0c0e514-4a1b-4c2d-8e3f-000000004901"},
+    "headers": {"X-Gobby-Project-Id": "f642b228-fa2f-56a7-b96c-a74f08ebbe14"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller"}}
+  ],
+  "mask": []
+}

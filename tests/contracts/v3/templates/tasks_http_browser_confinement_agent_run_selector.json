@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_browser_confinement_agent_run_selector",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/tasks",
+  "tags": ["intent_review:DNP-3"],
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "0ec3be5c-6191-51b7-8d2d-2037410752fa"},
+    "headers": {"X-Gobby-Agent-Run-Id": "c0c0e514-4a1b-4c2d-8e3f-000000005201"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller"}},
+    {"sql": "tasks_http_browser_confinement_agent_run_selector.sql"}
+  ],
+  "mask": []
+}
