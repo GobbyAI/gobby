@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_escalate_closed",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:add139af5b81194af33d04ea62d0c63801fef026"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0913/escalate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "a0d0e88e-7ec1-560b-bc77-8fcc804a4384"
+    },
+    "body": {
+      "reason": "Synthetic late reason."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_escalate_closed.sql"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Cannot escalate task 19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0913: task is closed."
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket",
+        "is_escalated",
+        "escalation_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

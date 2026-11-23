@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_escalate_already_escalated",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:add139af5b81194af33d04ea62d0c63801fef026"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0912/escalate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "11488aab-e6b9-5de9-b0a2-e2815e71b257"
+    },
+    "body": {
+      "reason": "Synthetic second reason."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_escalate_already_escalated.sql"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Cannot escalate task 19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0912: task is already escalated."
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket",
+        "is_escalated",
+        "escalation_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
