@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_remove_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5d22/dependencies/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5f22",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "032f603d-16c9-5a41-a1e6-03558645901e"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": ["task_id", "depends_on"],
+      "columns": ["task_id", "depends_on", "dep_type"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}
