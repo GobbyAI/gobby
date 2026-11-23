@@ -134,7 +134,19 @@ Two staging databases sit on the hub's own server (container `gobby-postgres`), 
    - In `R2`, the five counts must equal `D2`'s `counts.live`.
    - Record for each of the five tables
      `SELECT count(*), md5(string_agg(t::text, E'\n' ORDER BY t::text)) FROM <table> t`.
-4. **Restore `D1` into `R`** the same way, from `/tmp/d1.dump`.
+   - `R2` is only read from, so it needs no owners or grants.
+4. **Restore `D1` into `R` with its owners and grants.** `R` becomes the production database,
+   and the schema carries runtime grants, for example `USAGE` on schema `gobby_agent_auth` for
+   `gobby_daemon_runtime` (`crates/gcore/assets/schema/baseline.sql:5990`).
+   - Create `R` with the live hub's owner: `createdb -O <owner of gobby> $R`.
+   - Copy the database-level state from `gobby` to `R`. A dump without `--create` does not
+     carry it. For each row of `pg_db_role_setting` for `gobby`, run the matching `ALTER
+     DATABASE $R SET ...` or `ALTER ROLE <role> IN DATABASE $R SET ...`. For each grant in
+     `gobby`'s `datacl`, run the matching `GRANT ... ON DATABASE $R`.
+   - Run `pg_restore -d $R --exit-on-error /tmp/d1.dump`, with `PGOPTIONS='-c
+     event_triggers=off'`. Leave out `--no-owner` and `--no-acl`, so every owner, grant and `PUBLIC`
+     revocation (`baseline.sql:5988-6004`) is restored, and run it as a role that may set every owner, such as the server's superuser.
+     The dry run names that role.
 5. **Replace the five tables' data in `R` with `D2`'s, in one transaction.**
    - Render the selected data to a file first, and nothing else yet: `docker exec
      gobby-postgres pg_restore --data-only -t tasks -t task_dependencies -t task_comments -t
@@ -158,12 +170,18 @@ Two staging databases sit on the hub's own server (container `gobby-postgres`), 
    by direction:
    - **Outward**, where a row of the five references another table (for example
      `tasks.created_in_session_id` to `sessions`, or `memories.project_id` to `projects`). The
-     missing parent was created after `D1`. Copy that parent row from `R2` into `R`: stream
-     `R2`'s table with `COPY (SELECT * FROM <parent>) TO STDOUT` into a temporary table
-     `CREATE TEMP TABLE rec_<parent> (LIKE <parent>)` in `R`, then insert from it only the
-     referenced rows that `R` lacks. Repeat the same rule for the copied rows' own foreign
-     keys until a pass copies nothing. `D2` was consistent, so every such parent exists in
-     `R2`.
+     missing parent was created after `D1`, so it is copied from `R2`, together with every
+     missing row it needs in turn (a missing session can need a missing project).
+     - Stage first: for each parent table, stream `R2`'s table with `COPY (SELECT * FROM
+       <parent>) TO STDOUT` into a temporary table `CREATE TEMP TABLE rec_<parent> (LIKE
+       <parent>)` in `R`.
+     - Compute the whole missing-parent set from those staged copies: the referenced rows
+       that `R` lacks, then the rows those rows reference that `R` lacks, until a pass adds
+       nothing. `D2` was consistent, so every such parent exists in `R2`.
+     - Insert the set only after it is complete, parents before children: order its tables
+       by the foreign keys among them, after `SET CONSTRAINTS ALL DEFERRED`. Most baseline
+       foreign keys are `DEFERRABLE`, and the parents-first order covers the 39 that are not
+       (for example `agent_runs_machine_id_fkey`). A cycle among non-deferrable keys refuses.
    - **Inbound**, where another table's row references one of the five (for example
      `agent_runs.task_id` to `tasks`). The missing parent was deleted after `D1`. Apply that
      foreign key's own `ON DELETE` action, as the live hub did:
@@ -179,11 +197,23 @@ Two staging databases sit on the hub's own server (container `gobby-postgres`), 
      changes only other tables' rows.
    - For every foreign key in `R`, count the child rows with no parent row. Every count must
      be 0.
+   - Grants match. For every role named in an owner or ACL of `gobby`, and every table,
+     sequence, function and schema present in both `gobby` and `R`, the results of
+     `has_table_privilege`, `has_sequence_privilege`, `has_function_privilege` and
+     `has_schema_privilege` for each privilege must be equal in the two databases. So must
+     their `pg_db_role_setting` rows and `datacl`. A difference is allowed only on an object
+     the cut's own schema step changed, and each one is listed.
+   - It works for the daemon's role. Start an isolated daemon, with a temporary `GOBBY_HOME`,
+     its own ports, and a `database_url` that names `R` and the role the live daemon connects
+     as. It must reach healthy, read a task, its dependencies and comments, and read a
+     memory. Then stop it. These checks only read.
    - Any failure is reported to Josh, the live hub stays as it is, and the daemon stays
      stopped until he rules.
 8. **Swap.** On database `postgres`, end any connection to `gobby` or `$R` with
-   `pg_terminate_backend`, then run `ALTER DATABASE gobby RENAME TO gobby_failed_$TS` and
-   `ALTER DATABASE $R RENAME TO gobby`. The failed hub is kept until Josh says to drop it.
+   `pg_terminate_backend`. Then run both renames in one transaction, so that a failure of
+   the second leaves the name `gobby` on the original database: `psql -X -d postgres -1 -v
+   ON_ERROR_STOP=1 -c "ALTER DATABASE gobby RENAME TO gobby_failed_$TS; ALTER DATABASE $R
+   RENAME TO gobby;"`. The failed hub is kept until Josh says to drop it.
 9. **Serve.** Start the daemon. Then drop `R2`, and report the five counts of `D1`, `D2` and
    the hub, and the row counts that step 6 recorded.
 
