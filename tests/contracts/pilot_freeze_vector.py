@@ -5,9 +5,10 @@ write row stores the freeze file the product writes for one set of arguments, pa
 order, and the state ``read_freeze`` returns for it; within each row ``set_at`` is ranked
 (``ts_rank``) and the setting session is numbered (``uuid_ordinal``). Each read row stores the
 state ``read_freeze`` returns for a missing file or for one raw file text. Everything is built
-in a temporary git
-common directory; ``python -m tests.contracts.pilot_freeze_vector`` rewrites the committed file
-through the one writer.
+in one temporary directory that holds a plain ``write-<n>`` or ``read-<n>`` directory per row,
+each passed where the product expects a git common directory; no git repository is made.
+``python -m tests.contracts.pilot_freeze_vector`` rewrites the committed file through the one
+writer.
 """
 
 from __future__ import annotations

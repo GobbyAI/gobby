@@ -39,7 +39,7 @@ HOME_ROOTS = frozenset({FILES_ROOT, BACKUP_ROOT})
 
 def home_files_root(home: Path, match: Mapping[str, Any]) -> Path:
     """The directory a ``files_home_write`` capture snapshots; it must lie under the run home."""
-    root = match.get("root", FILES_ROOT)
+    root: str = match.get("root", FILES_ROOT)
     if root not in HOME_ROOTS:
         raise RecorderError(f"a files_home_write capture names an unknown root {root!r}")
     target = (home / root).resolve()
