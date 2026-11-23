@@ -39,10 +39,14 @@ Automatic writes (wakes, continuations, watchdog reprompts) type only into a
 composer the input ledger reads empty. `set_handoff` compaction and `/clear` are
 the exception: the handoff owns the composer, so it wipes whatever is there,
 including an operator draft, before it types the command. The wipe is one blind
-pass that reads no frame, the same on every CLI: 128 (delete, ctrl+k) pairs then
-128 (backspace, ctrl+u) pairs, which clears up to 128 logical lines of any length on
-each side of the cursor (128 characters a side if a keymap rebinds the line kills),
-never with Ctrl+C. Longer text can survive and go out with the command.
+pass that reads no frame, the same on every CLI: one Insert key, which returns a
+Codex composer in Vim Normal mode to Insert mode, then 128 (delete, ctrl+k) pairs
+then 128 (backspace, ctrl+u) pairs, which clears up to 128 logical lines of any
+length on each side of the cursor (128 characters a side if a keymap rebinds the
+line kills), never with Ctrl+C. Longer text can survive and go out with the command,
+and so can text in a Vim sub-mode other than resting Normal (pending operator,
+search, visual). The erase is demonstrated on Codex 0.171.0; on other CLIs it is
+assumed from their readline-style editors.
 The command is typed once; only a key that cannot be written fails the delivery,
 with `composer_not_clean` and nothing typed. A delivery that needed a wipe stays
 pending the provider's compact boundary (`submit_unverified`), never confirmed by a
@@ -77,6 +81,6 @@ until it lapses.
 
 Guide: [Terminal tools](../../../../../../../../docs/guides/sessions.md#terminal-tools).
 
-_Version: 3.3.1_
+_Version: 3.3.2_
 
 _Last verified: 2026-11-23_

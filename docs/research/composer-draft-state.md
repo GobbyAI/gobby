@@ -248,6 +248,20 @@ compaction sender.
   (one backspace removes one character, and a line kill a line of unknown length), so it only
   makes held text unknown. A completed drain empties the entry through
   `record_composer_drain`, which keeps a human draft and a block.
+- The `set_handoff` wipe (`wipe_composer`, #26117) is a separate blind pass: one
+  Insert key, then 128 (delete, ctrl+k) pairs and 128 (backspace, ctrl+u) pairs. The
+  Insert key leads because Codex 0.171.0 with Vim mode enabled ignores all four erase
+  keys in Normal mode, where the compaction interrupt (Escape) leaves the composer,
+  and binds plain Insert to `vim_normal.enter_insert`. Its ordinary editor leaves
+  Insert unbound. The erase is demonstrated on Codex 0.171.0 in its ordinary editor,
+  and Vim Normal is proven by the live `set_handoff` after landing. On the other CLIs
+  the line kills are assumed from their readline-style editors and Insert is assumed
+  to edit nothing. The claim covers only editor modes where delete, backspace,
+  ctrl+k and ctrl+u keep their usual editing meaning. Not covered: Vim sub-modes
+  other than resting Normal (pending operator, search, visual), and drafts beyond
+  128 lines on one side of the cursor. Insert is not in the ledger's untyped-key
+  set, so the daemon's Insert leaves `held` with unknown text until the wipe's
+  record resets the entry, and an operator Insert press reads as a draft.
 - `composer_drain_keys` sizes every drain: one backspace per character of held
   daemon text, then the standard pass. `clear_composer` and the four coordinator
   sites (the wake batch, the wake clear, the capacity reprompt and the idle
