@@ -21,7 +21,7 @@ def test_clear_sequence_drains_lines_without_cancel_keys(cli_source: str | None)
 
 
 def test_codex_clear_sequence_is_delete_and_backspace_pairs() -> None:
-    """Codex binds no line kill, and ctrl_u on a held command opens its slash popup.
+    """Codex's standard drain pass sends delete and backspace only, not its line kills.
 
     Delete erases right of the cursor and backspace left of it, so the pass clears
     wherever the cursor sits.

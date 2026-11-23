@@ -245,7 +245,7 @@ compaction sender.
   `held` with unknown text, because an interrupt can restore the prompt. The next
   gate reads it as stale daemon text and drains it.
 - Clear keys are inert in the ledger. A clear key removes an unknown amount of text
-  (Codex binds no line kill, and one backspace removes one character), so it only
+  (one backspace removes one character, and a line kill a line of unknown length), so it only
   makes held text unknown. A completed drain empties the entry through
   `record_composer_drain`, which keeps a human draft and a block.
 - `composer_drain_keys` sizes every drain: one backspace per character of held

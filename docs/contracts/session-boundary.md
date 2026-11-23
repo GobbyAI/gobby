@@ -195,14 +195,19 @@ resubmitting feedback. `set_handoff` owns the composer: no composer state withho
 the interrupt, and after it compact dispatch wipes whatever the composer holds, an
 operator draft or stuck continuation text included, and only then submits `/compact`.
 The wipe is one blind pass that reads no frame, because every CLI redraws its screen
-between releases and a frame that reads empty may be stale. Codex binds no line
-kill, so it gets 1024 forward deletes and then 1024 backspaces: delete removes what
-is right of the cursor and joins lines, backspace what is left, so the pass clears
-any buffer of up to 1024 characters on each side of the cursor, wherever the cursor
-sits. Beyond that bound text can survive and be submitted with `/compact`. Every
-other CLI gets its standard drain pass once. Each key re-reads seat ownership
-before it is written, at roughly 10 ms a key, so the Codex pass holds the composer
-lock for about 20 seconds (2048 keys, computed from the measured ownership check).
+between releases and a frame that reads empty may be stale. Every CLI gets the same
+pass: 128 (delete, ctrl+k) pairs and then 128 (backspace, ctrl+u) pairs. ctrl+k kills
+to the end of the logical line and ctrl+u to its start (Claude Code; Codex 0.171.0
+binds them the same way). The single-character key removes the line break or one
+character, which also dissolves a leading slash, and the kill removes the rest of
+the line, so each pair removes at least one whole logical line of any length: the
+pass clears up to 128 logical lines on each side of the cursor, wherever it sits. If
+a seat's keymap rebinds or unbinds the line kills, the single-character keys alone
+still clear 128 characters on each side. Beyond that bound text can survive and be
+submitted with `/compact`. Ctrl+C is never part of the pass, because on an empty
+Codex composer it exits the CLI. Each key re-reads seat ownership before it is
+written, at roughly 10 ms a key, so the pass holds the composer lock for about 5
+seconds (512 keys, computed from the measured ownership check).
 Only a key that cannot be written fails the delivery, with
 `error_code: "composer_not_clean"` and nothing typed. `/compact` is then typed once,
 and a delivery that needed a wipe is never confirmed by a frame read: it stays
