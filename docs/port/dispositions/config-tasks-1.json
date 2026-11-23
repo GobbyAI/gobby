@@ -11,7 +11,7 @@
    "prefill_disposition": "chunk",
    "prefill_target": "A1-SECRETS",
    "changed": false,
-   "reviewer_rationale": "Umbrella epic: its open leaves are disposed individually across SEAM-FAMILY (#24477), SEAM-CALLERS (#24452), A1-RUNTIME, A1-CONFIG, A1-SECRETS and CP-TEMPLATE-READS-CUT (#24474, the last to land), so the prefill's 'chunk' wrongly says one chunk does its work; A1-SECRETS' tree_nodes anchor it, and close gate 1 (children_closed) lets it close only after #24474. The audit's needs-josh (CC-5: no Rust owner for materialize_managed_launch, rotate_due or config activation) is settled by D12 (both in A1-RUNTIME) and by A1-CONFIG's config epoch, which R2's worker reconciliation applies to Python."
+   "reviewer_rationale": "Umbrella epic: its open leaves are disposed individually across SEAM-FAMILY (#24477), SEAM-CALLERS (#24452), A1-RUNTIME, A1-CONFIG, A1-SECRETS and CP-TEMPLATE-CLOSE-CUT (#24474, the last to land), so the prefill's 'chunk' wrongly says one chunk does its work; A1-SECRETS' tree_nodes anchor it, and close gate 1 (children_closed) lets it close only after #24474. The audit's needs-josh (CC-5: no Rust owner for materialize_managed_launch, rotate_due or config activation) is settled by D12 (both in A1-RUNTIME) and by A1-CONFIG's config epoch, which R2's worker reconciliation applies to Python."
   },
   {
    "ref": "#24439",
@@ -54,7 +54,7 @@
    "ref": "#24455",
    "disposition": "chunk",
    "target": "A1-RUNTIME",
-   "rationale": "Audit keep (4.5 rotation and the grant.json rewrite; CC-5 left the rotate_due loop without an owner). A1-RUNTIME's goal names rotation with the grant.json rewrite (#24455) and, per D12 and ruling 16, writes rotate_due's native iteration and registers it on R4's scheduler, active from CP-TEMPLATE-READS-CUT.",
+   "rationale": "Audit keep (4.5 rotation and the grant.json rewrite; CC-5 left the rotate_due loop without an owner). A1-RUNTIME's goal names rotation with the grant.json rewrite (#24455) and, per D12 and ruling 16, writes rotate_due's native iteration and registers it on R4's scheduler, active from CP-TEMPLATE-CLOSE-CUT.",
    "prefill_disposition": "chunk",
    "prefill_target": "A1-RUNTIME",
    "changed": false
@@ -226,17 +226,17 @@
    "ref": "#24441",
    "disposition": "chunk",
    "target": "A1-SECRETS",
-   "rationale": "A1-SECRETS' tree_nodes list #24441. The convention is the same as for #21559; close its children first, #24474 included (superseded CP-TEMPLATE-READS-CUT).",
+   "rationale": "A1-SECRETS' tree_nodes list #24441. The convention is the same as for #21559; close its children first, #24474 included (superseded CP-TEMPLATE-CLOSE-CUT).",
    "prefill_disposition": "chunk",
    "prefill_target": "A1-SECRETS",
    "changed": false,
-   "reviewer_rationale": "Phase epic the audit keeps as a container whose operator steps live in its leaves; they split across SEAM-FAMILY (#24477), A1-SECRETS (#24475, #24476) and CP-TEMPLATE-READS-CUT (#24474, the last to land), so it carries no work of its own and the prefill's 'chunk' kind is wrong. A1-SECRETS' goal runs 'P6 (#24441)' and its tree_nodes anchor it."
+   "reviewer_rationale": "Phase epic the audit keeps as a container whose operator steps live in its leaves; they split across SEAM-FAMILY (#24477), A1-SECRETS (#24475, #24476) and CP-TEMPLATE-CLOSE-CUT (#24474, the last to land), so it carries no work of its own and the prefill's 'chunk' kind is wrong. A1-SECRETS' goal runs 'P6 (#24441)' and its tree_nodes anchor it."
   },
   {
    "ref": "#24474",
    "disposition": "superseded",
-   "target": "CP-TEMPLATE-READS-CUT",
-   "rationale": "D31's binding move, kind corrected from chunk. Its acceptance is code-only (6.1.1 default_backend Native, 6.1.2 the bump; verify), but its landing constraint cuts leaves over as they land through operator E1 route commands coordinated by Orchestrator #15977 with a 24 h soak (audit CC-2, CC-3), which rulings 14 and 20 replace with the checkpoint cut. CP-TEMPLATE-READS-CUT's goal states that #24474 'is this activation commit'.",
+   "target": "CP-TEMPLATE-CLOSE-CUT",
+   "rationale": "D31's binding move, kind corrected from chunk. Its acceptance is code-only (6.1.1 default_backend Native, 6.1.2 the bump; verify), but its landing constraint cuts leaves over as they land through operator E1 route commands coordinated by Orchestrator #15977 with a 24 h soak (audit CC-2, CC-3), which rulings 14 and 20 replace with the checkpoint cut. CP-TEMPLATE-READS-CUT's goal states that #24474 'is this activation commit'. Ruling 36 merges CP-TEMPLATE-READS-CUT into CP-TEMPLATE-CLOSE-CUT, so the target moves there (task #26118).",
    "prefill_disposition": "chunk",
    "prefill_target": "CP-TEMPLATE-READS-CUT",
    "changed": true
