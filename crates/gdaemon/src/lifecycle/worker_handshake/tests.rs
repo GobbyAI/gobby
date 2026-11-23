@@ -3,7 +3,7 @@
 //! The corpus at `tests/contracts/worker_protocol.json` is frozen. These tests
 //! read its exact bytes and never edit it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use super::{RUNNER_DEFAULT, RunnerMode, WorkerHandshake};
 use crate::lifecycle::backend::{BackendConfig, BackendSupervisor};
 #[cfg(unix)]
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
+use crate::lifecycle::test_channel::ScriptedChannel;
 
 const CREDENTIAL: &str = "corpus-credential";
 const CORPUS_PATH: &str = concat!(
@@ -40,35 +41,6 @@ const IDENTITY_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../src/gobby/storage/schema_expected_identity.json"
 );
-
-/// A scripted peer. Each exchange pops the next reply, and every request is recorded.
-#[derive(Default)]
-struct ScriptedChannel {
-    replies: VecDeque<Result<Vec<u8>, ChannelError>>,
-    requests: Vec<Vec<u8>>,
-}
-
-impl ScriptedChannel {
-    fn replying(replies: impl IntoIterator<Item = Result<Vec<u8>, ChannelError>>) -> Self {
-        Self {
-            replies: replies.into_iter().collect(),
-            requests: Vec::new(),
-        }
-    }
-}
-
-impl WorkerChannel for ScriptedChannel {
-    async fn exchange(
-        &mut self,
-        request: &[u8],
-        _reply_limit: usize,
-    ) -> Result<Vec<u8>, ChannelError> {
-        self.requests.push(request.to_vec());
-        self.replies
-            .pop_front()
-            .unwrap_or_else(|| panic!("exchange with no scripted reply"))
-    }
-}
 
 fn corpus() -> Value {
     let text = std::fs::read_to_string(CORPUS_PATH).expect("worker protocol corpus is readable");
