@@ -41,7 +41,7 @@ _RULE = "─" * 40
 # The one blind wipe pass every CLI gets: 128 (delete, ctrl_k) pairs, then 128
 # (backspace, ctrl_u) pairs, whatever the composer or the ledger holds.
 _WIPE_PAIRS = 128
-_WIPE = ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
+_WIPE = ["insert"] + ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
 
 
 @pytest.fixture(autouse=True)

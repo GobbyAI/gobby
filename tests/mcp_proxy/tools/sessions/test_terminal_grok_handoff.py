@@ -43,7 +43,7 @@ ATTEMPT_ID = "a" * 32
 # The one blind wipe pass every CLI gets: 128 (delete, ctrl_k) pairs, then 128
 # (backspace, ctrl_u) pairs.
 _WIPE_PAIRS = 128
-_WIPE = ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
+_WIPE = ["insert"] + ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
 #: The rules a provider draws around its composer, so the pane fake draws a frame
 #: the manifest can actually classify -- Codex reads one, Grok has no rules at all.
 _RULE = "─" * 20

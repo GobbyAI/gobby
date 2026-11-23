@@ -13,7 +13,7 @@ from gobby.agents.detection.matcher import CompiledManifest, compile_manifest
 from gobby.agents.idle_detector import ComposerRead, IdleDetector
 from gobby.terminals.composer import composer_clear_sequence
 from gobby.terminals.composer_ledger import ComposerLedger
-from gobby.terminals.key_bytes import normalize_named_key
+from gobby.terminals.key_bytes import encode_named_key, normalize_named_key
 from gobby.terminals.native_runtime import (
     NativeBatchFailure,
     NativeBatchResult,
@@ -23,12 +23,14 @@ from gobby.terminals.pane_io import (
     ENTER_DELIVERY_UNCONFIRMED_ERROR_CODE,
     SUBMIT_UNVERIFIED_ERROR_CODE,
     TEXT_NOT_SUBMITTED_ERROR_CODE,
+    WIPE_PAIRS,
     DrainResult,
     PaneIO,
     RuntimePaneIO,
     SubmitResult,
     clear_composer,
     submit_text,
+    wipe_composer,
 )
 from gobby.terminals.runtime import (
     Delivered,
@@ -42,10 +44,25 @@ from gobby.terminals.runtime import (
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [("Enter", "enter"), ("CTRL_U", "ctrl_u"), ("C-u", None), ("BSpace", None), ("DC", None)],
+    [
+        ("Enter", "enter"),
+        ("CTRL_U", "ctrl_u"),
+        ("Insert", "insert"),
+        ("C-u", None),
+        ("BSpace", None),
+        ("DC", None),
+    ],
 )
 def test_named_key_normalization_uses_native_vocabulary(value: str, expected: str | None) -> None:
     assert normalize_named_key(value) == expected
+
+
+def test_the_insert_key_encodes_as_its_fixed_escape_sequence() -> None:
+    insert = normalize_named_key("insert")
+
+    assert insert is not None
+    assert encode_named_key(insert) == b"\x1b[2~"
+    assert encode_named_key(insert, cursor_app=True, keypad_app=True) == b"\x1b[2~"
 
 
 class _FakeRuntime:
@@ -289,24 +306,39 @@ async def test_clear_composer_stops_at_the_first_failed_key(
 
 
 class _CodexComposerPane:
-    """A Codex composer: a backspace removes one character, and ctrl_u, ctrl_k and
-    delete leave the text (ctrl_u on a held ``/compact`` opens the slash popup)."""
+    """A Codex composer whose cursor rests at the end of the text.
+
+    A backspace removes the character before the cursor and ctrl_u kills back to the
+    start of the logical line (Codex 0.171.0 keymap.rs); delete and ctrl_k have nothing
+    after the cursor to remove. With ``vim_normal`` the composer is in Vim Normal mode:
+    all four erase keys do nothing until an ``insert`` key returns it to Insert mode,
+    while typed text is still inserted.
+    """
 
     backend = "fake"
     target = "codex-pane"
 
-    def __init__(self, ledger: ComposerLedger, *, frame: str | None = None) -> None:
+    def __init__(
+        self, ledger: ComposerLedger, *, frame: str | None = None, vim_normal: bool = False
+    ) -> None:
         self.ledger = ledger
         self.text = ""
         self.frame = frame
+        self.vim_normal = vim_normal
         self.keys: list[str] = []
         ledger.record_spawn(self.target, "")
 
     async def send_key(self, key: str) -> tuple[bool, str | None]:
         self.ledger.observe_write(self.target, origin="daemon", kind="key", payload=key)
         self.keys.append(key)
-        if key == "backspace":
+        if key == "insert":
+            self.vim_normal = False
+        elif self.vim_normal:
+            return True, None
+        elif key == "backspace":
             self.text = self.text[:-1]
+        elif key == "ctrl_u":
+            self.text = self.text[: self.text.rfind("\n") + 1]
         return True, None
 
     async def type_text(self, text: str) -> tuple[bool, str | None]:
@@ -378,6 +410,39 @@ async def test_clear_composer_records_an_unsized_drain_on_an_unclassifiable_fram
     result = await clear_composer(pane, "codex", _codex_read, verify_seconds=0)
 
     assert result == DrainResult(True, verdict="unreadable")
+    assert composer_ledger.read(pane.target).state == "empty"
+
+
+_WIPE_KEYS = ["insert"] + ["delete", "ctrl_k"] * WIPE_PAIRS + ["backspace", "ctrl_u"] * WIPE_PAIRS
+
+
+@pytest.mark.asyncio
+async def test_wipe_composer_sends_insert_first_then_the_erase_pairs(
+    composer_ledger: ComposerLedger,
+) -> None:
+    pane = _RecordingPane()
+    composer_ledger.record_spawn(pane.target, "")
+
+    assert await wipe_composer(pane) == DrainResult(True)
+    assert pane.keys[0] == "insert"
+    assert pane.keys == _WIPE_KEYS
+    assert pane.snapshots == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vim_normal", [False, True], ids=["ordinary-editor", "vim-normal"])
+async def test_wipe_composer_empties_a_codex_draft_in_either_editor_mode(
+    composer_ledger: ComposerLedger, vim_normal: bool
+) -> None:
+    # Codex Vim Normal mode ignores delete, ctrl_k, backspace and ctrl_u; the leading
+    # insert key returns the composer to Insert mode so the erase pairs take effect.
+    pane = _CodexComposerPane(composer_ledger, vim_normal=vim_normal)
+    pane.text = "inert draft alpha beta\nsecond line"
+
+    assert await wipe_composer(pane) == DrainResult(True)
+    assert pane.text == ""
+    assert pane.vim_normal is False
+    assert pane.keys == _WIPE_KEYS
     assert composer_ledger.read(pane.target).state == "empty"
 
 

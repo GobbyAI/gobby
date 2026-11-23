@@ -753,12 +753,12 @@ async fn native_batch_reopens_once_after_host_epoch_changes() {
 }
 
 /// Named keys reach the PTY as the bytes `encode_named_key` produces, not as
-/// their names. `ctrl_c` is `\x03` and `up` is `ESC [ A`.
+/// their names. `ctrl_c` is `\x03`, `up` is `ESC [ A` and `insert` is `ESC [ 2 ~`.
 #[tokio::test]
 async fn native_write_encodes_named_keys_as_terminal_bytes() {
     let host = FakeHost::new(|_| ok());
     let runtime = NativeWrite::new(host.options());
-    for (name, terminal) in [("ctrl_c", "ht-1"), ("up", "ht-2")] {
+    for (name, terminal) in [("ctrl_c", "ht-1"), ("up", "ht-2"), ("insert", "ht-3")] {
         let outcome = runtime
             .write(
                 &row(Some(terminal), Some(EPOCH)),
@@ -769,6 +769,7 @@ async fn native_write_encodes_named_keys_as_terminal_bytes() {
     }
     assert_eq!(host.writes_to("ht-1")[0].request["data"], "Aw==");
     assert_eq!(host.writes_to("ht-2")[0].request["data"], "G1tB");
+    assert_eq!(host.writes_to("ht-3")[0].request["data"], "G1syfg==");
 }
 
 /// A reply longer than the control line ceiling is read after the write may
