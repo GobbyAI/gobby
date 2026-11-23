@@ -204,4 +204,8 @@ TASKS_HTTP: tuple[str, ...] = (
     "tasks_http_de_escalate_ok.json",
     "tasks_http_de_escalate_not_escalated.json",
     "tasks_http_de_escalate_extra_field.json",
+    "tasks_http_close_invalid_sha.json",
+    "tasks_http_close_already_closed_with_sha.json",
+    "tasks_http_authority_http_operator_close.json",
+    "tasks_http_authority_http_operator_claim.json",
 )
