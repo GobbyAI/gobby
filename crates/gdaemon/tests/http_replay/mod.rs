@@ -290,7 +290,7 @@ async fn observe_request(
         let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
         start_listener(FAMILIES, &backends, target, home).await
     };
-    let (status, headers, body) = send_request(addr, request)
+    let (status, headers, body) = send_request(addr, request, case.cors_headers)
         .await
         .map_err(DriverError::Differential)?;
     // An MCP recording is the JSON-RPC body alone, so its observation is that body; an HTTP

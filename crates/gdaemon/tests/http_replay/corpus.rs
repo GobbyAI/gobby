@@ -83,6 +83,8 @@ pub struct Case {
     pub db_delta: Vec<Value>,
     /// Each declared `side_effects` entry as written, including its `recorded` value.
     pub side_effects: Vec<Value>,
+    /// Whether the case keeps its `access-control-` response headers (its `cors_headers` key).
+    pub cors_headers: bool,
     /// Field-path normalizers of the case, keyed by RFC 6901 pointer.
     pub normalizers: Map<String, Value>,
     pub mask: Value,
@@ -249,6 +251,7 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         response,
         db_delta: entries(value, &name, "db_delta")?,
         side_effects: entries(value, &name, "side_effects")?,
+        cors_headers: schema_version == 3 && value.get("cors_headers") == Some(&Value::Bool(true)),
         normalizers,
         mask,
         waiver,

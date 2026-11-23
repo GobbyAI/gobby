@@ -92,6 +92,7 @@ V3_KEY_ORDER = (
     "response",
     "db_delta",
     "side_effects",
+    "cors_headers",
     "normalizers",
     "mask",
     "waiver",
@@ -341,7 +342,9 @@ def _is_seed_step(step: Any) -> bool:
 
 
 def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[str, Any]) -> None:
-    """The recording keys of a pilot case: its target, daemon, group and tags."""
+    """The recording keys of a pilot case: its target, daemon, group, tags and cors_headers."""
+    if "cors_headers" in case and (case["cors_headers"] is not True or case["kind"] != "http"):
+        raise CorpusError(f"{file_name}: cors_headers, when present, is true on an http case")
     if case.get("target", "front_door") not in TARGETS:
         raise CorpusError(f"{file_name}: target {case.get('target')!r} is unknown")
     if "daemon" in case and case["daemon"] != "own":

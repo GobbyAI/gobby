@@ -318,3 +318,28 @@ fn the_loader_accepts_a_case_that_opts_in_to_cors_headers() {
         "the pilot check refuses the cors_headers key: {checked:?}"
     );
 }
+
+#[test]
+fn the_loader_refuses_a_cors_headers_value_other_than_true() {
+    for value in [json!(false), json!("true"), json!(1), Value::Null] {
+        let mut object = case("pilot_probe_cors", "none", &[])
+            .as_object()
+            .expect("case object")
+            .clone();
+        let mask = object.remove("mask").expect("mask");
+        object.insert("cors_headers".into(), value.clone());
+        object.insert("mask".into(), mask);
+        let parsed = parse_case(&Value::Object(object));
+        assert!(
+            parsed.is_err(),
+            "the loader accepts cors_headers {value}: {parsed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_case_without_the_key_keeps_only_its_allowlisted_headers() {
+    let (_, headers, _) = parse_response_for_case(CORS_ANSWER, false).expect("the response parses");
+    let names: Vec<&str> = headers.keys().map(String::as_str).collect();
+    assert_eq!(names, ["content-type"]);
+}

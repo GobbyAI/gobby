@@ -91,6 +91,20 @@ def test_the_loader_accepts_a_case_that_opts_in_to_cors_headers(tmp_path: Path) 
     assert accepted, "the schema 3 loader refuses the cors_headers key"
 
 
+@pytest.mark.parametrize("value", [False, "true", 1, None])
+def test_the_loader_refuses_a_cors_headers_value_other_than_true(
+    tmp_path: Path, value: object
+) -> None:
+    accepted = _loaded(tmp_path / "corpus", _probe_case("cors_probe_bad_value", cors_headers=value))
+    assert not accepted, f"the schema 3 loader accepts cors_headers {value!r}"
+
+
+def test_a_case_without_the_key_keeps_only_its_allowlisted_headers() -> None:
+    answer = httpx.Response(200, headers=CORS_ANSWER, text="OK")
+    recorded = http_corpus.normalize_response({"mask": []}, answer)
+    assert recorded["headers"] == {"content-type": "text/plain; charset=utf-8"}
+
+
 def test_the_landed_preflight_case_pins_its_cors_answer_headers() -> None:
     case = json.loads((V3_DIR / "tasks_http_list_preflight.json").read_text())
     headers = case["response"]["headers"]

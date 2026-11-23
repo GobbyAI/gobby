@@ -628,6 +628,7 @@ mod tests {
             response: None,
             db_delta: vec![entry],
             side_effects: Vec::new(),
+            cors_headers: false,
             normalizers: Map::new(),
             mask: json!([]),
             waiver: None,

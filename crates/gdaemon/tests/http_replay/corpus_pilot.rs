@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::corpus::CorpusError;
 
 /// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
-pub const V3_KEY_ORDER: [&str; 21] = [
+pub const V3_KEY_ORDER: [&str; 22] = [
     "schema_version",
     "name",
     "kind",
@@ -24,6 +24,7 @@ pub const V3_KEY_ORDER: [&str; 21] = [
     "response",
     "db_delta",
     "side_effects",
+    "cors_headers",
     "normalizers",
     "mask",
     "waiver",
@@ -150,6 +151,14 @@ fn refuse(case: &Value, detail: impl Into<String>) -> CorpusError {
 
 /// Refuse a pilot key or seed step the format does not allow.
 pub fn check_pilot_keys(case: &Value) -> Result<(), CorpusError> {
+    if let Some(cors) = case.get("cors_headers")
+        && (cors != &Value::Bool(true) || case.get("kind").and_then(Value::as_str) != Some("http"))
+    {
+        return Err(refuse(
+            case,
+            "cors_headers, when present, is true on an http case",
+        ));
+    }
     if let Some(target) = case.get("target")
         && !target
             .as_str()

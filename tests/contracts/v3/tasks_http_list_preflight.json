@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:b89d164076bfbb58343739f29c8bc78326f9cfd3"
+    "head:80d708741b760d7ee23f41884387edb1fe917c8d"
   ],
   "ledger_key": "HTTP OPTIONS /api/tasks",
   "request": {
@@ -29,9 +29,14 @@
   "response": {
     "status": 200,
     "headers": {
-      "content-type": "text/plain; charset=utf-8"
+      "content-type": "text/plain; charset=utf-8",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY",
+      "access-control-allow-origin": "http://localhost:5173",
+      "access-control-max-age": "600"
     },
     "body": "OK"
   },
+  "cors_headers": true,
   "mask": []
 }

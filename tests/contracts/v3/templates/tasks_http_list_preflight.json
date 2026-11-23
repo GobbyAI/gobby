@@ -16,5 +16,6 @@
   "seed": [
     {"project": {}}
   ],
+  "cors_headers": true,
   "mask": []
 }

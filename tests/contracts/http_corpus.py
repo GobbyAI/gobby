@@ -63,6 +63,8 @@ RESPONSE_HEADER_ALLOWLIST = (
     "x-gobby-machine-id",
     "x-gobby-key-id",
 )
+# The response headers a case keeps when it sets ``cors_headers`` (see normalize_response).
+CORS_HEADER_PREFIX = "access-control-"
 SECRET_KEYS = frozenset(
     {
         "dsn",
@@ -244,12 +246,22 @@ def _normalized(document: dict[str, Any], mask: Iterable[str]) -> dict[str, Any]
 
 
 def normalize_response(case: Mapping[str, Any], response: httpx.Response) -> dict[str, Any]:
-    """Build the case's normalized ``response``: allowlisted headers, redacted and masked body."""
+    """Build the case's normalized ``response``: allowlisted headers, redacted and masked body.
+
+    A case whose ``cors_headers`` is true also keeps every ``access-control-`` header, after the
+    allowlisted ones and in name order. It is a fixed prefix, never a list a case names, so no
+    case can opt in to a credential header.
+    """
     headers = {
         name: response.headers[name]
         for name in RESPONSE_HEADER_ALLOWLIST
         if name in response.headers
     }
+    if case.get("cors_headers") is True:
+        names = {name.lower() for name in response.headers}
+        for name in sorted(names):
+            if name.startswith(CORS_HEADER_PREFIX):
+                headers[name] = response.headers[name]
     captured = {
         "response": {
             "status": response.status_code,

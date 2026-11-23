@@ -313,6 +313,7 @@ mod tests {
             response: None,
             db_delta: Vec::new(),
             side_effects,
+            cors_headers: false,
             normalizers: normalizers.as_object().cloned().unwrap_or_else(Map::new),
             mask,
             waiver: None,
