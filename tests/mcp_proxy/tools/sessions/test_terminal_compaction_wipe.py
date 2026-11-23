@@ -30,10 +30,10 @@ _RULE = "─" * 40
 _CLAUDE_READ = IdleDetector(BundledDetectionRegistry(), "claude").composer_read
 _CODEX_READ = IdleDetector(BundledDetectionRegistry(), "codex").composer_read
 _CONTINUATION = "Continue from your set_handoff: read get_handoff and resume the plan"
-# The stated blind-clear bound: (single key, line kill) pairs a Codex wipe sends on
-# each side of the cursor, so logical lines it removes there whatever their length.
-_CODEX_WIPE_PAIRS = 512
-_CODEX_WIPE = ["delete", "ctrl_k"] * _CODEX_WIPE_PAIRS + ["backspace", "ctrl_u"] * _CODEX_WIPE_PAIRS
+# The stated blind-clear bound: (single key, line kill) pairs a wipe sends on each side
+# of the cursor on every CLI, so logical lines it removes there whatever their length.
+_WIPE_PAIRS = 128
+_WIPE = ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
 
 
 class _WipePane:
@@ -272,8 +272,9 @@ async def test_wipe_clears_blind_and_compacts_when_no_frame_can_be_read(
 
 
 @pytest.mark.asyncio
-async def test_codex_draft_longer_than_the_wipe_bound_on_one_side_survives(
-    composer_ledger: ComposerLedger,
+@_CLIS
+async def test_a_draft_longer_than_the_wipe_bound_on_one_side_survives(
+    composer_ledger: ComposerLedger, cli: str, composer_read: ComposerReader
 ) -> None:
     """The stated limit of a blind clear: lines beyond the bound on one side of the cursor.
 
@@ -283,10 +284,10 @@ async def test_codex_draft_longer_than_the_wipe_bound_on_one_side_survives(
     """
     overflow = 3
     composer_ledger.record_spawn(_TARGET, "")
-    draft = "\n".join(["xy"] * (_CODEX_WIPE_PAIRS + overflow))
-    pane = _UnreadablePane(composer_ledger, "codex", draft)
+    draft = "\n".join(["xy"] * (_WIPE_PAIRS + overflow))
+    pane = _UnreadablePane(composer_ledger, cli, draft)
 
-    result = await _send(pane, _CODEX_READ)
+    result = await _send(pane, composer_read)
 
     assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     assert pane.typed == ["/compact\n"]
@@ -295,8 +296,9 @@ async def test_codex_draft_longer_than_the_wipe_bound_on_one_side_survives(
 
 
 @pytest.mark.asyncio
-async def test_codex_wipe_clears_a_line_of_any_length_on_each_side_of_the_cursor(
-    composer_ledger: ComposerLedger,
+@_CLIS
+async def test_wipe_clears_a_line_of_any_length_on_each_side_of_the_cursor(
+    composer_ledger: ComposerLedger, cli: str, composer_read: ComposerReader
 ) -> None:
     """A line kill removes a whole line however long, as the 0.171.0 probe showed.
 
@@ -306,9 +308,9 @@ async def test_codex_wipe_clears_a_line_of_any_length_on_each_side_of_the_cursor
     draft = "p" * 1555 + "\nsecond line of the draft\n/slashline MARK-S\nlast line"
     composer_ledger.record_spawn(_TARGET, "")
     _operator_draft(composer_ledger, draft)
-    pane = _WipePane(composer_ledger, "codex", draft, cursor=1555 + len("\nsecond li"))
+    pane = _WipePane(composer_ledger, cli, draft, cursor=1555 + len("\nsecond li"))
 
-    result = await _send(pane, _CODEX_READ)
+    result = await _send(pane, composer_read)
 
     assert result[0] is True, result
     assert pane.composer == ""
@@ -317,26 +319,32 @@ async def test_codex_wipe_clears_a_line_of_any_length_on_each_side_of_the_cursor
 
 
 class _UnboundKillsPane(_WipePane):
-    """A Codex seat whose keymap leaves ctrl_u and ctrl_k unbound."""
+    """A seat whose keymap leaves ctrl_u and ctrl_k unbound."""
 
     kills_bound = False
 
 
 @pytest.mark.asyncio
+@_CLIS
 @pytest.mark.parametrize(
     ("right", "submitted", "dirty"),
-    [(_CODEX_WIPE_PAIRS, ["/compact"], []), (_CODEX_WIPE_PAIRS + 1, [], ["/compactb"])],
+    [(_WIPE_PAIRS, ["/compact"], []), (_WIPE_PAIRS + 1, [], ["/compactb"])],
     ids=["bound-on-each-side-clears", "one-past-the-bound-survives"],
 )
-async def test_codex_wipe_without_line_kills_clears_its_pair_count_on_each_side(
-    composer_ledger: ComposerLedger, right: int, submitted: list[str], dirty: list[str]
+async def test_wipe_without_line_kills_clears_its_pair_count_on_each_side(
+    composer_ledger: ComposerLedger,
+    cli: str,
+    composer_read: ComposerReader,
+    right: int,
+    submitted: list[str],
+    dirty: list[str],
 ) -> None:
-    """With the kills unbound the single-character keys alone clear 512 a side."""
-    draft = "a" * _CODEX_WIPE_PAIRS + "b" * right
+    """With the kills unbound the single-character keys alone clear 128 a side."""
+    draft = "a" * _WIPE_PAIRS + "b" * right
     composer_ledger.record_spawn(_TARGET, "")
-    pane = _UnboundKillsPane(composer_ledger, "codex", draft, cursor=_CODEX_WIPE_PAIRS)
+    pane = _UnboundKillsPane(composer_ledger, cli, draft, cursor=_WIPE_PAIRS)
 
-    await _send(pane, _CODEX_READ)
+    await _send(pane, composer_read)
 
     assert pane.typed == ["/compact\n"]
     assert pane.submitted == submitted
@@ -459,16 +467,19 @@ async def test_codex_wipe_clears_a_short_draft_wherever_its_cursor_is(
 
 
 @pytest.mark.asyncio
-async def test_codex_wipe_is_one_blind_pass_of_forward_then_backward_line_kill_pairs(
-    composer_ledger: ComposerLedger,
+@_CLIS
+async def test_wipe_is_one_blind_pass_of_forward_then_backward_line_kill_pairs_on_every_cli(
+    composer_ledger: ComposerLedger, cli: str, composer_read: ComposerReader
 ) -> None:
+    """Every CLI gets the same keys, and no frame is read while they are sent."""
     composer_ledger.record_spawn(_TARGET, "")
     _operator_draft(composer_ledger, "operator draft")
-    pane = _WipePane(composer_ledger, "codex", "operator draft")
+    pane = _WipePane(composer_ledger, cli, "operator draft")
 
-    await _send(pane, _CODEX_READ)
+    await _send(pane, composer_read)
 
-    assert pane.wipe_window() == _CODEX_WIPE
+    assert pane.wipe_window() == _WIPE
+    assert "snapshot" not in pane.wipe_window()
     assert "ctrl_c" not in pane.keys
 
 

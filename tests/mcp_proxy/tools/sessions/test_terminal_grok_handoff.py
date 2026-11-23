@@ -32,7 +32,6 @@ from gobby.mcp_proxy.tools.sessions._terminal import register_terminal_tools
 from gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery import (
     deliver_staged_compact_handoff,
 )
-from gobby.terminals.composer import composer_clear_sequence
 from gobby.terminals.composer_ledger import ComposerLedger
 from gobby.terminals.runtime import SnapshotMode
 from gobby.utils.session_context import session_context_for_test
@@ -41,9 +40,10 @@ pytestmark = pytest.mark.unit
 
 SESSION_ID = "11111111-1111-4111-8111-111111111111"
 ATTEMPT_ID = "a" * 32
-_DRAIN = composer_clear_sequence("grok")
-# The Codex wipe: 512 (delete, ctrl_k) pairs, then 512 (backspace, ctrl_u) pairs.
-_CODEX_WIPE_PAIRS = 512
+# The one blind wipe pass every CLI gets: 128 (delete, ctrl_k) pairs, then 128
+# (backspace, ctrl_u) pairs.
+_WIPE_PAIRS = 128
+_WIPE = ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
 #: The rules a provider draws around its composer, so the pane fake draws a frame
 #: the manifest can actually classify -- Codex reads one, Grok has no rules at all.
 _RULE = "─" * 20
@@ -182,7 +182,7 @@ async def test_settled_grok_turn_is_compacted_without_an_interrupt_key(tmp_path:
     assert result["submit_unverified"] is True
     assert result["command"] == "/compact"
     # set_handoff wipes even a composer the ledger reads empty; each key is a no-op there.
-    assert pane.keys == [*_DRAIN, "enter"]
+    assert pane.keys == [*_WIPE, "enter"]
     assert pane.typed == ["/compact\n"]
 
 
@@ -208,7 +208,7 @@ async def test_live_grok_turn_that_settles_is_compacted_without_interrupt(
     assert result["interrupted"] is False
     assert result["command"] == "/compact"
     # set_handoff wipes even a composer the ledger reads empty; each key is a no-op there.
-    assert pane.keys == [*_DRAIN, "enter"]
+    assert pane.keys == [*_WIPE, "enter"]
     assert "ctrl_c" not in pane.keys
     assert pane.typed == ["/compact\n"]
 
@@ -228,7 +228,7 @@ async def test_live_grok_turn_is_interrupted_and_confirmed_before_compact(
     assert pane.first_ctrl_c_at - started >= wait
     assert result["compacted"] is True
     assert result["interrupted"] is True
-    assert pane.keys == ["ctrl_c", *_DRAIN, "enter"]
+    assert pane.keys == ["ctrl_c", *_WIPE, "enter"]
     assert "escape" not in pane.keys
     assert pane.typed == ["/compact\n"]
 
@@ -280,11 +280,7 @@ async def test_live_codex_turn_that_settles_is_compacted_without_interrupt(
     assert result["compacted"] is True
     assert result["interrupted"] is False
     assert result["command"] == "/compact"
-    codex_wipe = ["delete", "ctrl_k"] * _CODEX_WIPE_PAIRS + [
-        "backspace",
-        "ctrl_u",
-    ] * _CODEX_WIPE_PAIRS
-    assert pane.keys == [*codex_wipe, "enter"]
+    assert pane.keys == [*_WIPE, "enter"]
     assert "ctrl_c" not in pane.keys
     assert pane.typed == ["/compact\n"]
 
