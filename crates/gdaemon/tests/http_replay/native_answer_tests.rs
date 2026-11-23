@@ -67,9 +67,12 @@ fn refused_for_native(refused: Option<&String>) -> bool {
     refused.is_some_and(|message| message.contains("native_response"))
 }
 
+/// One kind's probe: its label, a builder of its uncited case and a well-formed native answer.
+type KindProbe = (&'static str, fn() -> Value, Value);
+
 #[test]
 fn a_cited_case_loads_only_with_its_native_response() {
-    let kinds: [(&str, fn() -> Value, Value); 2] = [
+    let kinds: [KindProbe; 2] = [
         (
             "cli",
             cli_case,
