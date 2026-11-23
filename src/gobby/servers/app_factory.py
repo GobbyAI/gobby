@@ -7,6 +7,7 @@ middleware, route registration, and static file mounts.
 
 import fnmatch
 import logging
+import os
 from typing import TYPE_CHECKING
 
 import httpx as httpx
@@ -176,9 +177,11 @@ def create_app(server: "HTTPServer") -> FastAPI:
     )
 
     startup_config = server.startup_config
+    # Test mode allows any origin; GOBBY_TEST_KEEP_CORS_ORIGINS=1 keeps the configured list.
+    keep_configured = os.environ.get("GOBBY_TEST_KEEP_CORS_ORIGINS") == "1"
     cors_origins = (
         ["*"]
-        if startup_config and startup_config.test_mode
+        if startup_config and startup_config.test_mode and not keep_configured
         else (startup_config.cors_origins if startup_config else ["http://localhost:*"])
     )
     origin_regex_parts = [fnmatch.translate(o) for o in cors_origins if "*" in o]

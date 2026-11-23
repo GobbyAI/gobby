@@ -272,4 +272,8 @@ TASKS_HTTP: tuple[str, ...] = (
     "tasks_http_close_cookie_foreign_origin.json",
     "tasks_http_reopen_cookie_foreign_origin.json",
     "tasks_http_de_escalate_cookie_foreign_origin.json",
+    "tasks_http_preflight_disallowed_origin.json",
+    "tasks_http_preflight_localhost_origin.json",
+    "tasks_http_update_parent_move.json",
+    "tasks_http_update_null_parent_task_id.json",
 )
