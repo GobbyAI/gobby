@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from gobby.storage.terminals import Terminal
 
 __all__ = [
+    "CODEX_WIPE_BACKSPACES",
     "COMPOSER_MATCH_CHARS",
     "COMPOSER_NOT_CLEAN_ERROR_CODE",
     "DEFAULT_SNAPSHOT_LINES",
@@ -96,6 +97,10 @@ _SUBMIT_VERIFY_POLL_SECONDS = 0.1
 #: Drain passes a wipe spends at most. A wrapped draft shows only its first
 #: row, so each pass sizes its backspaces to one row.
 _WIPE_PASSES = 8
+#: Backspaces every Codex wipe pass sends at least, whatever its frame shows. A stale
+#: empty frame ends the passes after one, so this plus the standard pass is the blind
+#: clear a wipe guarantees there. It is a Gobby-side bound, not a Codex limit.
+CODEX_WIPE_BACKSPACES = 256
 #: Gap held between the write and its Enter. Claude Code folds a newline into any
 #: single stdin read of 64 bytes or more and inserts the whole run literally (read
 #: from the 2.1.278 bundle), so a long text submits only when a Return arrives in a
@@ -329,6 +334,11 @@ class DrainResult:
     reason: str | None = None
     verdict: ComposerVerdict | None = None
 
+    @property
+    def confirmed(self) -> bool:
+        """Whether a polled frame showed the composer empty after the drain."""
+        return self.ok and self.verdict == "left"
+
 
 async def clear_composer(
     pane: PaneIO,
@@ -380,14 +390,22 @@ async def wipe_composer(
     Only a caller that owns the composer outright uses this: set_handoff discards any
     draft or stuck continuation text so its command lands alone. No pane read decides
     the outcome, because every CLI redraws its screen between releases: a read is only
-    a hint. Each pass leads the standard drain with one backspace per character of the
-    draft the frame shows, since Codex binds no line kill, and a frame that reads empty
-    gets no keys. A ``left`` read ends the passes early; a frame that cannot be read,
-    or that keeps showing text, gets every pass blind. The ledger entry is then reset
-    and the caller types its command. Only a key that fails to send fails the wipe.
-    Without a reader one blind pass is trusted, as in ``clear_composer``.
+    a hint, and a frame that reads empty may be stale. Every pass therefore sends its
+    keys, empty read or not: one backspace per character of the draft the frame shows,
+    then the standard drain (each key is a no-op on an empty buffer). Codex binds no
+    line kill, so its pass sends at least ``CODEX_WIPE_BACKSPACES`` backspaces before
+    its eight-backspace standard pass. A ``left`` read ends the passes, so after a stale
+    empty frame the clear Gobby guarantees on Codex is that one pass: 264 characters.
+    A frame that cannot be read, or that keeps showing text, gets every pass blind.
+
+    The ledger entry is then reset and the caller types its command; only a key that
+    fails to send fails the wipe. ``DrainResult.confirmed`` says whether a polled frame
+    showed the composer empty. Anything else -- text that survived, an unreadable
+    frame, no reader at all (one blind pass, as in ``clear_composer``) -- leaves the
+    wipe unconfirmed, and a caller must not report what it then submits as delivered.
     """
     window = max(SUBMIT_VERIFY_SECONDS if verify_seconds is None else verify_seconds, 0.0)
+    floor = CODEX_WIPE_BACKSPACES if cli_source == "codex" else 0
     verdict: ComposerVerdict | None = None
     for _ in range(_WIPE_PASSES if composer_read is not None else 1):
         shown = ""
@@ -395,10 +413,8 @@ async def wipe_composer(
         if composer_read is not None:
             read = composer_read(await pane.snapshot(COMPOSER_PROBE_LINES, mode="ansi"))
             shown = (read.line or "") if read.state == "draft" else ""
-            if read.state == "empty":
-                drain = ()
         backspace: NamedKey = "backspace"
-        for key in (*(backspace,) * len(shown), *drain):
+        for key in (*(backspace,) * max(len(shown), floor), *drain):
             ok, reason = await pane.send_key(key)
             if not ok:
                 return DrainResult(False, reason)

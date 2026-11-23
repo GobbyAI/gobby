@@ -283,7 +283,7 @@ async def test_clear_composer_stops_at_the_first_failed_key(
     composer_ledger.record_spawn(pane.target, "")
     composer_ledger.observe_write(pane.target, origin="daemon", kind="text", payload="go")
 
-    assert await clear_composer(pane, "codex") == DrainResult(False, "ctrl_k failed")
+    assert await clear_composer(pane, "claude") == DrainResult(False, "ctrl_k failed")
     assert pane.keys == ["backspace", "backspace", "ctrl_u", "ctrl_k"]
     assert composer_ledger.read(pane.target).state == "held"
 

@@ -545,7 +545,9 @@ async def _send_terminal_compaction_command_locked(
     command gets bare Enter without another text write, and anything else it
     holds, an operator draft or stuck continuation text included, is wiped after
     the interrupt. No pane read fails the wipe; only a key that cannot be written
-    does, with ``composer_not_clean`` and nothing typed. ``composer_read`` then
+    does, with ``composer_not_clean`` and nothing typed. A wipe no frame confirmed
+    empty still types the command once, and the success detail then carries
+    ``submit_unverified`` so only the provider boundary proves it. ``composer_read`` then
     reads the composer back after Enter, so a command the CLI typed but
     never submitted fails with ``command_not_submitted`` instead of reporting
     success on the strength of the write outcome. ``seat_left`` is checked
@@ -641,12 +643,16 @@ async def _send_terminal_compaction_command_locked(
 
         # Text may have arrived during the settle wait and interrupt, so read
         # again: only an exact held command skips the wipe.
+        wipe_unconfirmed = False
         if _holds_command(pane, command):
             drain = DrainResult(True)
         else:
             drain = await wipe_composer(
                 pane, cli_source, composer_read, verify_seconds=verify_seconds
             )
+            # Leftover text may go out with the command, and a frame read after that
+            # submit cannot tell, so only the provider boundary can prove this delivery.
+            wipe_unconfirmed = drain.ok and not drain.confirmed
         if not drain.ok:
             if continuation_pending:
                 clear_continuation_pending()
@@ -688,6 +694,8 @@ async def _send_terminal_compaction_command_locked(
             # composer. Never retype it: confirm a modal if one shows, watch for a
             # rejection, and leave the provider boundary as the only proof.
             ok = True
+        elif ok and wipe_unconfirmed:
+            submit_unverified = True
         if ok:
             submit_detail = None
             ok, reason = await _confirm_compaction_prompt(

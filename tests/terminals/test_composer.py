@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from gobby.terminals.composer import COMPOSER_DRAIN_LINES, composer_clear_sequence
+from gobby.terminals.composer import (
+    COMPOSER_CLEAR_KEYS,
+    COMPOSER_DRAIN_LINES,
+    composer_clear_sequence,
+)
 
 
 @pytest.mark.parametrize("cli_source", ["claude", "droid", "grok", None])
@@ -19,3 +23,8 @@ def test_clear_sequence_drains_lines_without_cancel_keys(cli_source: str | None)
 def test_codex_clear_sequence_is_backspaces_only() -> None:
     """Codex binds no line kill, and ctrl_u on a held command opens its slash popup."""
     assert composer_clear_sequence("codex") == ("backspace",) * COMPOSER_DRAIN_LINES
+
+
+def test_clear_keys_still_classify_every_drain_key() -> None:
+    """The ledger and send_keys classify operator keys with the full set."""
+    assert {"ctrl_u", "ctrl_k", "backspace", "delete"} == COMPOSER_CLEAR_KEYS

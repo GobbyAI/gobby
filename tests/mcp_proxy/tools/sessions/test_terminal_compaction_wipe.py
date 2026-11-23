@@ -234,6 +234,22 @@ async def test_wipe_clears_blind_and_compacts_when_no_frame_can_be_read(
     assert pane.typed == ["/compact\n"]
 
 
+@pytest.mark.asyncio
+async def test_unreadable_codex_draft_longer_than_every_pass_stays_pending(
+    composer_ledger: ComposerLedger,
+) -> None:
+    """A draft the blind passes cannot erase gets the command once and no delivered verdict."""
+    composer_ledger.record_spawn(_TARGET, "")
+    pane = _UnreadablePane(composer_ledger, "codex", "x" * 4000)
+
+    result = await _send(pane, _CODEX_READ)
+
+    assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
+    assert pane.typed == ["/compact\n"]
+    assert pane.submitted == []
+    assert len(pane.dirty) == 1
+
+
 class _WrappedStatusPane(_WipePane):
     """An idle Codex pane whose status row wraps to two rows above the footer."""
 
