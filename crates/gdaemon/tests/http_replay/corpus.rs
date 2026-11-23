@@ -16,6 +16,7 @@ use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
+use super::corpus_pilot::{check_multipart, check_provider_loopback};
 use super::corpus_pilot::{
     check_pilot_keys, check_seed_capture, check_seed_expect, is_known_credential, is_seed_step,
     target_of,
@@ -50,13 +51,14 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 6] = [
+const CHANNELS: [&str; 7] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
     "external_argv",
     "cli_files_write",
+    "provider_loopback",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 /// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
@@ -447,6 +449,7 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
         check_normalizers(normalizers, case, false, false, false)?;
         check_pointer_keys(normalizers, case)?;
     }
+    check_provider_loopback(case, effect)?;
     Ok(())
 }
 
@@ -555,7 +558,7 @@ fn check_request_shape(request: &Value, case: &str) -> Result<(), CorpusError> {
     if request.get("method").is_some_and(Value::is_string)
         && request.get("path").is_some_and(Value::is_string)
     {
-        Ok(())
+        check_multipart(request, case)
     } else {
         Err(shape(case, "request needs a method and a path"))
     }

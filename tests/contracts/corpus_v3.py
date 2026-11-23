@@ -24,6 +24,7 @@ from tests.contracts.http_corpus import (
     PARITY_VALUES,
     SCHEMA_VERSIONS,
     CorpusError,
+    check_multipart,
     is_known_credential,
 )
 from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
@@ -42,6 +43,7 @@ CHANNELS = frozenset(
         "provider_edge",
         "external_argv",
         "cli_files_write",
+        "provider_loopback",
     }
 )
 # The roots a cli case's cli_files_write side effect may snapshot: the CLI home or its cwd.
@@ -514,6 +516,7 @@ def _check_request(case: Mapping[str, Any], file_name: str) -> None:
         or not isinstance(request.get("path"), str)
     ):
         raise CorpusError(f"{file_name}: request needs a method and a path")
+    check_multipart(request, file_name)
 
 
 def _check_response(response: Any, kind: str, file_name: str, *, subject: str = "response") -> None:
@@ -812,6 +815,16 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         glob = effect["match"].get("glob")
         if not isinstance(glob, str) or not glob:
             raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
+    if effect["channel"] == "provider_loopback":
+        _check_provider_loopback(effect["match"], file_name)
+
+
+def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
+    """A ``provider_loopback`` effect lists the loopback fakes whose requests it captures."""
+    fakes = match.get("fakes")
+    named = isinstance(fakes, list) and all(isinstance(fake, str) and fake for fake in fakes)
+    if not named or not fakes:
+        raise CorpusError(f"{file_name}: a provider_loopback side effect needs a fakes list")
 
 
 def _check_external_argv(effect: Mapping[str, Any], kind: str, file_name: str) -> None:

@@ -5,16 +5,24 @@ is scripted for with fixed stdout, stderr and exit status, and appends every cal
 to the run's stub call log, so a case can assert which commands the daemon ran. A stub never
 shadows a tool the run links into ``path-bin`` or a binary the system PATH directories hold:
 the stub must be the only match for its name.
+
+The call log is a sequence of NUL-terminated fields, one record per call: the stub's name, the
+argument count, then each argument. NUL is the one byte an argument cannot hold, so the log
+needs no escaping. A call no reply matches exits ``UNSCRIPTED_EXIT`` with a one-line stderr.
 """
 
 from __future__ import annotations
 
+import os
+import shlex
+import shutil
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 STUB_LOG_NAME = "stub-calls.log"
+UNSCRIPTED_EXIT = 127
 
 
 class StubShadowError(ValueError):
@@ -39,6 +47,55 @@ class StubExecutable:
     replies: tuple[StubReply, ...]
 
 
+def _argv_test(argv: tuple[str, ...]) -> str:
+    """The shell condition that holds exactly when the call's arguments equal ``argv``."""
+    tests = [f'[ "$#" -eq {len(argv)} ]']
+    tests += [f'[ "${{{index}}}" = {shlex.quote(arg)} ]' for index, arg in enumerate(argv, 1)]
+    return " && ".join(tests)
+
+
+def _answer(reply: StubReply) -> list[str]:
+    lines = []
+    if reply.stdout:
+        lines.append(f"  printf '%s' {shlex.quote(reply.stdout)}")
+    if reply.stderr:
+        lines.append(f"  printf '%s' {shlex.quote(reply.stderr)} >&2")
+    lines.append(f"  exit {reply.exit_code}")
+    return lines
+
+
+def stub_script(stub: StubExecutable, log: Path) -> str:
+    """The POSIX shell text of ``stub``: log the call, then answer the first matching reply."""
+    name = shlex.quote(stub.name)
+    lines = ["#!/bin/sh", f'printf \'%s\\0\' {name} "$#" "$@" >> {shlex.quote(str(log))}']
+    for reply in stub.replies:
+        if reply.argv is None:
+            lines += _answer(reply)
+            return "\n".join(lines) + "\n"
+        lines.append(f"if {_argv_test(reply.argv)}; then")
+        lines += _answer(reply)
+        lines.append("fi")
+    lines.append(f"printf '%s: unscripted argv\\n' {name} >&2")
+    lines.append(f"exit {UNSCRIPTED_EXIT}")
+    return "\n".join(lines) + "\n"
+
+
+def _refusal(stub: StubExecutable, reserved: frozenset[str], seen: set[str]) -> str | None:
+    from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
+
+    name = stub.name
+    if not name or "/" in name or name in {".", ".."}:
+        return f"stub name {name!r} is not a bare executable name"
+    if name in reserved:
+        return f"stub {name} would shadow a tool the run links into path-bin"
+    if name in seen:
+        return f"stub {name} is listed twice"
+    found = shutil.which(name, path=os.pathsep.join(SYSTEM_PATH_DIRS))
+    if found is not None:
+        return f"stub {name} would shadow the system binary {found}"
+    return None
+
+
 def write_stubs(
     directory: Path,
     stubs: Sequence[StubExecutable],
@@ -51,9 +108,38 @@ def write_stubs(
     A name in ``reserved`` or found in the system PATH directories is refused with
     ``StubShadowError`` before any stub is written.
     """
-    return ()
+    names = frozenset(reserved)
+    seen: set[str] = set()
+    for stub in stubs:
+        refusal = _refusal(stub, names, seen)
+        if refusal is not None:
+            raise StubShadowError(refusal)
+        seen.add(stub.name)
+    directory.mkdir(parents=True, exist_ok=True)
+    written = []
+    for stub in stubs:
+        path = directory / stub.name
+        path.write_text(stub_script(stub, log), encoding="utf-8")
+        path.chmod(0o755)
+        written.append(path)
+    return tuple(written)
 
 
 def read_stub_calls(log: Path) -> list[dict[str, Any]]:
     """Every call the stubs logged, in call order: ``{"name": <stub>, "argv": [<arg>, ...]}``."""
-    return []
+    if not log.exists():
+        return []
+    fields = log.read_bytes().decode("utf-8", errors="surrogateescape").split("\0")
+    if fields[-1] != "":
+        raise ValueError(f"the stub call log {log} ends inside a field")
+    fields.pop()
+    calls: list[dict[str, Any]] = []
+    index = 0
+    while index < len(fields):
+        name, count = fields[index], int(fields[index + 1])
+        argv = fields[index + 2 : index + 2 + count]
+        if len(argv) != count:
+            raise ValueError(f"the stub call log {log} ends inside a call of {name}")
+        calls.append({"name": name, "argv": argv})
+        index += 2 + count
+    return calls

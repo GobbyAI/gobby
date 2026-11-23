@@ -10,6 +10,7 @@ the same rules.
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from collections.abc import Iterable, Mapping
@@ -221,7 +222,53 @@ def request_body_arguments(request: Mapping[str, Any]) -> dict[str, Any]:
     "filename", "content_type", "content_base64"}``, in the listed order. Any other request sends
     its ``body`` as JSON.
     """
-    return {"json": request.get("body")}
+    parts = request.get(MULTIPART_KEY)
+    if parts is None:
+        return {"json": request.get("body")}
+    files: list[tuple[str, tuple[str | None, bytes, str | None]]] = []
+    for part in parts:
+        if "filename" in part:
+            content = base64.b64decode(part["content_base64"], validate=True)
+            files.append((part["name"], (part["filename"], content, part["content_type"])))
+        else:
+            files.append((part["name"], (None, part["value"].encode(), None)))
+    return {"files": files}
+
+
+MULTIPART_FIELD_KEYS = frozenset({"name", "value"})
+MULTIPART_FILE_KEYS = frozenset({"name", "filename", "content_type", "content_base64"})
+
+
+def check_multipart(request: Mapping[str, Any], label: str) -> None:
+    """Refuse a malformed ``multipart`` request key: no body beside it, and well-formed parts.
+
+    A request without the key passes. Each part is exactly a field part or a file part with
+    non-empty string values (a field's value may be empty), and a file part's bytes are valid
+    base64.
+    """
+    if MULTIPART_KEY not in request:
+        return
+    parts = request[MULTIPART_KEY]
+    if request.get("body") is not None:
+        raise CorpusError(f"{label}: a multipart request carries no body")
+    if not isinstance(parts, list) or not parts:
+        raise CorpusError(f"{label}: multipart must be a non-empty list of parts")
+    for part in parts:
+        keys = set(part) if isinstance(part, dict) else set()
+        if keys not in (MULTIPART_FIELD_KEYS, MULTIPART_FILE_KEYS):
+            raise CorpusError(
+                f"{label}: a multipart part is a field {{name, value}} or a file"
+                " {name, filename, content_type, content_base64}"
+            )
+        if not all(isinstance(part[key], str) and part[key] for key in keys - {"value"}):
+            raise CorpusError(f"{label}: multipart part keys must be non-empty strings")
+        if not isinstance(part.get("value", ""), str):
+            raise CorpusError(f"{label}: a multipart field value must be a string")
+        if "content_base64" in part:
+            try:
+                base64.b64decode(part["content_base64"], validate=True)
+            except ValueError as error:
+                raise CorpusError(f"{label}: multipart content_base64 is not base64") from error
 
 
 def send_case(
@@ -240,7 +287,7 @@ def send_case(
         request["path"],
         params=request["query"],
         headers=headers,
-        json=request["body"],
+        **request_body_arguments(request),
     )
 
 
