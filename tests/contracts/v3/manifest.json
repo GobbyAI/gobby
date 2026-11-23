@@ -190,7 +190,20 @@
     "tasks_mcp_list_ready_tasks_ok.json",
     "tasks_mcp_list_blocked_tasks_ok.json",
     "tasks_mcp_suggest_next_task_ok.json",
-    "tasks_mcp_list_attestations_ok.json"
+    "tasks_mcp_list_attestations_ok.json",
+    "tasks_mcp_close_task_preview.json",
+    "tasks_mcp_close_task_final.json",
+    "tasks_mcp_close_task_invalid_close_reason.json",
+    "tasks_mcp_close_task_invalid_session.json",
+    "tasks_mcp_close_task_invalid_commit_sha.json",
+    "tasks_mcp_close_task_close_state_changed.json",
+    "tasks_mcp_close_task_closure_blocked.json",
+    "tasks_mcp_claim_task_ok.json",
+    "tasks_mcp_claim_task_session_inactive.json",
+    "tasks_mcp_claim_task_task_closed.json",
+    "tasks_mcp_claim_task_claim_conflict.json",
+    "tasks_mcp_release_task_claim_ok.json",
+    "tasks_mcp_release_task_claim_coordinator_required.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
