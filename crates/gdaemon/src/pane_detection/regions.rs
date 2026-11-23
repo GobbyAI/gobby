@@ -105,16 +105,29 @@ pub(super) fn composer_region(pane: &str) -> String {
 
 fn bare_codex_composer(lines: &[&str]) -> String {
     let len = lines.len();
-    if len < 3
-        || !matches(codex_footer(), lines[len - 1])
-        || !matches(codex_model(), lines[len - 2])
+    if len < 3 || !matches(codex_footer(), lines[len - 1]) {
+        return String::new();
+    }
+    // The status area is the run of indented rows directly above the footer. A narrow pane
+    // wraps the status row (#26117), so behind the blank row Codex draws above it every row
+    // of that run is status. Without a blank row only one status row is.
+    let mut status_start = len - 1;
+    while status_start > 0 && is_indented_row(lines[status_start - 1]) {
+        status_start -= 1;
+    }
+    if status_start == 0 || !py_strip(lines[status_start - 1]).is_empty() {
+        status_start = len - 2;
+    }
+    if !lines[status_start..len - 1]
+        .iter()
+        .any(|row| matches(codex_model(), row))
     {
         return String::new();
     }
-    for index in (0..=len - 3).rev() {
+    for index in (0..status_start).rev() {
         let line = lines[index];
         if matches(codex_prompt(), line) {
-            return lines[index..len - 2]
+            return lines[index..status_start]
                 .join("\n")
                 .trim_end_matches('\n')
                 .to_owned();
@@ -126,6 +139,10 @@ fn bare_codex_composer(lines: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+fn is_indented_row(line: &str) -> bool {
+    !py_strip(line).is_empty() && line.starts_with("  ")
 }
 
 /// The last complete `╭ … ╰` box, as `_last_prompt_box`. Empty when none is visible.

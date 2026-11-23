@@ -208,17 +208,32 @@ def composer_region(pane_snapshot: str) -> str:
 def _bare_codex_composer(lines: list[str]) -> str:
     if len(lines) < 3 or _CODEX_FOOTER_RE.match(lines[-1]) is None:
         return ""
-    if _CODEX_MODEL_RE.match(lines[-2]) is None:
+    # The status area is the run of indented rows directly above the footer. A narrow
+    # pane wraps the status row (#26117), so behind the blank row Codex draws above it
+    # every row of that run is status. Without a blank row only one status row is.
+    status_start = len(lines) - 1
+    while status_start > 0 and _is_indented_row(lines[status_start - 1]):
+        status_start -= 1
+    if status_start > 0 and not lines[status_start - 1].strip():
+        status_rows = lines[status_start:-1]
+    else:
+        status_start = len(lines) - 2
+        status_rows = lines[-2:-1]
+    if not any(_CODEX_MODEL_RE.match(row) is not None for row in status_rows):
         return ""
-    for prompt_index in range(len(lines) - 3, -1, -1):
+    for prompt_index in range(status_start - 1, -1, -1):
         line = lines[prompt_index]
         if _CODEX_PROMPT_RE.match(line) is not None:
-            return "\n".join(lines[prompt_index:-2]).rstrip("\n")
+            return "\n".join(lines[prompt_index:status_start]).rstrip("\n")
         # Wrapped composer rows retain the prompt's two-column indentation.
         # A turn/output marker between an old prompt and the footer is no composer.
         if line.strip() and not line.startswith("  "):
             return ""
     return ""
+
+
+def _is_indented_row(line: str) -> bool:
+    return bool(line.strip()) and line.startswith("  ")
 
 
 def _last_prompt_box(pane_snapshot: str) -> str:
