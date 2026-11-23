@@ -20,7 +20,7 @@ from pydantic import JsonValue, ValidationError
 from gobby.paths import get_install_dir
 from gobby.worker.decode import DecodeError
 from gobby.worker.encode import UnencodableValue, canonical_bytes, encode_value
-from gobby.worker.gate import ContentSteps
+from gobby.worker.gate import ContentSteps, owner_scope
 from gobby.worker.identity import schema_identity
 from gobby.worker.ops import OPS, DomainOp, OpRegistrationError, resolve
 from gobby.worker.phase_ids import InitPhase
@@ -156,9 +156,10 @@ class WorkerFacade:
             raise _refusal(request, ErrorCode.UNKNOWN_COMMAND)
         function, decoded = _prepare(request, op, body.params)
         try:
-            value = function(**decoded)
-            if inspect.isawaitable(value):
-                value = await value
+            with owner_scope(self._driver.owner):
+                value = function(**decoded)
+                if inspect.isawaitable(value):
+                    value = await value
         except Exception as exc:
             # The op-call boundary: any Exception from the op fails this call only.
             raise _refusal(request, ErrorCode.OP_FAILED, _text(str(exc))) from exc
