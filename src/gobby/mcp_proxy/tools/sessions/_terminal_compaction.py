@@ -544,8 +544,8 @@ async def _send_terminal_compaction_command_locked(
     once, since it may have started. set_handoff owns the composer: an exact pending
     command gets bare Enter without another text write, and anything else it
     holds, an operator draft or stuck continuation text included, is wiped after
-    the interrupt. Only text that survives the wipe fails the delivery, with
-    ``composer_not_clean`` and nothing typed. ``composer_read`` then
+    the interrupt. No pane read fails the wipe; only a key that cannot be written
+    does, with ``composer_not_clean`` and nothing typed. ``composer_read`` then
     reads the composer back after Enter, so a command the CLI typed but
     never submitted fails with ``command_not_submitted`` instead of reporting
     success on the strength of the write outcome. ``seat_left`` is checked

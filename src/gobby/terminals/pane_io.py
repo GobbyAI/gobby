@@ -93,7 +93,7 @@ COMPOSER_MATCH_CHARS = 24
 SUBMIT_VERIFY_SECONDS = 2.0
 SUBMIT_HELD_RETRY_SECONDS = 30.0
 _SUBMIT_VERIFY_POLL_SECONDS = 0.1
-#: Drain passes a wipe spends before it fails. A wrapped draft shows only its first
+#: Drain passes a wipe spends at most. A wrapped draft shows only its first
 #: row, so each pass sizes its backspaces to one row.
 _WIPE_PASSES = 8
 #: Gap held between the write and its Enter. Claude Code folds a newline into any
@@ -378,17 +378,18 @@ async def wipe_composer(
     """Drain whatever the composer holds, an operator draft included, and start it clean.
 
     Only a caller that owns the composer outright uses this: set_handoff discards any
-    draft or stuck continuation text so its command lands alone. Each pass leads the
-    standard drain with one backspace per character of the draft the frame shows,
-    since Codex binds no line kill; a frame that reads empty gets no keys, though the
-    polled read must still confirm it. Only a ``left`` read after a pass resets the
-    ledger entry; text that survives every pass, or a frame that never reads empty,
-    fails the wipe so the caller types nothing into it. Without a reader one blind
-    pass is trusted, as in ``clear_composer``.
+    draft or stuck continuation text so its command lands alone. No pane read decides
+    the outcome, because every CLI redraws its screen between releases: a read is only
+    a hint. Each pass leads the standard drain with one backspace per character of the
+    draft the frame shows, since Codex binds no line kill, and a frame that reads empty
+    gets no keys. A ``left`` read ends the passes early; a frame that cannot be read,
+    or that keeps showing text, gets every pass blind. The ledger entry is then reset
+    and the caller types its command. Only a key that fails to send fails the wipe.
+    Without a reader one blind pass is trusted, as in ``clear_composer``.
     """
     window = max(SUBMIT_VERIFY_SECONDS if verify_seconds is None else verify_seconds, 0.0)
     verdict: ComposerVerdict | None = None
-    for _ in range(_WIPE_PASSES):
+    for _ in range(_WIPE_PASSES if composer_read is not None else 1):
         shown = ""
         drain = composer_drain_keys(pane.target, cli_source)
         if composer_read is not None:
@@ -403,11 +404,17 @@ async def wipe_composer(
                 return DrainResult(False, reason)
         if composer_read is not None:
             verdict = await composer_verdict(pane, shown, composer_read, window_seconds=window)
-            if verdict != "left":
-                continue
-        record_composer_wipe(pane.target)
-        return DrainResult(True, verdict=verdict)
-    return DrainResult(False, "no frame showed the composer empty after the wipe", verdict)
+            if verdict == "left":
+                break
+    if verdict not in (None, "left"):
+        logger.info(
+            "Composer wipe on %s ended with an unconfirmed read (%s); typing anyway",
+            pane.target,
+            verdict,
+            extra={"event": "composer_wipe_unconfirmed", "verdict": verdict},
+        )
+    record_composer_wipe(pane.target)
+    return DrainResult(True, verdict=verdict)
 
 
 async def composer_gate_for_write(

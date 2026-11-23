@@ -38,9 +38,10 @@ can be indeterminate; inspect the resulting state before risking duplicate input
 Automatic writes (wakes, continuations, watchdog reprompts) type only into a
 composer the input ledger reads empty. `set_handoff` compaction and `/clear` are
 the exception: the handoff owns the composer, so it wipes whatever is there,
-including an operator draft, before it types the command. If no frame then shows
-the composer empty, the delivery fails with `composer_not_clean` and types
-nothing. `release_composer` takes another
+including an operator draft, before it types the command. No pane read decides
+that delivery: a frame that cannot be read gets the blind clear passes and the
+command is typed once. Only a key that cannot be written fails it, with
+`composer_not_clean` and nothing typed. `release_composer` takes another
 session's reference and starts its live terminal clean in that ledger. Call it
 only after `capture_output` shows no draft and no provider menu: a seat spawned
 before the ledger existed reads unknown until released, and a usage-limit stop
@@ -71,6 +72,6 @@ until it lapses.
 
 Guide: [Terminal tools](../../../../../../../../docs/guides/sessions.md#terminal-tools).
 
-_Version: 3.0.0_
+_Version: 3.1.0_
 
-_Last verified: 2026-11-17_
+_Last verified: 2026-11-23_

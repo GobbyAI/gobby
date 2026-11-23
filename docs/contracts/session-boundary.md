@@ -195,10 +195,12 @@ resubmitting feedback. `set_handoff` owns the composer: no composer state withho
 the interrupt, and after it compact dispatch wipes whatever the composer holds, an
 operator draft or stuck continuation text included, and only then submits `/compact`.
 Each wipe pass sizes its backspaces to the draft the frame shows and sends nothing
-into a frame that reads empty. Only a polled frame showing the composer empty ends
-the wipe: text that survives every pass, or a frame that never reads, fails the
-delivery with `error_code: "composer_not_clean"` and nothing is typed. A CLI with no
-composer reader (Grok) gets one blind drain pass. Other composer writers
+into a frame that reads empty. No pane read decides the delivery, because every CLI
+redraws its screen between releases: a polled frame showing the composer empty ends
+the passes early, and a frame that never reads, or that keeps showing text, gets
+every pass blind before `/compact` is typed once. Only a key that cannot be written
+fails the delivery, with `error_code: "composer_not_clean"` and nothing typed. A CLI
+with no composer reader (Grok) gets one blind drain pass. Other composer writers
 (`send_keys`, wakes, the continuation pull) keep refusing operator drafts.
 A session whose recorded CLI process no longer owns its terminal gets no keys.
 Ownership is re-read immediately before every compact key and text write,
