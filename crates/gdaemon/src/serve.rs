@@ -46,6 +46,8 @@ use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendConfig;
+#[cfg(unix)]
+use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
 #[cfg(unix)]
@@ -158,6 +160,16 @@ pub fn run() -> Result<()> {
 /// `gdaemon serve` in `form`, with readiness probes that `probes` builds over the serve pool.
 #[cfg(unix)]
 pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<()>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_form_with_runner(form, RUNNER_DEFAULT, probes)
+}
+
+/// `gdaemon serve` in `form` with a backend supervisor that serves `runner`.
+#[cfg(unix)]
+pub fn run_form_with_runner<P, F>(form: StartForm, runner: RunnerMode, probes: F) -> Result<()>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
@@ -297,8 +309,13 @@ where
             drop(claim);
             return result;
         };
-        let Some((state, supervisor)) =
-            crate::state::RuntimeState::prepare(&bootstrap, home, &secret, pool.clone())?
+        let Some((state, supervisor)) = crate::state::RuntimeState::prepare_with_runner(
+            &bootstrap,
+            home,
+            &secret,
+            pool.clone(),
+            runner,
+        )?
         else {
             tracing::warn!(
                 target: TARGET,
