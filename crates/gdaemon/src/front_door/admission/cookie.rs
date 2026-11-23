@@ -1,11 +1,18 @@
 //! The class A `gobby_session` cookie: an opaque token whose sha256 is a row in
 //! `auth_sessions`, verified the way Python's `AuthStore.validate_session` verifies it.
+//!
+//! Header values are read as Starlette reads them, decoded as latin-1, so a value that is
+//! not visible ASCII still reaches the verifier and is refused there, as Python refuses it.
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::http::HeaderMap;
-use gobby_core::admission::Admission;
+use axum::http::header::{AUTHORIZATION, COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use gobby_core::admission::{Admission, Caller, Refusal};
 use gobby_core::postgres_pool::Pool;
+use sha2::{Digest, Sha256};
 
 /// The browser session cookie's name.
 pub const SESSION_COOKIE: &str = "gobby_session";
@@ -13,24 +20,53 @@ pub const SESSION_COOKIE: &str = "gobby_session";
 /// The prefix of a class B (`browser-testing.`) cookie value.
 pub const BROWSER_COOKIE_PREFIX: &str = "browser-testing.";
 
+/// The code a refusal carries when the session lookup could not be made. It is the
+/// front door's existing form for an unavailable hub pool (R12).
+const LOOKUP_UNAVAILABLE_CODE: &str = "key_resolver_unavailable";
+const LOOKUP_UNAVAILABLE_MESSAGE: &str = "API key resolver unavailable";
+
+/// The deadline on each statement, as the front door's API key resolver uses.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The `gobby_session` value as Starlette's `request.cookies` reads it: every `Cookie`
 /// header is parsed in order, and the last value for the name wins.
 pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
-    let _ = headers;
-    None
+    let mut found = None;
+    for header in headers.get_all(COOKIE) {
+        let text = latin1(header);
+        // Starlette's `cookie_parser`, adapted from Django.
+        for chunk in text.split(';') {
+            let (key, value) = chunk.split_once('=').unwrap_or(("", chunk));
+            if py_strip(key) == SESSION_COOKIE {
+                found = Some(unquote(py_strip(value)));
+            }
+        }
+    }
+    found
 }
 
 /// The sha256 hex of the token's UTF-8 bytes, the value `auth_sessions.token_hash` holds.
 pub fn token_hash(token: &str) -> String {
-    let _ = token;
-    String::new()
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The class A token when Python's legacy order reaches the cookie: the cookie is present,
 /// is not a class B value, and no `Authorization: Bearer` credential decides first.
 pub fn class_a_candidate(headers: &HeaderMap) -> Option<String> {
-    let _ = headers;
-    None
+    if let Some(authorization) = headers.get(AUTHORIZATION) {
+        // `authorization.split(maxsplit=1)`, then `parts[0].casefold() == "bearer"`. No
+        // latin-1 character other than ASCII casefolds into "bearer", so an ASCII
+        // case-insensitive comparison is exact.
+        let text = latin1(authorization);
+        let scheme = text.split(is_py_space).find(|part| !part.is_empty());
+        if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer")) {
+            return None;
+        }
+    }
+    session_cookie(headers).filter(|token| !token.starts_with(BROWSER_COOKIE_PREFIX))
 }
 
 /// Verifies class A tokens against `auth_sessions` through the hub pool.
@@ -46,8 +82,121 @@ impl SessionCookieVerifier {
 
     /// The admission for a class A token: the session's user when its row is live, and a
     /// 401 `session_invalid` refusal otherwise. An expired row is deleted, as Python does.
+    /// A lookup that cannot be made is refused with a 503, never admitted.
     pub async fn verify(&self, token: &str) -> Admission {
-        let _ = (&self.pool, token);
-        Admission::Unauthenticated
+        if token.is_empty() {
+            return session_invalid();
+        }
+        match self.lookup(&token_hash(token)).await {
+            Ok(admission) => admission,
+            Err(error) => {
+                tracing::warn!(error = %error, "session cookie lookup failed");
+                Admission::Rejected(Refusal {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: Some(LOOKUP_UNAVAILABLE_CODE),
+                    message: Cow::Borrowed(LOOKUP_UNAVAILABLE_MESSAGE),
+                })
+            }
+        }
     }
+
+    async fn lookup(&self, hash: &str) -> anyhow::Result<Admission> {
+        let client = self.pool.get().await?;
+        // Python compares `utc_now() > expires_at`; here the comparison runs on the hub's
+        // clock, and the user is read in the same statement.
+        let row = tokio::time::timeout(
+            STATEMENT_TIMEOUT,
+            client.query_opt(
+                "SELECT user_id::text, clock_timestamp() > expires_at \
+                 FROM auth_sessions WHERE token_hash = $1",
+                &[&hash],
+            ),
+        )
+        .await??;
+        let Some(row) = row else {
+            return Ok(session_invalid());
+        };
+        let expired: bool = row.try_get(1)?;
+        if expired {
+            // `AuthStore.delete_session`: the row named by the hash is removed on read.
+            tokio::time::timeout(
+                STATEMENT_TIMEOUT,
+                client.execute("DELETE FROM auth_sessions WHERE token_hash = $1", &[&hash]),
+            )
+            .await??;
+            return Ok(session_invalid());
+        }
+        Ok(Admission::Admitted(Caller::Browser {
+            user_id: row.try_get(0)?,
+        }))
+    }
+}
+
+fn session_invalid() -> Admission {
+    Admission::Rejected(Refusal::new(
+        StatusCode::UNAUTHORIZED,
+        Some("session_invalid"),
+    ))
+}
+
+/// The header value decoded as latin-1, as Starlette's `Headers` decodes it.
+fn latin1(value: &HeaderValue) -> String {
+    value
+        .as_bytes()
+        .iter()
+        .map(|&byte| char::from(byte))
+        .collect()
+}
+
+/// Python's `str.isspace` over the latin-1 range a decoded header can hold.
+fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// Python's no-argument `str.strip`.
+fn py_strip(text: &str) -> &str {
+    text.trim_matches(is_py_space)
+}
+
+/// `http.cookies._unquote`: a value wrapped in double quotes loses them, and inside it
+/// a backslash before three octal digits (the first 0-3) is that character, and a
+/// backslash before any other character but a newline is that character.
+fn unquote(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() < 2 || chars[0] != '"' || chars[chars.len() - 1] != '"' {
+        return value.to_owned();
+    }
+    let inner = &chars[1..chars.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut index = 0;
+    while index < inner.len() {
+        let current = inner[index];
+        if current == '\\' {
+            if let Some(octal) = octal_escape(&inner[index + 1..]) {
+                out.push(octal);
+                index += 4;
+                continue;
+            }
+            if let Some(&next) = inner.get(index + 1)
+                && next != '\n'
+            {
+                out.push(next);
+                index += 2;
+                continue;
+            }
+        }
+        out.push(current);
+        index += 1;
+    }
+    out
+}
+
+/// The character for `[0-3][0-7][0-7]` at the start of `rest`, if it is there.
+fn octal_escape(rest: &[char]) -> Option<char> {
+    let [first, second, third, ..] = rest else {
+        return None;
+    };
+    let digit = |c: char, max: char| ('0'..=max).contains(&c).then(|| c as u32 - '0' as u32);
+    let value = digit(*first, '3')? * 64 + digit(*second, '7')? * 8 + digit(*third, '7')?;
+    char::from_u32(value)
 }

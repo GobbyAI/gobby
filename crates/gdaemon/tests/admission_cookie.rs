@@ -217,6 +217,16 @@ async fn an_empty_token_is_session_invalid_without_a_lookup() {
     assert_eq!(verifier.verify("").await, session_invalid());
 }
 
+#[tokio::test]
+async fn an_unreachable_hub_is_refused_with_a_503_and_never_admitted() {
+    let verifier = SessionCookieVerifier::new(lazy_unreachable_pool());
+    let Admission::Rejected(refusal) = verifier.verify(LIVE_TOKEN).await else {
+        panic!("an unreachable hub must refuse the cookie");
+    };
+    assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal.code, Some("key_resolver_unavailable"));
+}
+
 /// A fresh run database with the schema applied, or `None` after printing a skip line.
 fn run_database() -> Option<(RunDatabase, postgres::Client)> {
     let url = match database_url_for_tests() {
