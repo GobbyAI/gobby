@@ -32,19 +32,20 @@ async def drain_restart_hook_inbox(
     timeout_seconds: float = 5.0,
 ) -> HookInboxBarrierResult:
     """Drain the restart hook inbox and return the raw barrier result."""
-    del runner, restart_horizon_ms, timeout_seconds
-    from gobby.hooks.inbox import HookInboxBarrierResult
+    http_server = getattr(runner, "http_server", None)
+    app = getattr(http_server, "app", None)
+    if app is None:
+        from gobby.hooks.inbox import HookInboxBarrierResult
 
-    return HookInboxBarrierResult(0, False, (), ())
+        return HookInboxBarrierResult(0, False, (), ())
 
+    from gobby.hooks.inbox import drain_hook_inbox_barrier
 
-async def classify_hook_replay_barrier(
-    runner: GobbyRunner,
-    result: HookInboxBarrierResult,
-) -> HookReplayBarrierOutcome:
-    """Classify one drain result into the agent-settle and session-recovery decision."""
-    del runner, result
-    return HookReplayBarrierOutcome(settled=True, session_recovery_safe=True)
+    return await drain_hook_inbox_barrier(
+        app,
+        timeout_seconds=timeout_seconds,
+        restart_horizon_ms=restart_horizon_ms,
+    )
 
 
 async def _run_agent_hook_replay_barrier(
@@ -53,20 +54,21 @@ async def _run_agent_hook_replay_barrier(
     timeout_seconds: float = 5.0,
 ) -> HookReplayBarrierOutcome:
     """Replay hook ingress and classify every unresolved session identity."""
-    agent_runner = getattr(runner, "agent_runner", None)
-    http_server = getattr(runner, "http_server", None)
-    app = getattr(http_server, "app", None)
-    if app is None:
-        return HookReplayBarrierOutcome(settled=True, session_recovery_safe=True)
-
-    from gobby.hooks.inbox import drain_hook_inbox_barrier
-
     horizon = getattr(runner, "http_bound_at_ms", None)
-    result = await drain_hook_inbox_barrier(
-        app,
-        timeout_seconds=timeout_seconds,
+    result = await drain_restart_hook_inbox(
+        runner,
         restart_horizon_ms=horizon if isinstance(horizon, int) else None,
+        timeout_seconds=timeout_seconds,
     )
+    return await classify_hook_replay_barrier(runner, result)
+
+
+async def classify_hook_replay_barrier(
+    runner: GobbyRunner,
+    result: HookInboxBarrierResult,
+) -> HookReplayBarrierOutcome:
+    """Classify one drain result into the agent-settle and session-recovery decision."""
+    agent_runner = getattr(runner, "agent_runner", None)
     if not result.timed_out:
         return HookReplayBarrierOutcome(settled=True, session_recovery_safe=True)
 
