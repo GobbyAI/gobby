@@ -12,6 +12,8 @@
 
 mod adapters;
 mod backend;
+#[cfg(test)]
+mod cli_key_tests;
 mod compare;
 mod corpus;
 mod corpus_pilot;
