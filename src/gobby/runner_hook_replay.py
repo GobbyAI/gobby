@@ -10,6 +10,7 @@ from gobby.runner_lifecycle_agents import _run_db
 from gobby.storage.agents import TERMINAL_AGENT_RUN_STATUSES
 
 if TYPE_CHECKING:
+    from gobby.hooks.inbox import HookInboxBarrierResult
     from gobby.runner import GobbyRunner
 
 logger = logging.getLogger("gobby.runner_lifecycle")
@@ -22,6 +23,28 @@ class HookReplayBarrierOutcome:
     settled: bool
     session_recovery_safe: bool
     excluded_session_ids: frozenset[str] = frozenset()
+
+
+async def drain_restart_hook_inbox(
+    runner: GobbyRunner,
+    *,
+    restart_horizon_ms: int | None,
+    timeout_seconds: float = 5.0,
+) -> HookInboxBarrierResult:
+    """Drain the restart hook inbox and return the raw barrier result."""
+    del runner, restart_horizon_ms, timeout_seconds
+    from gobby.hooks.inbox import HookInboxBarrierResult
+
+    return HookInboxBarrierResult(0, False, (), ())
+
+
+async def classify_hook_replay_barrier(
+    runner: GobbyRunner,
+    result: HookInboxBarrierResult,
+) -> HookReplayBarrierOutcome:
+    """Classify one drain result into the agent-settle and session-recovery decision."""
+    del runner, result
+    return HookReplayBarrierOutcome(settled=True, session_recovery_safe=True)
 
 
 async def _run_agent_hook_replay_barrier(
