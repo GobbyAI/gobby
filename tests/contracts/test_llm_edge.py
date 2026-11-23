@@ -1,0 +1,263 @@
+"""The loopback LLM edge, the run-unique stores and the engine startup of a recording family.
+
+The edge tests run in-process against a started edge. The startup test runs on the isolated
+test hub: it writes the e2e seed the recorder's daemon home gets (which turns dream and code index
+off), then a family's engine startup, and resolves the daemon configuration the way the daemon's
+storage phase does, from the stored overrides and secret bindings
+(``src/gobby/runner_init/storage.py``). The bootstrap overlay that follows it there carries only
+ports, the database URL and the files home, so it is left out.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from gobby.agents.sandbox import web_chat_sandbox_config
+from gobby.ai.embedding_switch import (
+    CompletedSwitchRecord,
+    managed_embedding_projection,
+)
+from gobby.ai.embeddings import EmbeddingService, clear_cache
+from gobby.config.ai import GenerationEndpointConfig
+from gobby.config.app import DaemonConfig
+from gobby.config.embedding_keys import EMBEDDING_SWITCH_COMPLETED_KEY
+from gobby.config.persistence import EmbeddingsConfig, is_falkordb_enabled
+from gobby.llm.local_provider_adapters import OpenAICompatibleLocalProviderAdapter
+from gobby.storage.config_repository import ConfigReadSnapshot, ConfigRepository
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.secrets import SecretStore
+from tests.contracts import recorder_v3_stores
+from tests.contracts.llm_edge import (
+    COMPLETIONS_PATH,
+    EMBEDDINGS_PATH,
+    LlmEdge,
+    embedding_for_text,
+    load_completions,
+)
+from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
+from tests.e2e import conftest as e2e
+
+DIM = 8
+EMBED_MODEL = "corpus-embed"
+CHAT_MODEL = "corpus-chat"
+EXTRACTION_MARKER = "You are a corpus entity extraction function."
+DREAM_MARKER = "You are a corpus dream planner."
+EXTRACTION_PAGES = (
+    {"entities": [{"entity": "Qdrant", "entity_type": "tool"}]},
+    {"entities": [{"entity": "FalkorDB", "entity_type": "tool"}]},
+)
+DREAM_PAGE = {"summary": "nothing to change", "actions": []}
+ROUTES = (
+    {"route": "entity_extraction", "marker": EXTRACTION_MARKER, "pages": list(EXTRACTION_PAGES)},
+    {"route": "dream_plan", "marker": DREAM_MARKER, "pages": [DREAM_PAGE]},
+)
+ENGINES_BLOCK = {
+    "engines": {
+        "memory": True,
+        "graph": True,
+        "dream": True,
+        "code_index": True,
+        "web_chat_sandbox": False,
+    }
+}
+DEFAULT_GRAPH_NAMES = {"gobby_kg", "gobby_code"}
+DEFAULT_COLLECTIONS = {"memories", "tool_embeddings", "code_symbols_"}
+
+
+@pytest.fixture
+def edge() -> Iterator[LlmEdge]:
+    with LlmEdge(dim=DIM, completions=ROUTES) as running:
+        yield running
+
+
+def _client(edge: LlmEdge) -> httpx.Client:
+    return httpx.Client(base_url=edge.base_url.removesuffix("/v1"), timeout=10.0, trust_env=False)
+
+
+def _chat_body(system: str, user: str) -> bytes:
+    return json.dumps(
+        {
+            "model": CHAT_MODEL,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_tokens": 64,
+            "response_format": {"type": "json_object"},
+        }
+    ).encode()
+
+
+def test_embedding_for_text_is_a_deterministic_text_distinct_unit_vector() -> None:
+    first = embedding_for_text("alpha", DIM)
+    assert math.isclose(math.fsum(value * value for value in first), 1.0, rel_tol=1e-9), (
+        "the pinned embedding is not a unit vector"
+    )
+    assert embedding_for_text("alpha", DIM) == first
+    assert embedding_for_text("beta", DIM) != first
+    assert len(embedding_for_text("alpha", 1024)) == 1024
+
+
+def test_embeddings_answer_pinned_vectors_in_input_order(edge: LlmEdge) -> None:
+    texts = ["gamma", "alpha", "beta"]
+    with _client(edge) as client:
+        response = client.post(EMBEDDINGS_PATH, json={"model": EMBED_MODEL, "input": texts})
+    assert response.status_code == 200, f"the edge answered HTTP {response.status_code}"
+    body = response.json()
+    assert body["model"] == EMBED_MODEL
+    assert [row["index"] for row in body["data"]] == [0, 1, 2]
+    assert [row["embedding"] for row in body["data"]] == [
+        embedding_for_text(text, DIM) for text in texts
+    ]
+
+
+async def test_product_embedding_client_accepts_the_edge_vectors(edge: LlmEdge) -> None:
+    with _client(edge) as client:
+        probe = client.post(EMBEDDINGS_PATH, json={"model": EMBED_MODEL, "input": ["probe"]})
+    assert probe.status_code == 200, f"the edge answered HTTP {probe.status_code}"
+    clear_cache()
+    service = EmbeddingService.from_config(
+        EmbeddingsConfig(model=EMBED_MODEL, dim=DIM, api_base=edge.base_url)
+    )
+    vectors = await service.generate_embeddings(["one", "two"], max_retries=1)
+    assert vectors == [embedding_for_text("one", DIM), embedding_for_text("two", DIM)]
+
+
+def test_completion_answers_the_scripted_pages_of_its_marker_in_order(edge: LlmEdge) -> None:
+    with _client(edge) as client:
+        answers = [
+            client.post(COMPLETIONS_PATH, content=_chat_body(EXTRACTION_MARKER, f"text {n}"))
+            for n in range(2)
+        ]
+    assert [answer.status_code for answer in answers] == [200, 200], "a scripted page was refused"
+    contents = [json.loads(answer.json()["choices"][0]["message"]["content"]) for answer in answers]
+    assert contents == list(EXTRACTION_PAGES)
+    routed = [(hit["route"], hit["page"]) for hit in edge.hits()]
+    assert routed == [("entity_extraction", 0), ("entity_extraction", 1)]
+    assert [hit["response_format"] for hit in edge.hits()] == [{"type": "json_object"}] * 2
+
+
+async def test_product_json_adapter_parses_the_scripted_page(edge: LlmEdge) -> None:
+    with _client(edge) as client:
+        probe = client.post(COMPLETIONS_PATH, content=_chat_body(DREAM_MARKER, "probe"))
+    assert probe.status_code == 200, f"the edge answered HTTP {probe.status_code}"
+    edge.clear()
+    adapter = OpenAICompatibleLocalProviderAdapter(
+        GenerationEndpointConfig(api_base=edge.base_url, model=CHAT_MODEL)
+    )
+    extraction = await adapter.generate_json(
+        "the memory text", system_prompt=EXTRACTION_MARKER, model=CHAT_MODEL
+    )
+    assert extraction == EXTRACTION_PAGES[0]
+
+
+def test_unscripted_completion_is_refused_and_logged(edge: LlmEdge) -> None:
+    with _client(edge) as client:
+        answer = client.post(COMPLETIONS_PATH, content=_chat_body("no marker here", "text"))
+    assert answer.status_code == 404, f"the edge answered HTTP {answer.status_code}"
+    assert [(hit["path"], hit["route"], hit["page"]) for hit in edge.hits()] == [
+        (COMPLETIONS_PATH, None, None)
+    ]
+
+
+def test_hits_hold_body_digests_never_raw_text_and_clear_opens_a_generation(
+    edge: LlmEdge,
+) -> None:
+    raw = json.dumps({"model": EMBED_MODEL, "input": ["a private sentence"]}).encode()
+    with _client(edge) as client:
+        client.post(EMBEDDINGS_PATH, content=raw)
+        hits = edge.hits()
+        assert [(hit["method"], hit["path"], hit["route"]) for hit in hits] == [
+            ("POST", EMBEDDINGS_PATH, "embeddings")
+        ]
+        assert hits[0]["body_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert "a private sentence" not in json.dumps(hits)
+        edge.clear()
+        assert edge.hits() == []
+        client.post(COMPLETIONS_PATH, content=_chat_body(DREAM_MARKER, "text"))
+    assert [hit["route"] for hit in edge.hits()] == ["dream_plan"]
+
+
+def test_completion_script_file_loads_its_routes(tmp_path: Path) -> None:
+    script = tmp_path / "case.json"
+    script.write_text(json.dumps({"completions": list(ROUTES)}))
+    assert load_completions(script) == list(ROUTES)
+
+
+def test_run_stores_are_unique_per_run_on_the_test_stack() -> None:
+    first = recorder_v3_stores.run_stores("run_a1")
+    second = recorder_v3_stores.run_stores("run_b2")
+    names = ("graph_name", "collection_prefix", "memory_collection", "tool_collection")
+    first_names = {getattr(first, name) for name in names}
+    second_names = {getattr(second, name) for name in names}
+    assert first_names.isdisjoint(second_names), "two runs share a store name"
+    assert first_names.isdisjoint(DEFAULT_GRAPH_NAMES | DEFAULT_COLLECTIONS)
+    assert all("run_a1" in value for value in first_names)
+    assert (first.falkor_host, first.falkor_port) == ("127.0.0.1", 26379)
+    assert httpx.URL(first.qdrant_url).port == 26333
+
+
+def _resolved_config(
+    database: PostgresHubDatabase, home: Path
+) -> tuple[DaemonConfig, ConfigReadSnapshot]:
+    repository = ConfigRepository(database, secret_store=SecretStore(database, gobby_home=home))
+    repository.reconcile_registry()
+    snapshot = repository.read()
+    config = repository.runtime_candidate(dict(snapshot.overrides), snapshot.secret_bindings)
+    return config, snapshot
+
+
+def _collection(managed: Mapping[str, object], kind: str) -> str:
+    """The collection the daemon opens for ``kind``: the completed switch's, else the kind."""
+    record = managed.get(EMBEDDING_SWITCH_COMPLETED_KEY)
+    if not isinstance(record, CompletedSwitchRecord):
+        return kind
+    return record.physical_names[kind]
+
+
+def test_engine_startup_turns_on_memory_graph_dream_code_index_and_sandbox_switch(
+    postgres_db: PostgresHubDatabase, tmp_path: Path
+) -> None:
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    e2e.build_e2e_project(project_root, git=False)
+    e2e._seed_e2e_runtime_state(postgres_db, project_root)
+    seeded, _ = _resolved_config(postgres_db, home)
+    assert (seeded.memory.dream.enabled, seeded.code_index.enabled) == (False, False)
+
+    stores = recorder_v3_stores.run_stores("run_c3")
+    edge_url = "http://127.0.0.1:47011/v1"
+    entry: dict[str, Any] = recorder_v3_stores.engine_startup_entry(
+        ENGINES_BLOCK, stores=stores, edge_base_url=edge_url, embedding_dim=DIM
+    )
+    recorder_v3_stores.apply_engine_startup(
+        entry,
+        database=postgres_db,
+        home=home,
+        project_root=project_root,
+        machine_id=E2E_MACHINE_ID,
+    )
+    config, snapshot = _resolved_config(postgres_db, home)
+
+    assert config.memory.dream.enabled is True, "the startup left dream off"
+    assert config.code_index.enabled is True, "the startup left the code index off"
+    assert config.memory.enabled is True
+    assert web_chat_sandbox_config(config).enabled is False
+    assert (config.embeddings.api_base, config.embeddings.dim) == (edge_url, DIM)
+    falkor = config.databases.falkordb
+    assert is_falkordb_enabled(config.databases), "the startup left the graph off"
+    assert (falkor.host, falkor.port, falkor.graph_name) == ("127.0.0.1", 26379, stores.graph_name)
+    qdrant = config.databases.qdrant
+    assert (qdrant.url, qdrant.collection_prefix) == (stores.qdrant_url, stores.collection_prefix)
+    managed = managed_embedding_projection(snapshot)
+    assert (_collection(managed, "memories"), _collection(managed, "tool_embeddings")) == (
+        stores.memory_collection,
+        stores.tool_collection,
+    )
