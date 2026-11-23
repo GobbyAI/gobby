@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_check_dependency_cycles_unknown_parameter",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-tasks:check_dependency_cycles",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "check_dependency_cycles",
+    "arguments": {
+      "synthetic_flag": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_flag'. Valid parameters: []\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_flag'. Valid parameters: []"
+    ],
+    "server_name": "gobby-tasks",
+    "tool_name": "check_dependency_cycles",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  "mask": []
+}

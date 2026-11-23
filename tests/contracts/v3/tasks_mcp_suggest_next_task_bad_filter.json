@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_suggest_next_task_bad_filter",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-tasks:suggest_next_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "suggest_next_task",
+    "arguments": {
+      "parent_task_id": "#9090"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "error": "Invalid parent_task_id: Task #9090 not found in project",
+    "suggestion": null,
+    "success": false
+  },
+  "mask": []
+}
