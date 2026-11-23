@@ -27,9 +27,75 @@ One JSON file per session, named by its `session` value:
 - `exit`: the fake's exit status.
 
 Every credential on the wire is masked before a line is written: an `apiKey` value (the Codex
-login API key) becomes `@CODEX_API_KEY@`. The random part of a Claude SDK control request id
-(`req_<n>_<8 hex>`) is pinned to `@HEX@`. A stdin line that is not a JSON object is recorded as
+login API key) becomes `@CODEX_API_KEY@`. A stdin line that is not a JSON object is recorded as
 `{"@unparsed@": "<the line>"}`.
+
+No fixture holds a run-volatile value. `loader.WirePins` pins them both ways:
+
+- the random part of a Claude SDK control request id (`req_<n>_<8 hex>`) becomes `@HEX@`;
+- an ACP terminal id (`term_<uuid hex>`) becomes `term_@<n>@`, numbered by first sight;
+- the run root becomes `@ROOT@` and the interpreter that terminal commands run becomes
+  `@PYTHON@`, from `placeholders.json` beside the launcher (`AGENT_WIRE_PLACEHOLDERS`
+  overrides it). Both the resolved and the unresolved run root are replaced, longest first.
+
+The fake writes a scripted line with each pin mapped back to the live value: a pinned request or
+terminal id to the one it read on stdin, a placeholder to its path. So a recorded reply still
+answers the live request when the fixture is replayed.
+
+## Sessions
+
+`manifest.json` lists 24 sessions, and `sessions.py` holds the driver of each: the real client,
+the calls it makes and the files its run starts with.
+
+- ACP (`grok`, `GrokACPClient`): the handshake (`initialize` at protocol version 1,
+  `authenticate` with `cached_token`, `session/new`, `session/prompt`); a reply to each of the
+  eight agent-to-client methods; `-32601` for an unknown method; the `.git` and out-of-root
+  filesystem refusals of `tests/adapters/test_acp_filesystem.py`; and the terminal cases of
+  `tests/adapters/test_acp_client_requests.py` (the secret absent from the child, the output cut
+  on a character boundary, a relative cwd refused, nothing run after a pre-tool block).
+- Claude SDK (`claude`, `ClaudeSDKClient`): `initialize` and a prompt turn; the CLI's
+  `can_use_tool`, `hook_callback` and `mcp_message` control requests and the SDK's answers; the
+  SDK's `interrupt`, `set_permission_mode` and `set_model`. The options follow
+  `src/gobby/servers/chat_session.py` without its run-volatile parts: the system prompt is fixed
+  text, and there is no settings file and no `gobby` MCP entry (absolute paths under the
+  operator's home). The CLI's model-reply message frame is not scripted, because its `type`
+  literal is also the name of a bundled agent definition, which no test data may carry; the
+  prompt turn is `system` then `result`.
+- Codex app-server (`codex`, `CodexAppServerClient`): `initialize` and `initialized`, a thread
+  and a turn (`start_turn`), the API key login and `account/status`, and a server request with
+  a registered handler and one with none (`-32601`).
+
+### The handshake-time pre-tool bypass (known bad, recorded as observed)
+
+`grok_handshake_pre_tool_bypass` records a Python defect, not a contract. While the client waits
+for `session/new`, it serves agent requests with no pre-tool callback
+(`src/gobby/adapters/acp_client.py`, `_send_request_locked`), so an `fs/write_text_file` sent
+then is written although the callback would deny it. The same request during `session/prompt`
+is denied with `-32000`. `vectors/acp_handshake_pre_tool_bypass.json` holds Python's calls and
+results for both phases: how often the callback ran, the client's reply, and whether the file
+exists afterwards. A port must not reproduce it: the Rust client gates the handshake-time
+request too, and its replay of this session is expected to differ on the first write.
+
+### Environment
+
+`sessions.run_environment` replaces `os.environ` for each run with PATH (the fakes first), a run
+HOME, `LC_ALL=C` and the terminal secret, and restores it afterwards. The fake diffs against that
+environment, so `env` names what the client added. macOS adds `__CF_USER_TEXT_ENCODING` to every
+process that loads CoreFoundation, so it is never recorded, and the terminal env command leaves
+it out of its listing. The ACP fixtures carry `PWD`, `OLDPWD` and `SHLVL`, in the agent's env
+and in the terminal child's listing: `gobby.utils.spawn` starts a process with a cwd through
+`/bin/sh -c 'cd ...; exec ...'`, and the shell sets them. `SHLVL` depends on the platform's
+`/bin/sh`.
+
+## Recording
+
+`GOBBY_RECORD_AGENT_WIRE=1` and
+`tests/contracts/agent_wire/test_agent_wire.py::test_record_agent_wire` record every session
+twice, in manifest order and reversed, require the two recordings to be identical, and write
+the fixtures and the bypass vector. A session's fixture is its script: its `stdout` lines are
+authored, and a recording fills its `stdin` lines with what the client sent. The recorder
+refuses a capture the fake left incomplete. `test_replay_reproduces_the_recorded_wire` replays
+each fixture and requires the same lines in both directions.
 
 ## Fake agents
 
@@ -54,4 +120,5 @@ script or baseline it refuses, or a reply it cannot render, exits 2. The fake `c
 `-v` version probe with `2.1.0 (Claude Code)` and writes no capture for it.
 
 The fakes are pure Python. A launcher is a Python file with a shebang, and on Windows a `.cmd`
-beside it; only the POSIX launcher has been run.
+beside it; only the POSIX launcher has been run, and the fixtures were recorded on macOS. Linux
+and Windows replay is unproven.

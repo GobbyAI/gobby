@@ -42,7 +42,7 @@ from typing import Any
 import pytest
 
 from tests.contracts import pilot_family, rules_corpus
-from tests.contracts.agent_wire import loader
+from tests.contracts.agent_wire import loader, sessions
 from tests.contracts.comms.credential_scan import find_credential_shapes
 
 pytestmark = pytest.mark.unit
@@ -545,9 +545,10 @@ def replay_session(fixture: Mapping[str, Any], bin_dir: Path) -> dict[str, Any]:
     """Drive ``fixture``'s real Python client against the fakes installed in ``bin_dir``.
 
     Returns the fake's capture without ``complete`` and ``session``: ``argv``, ``env``,
-    ``lines`` and ``exit``. Not yet implemented: it returns an empty capture.
+    ``lines`` and ``exit``.
     """
-    return {}
+    capture = sessions.replay(fixture, bin_dir).capture
+    return {key: capture[key] for key in ("argv", "env", "lines", "exit")}
 
 
 def _session(name: str) -> dict[str, Any]:
@@ -892,3 +893,23 @@ def _volatile_labels(text: str) -> list[str]:
     }
     found = [label for label, literal in literals.items() if literal in text]
     return found + [label for label, pattern in VOLATILE_PATTERNS if pattern.search(text)]
+
+
+RECORD_ENV = "GOBBY_RECORD_AGENT_WIRE"
+
+
+@pytest.mark.skipif(os.environ.get(RECORD_ENV) != "1", reason=f"set {RECORD_ENV}=1 to re-record")
+def test_record_agent_wire(tmp_path: Path) -> None:
+    """Record every session twice, in manifest order and reversed, and write identical results.
+
+    Each session's fixture is its script, so a recording fills its stdin lines with what the
+    client sent; the bypass vector is written from the same run as its session.
+    """
+    names = list(loader.load_manifest().sessions)
+    first = sessions.record(names, tmp_path / "first")
+    second = sessions.record(list(reversed(names)), tmp_path / "second")
+    differing = sorted(path for path in first if first[path] != second.get(path))
+    assert differing == [] and sorted(first) == sorted(second), (
+        f"two recordings differ in {differing}"
+    )
+    sessions.write_documents(first, loader.AGENT_WIRE_DIR)

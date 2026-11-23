@@ -23,8 +23,9 @@ capture (the fixture shape plus ``complete``) when the script ends and when its 
 early, so a partial transcript and its exit status are never lost.
 
 The script and capture paths default to ``<binary>.script.json`` and ``<binary>.capture.json``
-beside the installed launcher, the baseline environment to ``baseline.json`` there, and
-``SCRIPT_ENV``, ``CAPTURE_ENV`` and ``BASELINE_ENV`` override them for one process.
+beside the installed launcher, the baseline environment to ``baseline.json`` there, the run
+placeholders to ``placeholders.json`` there (see ``WirePins``), and ``SCRIPT_ENV``,
+``CAPTURE_ENV``, ``BASELINE_ENV`` and ``PLACEHOLDERS_ENV`` override them for one process.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ import re
 import signal
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
@@ -56,7 +57,13 @@ CLAUDE_REQUEST_HEX = "@HEX@"
 SCRIPT_ENV = "AGENT_WIRE_SCRIPT"
 CAPTURE_ENV = "AGENT_WIRE_CAPTURE"
 BASELINE_ENV = "AGENT_WIRE_BASELINE"
-CONTROL_ENV = frozenset({SCRIPT_ENV, CAPTURE_ENV, BASELINE_ENV})
+PLACEHOLDERS_ENV = "AGENT_WIRE_PLACEHOLDERS"
+CONTROL_ENV = frozenset({SCRIPT_ENV, CAPTURE_ENV, BASELINE_ENV, PLACEHOLDERS_ENV})
+# Keys the platform adds to a process at its own start, not the client: macOS sets this one in
+# every process that loads CoreFoundation, the fake's interpreter included.
+PLATFORM_ENV = frozenset({"__CF_USER_TEXT_ENCODING"})
+# ``[[placeholder, live value], ...]`` beside the launcher: run paths the wire carries.
+PLACEHOLDERS_FILE = "placeholders.json"
 
 # The version the fake ``claude`` prints for the SDK's ``-v`` probe (at least 2.0.0).
 CLAUDE_FAKE_VERSION = "2.1.0"
@@ -73,6 +80,8 @@ VERSION_PROBES = (["-v"], ["--version"])
 CREDENTIAL_MASKS = {"apiKey": CODEX_API_KEY_MASK}
 # The Claude SDK's control request id: ``req_<counter>_<4 random bytes as hex>``.
 CLAUDE_REQUEST_ID = re.compile(r"^(req_\d+_)[0-9a-f]{8}$")
+# The ACP client's terminal id, ``term_<uuid4 hex>``, pinned to ``term_@<n>@`` by first sight.
+ACP_TERMINAL_ID = re.compile(r"^term_[0-9a-f]{32}$")
 REPLY_REFERENCE = re.compile(r"^@stdin\[(\d+)\]((?:\.[^.@]+)+)@$")
 REPO_ROOT = AGENT_WIRE_DIR.parents[2]
 # The key a received stdin line is recorded under when it is not a JSON object.
@@ -313,6 +322,91 @@ def normalize_line(line: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+class WirePins:
+    """The two-way map between a run's live values and the pinned values a fixture holds.
+
+    A fixture holds no run-volatile value: a Claude request id is pinned to
+    ``req_<n>_@HEX@``, an ACP terminal id to ``term_@<n>@`` (numbered by first sight), and each
+    placeholder's live value (a run directory, the interpreter path) to the placeholder. A fake
+    agent writes a fixture's stdout line with each pin mapped back to the live value it read on
+    stdin, so a recorded reply still echoes the live id when the fixture is replayed.
+    """
+
+    def __init__(self, placeholders: Sequence[tuple[str, str]] = ()) -> None:
+        # Longest live value first: a resolved run path contains its unresolved form.
+        self._substitutions = sorted(
+            ((token, live) for token, live in placeholders if live),
+            key=lambda pair: len(pair[1]),
+            reverse=True,
+        )
+        self._tokens: dict[str, str] = {}
+        for token, live in placeholders:
+            self._tokens.setdefault(token, live)
+        self._pinned: dict[str, str] = {}
+        self._live: dict[str, str] = {}
+        self._terminals = 0
+
+    def _register(self, live: str, pinned: str) -> None:
+        if live not in self._pinned:
+            self._pinned[live] = pinned
+            self._live.setdefault(pinned, live)
+
+    def observe(self, value: Any, key: str | None = None) -> None:
+        """Learn the volatile ids that one received stdin line carries."""
+        if isinstance(value, dict):
+            for item_key, item in value.items():
+                self.observe(item, item_key)
+        elif isinstance(value, list):
+            for item in value:
+                self.observe(item)
+        elif isinstance(value, str):
+            request = CLAUDE_REQUEST_ID.match(value)
+            if key == "request_id" and request is not None:
+                self._register(value, request.group(1) + CLAUDE_REQUEST_HEX)
+            elif ACP_TERMINAL_ID.match(value) and value not in self._pinned:
+                self._terminals += 1
+                self._register(value, f"term_@{self._terminals}@")
+
+    def normalize(self, value: Any) -> Any:
+        """A copy of ``value`` with every live value replaced by its pin."""
+        if isinstance(value, dict):
+            return {key: self.normalize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.normalize(item) for item in value]
+        if isinstance(value, str):
+            if value in self._pinned:
+                return self._pinned[value]
+            for token, live in self._substitutions:
+                value = value.replace(live, token)
+        return value
+
+    def denormalize(self, value: Any) -> Any:
+        """A copy of ``value`` with every pin replaced by the live value it stands for."""
+        if isinstance(value, dict):
+            return {key: self.denormalize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.denormalize(item) for item in value]
+        if isinstance(value, str):
+            if value in self._live:
+                return self._live[value]
+            for token, live in self._tokens.items():
+                value = value.replace(token, live)
+        return value
+
+
+def load_placeholders(path: Path) -> list[tuple[str, str]]:
+    """Read a placeholders file; an absent file means no placeholders."""
+    if not path.is_file():
+        return []
+    document = _read_json(path)
+    if not isinstance(document, list) or not all(
+        isinstance(pair, list) and len(pair) == 2 and all(isinstance(part, str) for part in pair)
+        for pair in document
+    ):
+        raise AgentWireError(f"{path.name}: placeholders are not a list of string pairs")
+    return [(token, live) for token, live in document]
+
+
 def _resolve_reference(reference: str, index: int, path: str, received: list[Any]) -> Any:
     if index >= len(received):
         raise AgentWireError(f"{reference}: only {len(received)} stdin lines were received")
@@ -416,18 +510,20 @@ def _raise_terminated(signum: int, frame: FrameType | None) -> None:
         raise _Terminated
 
 
-def _walk_script(script: dict[str, Any], stdin: TextIO, stdout: TextIO) -> _Walk:
+def _walk_script(script: dict[str, Any], stdin: TextIO, stdout: TextIO, pins: WirePins) -> _Walk:
     walk = _Walk(lines=[], complete=True, status=script["exit"])
     _WALKING.set()
     try:
-        return _walk_lines(script, stdin, stdout, walk)
+        return _walk_lines(script, stdin, stdout, walk, pins)
     except _Terminated:
         return _Walk(walk.lines, complete=False, status=TERMINATED_EXIT)
     finally:
         _WALKING.clear()
 
 
-def _walk_lines(script: dict[str, Any], stdin: TextIO, stdout: TextIO, walk: _Walk) -> _Walk:
+def _walk_lines(
+    script: dict[str, Any], stdin: TextIO, stdout: TextIO, walk: _Walk, pins: WirePins
+) -> _Walk:
     received: list[dict[str, Any]] = []
     for entry in script["lines"]:
         if entry["dir"] == "stdin":
@@ -435,11 +531,12 @@ def _walk_lines(script: dict[str, Any], stdin: TextIO, stdout: TextIO, walk: _Wa
             if not text:
                 return _Walk(walk.lines, complete=False, status=EARLY_EOF_EXIT)
             message = _parse_stdin_line(text)
+            pins.observe(message)
             received.append(message)
             walk.lines.append({"dir": "stdin", "json": message})
             continue
         try:
-            reply = render_reply(entry["json"], received)
+            reply = pins.denormalize(render_reply(entry["json"], received))
         except AgentWireError as error:
             sys.stderr.write(f"agent wire fake: {error}\n")
             return _Walk(walk.lines, complete=False, status=SCRIPT_REFUSED_EXIT)
@@ -482,14 +579,17 @@ def run_fake(binary: str, argv: list[str], stdin: TextIO, stdout: TextIO) -> int
     try:
         script = _load_script(binary, _control_path(SCRIPT_ENV, home / f"{binary}.script.json"))
         baseline = _load_baseline(_control_path(BASELINE_ENV, home / BASELINE_FILE))
+        pins = WirePins(
+            load_placeholders(_control_path(PLACEHOLDERS_ENV, home / PLACEHOLDERS_FILE))
+        )
     except AgentWireError as error:
         sys.stderr.write(f"agent wire fake {binary}: {error}\n")
         return SCRIPT_REFUSED_EXIT
     in_main_thread = threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGTERM, _raise_terminated) if in_main_thread else None
     try:
-        walk = _walk_script(script, stdin, stdout)
-        _write_capture(binary, argv, home, script, baseline, walk)
+        walk = _walk_script(script, stdin, stdout, pins)
+        _write_capture(binary, argv, home, script, baseline, walk, pins)
     finally:
         if in_main_thread:
             signal.signal(signal.SIGTERM, previous)
@@ -503,14 +603,18 @@ def _write_capture(
     script: dict[str, Any],
     baseline: dict[str, str],
     walk: _Walk,
+    pins: WirePins,
 ) -> None:
     capture = {
         "session": script["session"],
         "client": binary,
-        "argv": normalize_argv(argv, binary),
-        "env": added_env(baseline, os.environ),
+        "argv": normalize_argv([argv[0], *pins.normalize(argv[1:])], binary),
+        "env": added_env(baseline, os.environ, CONTROL_ENV | PLATFORM_ENV),
         "lines": [
-            {"dir": line["dir"], "json": mask_credentials(normalize_line(line["json"]))}
+            {
+                "dir": line["dir"],
+                "json": mask_credentials(normalize_line(pins.normalize(line["json"]))),
+            }
             for line in walk.lines
         ],
         "exit": walk.status,
