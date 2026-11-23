@@ -239,7 +239,10 @@
     "tasks_mcp_land_commit_landing_frozen.json",
     "tasks_mcp_land_commit_main_checkout_detached.json",
     "tasks_mcp_land_commit_invalid_commit_sha.json",
-    "tasks_mcp_land_commit_candidate_unresolved.json"
+    "tasks_mcp_land_commit_candidate_unresolved.json",
+    "tasks_mcp_release_task_claim_task_has_uncommitted_changes.json",
+    "tasks_mcp_land_commit_tip_contention.json",
+    "tasks_mcp_authority_land_scope_out_land.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
