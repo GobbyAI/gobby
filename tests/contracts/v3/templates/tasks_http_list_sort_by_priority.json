@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_sort_by_priority",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "aa30c2d9-e693-59f4-af45-76959c0b8360", "sort_by": "priority"},
+    "headers": {"X-Gobby-Project-Id": "aa30c2d9-e693-59f4-af45-76959c0b8360"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_list_sort_by_priority.sql"}
+  ],
+  "mask": []
+}

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_filter_claimed",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "407ea830-6d65-5c27-a4f8-da34b3cd0b88", "claimed": "true"},
+    "headers": {"X-Gobby-Project-Id": "407ea830-6d65-5c27-a4f8-da34b3cd0b88"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "holder"}},
+    {"sql": "tasks_http_list_filter_claimed.sql"}
+  ],
+  "normalizers": {
+    "/response/body/tasks/0/state/owner_session_id": "uuid_ordinal",
+    "/response/body/tasks/0/claimed_by_session_id": "uuid_ordinal",
+    "/response/body/tasks/0/owner_session_ref/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

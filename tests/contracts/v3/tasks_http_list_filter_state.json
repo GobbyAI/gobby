@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_filter_state",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1ac4bc09fd7f76f691a730f5900158064ac05d5b"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "0e5d9b6d-08a2-5663-beee-ca8a193f4691",
+      "state": "escalated"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "0e5d9b6d-08a2-5663-beee-ca8a193f4691"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_list_filter_state.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "tasks": [
+        {
+          "ref": "#6",
+          "title": "Synthetic zeta escalated",
+          "state": {
+            "name": "escalated",
+            "hold_state": null,
+            "follow_up_at": null,
+            "owner_session_id": null,
+            "is_claimed": false,
+            "is_closed": false,
+            "is_escalated": true,
+            "is_blocked": false,
+            "closed_at": null,
+            "closed_reason": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "escalated_at": "2026-01-06T00:00:00+00:00",
+            "escalation_reason": "Synthetic escalation reason",
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null
+          },
+          "priority": 2,
+          "task_type": "task",
+          "parent_task_id": null,
+          "created_at": "2026-01-06T00:00:00+00:00",
+          "updated_at": "2026-01-06T00:00:00+00:00",
+          "seq_num": 6,
+          "path_cache": "6",
+          "claimed_by_session_id": null,
+          "category": "code",
+          "closed_at": null,
+          "closed_in_session_id": null,
+          "review_fail_count": 0,
+          "review_epoch": 1,
+          "merge_in_progress": false,
+          "blocked_by_merge": false,
+          "escalated_at": "2026-01-06T00:00:00+00:00",
+          "is_escalated": true,
+          "start_date": null,
+          "due_date": null,
+          "assigned_agent": null,
+          "implementation_domain": null,
+          "additional_skills": null,
+          "id": "b3d1e0a7-5c4f-4e2a-9f61-0c7d8e9a0406",
+          "owner_session_ref": null
+        }
+      ],
+      "total": 1,
+      "stats": {
+        "closed": 2,
+        "escalated": 1,
+        "open": 3
+      },
+      "limit": 50,
+      "offset": 0
+    }
+  },
+  "mask": []
+}
