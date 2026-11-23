@@ -234,7 +234,12 @@
     "tasks_mcp_get_task_diff_ok.json",
     "tasks_mcp_get_task_diff_not_found.json",
     "tasks_mcp_update_observed_files_ok.json",
-    "tasks_mcp_update_observed_files_not_found.json"
+    "tasks_mcp_update_observed_files_not_found.json",
+    "tasks_mcp_land_commit_landing_authority_required.json",
+    "tasks_mcp_land_commit_landing_frozen.json",
+    "tasks_mcp_land_commit_main_checkout_detached.json",
+    "tasks_mcp_land_commit_invalid_commit_sha.json",
+    "tasks_mcp_land_commit_candidate_unresolved.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
