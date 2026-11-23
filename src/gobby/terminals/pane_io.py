@@ -104,7 +104,15 @@ _SUBMIT_VERIFY_POLL_SECONDS = 0.1
 WIPE_PAIRS = 128
 _FORWARD_PAIR: tuple[NamedKey, NamedKey] = ("delete", "ctrl_k")
 _BACKWARD_PAIR: tuple[NamedKey, NamedKey] = ("backspace", "ctrl_u")
-_WIPE_SEQUENCE: tuple[NamedKey, ...] = _FORWARD_PAIR * WIPE_PAIRS + _BACKWARD_PAIR * WIPE_PAIRS
+#: One insert key leads the pairs. Codex Vim Normal mode ignores all four erase keys
+#: and binds plain Insert to ``vim_normal.enter_insert`` (0.171.0 keymap.rs:2028), so
+#: the key returns that composer to Insert mode, where the pairs edit. Codex's ordinary
+#: editor leaves Insert unbound. Its effect on the other CLIs is assumed to be none.
+_WIPE_SEQUENCE: tuple[NamedKey, ...] = (
+    "insert",
+    *_FORWARD_PAIR * WIPE_PAIRS,
+    *_BACKWARD_PAIR * WIPE_PAIRS,
+)
 #: Gap held between the write and its Enter. Claude Code folds a newline into any
 #: single stdin read of 64 bytes or more and inserts the whole run literally (read
 #: from the 2.1.278 bundle), so a long text submits only when a Return arrives in a
@@ -383,11 +391,13 @@ async def wipe_composer(pane: PaneIO) -> DrainResult:
     Only a caller that owns the composer outright uses this: set_handoff discards any
     draft or stuck continuation text so its command lands alone. No pane is read,
     because every CLI redraws its screen between releases and a frame that reads empty
-    may be stale. Every CLI gets the same keys: ``WIPE_PAIRS`` (delete, ctrl_k) pairs
-    and then as many (backspace, ctrl_u) pairs. That clears up to that many logical
-    lines of any length on each side of the cursor, wherever it sits (that many
+    may be stale. Every CLI gets the same keys: one insert, which returns a Codex
+    composer in Vim Normal mode to Insert mode, then ``WIPE_PAIRS`` (delete, ctrl_k)
+    pairs and then as many (backspace, ctrl_u) pairs. That clears up to that many
+    logical lines of any length on each side of the cursor, wherever it sits (that many
     characters if the seat's keymap leaves the kills unbound). Longer text can survive
-    and go out with the caller's command. Ctrl+C is never sent: on an empty Codex
+    and go out with the caller's command, and so can text in a Vim sub-mode other than
+    resting Normal (pending operator, search, visual). Ctrl+C is never sent: on an empty Codex
     composer it exits the CLI. The ledger entry is then reset; only a key that fails to
     send fails the wipe, and nothing here proves the composer empty.
     """

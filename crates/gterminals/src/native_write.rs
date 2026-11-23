@@ -255,6 +255,7 @@ fn key_bytes(name: &str) -> Option<&'static [u8]> {
         "tab" => b"\t",
         "backspace" => b"\x7f",
         "delete" => b"\x1b[3~",
+        "insert" => b"\x1b[2~",
         "ctrl_c" => b"\x03",
         "ctrl_k" => b"\x0b",
         "ctrl_l" => b"\x0c",
