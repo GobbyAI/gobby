@@ -106,6 +106,27 @@ def test_call_log_records_calls_in_order_with_their_arguments() -> None:
     ], "calls are logged in order; entries() hands out a copy"
 
 
+def test_call_log_keeps_arguments_as_they_were_at_the_call() -> None:
+    log = CallLog()
+    save = log.recorder(STORE, "save")
+    payload = {"k": 1}
+    options = {"tags": [FIRST]}
+
+    save(payload, options=options)
+    payload["k"] = 2
+    options["tags"].append(SECOND)
+
+    assert log.entries() == [
+        {
+            "collaborator": STORE,
+            "method": "save",
+            "args": [{"k": 1}],
+            "kwargs": {"options": {"tags": [FIRST]}},
+            "outcome": "ok",
+        },
+    ], "a later mutation by the caller does not change the logged call"
+
+
 def test_call_log_async_recorder_awaits_and_logs() -> None:
     log = CallLog()
     wake = log.async_recorder("synthetic-waker", "wake", result="delivered")
@@ -175,6 +196,17 @@ def test_id_normalizer_alias_names_a_seeded_id_without_an_ordinal() -> None:
         "@uuid:1@",
         "for @session@",
     ], "an aliased id is written as its alias and takes no ordinal"
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [({FIRST}, "set"), (frozenset({FIRST}), "frozenset"), (FIRST.encode(), "bytes")],
+)
+def test_id_normalizer_refuses_values_outside_its_json_shape(value: object, kind: str) -> None:
+    normalizer = IdNormalizer()
+
+    with pytest.raises(TypeError, match=f"cannot normalize a {kind} value"):
+        normalizer.normalize({"ids": value})
 
 
 def test_process_global_reset_clears_containers_and_runs_hooks_in_order(

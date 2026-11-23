@@ -1,4 +1,4 @@
-"""The frozen clock the in-process vector families share (rulings R5)."""
+"""The frozen clock the in-process vector families share."""
 
 from __future__ import annotations
 

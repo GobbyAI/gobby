@@ -66,13 +66,13 @@ class CallLog:
         *,
         outcome: str = "ok",
     ) -> None:
-        """Append one call entry."""
+        """Append one call entry, copying the arguments as they are at the call."""
         self._entries.append(
             {
                 "collaborator": collaborator,
                 "method": method,
-                "args": list(args),
-                "kwargs": dict(kwargs or {}),
+                "args": copy.deepcopy(list(args)),
+                "kwargs": copy.deepcopy(dict(kwargs or {})),
                 "outcome": outcome,
             }
         )
@@ -119,7 +119,9 @@ class IdNormalizer:
 
     Traversal is mapping insertion order (each key before its value) and sequence order. A
     UUID matches case-insensitively, as a ``uuid.UUID`` object, a whole string or a
-    substring of one. An aliased UUID is written as its alias and takes no ordinal.
+    substring of one. An aliased UUID is written as its alias and takes no ordinal. Values
+    are JSON-shaped: mappings, lists, tuples, strings, UUIDs, numbers, booleans and None.
+    Any other value, a set included (it has no stable traversal order), raises ``TypeError``.
     """
 
     def __init__(self) -> None:
@@ -153,7 +155,9 @@ class IdNormalizer:
         if isinstance(value, list | tuple):
             items = [self.normalize(item) for item in value]
             return items if isinstance(value, list) else tuple(items)
-        return copy.deepcopy(value)
+        if value is None or isinstance(value, bool | int | float):
+            return value
+        raise TypeError(f"IdNormalizer cannot normalize a {type(value).__name__} value")
 
 
 class ProcessGlobalReset:
