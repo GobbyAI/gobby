@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:filer",
   "tags": [
-    "head:fd9e807404293dbaa27bcacca62e09f57176c837"
+    "head:3637f66384eb01ff10830809c287af3284517854"
   ],
   "ledger_key": "MCP gobby-tasks:delegate_task",
   "invocation": {
@@ -49,7 +49,7 @@
       "delegated_to_session_id": "@uuid:1@",
       "delegated_by_session_id": "@uuid:2@",
       "reason": "Synthetic hand-over to the receiver",
-      "delegated_at": "@ts@"
+      "delegated_at": "@ts:1@"
     }
   },
   "db_delta": [
@@ -100,7 +100,7 @@
   "normalizers": {
     "/response/result/delegated_to_session_id": "uuid_ordinal",
     "/response/result/delegated_by_session_id": "uuid_ordinal",
-    "/response/result/delegated_at": "timestamp"
+    "/response/result/delegated_at": "ts_rank"
   },
   "mask": []
 }

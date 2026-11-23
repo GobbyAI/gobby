@@ -37,7 +37,7 @@
   "normalizers": {
     "/response/result/delegated_to_session_id": "uuid_ordinal",
     "/response/result/delegated_by_session_id": "uuid_ordinal",
-    "/response/result/delegated_at": "timestamp"
+    "/response/result/delegated_at": "ts_rank"
   },
   "mask": []
 }
