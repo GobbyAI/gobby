@@ -1,0 +1,95 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_remove_cookie_revoked_delete",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "tags": [
+    "head:0934b371a6ad1068ae33e8d727636122e49817ed"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000001901/dependencies/c0c0e512-4a1b-4c2d-8e3f-000000001902",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "0461dc39-33ef-5f70-94f1-e528c69c393e"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependency_remove_cookie_revoked_delete.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "session_invalid"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
