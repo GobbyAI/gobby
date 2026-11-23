@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_add_missing",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/dependencies",
+  "tags": ["intent_review:TASK-404-400"],
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1501/dependencies",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "a18d2cb6-0b4f-518d-8065-b1be71b81c61"},
+    "body": {"depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2dff15", "dep_type": "blocks"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_dependency_add_missing.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": ["task_id", "depends_on", "dep_type"],
+      "columns": ["task_id", "depends_on", "dep_type"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

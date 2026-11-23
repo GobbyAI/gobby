@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_add_blocks",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:90f17f32c0b52bcddec06181a5f99ff3f97091d5"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d0901/dependencies",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "52a5324b-ccaa-59e6-8a66-fab7fb3c6f98"
+    },
+    "body": {
+      "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d0902",
+      "dep_type": "blocks"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependency_add_blocks.sql"
+    }
+  ],
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "@mask@",
+      "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d0901",
+      "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d0902",
+      "dep_type": "blocks",
+      "created_at": "@ts:1@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d0901",
+            "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d0902",
+            "dep_type": "blocks"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/body/created_at": "ts_rank"
+  },
+  "mask": [
+    "/response/body/id"
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_remove_blocks",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1701/dependencies/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1702",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "4732ecbe-b0fc-51a3-9e76-588fbddfe1d9"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_dependency_remove_blocks.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": ["task_id", "depends_on", "dep_type"],
+      "columns": ["task_id", "depends_on", "dep_type"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

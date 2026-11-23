@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_add_self",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:90f17f32c0b52bcddec06181a5f99ff3f97091d5"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1401/dependencies",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "295384f7-e5ad-5455-a030-df05da6923d5"
+    },
+    "body": {
+      "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1401",
+      "dep_type": "blocks"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependency_add_self.sql"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task cannot depend on itself"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

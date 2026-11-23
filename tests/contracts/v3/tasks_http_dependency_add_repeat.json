@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_add_repeat",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:90f17f32c0b52bcddec06181a5f99ff3f97091d5"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1201/dependencies",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "c4de3a1e-bf2e-5a4a-886d-1ee26eeb6d61"
+    },
+    "body": {
+      "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1202",
+      "dep_type": "blocks"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependency_add_repeat.sql"
+    }
+  ],
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "@mask@",
+      "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1201",
+      "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1202",
+      "dep_type": "blocks",
+      "created_at": "2026-01-03T00:00:00+00:00"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": [
+    "/response/body/id"
+  ]
+}
