@@ -103,12 +103,40 @@ transaction ended before the dump finished, `pg_dump --snapshot` fails, and that
   - how much tmpfs space the selected data takes;
   - how long the procedure runs.
 - **Restoring for real.** A restore of this dump into the live hub is an unrehearsed recovery.
-  It runs only on Josh's word (ruling 36). A restore alone would drop every write made after
-  the dump, so tasks and memories are kept first:
-  - before the restore, with the daemon stopped, take a second full dump of the hub as it
-    stands, by steps 1-3 into a new `$D`, and record its five counts;
-  - after the restore, the tasks and memories rows that the second dump holds and the first
-    does not are re-applied from the second dump, as Josh directs, and the session reports
-    the five counts of both dumps and of the result;
-  - the other post-dump writes (sessions, messages, runs) are recoverable or replaceable
-    (ruling 36) and are not re-applied.
+  It runs only on Josh's word (ruling 36). See the next section: a restore alone would undo
+  every task and memory change made after the dump.
+
+## Recovery that keeps tasks and memories
+
+The hub goes back to the cut's dump (`D1`) for every table except the five, which take their
+state at the moment of the failure. Inserts, updates and deletes made to tasks and memories
+after `D1` all survive. Nothing here has been rehearsed. It runs only on Josh's word, and each
+refusal below stops it with the daemon stopped, `D1`, `D2` and the hub kept as they are.
+
+1. **Dump the hub as it stands.** Stop the daemon. Take `D2` by steps 1-3 into a new
+   directory; with the daemon stopped, nothing writes during it. If the hub cannot be dumped,
+   a lossless recovery is not possible: stop and tell Josh.
+2. **Test `D2` and fingerprint it.** Run steps 4-6 for `D2` into scratch database `S2`, and
+   keep `S2` (skip step 7). In `S2`, record for each of the five tables
+   `SELECT count(*), md5(string_agg(t::text, E'\n' ORDER BY t::text)) FROM <table> t`.
+3. **Restore `D1`** into the live hub, as Josh's recovery order says.
+4. **Replace the five tables' data with `D2`'s, in one transaction.** Copy `D2` into the hub
+   container as `/tmp/d2.dump`, then run `{ echo "SET session_replication_role = replica;";
+   echo "DELETE FROM memory_crossrefs; DELETE FROM memories; DELETE FROM task_comments; DELETE
+   FROM task_dependencies; DELETE FROM tasks;"; docker exec gobby-postgres pg_restore
+   --data-only -t tasks -t task_dependencies -t task_comments -t memories -t memory_crossrefs
+   <-t for each sequence those tables own> -f - /tmp/d2.dump; } | docker exec -i
+   gobby-postgres psql -U gobby -d gobby -1 -v ON_ERROR_STOP=1`. The dry run lists the owned
+   sequences. Any error rolls the whole transaction back; that includes a column mismatch when
+   the cut's schema step changed one of the five tables.
+5. **Verify before the daemon serves.**
+   - On the hub, the five counts and fingerprints of step 2 must match exactly.
+   - `session_replication_role = replica` skipped foreign-key checks, so check them now: for
+     every foreign key whose table or referenced table is one of the five (`pg_constraint`,
+     `contype = 'f'`), count the child rows with no parent row. Every count must be 0. Nonzero
+     counts are reported to Josh, and the daemon stays stopped until he rules.
+6. **Serve.** Start the daemon only after step 5 passes. Then drop `S2`, and report the five
+   counts of `D1`, `D2` and the hub.
+
+Post-dump writes to the other tables (sessions, messages, runs) go back to `D1`. Ruling 36
+calls them recoverable or replaceable, and they are not re-applied.
