@@ -6,6 +6,12 @@
 
 use gobby_core::recovery_step::RecoverySlot;
 
+pub mod carry;
+#[cfg(unix)]
+pub mod driver;
+#[cfg(all(test, unix))]
+mod tests;
+
 /// Who owns a slot's step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotOwner {

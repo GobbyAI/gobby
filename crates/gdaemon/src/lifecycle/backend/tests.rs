@@ -5,9 +5,10 @@ use crate::lifecycle::worker_channel::{
     WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV,
 };
 use crate::lifecycle::worker_handshake::{
-    ErrorBody, INIT_PHASES, ProtocolViolation, WorkerCallError, WorkerHandshake,
+    ErrorBody, INIT_PHASES, ProtocolViolation, UnknownOutcome, WorkerCallError, WorkerHandshake,
 };
-use crate::lifecycle::worker_phases::{WorkerStartError, public_refusal_reason};
+use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError, public_refusal_reason};
+use gobby_core::family::lifecycle::StartFailure;
 use gobby_core::schema::SchemaIdentityContract;
 use std::{collections::BTreeSet, sync::Mutex as StdMutex, time::Duration};
 use tokio::time::timeout;
@@ -584,6 +585,65 @@ fn handshake_refusal_text_is_unchanged() -> anyhow::Result<()> {
         refused_reason(&supervisor).as_deref(),
         Some("worker handshake failed: refused"),
     );
+    Ok(())
+}
+
+fn recovery_fatal(relaunch_could_clear: bool) -> WorkerStartError {
+    WorkerStartError::Recovery {
+        step: "worktree_delete_recovery",
+        cause: RecoveryFailure::Fatal(StartFailure {
+            family: "probe_family",
+            message: "probe".to_owned(),
+            relaunch_could_clear,
+        }),
+    }
+}
+
+/// A recovery call's error of any class, an incomplete barrier and a fatal failure a relaunch
+/// could clear each take the crash path: no sticky exit and no refused status.
+#[test]
+fn a_recovery_start_error_is_a_crash() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let errors = [
+        WorkerStartError::Recovery {
+            step: "hook_inbox_drain",
+            cause: RecoveryFailure::Call(WorkerCallError::Unknown(UnknownOutcome {
+                command: "invoke",
+                generation: 7,
+                operation_id: "7:1".to_owned(),
+            })),
+        },
+        WorkerStartError::Recovery {
+            step: "hook_inbox_drain",
+            cause: RecoveryFailure::Call(WorkerCallError::Protocol(ProtocolViolation::Malformed)),
+        },
+        WorkerStartError::Recovery {
+            step: "hook_barrier_classification",
+            cause: RecoveryFailure::BarrierIncomplete,
+        },
+        recovery_fatal(true),
+    ];
+    for error in &errors {
+        assert_eq!(
+            supervisor.handle_handshake_failure(error),
+            None,
+            "{error:?} respawns"
+        );
+        assert_eq!(refused_reason(&supervisor), None, "{error:?} never refuses");
+    }
+    Ok(())
+}
+
+/// A fatal recovery failure that no relaunch clears refuses the supervisor, with the failing
+/// family's name as the reason.
+#[test]
+fn a_fatal_recovery_failure_a_relaunch_cannot_clear_is_a_sticky_refusal() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let exit = supervisor.handle_handshake_failure(&recovery_fatal(false));
+    assert_eq!(exit, Some(SupervisorExit::Refused));
+    assert_eq!(refused_reason(&supervisor).as_deref(), Some("probe_family"));
     Ok(())
 }
 
