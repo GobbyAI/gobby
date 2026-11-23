@@ -617,7 +617,8 @@ fn kind_label(kind: Kind) -> &'static str {
 }
 
 /// The parts of one ledger key (Python `_KEY_PATTERNS`, matched whole): the HTTP method, the MCP
-/// transport token (`HTTP` or `stdio`), server and tool, the WS frame type and the CLI verb.
+/// transport token (`HTTP` or `stdio`), server and tool, the WS frame type and the CLI command
+/// words.
 #[derive(Debug, PartialEq, Eq)]
 enum KeyParts<'a> {
     Http {
@@ -632,12 +633,13 @@ enum KeyParts<'a> {
         frame_type: &'a str,
     },
     Cli {
-        verb: &'a str,
+        words: &'a str,
     },
 }
 
 /// Parses a ledger key of `kind`: `HTTP <METHOD> <template>`, `MCP <server>:<tool>` or
-/// `MCP HTTP|stdio <server>:<tool>`, `WS message <type>` and `CLI gobby <verb>`. A keyed MCP name
+/// `MCP HTTP|stdio <server>:<tool>`, `WS message <type>` and `CLI gobby <word> [<word> ...]`, the
+/// CLI words separated by single spaces. A keyed MCP name
 /// other than `gobby` is refused (Python `_check_ledger_key`).
 fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, CorpusError> {
     let bad = || {
@@ -692,11 +694,11 @@ fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, C
             Ok(KeyParts::Ws { frame_type })
         }
         Kind::Cli => {
-            let verb = key
+            let words = key
                 .strip_prefix("CLI gobby ")
-                .filter(|rest| plain(rest))
+                .filter(|rest| rest.split(' ').all(plain))
                 .ok_or_else(&bad)?;
-            Ok(KeyParts::Cli { verb })
+            Ok(KeyParts::Cli { words })
         }
     }
 }
@@ -735,7 +737,7 @@ fn check_ledger_key(
 
 /// A non-HTTP invocation against its ledger key (Python `_check_invocation`): the MCP server, tool
 /// and transport name the keyed ones; the WS frames carry the keyed type; the CLI argv starts with
-/// the keyed verb.
+/// every keyed command word, in order.
 fn check_invocation(
     case: &str,
     kind: Kind,
@@ -817,25 +819,49 @@ fn check_invocation(
                 }
             }
         }
-        KeyParts::Cli { verb } => {
+        KeyParts::Cli { words } => {
             let argv = object
                 .get("argv")
                 .and_then(Value::as_array)
                 .filter(|argv| !argv.is_empty() && argv.iter().all(Value::is_string))
                 .ok_or_else(|| shape(case, "invocation.argv must be a non-empty string list"))?;
-            let first = argv[0].as_str().unwrap_or_default();
-            if first != verb {
-                return Err(shape(
-                    case,
-                    format!("argv[0] {first:?} differs from ledger_key verb {verb:?}"),
-                ));
-            }
+            check_argv_prefix(case, key, words, argv)?;
             match object.get("stdin") {
                 None | Some(Value::Null | Value::String(_)) => {}
                 Some(_) => return Err(shape(case, "invocation.stdin must be text or null")),
             }
         }
         KeyParts::Http { .. } => {}
+    }
+    Ok(())
+}
+
+/// A cli argv starts with every word of its ledger key, in order (Python `_check_argv_prefix`).
+fn check_argv_prefix(
+    case: &str,
+    key: &str,
+    words: &str,
+    argv: &[Value],
+) -> Result<(), CorpusError> {
+    let expected: Vec<&str> = words.split(' ').collect();
+    if argv.len() < expected.len() {
+        return Err(shape(
+            case,
+            format!(
+                "argv {} is shorter than the {} words of ledger_key {key:?}",
+                Value::Array(argv.to_vec()),
+                expected.len()
+            ),
+        ));
+    }
+    for (index, (arg, word)) in argv.iter().zip(&expected).enumerate() {
+        let arg = arg.as_str().unwrap_or_default();
+        if arg != *word {
+            return Err(shape(
+                case,
+                format!("argv[{index}] {arg:?} differs from ledger_key word {word:?} of {key:?}"),
+            ));
+        }
     }
     Ok(())
 }

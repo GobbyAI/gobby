@@ -116,7 +116,8 @@ _KEY_PATTERNS = {
     "http": re.compile(r"HTTP (?P<method>[A-Z]+) (?P<template>/\S*)"),
     "mcp": re.compile(r"MCP (?:(?P<transport>HTTP|stdio) )?(?P<server>[^\s:]+):(?P<tool>\S+)"),
     "ws": re.compile(r"WS message (?P<type>\S+)"),
-    "cli": re.compile(r"CLI gobby (?P<verb>\S+)"),
+    # A full Click command path: one or more words, each separated by a single space.
+    "cli": re.compile(r"CLI gobby (?P<words>\S+(?: \S+)*)"),
 }
 
 
@@ -535,13 +536,26 @@ def _check_invocation(
         argv = invocation.get("argv")
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
             raise CorpusError(f"{file_name}: invocation.argv must be a non-empty string list")
-        if argv[0] != key["verb"]:
-            raise CorpusError(
-                f"{file_name}: argv[0] {argv[0]!r} differs from ledger_key verb {key['verb']!r}"
-            )
+        _check_argv_prefix(argv, case["ledger_key"], str(key["words"]), file_name)
         stdin = invocation.get("stdin")
         if stdin is not None and not isinstance(stdin, str):
             raise CorpusError(f"{file_name}: invocation.stdin must be text or null")
+
+
+def _check_argv_prefix(argv: list[str], ledger_key: str, words: str, file_name: str) -> None:
+    """A cli argv starts with every word of its ledger key, in order."""
+    expected = words.split(" ")
+    if len(argv) < len(expected):
+        raise CorpusError(
+            f"{file_name}: argv {argv!r} is shorter than the {len(expected)} words of "
+            f"ledger_key {ledger_key!r}"
+        )
+    for index, (arg, word) in enumerate(zip(argv, expected, strict=False)):
+        if arg != word:
+            raise CorpusError(
+                f"{file_name}: argv[{index}] {arg!r} differs from ledger_key word {word!r} "
+                f"of {ledger_key!r}"
+            )
 
 
 def _frame_type(frame: str, file_name: str) -> Any:
