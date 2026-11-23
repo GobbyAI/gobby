@@ -48,7 +48,7 @@ _SETTLE = 0.02
 _COMMAND = "/compact"
 _REJECTION = f"'{_COMMAND}' is disabled while a task is in progress"
 _REJECTED_SCREEN = f"\n{_REJECTION}\n> "
-# The one blind wipe pass every CLI gets: 128 (delete, ctrl_k) pairs, then 128
+# The one blind wipe pass every CLI gets: one insert, then 128 (delete, ctrl_k) pairs, then 128
 # (backspace, ctrl_u) pairs.
 _WIPE_PAIRS = 128
 _WIPE = ["insert"] + ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS

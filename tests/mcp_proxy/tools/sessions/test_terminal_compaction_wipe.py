@@ -33,6 +33,7 @@ _CONTINUATION = "Continue from your set_handoff: read get_handoff and resume the
 # The stated blind-clear bound: (single key, line kill) pairs a wipe sends on each side
 # of the cursor on every CLI, so logical lines it removes there whatever their length.
 _WIPE_PAIRS = 128
+# One insert key leads the pairs, to bring a Codex composer out of Vim Normal mode.
 _WIPE = ["insert"] + ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
 
 

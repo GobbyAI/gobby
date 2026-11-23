@@ -40,7 +40,7 @@ pytestmark = pytest.mark.unit
 
 SESSION_ID = "11111111-1111-4111-8111-111111111111"
 ATTEMPT_ID = "a" * 32
-# The one blind wipe pass every CLI gets: 128 (delete, ctrl_k) pairs, then 128
+# The one blind wipe pass every CLI gets: one insert, then 128 (delete, ctrl_k) pairs, then 128
 # (backspace, ctrl_u) pairs.
 _WIPE_PAIRS = 128
 _WIPE = ["insert"] + ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS

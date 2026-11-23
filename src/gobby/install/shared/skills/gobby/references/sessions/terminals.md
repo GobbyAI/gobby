@@ -45,8 +45,11 @@ then 128 (backspace, ctrl+u) pairs, which clears up to 128 logical lines of any
 length on each side of the cursor (128 characters a side if a keymap rebinds the
 line kills), never with Ctrl+C. Longer text can survive and go out with the command,
 and so can text in a Vim sub-mode other than resting Normal (pending operator,
-search, visual). The erase is demonstrated on Codex 0.171.0; on other CLIs it is
-assumed from their readline-style editors.
+search, visual). The erase is demonstrated on Codex 0.171.0 in its ordinary editor,
+and in Vim Normal mode by a live `set_handoff` once the Insert key is installed; on
+other CLIs it is assumed from their readline-style editors. The claim covers only
+editor modes where delete, backspace, Ctrl+K and Ctrl+U keep their usual editing
+meaning.
 The command is typed once; only a key that cannot be written fails the delivery,
 with `composer_not_clean` and nothing typed. A delivery that needed a wipe stays
 pending the provider's compact boundary (`submit_unverified`), never confirmed by a
@@ -81,6 +84,6 @@ until it lapses.
 
 Guide: [Terminal tools](../../../../../../../../docs/guides/sessions.md#terminal-tools).
 
-_Version: 3.3.2_
+_Version: 3.3.3_
 
 _Last verified: 2026-11-23_

@@ -38,7 +38,7 @@ _CLAUDE_READ = IdleDetector(BundledDetectionRegistry(), "claude").composer_read
 _DELIVERY = "gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery"
 _COMPACTION = "gobby.mcp_proxy.tools.sessions._terminal_compaction"
 _RULE = "─" * 40
-# The one blind wipe pass every CLI gets: 128 (delete, ctrl_k) pairs, then 128
+# The one blind wipe pass every CLI gets: one insert, then 128 (delete, ctrl_k) pairs, then 128
 # (backspace, ctrl_u) pairs, whatever the composer or the ledger holds.
 _WIPE_PAIRS = 128
 _WIPE = ["insert"] + ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
