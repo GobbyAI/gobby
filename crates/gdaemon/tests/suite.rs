@@ -89,6 +89,9 @@ mod pid_file_golden;
 #[path = "pool_budget.rs"]
 mod pool_budget;
 
+#[path = "recovery_order.rs"]
+mod recovery_order;
+
 #[path = "release_workflow.rs"]
 mod release_workflow;
 
