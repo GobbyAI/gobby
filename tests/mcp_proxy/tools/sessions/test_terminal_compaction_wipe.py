@@ -30,32 +30,40 @@ _RULE = "─" * 40
 _CLAUDE_READ = IdleDetector(BundledDetectionRegistry(), "claude").composer_read
 _CODEX_READ = IdleDetector(BundledDetectionRegistry(), "codex").composer_read
 _CONTINUATION = "Continue from your set_handoff: read get_handoff and resume the plan"
+# The stated blind-clear bound: characters a Codex wipe erases on each side of the cursor.
+_CODEX_WIPE_KEYS = 1024
 
 
 class _WipePane:
-    """A composer that keys edit like the CLI does and that Enter submits whole.
+    """A composer with a cursor that keys edit like the CLI does and Enter submits whole.
 
-    Claude kills the line with ctrl_u; Codex binds no line kill, so only one
-    backspace per character empties it there. Typed text joins whatever the
-    composer holds, and Enter or the text's trailing newline submits the whole
-    buffer: ``submitted`` records a buffer that was exactly the command,
-    ``dirty`` one that carried leftover text with it.
+    Backspace removes the character before the cursor and delete the one at it, so
+    together they join lines. Claude also kills to the line start (ctrl_u) and end
+    (ctrl_k); Codex binds no line kill. Typed text is inserted at the cursor, and Enter
+    or the text's trailing newline submits the whole buffer: ``submitted`` records a
+    buffer that was exactly the command, ``dirty`` one that carried other text with it.
+    ``events`` orders every key, text write and snapshot.
     """
 
     backend = "native"
     target = _TARGET
 
-    def __init__(self, ledger: ComposerLedger, cli: str, composer: str) -> None:
+    def __init__(
+        self, ledger: ComposerLedger, cli: str, composer: str, cursor: int | None = None
+    ) -> None:
         self.ledger = ledger
         self.cli = cli
         self.composer = composer
+        self.cursor = len(composer) if cursor is None else cursor
         self.keys: list[str] = []
         self.typed: list[str] = []
         self.submitted: list[str] = []
         self.dirty: list[str] = []
+        self.events: list[str] = []
 
     async def send_key(self, key: str) -> tuple[bool, str | None]:
         self.keys.append(key)
+        self.events.append(key)
         self.ledger.observe_write(self.target, origin="daemon", kind="key", payload=key)
         if key == "enter":
             self._submit()
@@ -64,30 +72,49 @@ class _WipePane:
         return True, None
 
     def _edit(self, key: str) -> None:
-        if key == "ctrl_u" and self.cli == "claude":
-            self.composer = ""
-        elif key == "backspace":
-            self.composer = self.composer[:-1]
+        text, at = self.composer, self.cursor
+        if key == "backspace" and at > 0:
+            self.composer, self.cursor = text[: at - 1] + text[at:], at - 1
+        elif key == "delete":
+            self.composer = text[:at] + text[at + 1 :]
+        elif key == "ctrl_u" and self.cli == "claude":
+            start = text.rfind("\n", 0, at) + 1
+            self.composer, self.cursor = text[:start] + text[at:], start
+        elif key == "ctrl_k" and self.cli == "claude":
+            end = text.find("\n", at)
+            self.composer = text[:at] + ("" if end < 0 else text[end:])
 
     def _submit(self) -> None:
         if not self.composer:
             return
         (self.submitted if self.composer == "/compact" else self.dirty).append(self.composer)
-        self.composer = ""
+        self.composer, self.cursor = "", 0
         self.ledger.record_submit(self.target)
 
     async def type_text(self, text: str) -> tuple[bool, str | None]:
         self.typed.append(text)
+        self.events.append("text")
         self.ledger.observe_write(self.target, origin="daemon", kind="text", payload=text)
-        self.composer += text.rstrip("\n")
+        body = text.rstrip("\n")
+        at = self.cursor
+        self.composer, self.cursor = self.composer[:at] + body + self.composer[at:], at + len(body)
         if text.endswith("\n"):
             self._submit()
         return True, None
 
+    def wipe_window(self) -> list[str]:
+        """Events from the first key to the first text write: the wipe, when nothing interrupts."""
+        first_key = next(index for index, event in enumerate(self.events) if event != "snapshot")
+        return self.events[first_key : self.events.index("text")]
+
     async def snapshot(self, lines: int = 12, *, mode: SnapshotMode = "text") -> str:
+        self.events.append("snapshot")
+        return self._frame()
+
+    def _frame(self) -> str:
         if self.cli == "codex":
             prompt = (
-                f"› {self.composer}"
+                "› " + self.composer.replace("\n", "\n  ")
                 if self.composer
                 else "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"
             )
@@ -212,7 +239,7 @@ async def test_set_handoff_during_a_live_turn_interrupts_wipes_then_compacts(
 class _UnreadablePane(_WipePane):
     """A composer whose frame no reader can classify."""
 
-    async def snapshot(self, lines: int = 12, *, mode: SnapshotMode = "text") -> str:
+    def _frame(self) -> str:
         return "  gobby | ~/Projects/gobby…\n✻ Crunching…\n  gobby | ~/Projects/gobby…"
 
 
@@ -257,7 +284,7 @@ class _WrappedStatusPane(_WipePane):
         super().__init__(ledger, "codex", "")
         self.second_row = second_row
 
-    async def snapshot(self, lines: int = 12, *, mode: SnapshotMode = "text") -> str:
+    def _frame(self) -> str:
         prompt = (
             f"› {self.composer}"
             if self.composer
@@ -311,7 +338,7 @@ async def test_wipe_types_the_command_even_when_a_read_still_shows_text(
 class _StaleEmptyPane(_WipePane):
     """A Codex pane whose frame still shows the empty placeholder over a real draft."""
 
-    async def snapshot(self, lines: int = 12, *, mode: SnapshotMode = "text") -> str:
+    def _frame(self) -> str:
         return (
             "done\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n"
             "\x1b[2m  GPT-6-Sol xhigh · ~/Projects/gobby · 0.5.0\n"
@@ -320,20 +347,76 @@ class _StaleEmptyPane(_WipePane):
 
 
 @pytest.mark.asyncio
-async def test_codex_wipe_backspaces_a_draft_a_stale_empty_frame_hides(
+async def test_codex_wipe_clears_a_draft_a_stale_empty_frame_hides_without_reading_it(
     composer_ledger: ComposerLedger,
 ) -> None:
-    """An empty read is no proof: the Codex pass sends its backspace floor regardless."""
-    draft = "an operator draft the frame has not painted yet " * 4
+    """No read is consulted: a stale empty frame over a draft within the bound still clears."""
+    draft = "an operator draft the frame has not painted yet " * 12
+    assert 264 < len(draft) < _CODEX_WIPE_KEYS
     composer_ledger.record_spawn(_TARGET, "")
-    pane = _StaleEmptyPane(composer_ledger, "codex", draft)
+    pane = _StaleEmptyPane(composer_ledger, "codex", draft, cursor=len(draft) // 2)
 
     result = await _send(pane, _CODEX_READ)
 
     assert result[0] is True, result
+    assert "snapshot" not in pane.wipe_window()
     assert pane.submitted == ["/compact"]
     assert pane.dirty == []
     assert pane.typed == ["/compact\n"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("draft", "cursor"),
+    [
+        ("fix the failing test", 0),
+        ("first line of the draft\nsecond line here\nthird", len("first line of the draft\nsec")),
+    ],
+    ids=["one-line-cursor-at-start", "multi-line-cursor-in-the-middle"],
+)
+async def test_codex_wipe_clears_a_short_draft_wherever_its_cursor_is(
+    composer_ledger: ComposerLedger, draft: str, cursor: int
+) -> None:
+    """Backspace erases left of the cursor and delete right of it, so both clear any draft."""
+    composer_ledger.record_spawn(_TARGET, "")
+    _operator_draft(composer_ledger, draft)
+    pane = _WipePane(composer_ledger, "codex", draft, cursor=cursor)
+
+    result = await _send(pane, _CODEX_READ)
+
+    assert result[0] is True, result
+    assert pane.composer == ""
+    assert pane.submitted == ["/compact"]
+    assert pane.dirty == []
+    assert pane.typed == ["/compact\n"]
+
+
+@pytest.mark.asyncio
+async def test_codex_wipe_is_one_blind_pass_of_deletes_then_backspaces(
+    composer_ledger: ComposerLedger,
+) -> None:
+    composer_ledger.record_spawn(_TARGET, "")
+    _operator_draft(composer_ledger, "operator draft")
+    pane = _WipePane(composer_ledger, "codex", "operator draft")
+
+    await _send(pane, _CODEX_READ)
+
+    assert pane.wipe_window() == ["delete"] * _CODEX_WIPE_KEYS + ["backspace"] * _CODEX_WIPE_KEYS
+
+
+@pytest.mark.asyncio
+@_CLIS
+async def test_a_wiped_delivery_is_pending_its_boundary_even_when_every_frame_reads_empty(
+    composer_ledger: ComposerLedger, cli: str, composer_read: ComposerReader
+) -> None:
+    """Only the provider's compact boundary confirms a delivery that needed a wipe."""
+    composer_ledger.record_spawn(_TARGET, "")
+    pane = _WipePane(composer_ledger, cli, "")
+
+    result = await _send(pane, composer_read)
+
+    assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
+    assert pane.submitted == ["/compact"]
 
 
 class _DeadKeyPane(_WipePane):

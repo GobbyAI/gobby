@@ -20,9 +20,13 @@ def test_clear_sequence_drains_lines_without_cancel_keys(cli_source: str | None)
     assert sequence[:4] == ("ctrl_u", "ctrl_k", "backspace", "delete")
 
 
-def test_codex_clear_sequence_is_backspaces_only() -> None:
-    """Codex binds no line kill, and ctrl_u on a held command opens its slash popup."""
-    assert composer_clear_sequence("codex") == ("backspace",) * COMPOSER_DRAIN_LINES
+def test_codex_clear_sequence_is_delete_and_backspace_pairs() -> None:
+    """Codex binds no line kill, and ctrl_u on a held command opens its slash popup.
+
+    Delete erases right of the cursor and backspace left of it, so the pass clears
+    wherever the cursor sits.
+    """
+    assert composer_clear_sequence("codex") == ("delete", "backspace") * COMPOSER_DRAIN_LINES
 
 
 def test_clear_keys_still_classify_every_drain_key() -> None:
