@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::corpus::parse_case;
+use super::corpus_pilot::multipart_body;
 use super::corpus_pilot::{
     BARE_CREDENTIALS, CREDENTIAL_KINDS, INVALID_FORMS, check_pilot_keys, is_known_credential,
 };
@@ -367,5 +368,123 @@ fn a_catalog_case_may_name_the_provider_loopback_channel() {
     assert!(
         refusal.is_none(),
         "the loader refused a provider_loopback side effect: {refusal:?}"
+    );
+    for (what, matched) in [
+        ("no fakes", json!({})),
+        ("an empty list", json!({"fakes": []})),
+        ("a blank name", json!({"fakes": [""]})),
+        ("a non-list", json!({"fakes": "synthetic_llm"})),
+    ] {
+        let unnamed = case_with_side_effects(
+            "catalog_probe_loopback",
+            json!([{"channel": "provider_loopback", "match": matched}]),
+        );
+        let refusal = parse_case(&unnamed).err().map(|error| error.to_string());
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|text| text.contains("fakes")),
+            "{what} loads: {refusal:?}"
+        );
+    }
+}
+
+/// `case` whose request is a multipart POST built from `request` fields over a null body.
+fn multipart_case(request: Value) -> Value {
+    let mut object = case("catalog_probe_multipart", "none", &[])
+        .as_object()
+        .expect("case object")
+        .clone();
+    let mut sent = json!({"method": "POST", "path": "/api/auth/status", "query": {}, "headers": {}, "body": null});
+    for (key, value) in request.as_object().expect("request fields") {
+        sent[key] = value.clone();
+    }
+    object.insert("request".into(), sent);
+    object.insert("ledger_key".into(), json!("HTTP POST /api/auth/status"));
+    Value::Object(object)
+}
+
+fn synthetic_parts() -> Value {
+    json!([
+        {"name": "scope", "value": "project"},
+        {"name": "file", "filename": "synthetic.zip", "content_type": "application/zip",
+         "content_base64": "UEsDBHN5bnRoZXRpYw=="}
+    ])
+}
+
+#[test]
+fn the_loader_refuses_a_multipart_request_with_a_body_or_a_malformed_part() {
+    let listed = multipart_case(json!({"multipart": synthetic_parts()}));
+    let refusal = parse_case(&listed).err().map(|error| error.to_string());
+    assert!(
+        refusal.is_none(),
+        "the loader refused a multipart request: {refusal:?}"
+    );
+    let file_part = synthetic_parts()[1].clone();
+    let mut without_bytes = file_part.clone();
+    without_bytes
+        .as_object_mut()
+        .expect("file part")
+        .remove("content_base64");
+    let mut not_base64 = file_part.clone();
+    not_base64["content_base64"] = json!("not base64!");
+    let mut extra = synthetic_parts()[0].clone();
+    extra["extra"] = json!("x");
+    for (what, request) in [
+        (
+            "a body beside the parts",
+            json!({"body": {"name": "x"}, "multipart": synthetic_parts()}),
+        ),
+        ("no parts", json!({"multipart": []})),
+        (
+            "a part without a name",
+            json!({"multipart": [{"value": "project"}]}),
+        ),
+        (
+            "a file part without bytes",
+            json!({"multipart": [without_bytes]}),
+        ),
+        (
+            "bytes that are not base64",
+            json!({"multipart": [not_base64]}),
+        ),
+        ("a part with an unknown key", json!({"multipart": [extra]})),
+    ] {
+        let refusal = parse_case(&multipart_case(request))
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|text| text.contains("multipart")),
+            "{what} loads: {refusal:?}"
+        );
+    }
+}
+
+#[test]
+fn a_multipart_body_encodes_its_parts_in_order_under_one_boundary() {
+    let parts = synthetic_parts();
+    let (content_type, body) = multipart_body(parts.as_array().expect("parts"));
+    assert_eq!(
+        content_type,
+        "multipart/form-data; boundary=gobby-corpus-multipart"
+    );
+    let expected = [
+        &b"--gobby-corpus-multipart\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nproject\r\n"[..],
+        b"--gobby-corpus-multipart\r\nContent-Disposition: form-data; name=\"file\"; filename=\"synthetic.zip\"\r\nContent-Type: application/zip\r\n\r\nPK\x03\x04synthetic\r\n",
+        b"--gobby-corpus-multipart--\r\n",
+    ]
+    .concat();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        String::from_utf8_lossy(&expected),
+        "the multipart body differs"
+    );
+    let holding = json!([{"name": "note", "value": "--gobby-corpus-multipart"}]);
+    let (content_type, _) = multipart_body(holding.as_array().expect("parts"));
+    assert_eq!(
+        content_type, "multipart/form-data; boundary=gobby-corpus-multipart-",
+        "the boundary was not lengthened past a part that holds it"
     );
 }

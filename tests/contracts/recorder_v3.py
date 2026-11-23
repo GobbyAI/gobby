@@ -675,7 +675,7 @@ def _send(
             request["path"],
             params=request["query"],
             headers=headers,
-            json=request["body"],
+            **http_corpus.request_body_arguments(request),
         )
         # Redacted with allowlisted headers but not masked: _normalize_response masks the answer
         # after it sorts the unordered collections.

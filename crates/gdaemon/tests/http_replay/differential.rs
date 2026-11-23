@@ -40,6 +40,7 @@ use super::backend::{
 };
 use super::compare::{first_difference, normalized_document};
 use super::corpus::{Case, Kind};
+use super::corpus_pilot::{MULTIPART_KEY, multipart_body};
 use super::normalize::{NormalizeError, Window};
 
 /// The longest a leg may take to answer.
@@ -339,6 +340,14 @@ pub(super) async fn send_request(
         ));
     }
     let body = match &request["body"] {
+        Value::Null if request.get(MULTIPART_KEY).is_some_and(Value::is_array) => {
+            let parts = request[MULTIPART_KEY]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let (content_type, body) = multipart_body(parts);
+            head.push_str(&format!("content-type: {content_type}\r\n"));
+            body
+        }
         Value::Null => Vec::new(),
         body => {
             head.push_str("content-type: application/json\r\n");

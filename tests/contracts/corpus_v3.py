@@ -23,6 +23,7 @@ from tests.contracts.http_corpus import (
     PARITY_VALUES,
     SCHEMA_VERSIONS,
     CorpusError,
+    check_multipart,
     is_known_credential,
 )
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
@@ -32,7 +33,9 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 # JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them.
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
-CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
+CHANNELS = frozenset(
+    {"pg_notify", "ws_publish", "files_home_write", "provider_edge", "provider_loopback"}
+)
 FIELD_NORMALIZERS = frozenset(
     {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
 )
@@ -398,6 +401,7 @@ def _check_request(case: Mapping[str, Any], file_name: str) -> None:
         or not isinstance(request.get("path"), str)
     ):
         raise CorpusError(f"{file_name}: request needs a method and a path")
+    check_multipart(request, file_name)
 
 
 def _check_response(response: Any, kind: str, file_name: str) -> None:
@@ -648,6 +652,16 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         named = isinstance(hosts, list) and all(isinstance(host, str) and host for host in hosts)
         if not named or not hosts:
             raise CorpusError(f"{file_name}: a provider_edge side effect needs a hosts list")
+    if effect["channel"] == "provider_loopback":
+        _check_provider_loopback(effect["match"], file_name)
+
+
+def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
+    """A ``provider_loopback`` effect lists the loopback fakes whose requests it captures."""
+    fakes = match.get("fakes")
+    named = isinstance(fakes, list) and all(isinstance(fake, str) and fake for fake in fakes)
+    if not named or not fakes:
+        raise CorpusError(f"{file_name}: a provider_loopback side effect needs a fakes list")
 
 
 def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> None:

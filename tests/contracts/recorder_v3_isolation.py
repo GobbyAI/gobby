@@ -122,7 +122,14 @@ def install_stub_executables(run_root: Path, stubs: Sequence[StubExecutable]) ->
     in the system PATH directories. The daemon's PATH is unchanged: the stubs are found in the
     run's ``path-bin``, which already leads it.
     """
-    return ()
+    from tests.contracts.catalog.fakes.stubs import write_stubs
+
+    return write_stubs(
+        run_root / PATH_BIN_NAME,
+        stubs,
+        log=stub_call_log(run_root),
+        reserved=(*PATH_TOOLS, "python3"),
+    )
 
 
 def _owner_pair() -> tuple[str, str]:
