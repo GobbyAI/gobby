@@ -33,14 +33,25 @@ disposable container and never on 127.0.0.1:60892.
    - Run `docker exec gobby-postgres-test-1 df -B1 /var/lib/postgresql` and record the free
      space. The server keeps its data on a 3 GB tmpfs (`docker-compose.test.yml:26-27`).
      Workers' test databases share it, so stop if less than 1.5 GB is free.
-1. **Counts before.** Read `count(*)` of each of the five tables on the live hub. The daemon
-   stays up.
-2. **Dump.**
-   - Run `docker exec gobby-postgres pg_dump -U gobby -d gobby -Fc --no-owner > $D/gobby.dump`.
-     This is the command `gobby postgres backup` runs (`src/gobby/cli/postgres_backup.py:196-223`).
-   - The dump is one MVCC snapshot, so it is safe with the daemon running.
-   - Then run `shasum -a 256 $D/gobby.dump > $D/SHA256SUMS`.
-3. **Counts after.** Read the five counts again.
+1. **Snapshot.** Open one repeatable-read transaction on the live hub and export its snapshot.
+   The daemon stays up.
+   - Run, in the background, `{ echo "BEGIN ISOLATION LEVEL REPEATABLE READ;"; echo "SELECT
+     pg_export_snapshot();"; sleep 1800; } | docker exec -i gobby-postgres psql -U gobby -d gobby
+     -At > $D/snapshot.txt`. Keep it running until step 3 ends: the snapshot lives only while
+     this transaction is open.
+   - Once `$D/snapshot.txt` holds one id after the `BEGIN` line, set `SNAP` to that id.
+2. **Counts at dump time.** Read the five counts in the same snapshot: `docker exec
+   gobby-postgres psql -U gobby -d gobby -At -c "BEGIN ISOLATION LEVEL REPEATABLE READ" -c "SET
+   TRANSACTION SNAPSHOT '$SNAP'" -c "SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM
+   task_dependencies), (SELECT count(*) FROM task_comments), (SELECT count(*) FROM memories),
+   (SELECT count(*) FROM memory_crossrefs)" -c "COMMIT" > $D/counts.live`.
+3. **Dump.**
+   - Run `docker exec gobby-postgres pg_dump -U gobby -d gobby -Fc --no-owner --snapshot=$SNAP >
+     $D/gobby.dump`. Apart from `--snapshot`, this is the command `gobby postgres backup` runs
+     (`src/gobby/cli/postgres_backup.py:196-223`).
+   - The dump and the counts of step 2 read the same snapshot, so they describe the same rows.
+   - Then end the step 1 transaction (stop its background job), and run `shasum -a 256
+     $D/gobby.dump > $D/SHA256SUMS`.
 4. **Table of contents.**
    - Run `docker cp $D/gobby.dump gobby-postgres-test-1:/tmp/cut.dump`. `-L` needs a seekable
      file, so copy the dump rather than piping it.
@@ -61,8 +72,7 @@ disposable container and never on 127.0.0.1:60892.
    - The `PGOPTIONS` value matches `src/gobby/cli/postgres_backup.py:44`.
 6. **Compare.** Read the five counts in `$S`. The test passes when:
    - every step exited 0;
-   - each restored count lies between that table's count from step 1 and its count from
-     step 3. Writes continue while the dump runs, so exact equality is not required.
+   - each restored count equals that table's count in `$D/counts.live` (step 2).
 7. **Clean up.**
    - Run `docker exec gobby-postgres-test-1 dropdb -U gobby_test --force $S`.
    - Remove `/tmp/cut.dump` and `/tmp/cut.toc` in the container.
@@ -71,12 +81,13 @@ disposable container and never on 127.0.0.1:60892.
    - Write `$D/RESULT.txt` with:
      - `TS`;
      - the dump's size and sha256;
-     - the three sets of counts;
+     - `SNAP`, and the live and restored counts;
      - which table of contents was used;
      - PASS or FAIL.
    - Name the result in the cut's step (4) report.
 
-On a FAIL, rerun from step 1 once. A second FAIL is real, and the cut does not start.
+On a FAIL, rerun from step 1 once. A second FAIL is real, and the cut does not start. If step 1's
+transaction ended before the dump finished, `pg_dump --snapshot` fails, and that is a FAIL too.
 
 ## Known gates
 
@@ -92,4 +103,12 @@ On a FAIL, rerun from step 1 once. A second FAIL is real, and the cut does not s
   - how much tmpfs space the selected data takes;
   - how long the procedure runs.
 - **Restoring for real.** A restore of this dump into the live hub is an unrehearsed recovery.
-  It runs only on Josh's word (ruling 36). Every write after the dump is lost.
+  It runs only on Josh's word (ruling 36). A restore alone would drop every write made after
+  the dump, so tasks and memories are kept first:
+  - before the restore, with the daemon stopped, take a second full dump of the hub as it
+    stands, by steps 1-3 into a new `$D`, and record its five counts;
+  - after the restore, the tasks and memories rows that the second dump holds and the first
+    does not are re-applied from the second dump, as Josh directs, and the session reports
+    the five counts of both dumps and of the result;
+  - the other post-dump writes (sessions, messages, runs) are recoverable or replaceable
+    (ruling 36) and are not re-applied.
