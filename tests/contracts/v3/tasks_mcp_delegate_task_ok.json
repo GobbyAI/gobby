@@ -1,0 +1,106 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_delegate_task_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:filer",
+  "tags": [
+    "head:fd9e807404293dbaa27bcacca62e09f57176c837"
+  ],
+  "ledger_key": "MCP gobby-tasks:delegate_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "delegate_task",
+    "arguments": {
+      "task_id": "#1",
+      "delegated_to_session_ref": "#2",
+      "reason": "Synthetic hand-over to the receiver"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "filer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "receiver",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_delegate_task_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5b11",
+      "delegated_to_session_ref": "#2",
+      "delegated_to_session_id": "@uuid:1@",
+      "delegated_by_session_id": "@uuid:2@",
+      "reason": "Synthetic hand-over to the receiver",
+      "delegated_at": "@ts@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "delegation_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5b11"
+            },
+            "column": "delegation_reason",
+            "before": null,
+            "after": "Synthetic hand-over to the receiver"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/result/delegated_to_session_id": "uuid_ordinal",
+    "/response/result/delegated_by_session_id": "uuid_ordinal",
+    "/response/result/delegated_at": "timestamp"
+  },
+  "mask": []
+}

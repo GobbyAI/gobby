@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_delegate_task_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:filer",
+  "ledger_key": "MCP gobby-tasks:delegate_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "delegate_task",
+    "arguments": {
+      "task_id": "#1",
+      "delegated_to_session_ref": "#2",
+      "reason": "Synthetic hand-over to the receiver"
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "filer", "agent": "synthetic-plain"}},
+    {"principal": {"kind": "session", "label": "receiver", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_delegate_task_ok.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "delegation_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "normalizers": {
+    "/response/result/delegated_to_session_id": "uuid_ordinal",
+    "/response/result/delegated_by_session_id": "uuid_ordinal",
+    "/response/result/delegated_at": "timestamp"
+  },
+  "mask": []
+}
