@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_get_task_diff_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:worker",
+  "ledger_key": "MCP gobby-tasks:get_task_diff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_task_diff",
+    "arguments": {"task_id": "#1", "manifest_limit": 0}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "worker", "agent": "synthetic-worker"}},
+    {"git": "candidate"},
+    {"sql": "tasks_mcp_get_task_diff_ok.sql"}
+  ],
+  "mask": []
+}
