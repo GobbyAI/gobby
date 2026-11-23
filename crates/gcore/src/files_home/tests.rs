@@ -41,7 +41,7 @@ fn rel(raw: &str) -> RelPath {
     RelPath::new(raw).expect("a plain relative path parses")
 }
 
-/// The sibling capture directory R31 places beside `root`.
+/// The sibling capture directory `hold` places beside `root`.
 fn capture_dir(root: &Path) -> PathBuf {
     let name = root.file_name().expect("root has a name").to_string_lossy();
     root.with_file_name(format!(".{name}.gobby-capture"))
@@ -176,7 +176,7 @@ fn pattern(len: usize) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The writer boundary at hold (R28, R31 item 3, R32 Q3).
+// The writer boundary at hold.
 // ---------------------------------------------------------------------------------------------
 
 /// A private root under a normal 0755 parent is held, and `hold` creates the 0700 sibling
@@ -255,6 +255,45 @@ fn hold_refuses_a_foreign_owned_root() {
     assert!(
         matches!(held, Err(FilesHomeError::Untrusted(Untrusted::RootOwner))),
         "a root another uid owns is refused as RootOwner: {held:?}"
+    );
+}
+
+/// An ancestor owned by neither uid 0 nor the effective uid is refused; the owner of the root's
+/// immediate parent comes from a stub on that ancestor's fstat, and every other ancestor reads
+/// its real owner.
+#[test]
+fn hold_refuses_an_ancestor_owned_by_neither_uid_0_nor_the_effective_uid() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let parent = root.parent().expect("the root has a parent");
+    // One anchor per component of the parent path, `/` included; the last one is the parent.
+    let parent_index = parent.components().count() - 1;
+    let mut seen = 0;
+    let hook: Hook = Box::new(move |at| {
+        if at != Point::HoldAncestor {
+            return Action::Proceed;
+        }
+        let index = seen;
+        seen += 1;
+        if index == parent_index {
+            Action::ForeignOwner
+        } else {
+            Action::Proceed
+        }
+    });
+
+    let held = FilesHome::hold_hooked(&root, hook);
+
+    assert!(
+        matches!(
+            held,
+            Err(FilesHomeError::Untrusted(Untrusted::AncestorOwner))
+        ),
+        "a parent another uid owns is refused as AncestorOwner: {held:?}"
+    );
+    assert!(
+        !capture_dir(&root).exists(),
+        "the refusal comes before the capture directory is created"
     );
 }
 
@@ -359,7 +398,7 @@ fn hold_accepts_a_root_below_the_root_owned_sticky_tmp() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The capture directory's availability (R31 item 3).
+// The capture directory's availability.
 // ---------------------------------------------------------------------------------------------
 
 /// A capture directory on another device is not used: `unlink_if` answers CaptureUnavailable,
@@ -436,7 +475,7 @@ fn an_unusable_capture_path_leaves_unlink_unavailable_and_io_working() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Root and ancestor anchors (R9, R23 publication step 2).
+// Root and ancestor anchors.
 // ---------------------------------------------------------------------------------------------
 
 /// A root swapped for a new directory after `hold` refuses reads and writes, and nothing is
@@ -597,7 +636,7 @@ fn a_name_replaced_after_the_rename_reports_replaced() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Symlinks, special files and hard links (R9).
+// Symlinks, special files and hard links.
 // ---------------------------------------------------------------------------------------------
 
 /// A leaf symlink to a file outside the root is refused for reads and never followed.
@@ -700,7 +739,7 @@ fn a_hard_linked_file_is_refused_under_either_name() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Reads (R9).
+// Reads.
 // ---------------------------------------------------------------------------------------------
 
 /// `read_range` copies exactly the requested bytes, and a range outside the admitted object is
@@ -762,7 +801,7 @@ fn read_range_copies_exact_bytes_and_refuses_a_range_outside_the_file() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Streamed writes (R9, R23).
+// Streamed writes.
 // ---------------------------------------------------------------------------------------------
 
 /// `ensure_dir` creates each missing directory 0700, and `write_stream` publishes a 0600 file
@@ -906,7 +945,7 @@ fn a_directory_fsync_failure_after_rename_returns_uncertain() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Conditional unlink through the capture namespace (R28, R31 item 3).
+// Conditional unlink through the capture namespace.
 // ---------------------------------------------------------------------------------------------
 
 /// `unlink_if` removes the expected object and leaves the capture directory empty; a missing
@@ -1157,7 +1196,7 @@ fn an_unlink_interrupted_after_capture_is_listed_parked_by_the_next_hold() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Descriptor hygiene and RelPath (R9).
+// Descriptor hygiene and RelPath.
 // ---------------------------------------------------------------------------------------------
 
 /// Refused operations close every descriptor they opened: repeated refusals at a deep symlinked

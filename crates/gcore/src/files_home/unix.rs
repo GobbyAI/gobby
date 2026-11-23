@@ -98,6 +98,16 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
     let mut ancestors = Vec::new();
     let mut anchor = |directory: &OwnedFd, walked: &Path| -> Result<(), FilesHomeError> {
         let status = sys::fstat(directory.as_fd())?;
+        #[cfg(test)]
+        let status = match super::hook::fire(hooks, super::hook::Point::HoldAncestor) {
+            super::hook::Action::Fail(error) => return Err(error.into()),
+            super::hook::Action::ForeignOwner => {
+                let mut forged = status;
+                forged.st_uid = if euid == 1 { 2 } else { 1 };
+                forged
+            }
+            _ => status,
+        };
         check_ancestor(&status, euid)?;
         ancestors.push(Anchor {
             path: sys::c_name(walked.as_os_str().as_bytes())?,

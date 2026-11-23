@@ -397,6 +397,8 @@ pub mod hook {
     /// Where a hook fires.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Point {
+        /// `hold` has fstat'd an ancestor of the root, from `/` down to the root's parent.
+        HoldAncestor,
         /// `hold` has fstat'd the root.
         HoldRoot,
         /// `hold` has fstat'd the capture directory.
@@ -428,7 +430,9 @@ pub mod hook {
         Proceed,
         /// Treat the system call at this point as failed with this error.
         Fail(std::io::Error),
-        /// At `HoldRoot`: read the root's owner as a uid other than the effective uid.
+        /// At `HoldRoot`: read the root's owner as a uid other than the effective uid. At
+        /// `HoldAncestor`: read that ancestor's owner as a uid that is neither 0 nor the
+        /// effective uid.
         ForeignOwner,
         /// At `HoldCapture`: read the capture directory's device as another device.
         ForeignDevice,
