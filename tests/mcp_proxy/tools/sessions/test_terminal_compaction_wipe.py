@@ -207,37 +207,95 @@ class _UnreadablePane(_WipePane):
 
 
 @pytest.mark.asyncio
-async def test_wipe_types_nothing_when_no_frame_proves_the_composer_empty(
-    composer_ledger: ComposerLedger,
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+async def test_wipe_clears_blind_and_compacts_when_no_frame_can_be_read(
+    composer_ledger: ComposerLedger, cli: str
 ) -> None:
-    """An unreadable frame never resets the ledger, so leftover text is never typed into."""
+    """The handoff owns the composer: an unreadable frame gets the blind passes and the command."""
     composer_ledger.record_spawn(_TARGET, "")
     _operator_draft(composer_ledger, "operator draft")
-    pane = _UnreadablePane(composer_ledger, "codex", "operator draft")
+    pane = _UnreadablePane(composer_ledger, cli, "operator draft")
 
-    result = await _send(pane, _CODEX_READ)
+    result = await _send(pane, _CODEX_READ if cli == "codex" else _CLAUDE_READ)
 
-    assert result[0] is False
-    assert result[3] is not None
-    assert result[3]["error_code"] == "composer_not_clean"
-    assert pane.typed == []
+    assert result[0] is True, result
+    assert pane.composer == ""
+    assert pane.submitted == ["/compact"]
+    assert pane.typed == ["/compact\n"]
+
+
+class _WrappedStatusPane(_WipePane):
+    """An idle Codex pane whose status row wraps to two rows above the footer."""
+
+    def __init__(self, ledger: ComposerLedger, second_row: str) -> None:
+        super().__init__(ledger, "codex", "")
+        self.second_row = second_row
+
+    async def snapshot(self, lines: int = 12, *, mode: SnapshotMode = "text") -> str:
+        prompt = (
+            f"› {self.composer}"
+            if self.composer
+            else "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"
+        )
+        return (
+            f"  Worked for 13s • 2:40 AM\n\n\n{prompt}\n\n"
+            "  GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·\n"
+            f"  {self.second_row}\n"
+            "  ← for agents · ? for shortcuts"
+        )
 
 
 @pytest.mark.asyncio
-async def test_wipe_fails_closed_when_text_survives_every_pass(
+@pytest.mark.parametrize("second_row", ["weekly 97% left", "weekly 97% left · Main [default]"])
+async def test_wipe_compacts_an_idle_pane_whatever_its_status_rows_look_like(
+    composer_ledger: ComposerLedger, second_row: str
+) -> None:
+    """No pane read decides the delivery, so a status layout the reader misreads still compacts."""
+    composer_ledger.record_spawn(_TARGET, "")
+    pane = _WrappedStatusPane(composer_ledger, second_row)
+
+    result = await _send(pane, _CODEX_READ)
+
+    assert result[0] is True, result
+    assert pane.submitted == ["/compact"]
+    assert pane.typed == ["/compact\n"]
+
+
+@pytest.mark.asyncio
+async def test_wipe_types_the_command_even_when_a_read_still_shows_text(
     composer_ledger: ComposerLedger,
 ) -> None:
-    """A composer the keys cannot empty is never submitted into."""
+    """A read that keeps showing text after every pass does not stop the handoff's command."""
     composer_ledger.record_spawn(_TARGET, "")
     _operator_draft(composer_ledger, "sticky")
     pane = _StickyPane(composer_ledger, "claude", "sticky")
 
     result = await _send(pane, _CLAUDE_READ)
 
+    assert result[0] is True, result
+    assert pane.typed == ["/compact\n"]
+
+
+class _DeadKeyPane(_WipePane):
+    """A pane whose key writes fail."""
+
+    async def send_key(self, key: str) -> tuple[bool, str | None]:
+        return False, "pane write failed"
+
+
+@pytest.mark.asyncio
+async def test_wipe_fails_the_delivery_only_when_a_key_cannot_be_written(
+    composer_ledger: ComposerLedger,
+) -> None:
+    composer_ledger.record_spawn(_TARGET, "")
+    _operator_draft(composer_ledger, "operator draft")
+    pane = _DeadKeyPane(composer_ledger, "claude", "operator draft")
+
+    result = await _send(pane, _CLAUDE_READ)
+
     assert result[0] is False
     assert result[3] is not None
     assert result[3]["error_code"] == "composer_not_clean"
-    assert pane.composer == "sticky"
     assert pane.typed == []
 
 

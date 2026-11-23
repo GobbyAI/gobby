@@ -1059,7 +1059,7 @@ async def test_codex_placeholder_after_enter_proves_the_submit(newline: str, wra
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("draft", ["operator draft", "Ask Codex to do anything"])
-async def test_codex_draft_that_survives_the_wipe_is_never_typed_into(
+async def test_codex_draft_that_survives_the_wipe_does_not_stop_the_command(
     composer_ledger: ComposerLedger, draft: str
 ) -> None:
     composer_ledger.observe_write(
@@ -1071,12 +1071,10 @@ async def test_codex_draft_that_survives_the_wipe_is_never_typed_into(
         pane, lambda: True, cli_source="codex", command="/compact", composer_read=_CODEX_READ
     )
 
-    # The pane ignores every key, so even a draft that reads like the placeholder
-    # never shows an empty composer and the command is never typed after it.
-    assert result[0] is False
-    assert result[3] == {"error_code": "composer_not_clean", "continuation_pending": False}
-    assert pane.typed == []
-    assert "enter" not in pane.keys
+    # The pane ignores every key, so no read ever shows an empty composer. The handoff
+    # owns the composer and types its command once anyway; no read decides the delivery.
+    assert result[0] is True, result
+    assert pane.typed == ["/compact\n"]
 
 
 @pytest.mark.asyncio
