@@ -120,15 +120,25 @@ refusal below stops it with the daemon stopped, `D1`, `D2` and the hub kept as t
    keep `S2` (skip step 7). In `S2`, record for each of the five tables
    `SELECT count(*), md5(string_agg(t::text, E'\n' ORDER BY t::text)) FROM <table> t`.
 3. **Restore `D1`** into the live hub, as Josh's recovery order says.
-4. **Replace the five tables' data with `D2`'s, in one transaction.** Copy `D2` into the hub
-   container as `/tmp/d2.dump`, then run `{ echo "SET session_replication_role = replica;";
-   echo "DELETE FROM memory_crossrefs; DELETE FROM memories; DELETE FROM task_comments; DELETE
-   FROM task_dependencies; DELETE FROM tasks;"; docker exec gobby-postgres pg_restore
-   --data-only -t tasks -t task_dependencies -t task_comments -t memories -t memory_crossrefs
-   <-t for each sequence those tables own> -f - /tmp/d2.dump; } | docker exec -i
-   gobby-postgres psql -U gobby -d gobby -1 -v ON_ERROR_STOP=1`. The dry run lists the owned
-   sequences. Any error rolls the whole transaction back; that includes a column mismatch when
-   the cut's schema step changed one of the five tables.
+4. **Replace the five tables' data with `D2`'s, in one transaction.**
+   - Copy `D2` into the hub container as `/tmp/d2.dump`.
+   - Render the selected data to a file first, and nothing else yet: `docker exec
+     gobby-postgres pg_restore --data-only -t tasks -t task_dependencies -t task_comments -t
+     memories -t memory_crossrefs <-t for each sequence those tables own> -f /tmp/d2-data.sql
+     /tmp/d2.dump`. The dry run lists the owned sequences.
+   - Go on only when that command exited 0 and `/tmp/d2-data.sql` holds one `COPY` block for
+     each of the five tables. A failed or truncated render stops here, before any row is
+     deleted.
+   - Write `/tmp/d2-apply.sql` in the container: the line `SET session_replication_role =
+     replica;`, then `DELETE FROM memory_crossrefs; DELETE FROM memories; DELETE FROM
+     task_comments; DELETE FROM task_dependencies; DELETE FROM tasks;`, then `\i
+     /tmp/d2-data.sql`.
+   - Run `docker exec gobby-postgres psql -X -U gobby -d gobby -1 -v ON_ERROR_STOP=1 -f
+     /tmp/d2-apply.sql`. Any error rolls the deletes and the table data back together; that
+     includes a column mismatch when the cut's schema step changed one of the five tables.
+   - The sequences' `setval` calls are not transactional, so a rollback leaves them at `D2`'s
+     values. Sequences only advance, so `D2`'s values are at least `D1`'s and no restored id
+     can collide; a rerun sets them again.
 5. **Verify before the daemon serves.**
    - On the hub, the five counts and fingerprints of step 2 must match exactly.
    - `session_replication_role = replica` skipped foreign-key checks, so check them now: for
