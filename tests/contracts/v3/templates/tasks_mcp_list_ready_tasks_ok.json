@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_ready_tasks_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "ledger_key": "MCP gobby-tasks:list_ready_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "list_ready_tasks",
+    "arguments": {}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_list_ready_tasks_ok.sql"}
+  ],
+  "mask": []
+}
