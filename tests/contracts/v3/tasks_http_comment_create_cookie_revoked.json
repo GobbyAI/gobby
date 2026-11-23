@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_create_cookie_revoked",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "tags": [
+    "head:9e0bd2342acac86ef0410f337aa0c47484eb83c5"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000001301/comments",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "3895054d-1c2c-5f66-b865-696193035b70"
+    },
+    "body": {
+      "body": "Synthetic comment behind a revoked cookie.",
+      "author": "synthetic-author"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comment_create_cookie_revoked.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "session_invalid"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "parent_comment_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_cookie",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "7d6cc62e-4be7-5cac-b065-2d08913dbe7d"},
+    "body": {"title": "Synthetic cookie created task", "project_id": "7d6cc62e-4be7-5cac-b065-2d08913dbe7d"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_create_cookie.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "path_cache", "state_bucket"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task_id": "uuid_ordinal",
+        "/task/id": "uuid_ordinal",
+        "/task/created_at": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

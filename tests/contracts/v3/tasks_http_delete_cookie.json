@@ -1,0 +1,127 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_delete_cookie",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:9e0bd2342acac86ef0410f337aa0c47484eb83c5"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000001001",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "59cf08c5-3b28-5344-adb2-a12b8100051b"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_delete_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": true,
+      "id": "c0c0e512-4a1b-4c2d-8e3f-000000001001"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "parent_task_id",
+        "path_cache",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c0c0e512-4a1b-4c2d-8e3f-000000001001",
+            "project_id": "59cf08c5-3b28-5344-adb2-a12b8100051b",
+            "seq_num": 1,
+            "parent_task_id": null,
+            "path_cache": "1",
+            "state_bucket": "open"
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c0c0e513-4a1b-4c2d-8e3f-000000001001",
+            "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000001001",
+            "author": "synthetic-author",
+            "author_type": "session",
+            "body": "Synthetic comment on the cookie leaf."
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_deleted",
+          "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000001001",
+          "timestamp": "@ts:1@",
+          "task": {
+            "id": "c0c0e512-4a1b-4c2d-8e3f-000000001001",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}
