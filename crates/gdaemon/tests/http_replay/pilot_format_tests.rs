@@ -13,6 +13,7 @@ use super::corpus_pilot::{
     BARE_CREDENTIALS, CREDENTIAL_KINDS, INVALID_FORMS, check_pilot_keys, is_known_credential,
 };
 use super::db_delta::{Row, table_delta};
+use super::differential::parse_response_for_case;
 use super::normalize::{Window, run_vector};
 
 /// A minimal valid HTTP case; `extra` keys go right after `credential`.
@@ -265,4 +266,55 @@ fn r8_changed_only_form() {
 #[test]
 fn r9_pilot_vector_file_replays() {
     assert_eq!(replay_vectors(""), 9, "the pilot vector file has 9 vectors");
+}
+
+/// A CORS preflight answer with allowlisted, access-control-* and other headers.
+const CORS_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nAccess-Control-Max-Age: 600\r\naccess-control-allow-origin: http://localhost:5173\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\naccess-control-allow-credentials: true\r\nset-cookie: synthetic=1; Path=/\r\nvary: Origin\r\ncontent-length: 2\r\n\r\nOK";
+
+#[test]
+fn an_opted_in_case_keeps_its_access_control_headers_in_name_order() {
+    // Golden (Python http_corpus.normalize_response with cors_headers): the allowlisted headers
+    // first, then each access-control-* header by name; set-cookie and vary are absent.
+    let (status, headers, body) =
+        parse_response_for_case(CORS_ANSWER, true).expect("the response parses");
+    assert_eq!(status, 200);
+    let names: Vec<&str> = headers.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "content-type",
+            "access-control-allow-credentials",
+            "access-control-allow-methods",
+            "access-control-allow-origin",
+            "access-control-max-age",
+        ],
+        "an opted-in case does not keep exactly its allowlisted and access-control-* headers"
+    );
+    assert_eq!(
+        headers["access-control-allow-origin"],
+        json!("http://localhost:5173")
+    );
+    assert_eq!(body, json!("OK"));
+}
+
+#[test]
+fn the_loader_accepts_a_case_that_opts_in_to_cors_headers() {
+    let mut object = case("pilot_probe_cors", "none", &[])
+        .as_object()
+        .expect("case object")
+        .clone();
+    let mask = object.remove("mask").expect("mask");
+    object.insert("cors_headers".into(), json!(true));
+    object.insert("mask".into(), mask);
+    let opted_in = Value::Object(object);
+    let parsed = parse_case(&opted_in);
+    assert!(
+        parsed.is_ok(),
+        "the loader refuses the cors_headers key: {parsed:?}"
+    );
+    let checked = check_pilot_keys(&opted_in);
+    assert!(
+        checked.is_ok(),
+        "the pilot check refuses the cors_headers key: {checked:?}"
+    );
 }

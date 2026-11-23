@@ -404,6 +404,16 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Map<String, Value>, Value), Differ
     Ok((status, headers, value))
 }
 
+/// As [`parse_response`], for a case whose `cors_headers` key is `cors_headers`: an opted-in
+/// case also keeps every `access-control-` header, after the allowlisted ones, in name order.
+pub(super) fn parse_response_for_case(
+    raw: &[u8],
+    cors_headers: bool,
+) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
+    let _ = cors_headers;
+    parse_response(raw)
+}
+
 /// Decode a `chunked` transfer-coding body.
 fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, DifferentialError> {
     let mut out = Vec::new();

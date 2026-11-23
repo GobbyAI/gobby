@@ -152,16 +152,21 @@ def test_cookie_recipe_sends_an_operator_minted_cookie_with_the_allowed_origin(
         mint.headers.get("authorization") == f"Bearer {operator}" for mint in daemon.mints
     ] == [True]
     assert minted_by_operator, "the cookie was not minted once with the operator key"
-    assert headers.get("Origin") == ALLOWED_ORIGIN, "the cookie is not sent with the allowed Origin"
-    assert sorted(headers) == ["Cookie", "Origin"], "the cookie recipe sends another header"
-    assert daemon.revoked == [], "the ordinary cookie recipe revoked its cookie"
+    allowed_origin = headers.get("Origin") == ALLOWED_ORIGIN
+    assert allowed_origin, "the cookie is not sent with the allowed Origin"
+    cookie_and_origin_only = sorted(headers) == ["Cookie", "Origin"]
+    assert cookie_and_origin_only, "the cookie recipe sends another header"
+    nothing_revoked = daemon.revoked == []
+    assert nothing_revoked, "the ordinary cookie recipe revoked its cookie"
     case: dict[str, Any] = {
         "credential": "cookie:holder",
         "request": {"headers": {"Origin": FOREIGN_ORIGIN}},
     }
     sent = recorder_v3_credentials.case_send_headers(case, context=context)
-    assert sent.get("Origin") == FOREIGN_ORIGIN, "a template Origin does not override the recipe's"
-    assert "Cookie" in sent, "a template Origin dropped the recipe's cookie"
+    template_origin = sent.get("Origin") == FOREIGN_ORIGIN
+    assert template_origin, "a template Origin does not override the recipe's"
+    cookie_kept = "Cookie" in sent
+    assert cookie_kept, "a template Origin dropped the recipe's cookie"
 
 
 def test_cookie_revoked_recipe_sends_the_cookie_its_logout_revoked(tmp_path: Path) -> None:
@@ -177,8 +182,10 @@ def test_cookie_revoked_recipe_sends_the_cookie_its_logout_revoked(tmp_path: Pat
         and daemon.calls.index(LOGOUT) > daemon.calls.index(EXCHANGE)
     )
     assert revoked_after, "the cookie was not revoked after the sign-in issued it"
-    assert headers.get("Origin") == ALLOWED_ORIGIN, "the cookie is not sent with the allowed Origin"
-    assert sorted(headers) == ["Cookie", "Origin"], "the revoked-cookie recipe sends another header"
+    allowed_origin = headers.get("Origin") == ALLOWED_ORIGIN
+    assert allowed_origin, "the cookie is not sent with the allowed Origin"
+    cookie_and_origin_only = sorted(headers) == ["Cookie", "Origin"]
+    assert cookie_and_origin_only, "the revoked-cookie recipe sends another header"
 
 
 def test_browser_recipe_mints_a_confined_cookie_through_the_principal_session(
@@ -202,31 +209,76 @@ def test_browser_recipe_mints_a_confined_cookie_through_the_principal_session(
         and mint.headers.get("x-gobby-project-id") == project_id
     )
     assert session_bound, "the browser cookie was not minted with the principal's bound session"
-    assert headers.get("Origin") == ALLOWED_ORIGIN, "the cookie is not sent with the allowed Origin"
-    assert sorted(headers) == ["Cookie", "Origin"], "the browser recipe sends a selector header"
+    allowed_origin = headers.get("Origin") == ALLOWED_ORIGIN
+    assert allowed_origin, "the cookie is not sent with the allowed Origin"
+    cookie_and_origin_only = sorted(headers) == ["Cookie", "Origin"]
+    assert cookie_and_origin_only, "the browser recipe sends a selector header"
 
 
-@pytest.mark.parametrize("credential", ["cookie:holder", "cookie_revoked:holder", "browser:caller"])
-def test_recipe_cookie_value_is_registered_and_redacted(tmp_path: Path, credential: str) -> None:
+RECIPES = ["cookie:holder", "cookie_revoked:holder", "browser:caller"]
+
+
+def _built_cookie(
+    tmp_path: Path, credential: str
+) -> tuple[RecipeContext, dict[str, str], str | None]:
+    """Run one recipe; return its context, its headers and the cookie it sends, if it sends one."""
     daemon, context, _operator = _daemon_context(tmp_path)
     context.principals = {"caller": _caller(context.project_id)}
     headers = recorder_v3_credentials.credential_headers(credential, context=context)
-    built = _sends_issued(daemon, headers)
-    assert built, "the recipe built no cookie from the sign-in"
-    value = daemon.issued[0]
-    long_enough = len(value) >= MIN_SECRET_CHARS
-    assert long_enough, "the cookie value is shorter than the minimum"
-    registered = value in {entry.value for entry in context.registry.entries()}
-    assert registered, "the cookie value is not registered"
+    value = daemon.issued[0] if _sends_issued(daemon, headers) else None
+    return context, headers, value
+
+
+def _redacted_capture(context: RecipeContext, headers: dict[str, str], value: str) -> str:
+    """A capture echoing ``value`` in a header, a cookie and a body, redacted and serialized."""
     captured = {
         "request": {"headers": headers},
         "response": {"headers": {"set-cookie": f"{COOKIE_NAME}={value}; Path=/"}},
         "body": {"echo": quote(value, safe="")},
     }
-    redacted = json.dumps(context.registry.redact(captured))
-    removed = value not in redacted and quote(value, safe="") not in redacted
-    assert removed, "the redactor left the cookie value in a capture"
-    assert context.registry.remaining_hits(redacted) == [], "a registered value survives redaction"
+    return json.dumps(context.registry.redact(captured))
+
+
+@pytest.mark.parametrize("credential", RECIPES)
+def test_recipe_builds_its_cookie_from_the_sign_in(tmp_path: Path, credential: str) -> None:
+    _context, _headers, value = _built_cookie(tmp_path, credential)
+    built = value is not None
+    assert built, "the recipe built no cookie from the sign-in"
+
+
+@pytest.mark.parametrize("credential", RECIPES)
+def test_recipe_cookie_value_meets_the_secret_minimum(tmp_path: Path, credential: str) -> None:
+    _context, _headers, value = _built_cookie(tmp_path, credential)
+    long_enough = value is not None and len(value) >= MIN_SECRET_CHARS
+    assert long_enough, "the cookie value is absent or shorter than the minimum"
+
+
+@pytest.mark.parametrize("credential", RECIPES)
+def test_recipe_cookie_value_is_registered(tmp_path: Path, credential: str) -> None:
+    context, _headers, value = _built_cookie(tmp_path, credential)
+    registered = value is not None and value in {e.value for e in context.registry.entries()}
+    assert registered, "the cookie value is absent or not registered"
+
+
+@pytest.mark.parametrize("credential", RECIPES)
+def test_recipe_cookie_value_is_redacted_from_a_capture(tmp_path: Path, credential: str) -> None:
+    context, headers, value = _built_cookie(tmp_path, credential)
+    redacted = _redacted_capture(context, headers, value) if value is not None else None
+    removed = (
+        value is not None
+        and redacted is not None
+        and value not in redacted
+        and quote(value, safe="") not in redacted
+    )
+    assert removed, "the cookie value is absent or the redactor left it in a capture"
+
+
+@pytest.mark.parametrize("credential", RECIPES)
+def test_recipe_redaction_leaves_no_registered_value(tmp_path: Path, credential: str) -> None:
+    context, headers, value = _built_cookie(tmp_path, credential)
+    redacted = _redacted_capture(context, headers, value) if value is not None else None
+    clean = redacted is not None and context.registry.remaining_hits(redacted) == []
+    assert clean, "the cookie value is absent or a registered value survives redaction"
 
 
 def _policy_run_root(tmp_path: Path) -> Path:
@@ -249,26 +301,35 @@ def _refused(request: httpx.Request, declared: str, run_root: Path) -> bool:
     return False
 
 
-def test_policy_counts_a_browser_testing_cookie_as_the_browser_credential(tmp_path: Path) -> None:
-    run_root = _policy_run_root(tmp_path)
+def _cookie_requests() -> dict[str, httpx.Request]:
+    """A tasks list request carrying a confined browser cookie, and one carrying a plain cookie."""
     confined = f"{pilot_policy.BROWSER_PREFIX}{secrets.token_urlsafe(48)}.{secrets.token_hex(32)}"
     cookies = {
         "browser cookie": f"{COOKIE_NAME}={confined}",
         "plain cookie": f"{COOKIE_NAME}={secrets.token_hex(32)}",
     }
-    requests = {
+    return {
         name: httpx.Request(
             "GET", f"{ORIGIN}/api/tasks", headers={"Cookie": cookie, "Origin": ALLOWED_ORIGIN}
         )
         for name, cookie in cookies.items()
     }
+
+
+def test_policy_counts_a_browser_testing_cookie_as_the_browser_credential(tmp_path: Path) -> None:
+    run_root = _policy_run_root(tmp_path)
     classes = {
         name: pilot_policy.effective_credential(request, run_root=run_root)
-        for name, request in requests.items()
+        for name, request in _cookie_requests().items()
     }
     assert classes == {"browser cookie": "browser", "plain cookie": "cookie"}, (
         "a cookie is classified by its name alone"
     )
+
+
+def test_policy_refuses_a_cookie_its_declared_credential_does_not_name(tmp_path: Path) -> None:
+    run_root = _policy_run_root(tmp_path)
+    requests = _cookie_requests()
     outcomes = {
         (name, declared): _refused(request, declared, run_root)
         for name, request in requests.items()
