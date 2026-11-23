@@ -1,0 +1,369 @@
+//! The class A `gobby_session` cookie verifier against Python's oracle.
+//!
+//! Cookie parsing follows Starlette's `request.cookies` (every `Cookie` header parsed in
+//! order, the last value winning). The cookie is reached only where Python's legacy order
+//! reaches it: after any `Authorization: Bearer` credential (`auth_service.py`
+//! `_legacy_rejection`, pinned by `test_is_request_authenticated_precedence`). Verification
+//! follows `AuthStore.validate_session`: the sha256 of the token names the row, an expired
+//! row is deleted, and anything else that is not a live row is 401 `session_invalid`. The
+//! database cases run against the isolated test hub, each on its own run database.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use gobby_core::admission::{Admission, Caller, Refusal};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::SchemaRunner;
+use gobby_daemon::front_door::admission::cookie::{
+    SessionCookieVerifier, class_a_candidate, session_cookie, token_hash,
+};
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use sha2::{Digest, Sha256};
+
+const USER: &str = "41000000-0000-4000-8000-000000000001";
+const LIVE_TOKEN: &str = "5f1c2a7e9b3d4c6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f";
+const EXPIRED_TOKEN: &str = "0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d";
+const AGENT_BEARER: &str = "Bearer gobby-agent-v1.eyJraW5kIjoic2Vzc2lvbiJ9.c2ln";
+const API_KEY_BEARER: &str = "Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP";
+
+fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in pairs {
+        map.append(
+            *name,
+            HeaderValue::from_str(value).expect("a fixture header value"),
+        );
+    }
+    map
+}
+
+fn session_invalid() -> Admission {
+    Admission::Rejected(Refusal::new(
+        StatusCode::UNAUTHORIZED,
+        Some("session_invalid"),
+    ))
+}
+
+fn sha256_hex(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn cookie_value_is_parsed_as_starlette_parses_it() {
+    let plain = headers(&[("cookie", "theme=dark; gobby_session = tok-123 ; lang=en")]);
+    assert_eq!(session_cookie(&plain).as_deref(), Some("tok-123"));
+    let quoted = headers(&[("cookie", r#"gobby_session="a\"b""#)]);
+    assert_eq!(session_cookie(&quoted).as_deref(), Some(r#"a"b"#));
+    let octal = headers(&[("cookie", r#"gobby_session="\101x""#)]);
+    assert_eq!(session_cookie(&octal).as_deref(), Some("Ax"));
+    let first_equals = headers(&[("cookie", "gobby_session=a=b=c")]);
+    assert_eq!(session_cookie(&first_equals).as_deref(), Some("a=b=c"));
+    let empty = headers(&[("cookie", "gobby_session=; other=1")]);
+    assert_eq!(session_cookie(&empty).as_deref(), Some(""));
+    let absent = headers(&[("cookie", "other=1; gobby_sessionx=2")]);
+    assert_eq!(session_cookie(&absent), None);
+    assert_eq!(session_cookie(&HeaderMap::new()), None);
+}
+
+#[test]
+fn duplicate_session_cookie_last_value_wins() {
+    let one_header = headers(&[("cookie", "gobby_session=first; gobby_session=second")]);
+    assert_eq!(session_cookie(&one_header).as_deref(), Some("second"));
+    let two_headers = headers(&[
+        ("cookie", "gobby_session=first"),
+        ("cookie", "other=1; gobby_session=second"),
+    ]);
+    assert_eq!(session_cookie(&two_headers).as_deref(), Some("second"));
+    let a_then_b = headers(&[(
+        "cookie",
+        "gobby_session=class-a; gobby_session=browser-testing.x.y",
+    )]);
+    assert_eq!(
+        session_cookie(&a_then_b).as_deref(),
+        Some("browser-testing.x.y")
+    );
+    let b_then_a = headers(&[(
+        "cookie",
+        "gobby_session=browser-testing.x.y; gobby_session=class-a",
+    )]);
+    assert_eq!(session_cookie(&b_then_a).as_deref(), Some("class-a"));
+}
+
+#[test]
+fn token_hash_is_the_sha256_hex_of_the_utf8_token() {
+    assert_eq!(
+        token_hash("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        token_hash("\u{e9}"),
+        "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c"
+    );
+}
+
+#[test]
+fn class_a_cookie_decides_when_no_bearer_is_presented() {
+    let cookie = "gobby_session=class-a-token";
+    assert_eq!(
+        class_a_candidate(&headers(&[("cookie", cookie)])).as_deref(),
+        Some("class-a-token")
+    );
+    // A non-bearer scheme is not a bearer credential, so Python reaches the cookie.
+    assert_eq!(
+        class_a_candidate(&headers(&[
+            ("cookie", cookie),
+            ("authorization", "Basic dXNlcg==")
+        ]))
+        .as_deref(),
+        Some("class-a-token")
+    );
+    // An empty value is still a presented cookie: Python answers session_invalid for it.
+    assert_eq!(
+        class_a_candidate(&headers(&[("cookie", "gobby_session=")])).as_deref(),
+        Some("")
+    );
+    assert_eq!(class_a_candidate(&headers(&[("cookie", "other=1")])), None);
+}
+
+#[test]
+fn a_bearer_decides_before_the_class_a_cookie() {
+    let cookie = ("cookie", "gobby_session=class-a-token");
+    assert_eq!(
+        class_a_candidate(&headers(&[cookie])).as_deref(),
+        Some("class-a-token")
+    );
+    for authorization in [
+        "Bearer rejected-operator-token",
+        "bearer rejected-operator-token",
+        "BEARER rejected-operator-token",
+        "Bearer",
+        AGENT_BEARER,
+        API_KEY_BEARER,
+    ] {
+        assert_eq!(
+            class_a_candidate(&headers(&[cookie, ("authorization", authorization)])),
+            None,
+            "{authorization}"
+        );
+    }
+}
+
+#[test]
+fn a_class_b_cookie_is_never_a_class_a_candidate() {
+    assert_eq!(
+        class_a_candidate(&headers(&[(
+            "cookie",
+            "gobby_session=browser-testing.x.y; gobby_session=class-a"
+        )]))
+        .as_deref(),
+        Some("class-a")
+    );
+    assert_eq!(
+        class_a_candidate(&headers(&[("cookie", "gobby_session=browser-testing.x.y")])),
+        None
+    );
+    assert_eq!(
+        class_a_candidate(&headers(&[(
+            "cookie",
+            "gobby_session=class-a; gobby_session=browser-testing.x.y"
+        )])),
+        None
+    );
+}
+
+#[test]
+fn class_a_sits_under_the_selector_refusal_and_over_a_bare_selector() {
+    let cookie = ("cookie", "gobby_session=class-a-token");
+    let selector = ("x-gobby-session-id", "sess-1");
+    // A selector alone is refused only beside a machine credential, so the cookie decides.
+    assert_eq!(
+        class_a_candidate(&headers(&[cookie, selector])).as_deref(),
+        Some("class-a-token")
+    );
+    // Beside an API key the selector refusal answers first and the cookie is never read.
+    assert_eq!(
+        class_a_candidate(&headers(&[
+            cookie,
+            selector,
+            ("authorization", API_KEY_BEARER)
+        ])),
+        None
+    );
+}
+
+fn lazy_unreachable_pool() -> Arc<Pool> {
+    Arc::new(
+        Pool::build(
+            "postgresql://test@127.0.0.1:1/test",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-admission-cookie-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("lazy pool"),
+    )
+}
+
+#[tokio::test]
+async fn an_empty_token_is_session_invalid_without_a_lookup() {
+    let verifier = SessionCookieVerifier::new(lazy_unreachable_pool());
+    assert_eq!(verifier.verify("").await, session_invalid());
+}
+
+/// A fresh run database with the schema applied, or `None` after printing a skip line.
+fn run_database() -> Option<(RunDatabase, postgres::Client)> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let run = start_run_database(&guard).expect("start a run database");
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    SchemaRunner::new(&mut client, "public")
+        .expect("a schema runner")
+        .apply()
+        .expect("apply the schema");
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ($1::text::uuid, 'cookie@example.test', 'Fixture', 'fixture')",
+            &[&USER],
+        )
+        .expect("insert the user");
+    Some((run, client))
+}
+
+/// Insert a session row for `token` that expires `offset` from now, as Python stores it.
+fn insert_session(client: &mut postgres::Client, token: &str, offset: &str) {
+    client
+        .execute(
+            "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) \
+             VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + $3::text::interval)",
+            &[&USER, &sha256_hex(token), &offset],
+        )
+        .expect("insert the session row");
+}
+
+fn session_rows(client: &mut postgres::Client, token: &str) -> i64 {
+    client
+        .query_one(
+            "SELECT count(*) FROM auth_sessions WHERE token_hash = $1",
+            &[&sha256_hex(token)],
+        )
+        .expect("count session rows")
+        .get(0)
+}
+
+/// Run each token through a verifier on the run database's pool, in order.
+fn verify_all(run: &RunDatabase, tokens: &[&str]) -> Vec<Admission> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-admission-cookie-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let verifier = SessionCookieVerifier::new(Arc::new(pool));
+        let mut admissions = Vec::new();
+        for token in tokens {
+            admissions.push(verifier.verify(token).await);
+        }
+        admissions
+    })
+}
+
+#[test]
+fn a_live_session_admits_its_user_and_keeps_its_row() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session(&mut client, LIVE_TOKEN, "1 hour");
+    assert_eq!(
+        verify_all(&run, &[LIVE_TOKEN]),
+        [Admission::Admitted(Caller::Browser {
+            user_id: USER.to_owned()
+        })]
+    );
+    assert_eq!(session_rows(&mut client, LIVE_TOKEN), 1);
+}
+
+#[test]
+fn an_expired_session_is_refused_and_only_its_row_is_deleted() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session(&mut client, EXPIRED_TOKEN, "-1 hour");
+    insert_session(&mut client, LIVE_TOKEN, "1 hour");
+    assert_eq!(verify_all(&run, &[EXPIRED_TOKEN]), [session_invalid()]);
+    assert_eq!(session_rows(&mut client, EXPIRED_TOKEN), 0);
+    assert_eq!(session_rows(&mut client, LIVE_TOKEN), 1);
+}
+
+#[test]
+fn a_revoked_session_is_refused_on_the_next_request() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session(&mut client, LIVE_TOKEN, "1 hour");
+    assert_eq!(
+        verify_all(&run, &[LIVE_TOKEN]),
+        [Admission::Admitted(Caller::Browser {
+            user_id: USER.to_owned()
+        })]
+    );
+    // Logout deletes the row by its hash (AuthStore.delete_session).
+    client
+        .execute(
+            "DELETE FROM auth_sessions WHERE token_hash = $1",
+            &[&sha256_hex(LIVE_TOKEN)],
+        )
+        .expect("revoke the session");
+    assert_eq!(verify_all(&run, &[LIVE_TOKEN]), [session_invalid()]);
+}
+
+#[test]
+fn unknown_and_malformed_tokens_are_session_invalid() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session(&mut client, LIVE_TOKEN, "1 hour");
+    let stored_hash = sha256_hex(LIVE_TOKEN);
+    assert_eq!(
+        verify_all(
+            &run,
+            &[
+                "wrong-session",
+                "not hex \u{2713} at all",
+                "",
+                // The stored hash is not itself a credential.
+                &stored_hash,
+            ]
+        ),
+        [
+            session_invalid(),
+            session_invalid(),
+            session_invalid(),
+            session_invalid()
+        ]
+    );
+    assert_eq!(session_rows(&mut client, LIVE_TOKEN), 1);
+}

@@ -1,6 +1,7 @@
 //! `gdaemon serve` front door: owns the public ports and proxies to the Python
 //! backend on `127.0.0.1:<port + 100>`.
 
+pub mod admission;
 pub mod auth;
 pub mod challenge;
 pub mod claims;

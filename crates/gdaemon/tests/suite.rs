@@ -14,6 +14,9 @@ mod host_process_fixture;
 #[path = "node_support/mod.rs"]
 mod node_support;
 
+#[path = "admission_cookie.rs"]
+mod admission_cookie;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
