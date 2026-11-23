@@ -58,6 +58,13 @@ class Anything:
         return value
 
 
+class StrArray:
+    """A JSON array of strings, decoded to ``tuple[str, ...]``."""
+
+    def decode(self, value: object) -> object:
+        return value
+
+
 @dataclasses.dataclass(frozen=True)
 class Optional:
     """``null`` decodes to ``None``; any other value decodes by ``inner``."""

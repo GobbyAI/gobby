@@ -78,6 +78,10 @@ def positional_only_op(value: str, /) -> str:
     return value
 
 
+def var_keyword_op(**params: object) -> object:
+    return params
+
+
 def test_optional_datetime_null() -> None:
     spec = decode.Optional(decode.IsoDatetime())
 
@@ -236,9 +240,20 @@ def test_dataclass_string_target_resolves_lazily() -> None:
     assert spec.decode({"name": "lazy"}) == Strict(name="lazy", count=0)
 
 
-def test_op_table_empty_in_r0() -> None:
+def test_op_table_at_this_head() -> None:
     assert isinstance(ops.OPS, MappingProxyType)
-    assert len(ops.OPS) == 0
+    assert set(ops.OPS) == {
+        "recovery.hook_inbox_drain",
+        "recovery.hook_barrier_classification",
+        "recovery.restart_recovery_ready",
+    }
+
+
+def test_a_var_keyword_op_is_refused_at_registration() -> None:
+    probe = DomainOp(name="probe", func=f"{__name__}:var_keyword_op", params={"a": decode.Int()})
+
+    with pytest.raises(OpRegistrationError, match="declared parameters the op does not take"):
+        resolve(probe)
 
 
 def test_import_is_lazy() -> None:
