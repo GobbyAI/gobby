@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_get_team_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:worker",
+  "ledger_key": "MCP gobby-tasks:get_team",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_team",
+    "arguments": {}
+  },
+  "seed": [
+    {"project": {}},
+    {
+      "team": {
+        "pipeline": "synthetic-claim-flow",
+        "seats": {
+          "synthetic-implement": {"label": "worker", "agent": "synthetic-worker"},
+          "synthetic-review": {"label": "reviewer", "agent": "synthetic-reviewer"}
+        },
+        "holder": "synthetic-implement"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/team_id": "uuid_ordinal",
+    "/response/result/task_id": "uuid_ordinal"
+  },
+  "mask": []
+}
