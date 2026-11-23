@@ -166,4 +166,12 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_ops_wire_affected_files_from_run_ok.json",
     "tasks_ops_wire_affected_files_from_run_unknown_run.json",
     "tasks_ops_reindex_tasks_all_projects.json",
+    "tasks_mcp_create_task_targets_not_found.json",
+    "tasks_mcp_link_commit_claim_authority_required.json",
+    "tasks_mcp_link_commit_closed_task.json",
+    "tasks_mcp_link_commit_invalid_sha.json",
+    "tasks_mcp_unlink_commit_ok.json",
+    "tasks_mcp_unlink_commit_claim_authority_required.json",
+    "tasks_mcp_unlink_commit_integration_branch_refusal.json",
+    "tasks_mcp_auto_link_commits_not_found.json",
 )
