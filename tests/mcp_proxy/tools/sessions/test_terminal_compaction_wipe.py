@@ -33,11 +33,13 @@ _CONTINUATION = "Continue from your set_handoff: read get_handoff and resume the
 
 
 class _WipePane:
-    """A composer that keys edit like the CLI does and that a submit empties.
+    """A composer that keys edit like the CLI does and that Enter submits whole.
 
     Claude kills the line with ctrl_u; Codex binds no line kill, so only one
-    backspace per character empties it there. A submit into a non-empty
-    composer appends to the leftover text instead of sending the command.
+    backspace per character empties it there. Typed text joins whatever the
+    composer holds, and Enter or the text's trailing newline submits the whole
+    buffer: ``submitted`` records a buffer that was exactly the command,
+    ``dirty`` one that carried leftover text with it.
     """
 
     backend = "native"
@@ -50,11 +52,15 @@ class _WipePane:
         self.keys: list[str] = []
         self.typed: list[str] = []
         self.submitted: list[str] = []
+        self.dirty: list[str] = []
 
     async def send_key(self, key: str) -> tuple[bool, str | None]:
         self.keys.append(key)
         self.ledger.observe_write(self.target, origin="daemon", kind="key", payload=key)
-        self._edit(key)
+        if key == "enter":
+            self._submit()
+        else:
+            self._edit(key)
         return True, None
 
     def _edit(self, key: str) -> None:
@@ -63,15 +69,19 @@ class _WipePane:
         elif key == "backspace":
             self.composer = self.composer[:-1]
 
+    def _submit(self) -> None:
+        if not self.composer:
+            return
+        (self.submitted if self.composer == "/compact" else self.dirty).append(self.composer)
+        self.composer = ""
+        self.ledger.record_submit(self.target)
+
     async def type_text(self, text: str) -> tuple[bool, str | None]:
         self.typed.append(text)
         self.ledger.observe_write(self.target, origin="daemon", kind="text", payload=text)
-        body = text.rstrip("\n")
-        if self.composer:
-            self.composer += body
-        else:
-            self.submitted.append(body)
-            self.ledger.record_submit(self.target)
+        self.composer += text.rstrip("\n")
+        if text.endswith("\n"):
+            self._submit()
         return True, None
 
     async def snapshot(self, lines: int = 12, *, mode: SnapshotMode = "text") -> str:
@@ -265,14 +275,48 @@ async def test_wipe_compacts_an_idle_pane_whatever_its_status_rows_look_like(
 async def test_wipe_types_the_command_even_when_a_read_still_shows_text(
     composer_ledger: ComposerLedger,
 ) -> None:
-    """A read that keeps showing text after every pass does not stop the handoff's command."""
+    """Text that survives every pass gets the command once, left pending its boundary.
+
+    The leftover text goes out with the command, and the empty frame after that submit
+    proves nothing about the wipe, so the delivery is never reported confirmed.
+    """
     composer_ledger.record_spawn(_TARGET, "")
     _operator_draft(composer_ledger, "sticky")
     pane = _StickyPane(composer_ledger, "claude", "sticky")
 
     result = await _send(pane, _CLAUDE_READ)
 
+    assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
+    assert pane.typed == ["/compact\n"]
+    assert pane.submitted == []
+    assert pane.dirty == ["sticky/compact"]
+
+
+class _StaleEmptyPane(_WipePane):
+    """A Codex pane whose frame still shows the empty placeholder over a real draft."""
+
+    async def snapshot(self, lines: int = 12, *, mode: SnapshotMode = "text") -> str:
+        return (
+            "done\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n"
+            "\x1b[2m  GPT-6-Sol xhigh · ~/Projects/gobby · 0.5.0\n"
+            "  ← for agents · ? for shortcuts\x1b[0m"
+        )
+
+
+@pytest.mark.asyncio
+async def test_codex_wipe_backspaces_a_draft_a_stale_empty_frame_hides(
+    composer_ledger: ComposerLedger,
+) -> None:
+    """An empty read is no proof: the Codex pass sends its backspace floor regardless."""
+    draft = "an operator draft the frame has not painted yet " * 4
+    composer_ledger.record_spawn(_TARGET, "")
+    pane = _StaleEmptyPane(composer_ledger, "codex", draft)
+
+    result = await _send(pane, _CODEX_READ)
+
     assert result[0] is True, result
+    assert pane.submitted == ["/compact"]
+    assert pane.dirty == []
     assert pane.typed == ["/compact\n"]
 
 
