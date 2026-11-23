@@ -651,7 +651,7 @@ async def _send_terminal_compaction_command_locked(
         # again: only an exact held command skips the wipe.
         wiped = not _holds_command(pane, command)
         if wiped:
-            drain = await wipe_composer(pane, cli_source)
+            drain = await wipe_composer(pane)
         else:
             drain = DrainResult(True)
         if not drain.ok:

@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from gobby.storage.terminals import Terminal
 
 __all__ = [
-    "CODEX_WIPE_PAIRS",
+    "WIPE_PAIRS",
     "COMPOSER_MATCH_CHARS",
     "COMPOSER_NOT_CLEAN_ERROR_CODE",
     "DEFAULT_SNAPSHOT_LINES",
@@ -94,19 +94,17 @@ COMPOSER_MATCH_CHARS = 24
 SUBMIT_VERIFY_SECONDS = 2.0
 SUBMIT_HELD_RETRY_SECONDS = 30.0
 _SUBMIT_VERIFY_POLL_SECONDS = 0.1
-#: (delete, ctrl_k) pairs, then as many (backspace, ctrl_u) pairs, that a Codex wipe
-#: sends. Codex 0.171.0 binds ctrl_k to kill to the end of the logical line and ctrl_u
-#: to its start. The single-character key eats the line break (or one character, which
-#: also dissolves a leading slash) and the kill takes the rest of the line, so each pair
-#: removes at least one whole line of any length: the wipe clears this many logical
-#: lines on each side of the cursor. A keymap with the kills unbound still loses this
-#: many characters on each side. It is a Gobby-side bound, not a Codex limit.
-CODEX_WIPE_PAIRS = 512
+#: (delete, ctrl_k) pairs, then as many (backspace, ctrl_u) pairs, that a wipe sends on
+#: every CLI. ctrl_k kills to the end of the logical line and ctrl_u to its start
+#: (Claude Code; Codex 0.171.0 keymap.rs). The single-character key eats the line break
+#: (or one character, which also dissolves a leading slash) and the kill takes the rest
+#: of the line, so each pair removes at least one whole line of any length: the wipe
+#: clears this many logical lines on each side of the cursor. A keymap with the kills
+#: unbound still loses this many characters on each side. It is a Gobby-side bound.
+WIPE_PAIRS = 128
 _FORWARD_PAIR: tuple[NamedKey, NamedKey] = ("delete", "ctrl_k")
 _BACKWARD_PAIR: tuple[NamedKey, NamedKey] = ("backspace", "ctrl_u")
-_CODEX_WIPE_SEQUENCE: tuple[NamedKey, ...] = (
-    _FORWARD_PAIR * CODEX_WIPE_PAIRS + _BACKWARD_PAIR * CODEX_WIPE_PAIRS
-)
+_WIPE_SEQUENCE: tuple[NamedKey, ...] = _FORWARD_PAIR * WIPE_PAIRS + _BACKWARD_PAIR * WIPE_PAIRS
 #: Gap held between the write and its Enter. Claude Code folds a newline into any
 #: single stdin read of 64 bytes or more and inserts the whole run literally (read
 #: from the 2.1.278 bundle), so a long text submits only when a Return arrives in a
@@ -379,26 +377,21 @@ async def clear_composer(
     return DrainResult(True, verdict=verdict)
 
 
-async def wipe_composer(pane: PaneIO, cli_source: str | None) -> DrainResult:
+async def wipe_composer(pane: PaneIO) -> DrainResult:
     """Clear whatever the composer holds, an operator draft included, blind and in one pass.
 
     Only a caller that owns the composer outright uses this: set_handoff discards any
     draft or stuck continuation text so its command lands alone. No pane is read,
     because every CLI redraws its screen between releases and a frame that reads empty
-    may be stale. Codex gets ``CODEX_WIPE_PAIRS`` (delete, ctrl_k) pairs and then as
-    many (backspace, ctrl_u) pairs: that clears up to that many logical lines of any
-    length on each side of the cursor, wherever it sits (that many characters if the
-    seat's keymap leaves the kills unbound). Longer text can survive and go out with the
-    caller's command. Ctrl+C is never sent: on an empty composer it exits Codex. Every
-    other CLI gets its standard
-    drain pass (``composer_drain_keys``) once. The ledger entry is then reset; only a
-    key that fails to send fails the wipe, and nothing here proves the composer empty.
+    may be stale. Every CLI gets the same keys: ``WIPE_PAIRS`` (delete, ctrl_k) pairs
+    and then as many (backspace, ctrl_u) pairs. That clears up to that many logical
+    lines of any length on each side of the cursor, wherever it sits (that many
+    characters if the seat's keymap leaves the kills unbound). Longer text can survive
+    and go out with the caller's command. Ctrl+C is never sent: on an empty Codex
+    composer it exits the CLI. The ledger entry is then reset; only a key that fails to
+    send fails the wipe, and nothing here proves the composer empty.
     """
-    if cli_source == "codex":
-        keys = _CODEX_WIPE_SEQUENCE
-    else:
-        keys = composer_drain_keys(pane.target, cli_source)
-    for key in keys:
+    for key in _WIPE_SEQUENCE:
         ok, reason = await pane.send_key(key)
         if not ok:
             return DrainResult(False, reason)
