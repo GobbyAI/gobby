@@ -59,6 +59,7 @@ from tests.contracts.normalizers_v3 import (
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
 from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
+from tests.contracts.recorder_v3_captures import check_home_captures, home_files_root
 from tests.contracts.recorder_v3_captures import pg_notify_capture as pg_notify_capture
 from tests.contracts.recorder_v3_captures import ws_publish_capture as ws_publish_capture
 from tests.contracts.recorder_v3_delta import files_captures as files_captures
@@ -547,7 +548,9 @@ def _run_case(
         effects = list(case.get("side_effects", []))
         before = [snapshot_table(run, entry) for entry in entries]
         files_before = {
-            index: snapshot_files(daemon.home / "files", effect["match"]["glob"])
+            index: snapshot_files(
+                home_files_root(daemon.home, effect["match"]), effect["match"]["glob"]
+            )
             for index, effect in enumerate(effects)
             if effect["channel"] == "files_home_write"
         }
@@ -611,10 +614,10 @@ def _run_case(
     observed_effects: list[Any] = []
     for index, effect in enumerate(effects):
         if effect["channel"] == "files_home_write":
-            delta = files_delta(
-                files_before[index], snapshot_files(daemon.home / "files", effect["match"]["glob"])
-            )
+            root = home_files_root(daemon.home, effect["match"])
+            delta = files_delta(files_before[index], snapshot_files(root, effect["match"]["glob"]))
             items: list[Any] = files_captures(delta)
+            check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
         else:
             items = drained[index]
         observed_effects.append(

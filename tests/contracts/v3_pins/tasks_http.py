@@ -14,4 +14,5 @@ TASKS_HTTP: tuple[str, ...] = (
     "tasks_http_list_preflight.json",
     "tasks_http_get_cookie.json",
     "tasks_http_create_cookie_foreign_origin.json",
+    "tasks_http_claim_notification_failed_warning.json",
 )

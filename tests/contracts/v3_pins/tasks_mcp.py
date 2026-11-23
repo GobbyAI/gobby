@@ -17,4 +17,11 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_authority_foreign_session_close.json",
     "tasks_mcp_authority_foreign_project_get.json",
     "tasks_mcp_authority_foreign_project_update.json",
+    "tasks_mcp_backup_tasks_ok.json",
+    "tasks_ops_set_landing_freeze_on.json",
+    "tasks_ops_set_landing_freeze_off.json",
+    "tasks_ops_set_landing_freeze_bad_state.json",
+    "tasks_mcp_land_commit_checkout_dirty.json",
+    "tasks_mcp_land_commit_merge_conflict.json",
+    "tasks_mcp_authority_protected_close.json",
 )

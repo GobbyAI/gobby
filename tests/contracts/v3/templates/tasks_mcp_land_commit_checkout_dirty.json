@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_land_commit_checkout_dirty",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:lander",
+  "ledger_key": "MCP gobby-tasks-ops:land_commit",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "land_commit",
+    "arguments": {"task_id": "#1", "commit_sha": "427e27558468e475b080b5455c10a46e38c1733b"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "lander", "agent": "synthetic-lander-in"}},
+    {"git": "candidate", "dirty": {"synthetic/change.txt": "Synthetic uncommitted change.\n"}},
+    {"sql": "tasks_mcp_land_commit_checkout_dirty.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "commits", "is_escalated", "escalation_reason", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

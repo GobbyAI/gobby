@@ -30,7 +30,7 @@ from tests.contracts.recorder_v3_seeds import SEED_KINDS
 V2_DIR = CORPUS_DIR
 V3_DIR = Path(__file__).resolve().parent / "v3"
 # JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them.
-V3_NON_CASE_FILES = frozenset({"grant_encoding.json"})
+V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
 CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
 FIELD_NORMALIZERS = frozenset(

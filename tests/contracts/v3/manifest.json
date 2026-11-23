@@ -55,6 +55,7 @@
     "tasks_http_list_preflight.json",
     "tasks_http_get_cookie.json",
     "tasks_http_create_cookie_foreign_origin.json",
+    "tasks_http_claim_notification_failed_warning.json",
     "tasks_mcp_list_tools_gobby_tasks.json",
     "tasks_mcp_list_tools_gobby_tasks_ops.json",
     "tasks_mcp_create_task_ok.json",
@@ -70,7 +71,14 @@
     "tasks_mcp_authority_foreign_session_update.json",
     "tasks_mcp_authority_foreign_session_close.json",
     "tasks_mcp_authority_foreign_project_get.json",
-    "tasks_mcp_authority_foreign_project_update.json"
+    "tasks_mcp_authority_foreign_project_update.json",
+    "tasks_mcp_backup_tasks_ok.json",
+    "tasks_ops_set_landing_freeze_on.json",
+    "tasks_ops_set_landing_freeze_off.json",
+    "tasks_ops_set_landing_freeze_bad_state.json",
+    "tasks_mcp_land_commit_checkout_dirty.json",
+    "tasks_mcp_land_commit_merge_conflict.json",
+    "tasks_mcp_authority_protected_close.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -167,7 +175,8 @@
         "base": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]},
         "candidate": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b"]},
         "unlinked": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-unlinked", "message": "synthetic-unlinked", "files": {"synthetic/unlinked.txt": "Synthetic unlinked change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "9b398ac7fd45019839046ff86c062de1c22f188b"]},
-        "diverged": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/change.txt": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "527d658c5b45519cd202a99f9a9fdce5ba5a8ca0"]}
+        "diverged": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/change.txt": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "527d658c5b45519cd202a99f9a9fdce5ba5a8ca0"]},
+        "conflict": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/conflict/inner.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/conflict": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "260befe4a6d593e8469544b51b78f3a147277ab7", "7276a1070947523eb1b33d9c4392453df0afdbf6"]}
       }
     }
   }

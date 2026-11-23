@@ -27,7 +27,7 @@ const MANIFEST_FILE: &str = "manifest.json";
 
 /// JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them
 /// (Python `V3_NON_CASE_FILES`).
-const V3_NON_CASE_FILES: [&str; 1] = ["grant_encoding.json"];
+const V3_NON_CASE_FILES: [&str; 2] = ["grant_encoding.json", "landing_freeze_vector.json"];
 
 /// The schema 3 keys every case carries (Python `V3_REQUIRED_KEYS`).
 const V3_REQUIRED_KEYS: [&str; 8] = [
@@ -1729,6 +1729,19 @@ mod loader_rule_tests {
         let cases = load_manifest(&path).expect("the declared vector is not a case");
         assert_eq!(cases.len(), 1);
         assert_eq!(cases[0].kind, Kind::Http);
+    }
+
+    #[test]
+    fn a_v3_manifest_ignores_the_landing_freeze_vector() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut listed = http_case();
+        listed["name"] = json!("a");
+        write_case(dir.path(), "a.json", &listed);
+        let vector = json!({"schema_version": 3, "description": "x"});
+        write_case(dir.path(), "landing_freeze_vector.json", &vector);
+        let path = write_manifest(dir.path(), 3, &["a.json"], &families());
+        let cases = load_manifest(&path).expect("the freeze vector is not a case");
+        assert_eq!(cases.len(), 1);
     }
 
     #[test]

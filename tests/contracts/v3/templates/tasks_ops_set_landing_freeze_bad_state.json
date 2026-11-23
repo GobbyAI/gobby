@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_set_landing_freeze_bad_state",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:setter",
+  "ledger_key": "MCP gobby-tasks-ops:set_landing_freeze",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "set_landing_freeze",
+    "arguments": {"on": true, "reason": "   "}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "setter", "agent": "synthetic-plain"}},
+    {"git": "base"}
+  ],
+  "mask": []
+}

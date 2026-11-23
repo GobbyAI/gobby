@@ -2,7 +2,10 @@
 
 ``pg_notify_capture`` LISTENs on the run database; ``ws_publish_capture`` subscribes a WebSocket
 client to the declared event types. Both drain once the stream has been quiet for the capture
-quiet period, or at the cap.
+quiet period, or at the cap. A ``files_home_write`` capture snapshots one root under the run
+home: ``files`` by default, or ``backups``, where ``backup_tasks`` writes
+``<project-uuid>/tasks.jsonl``; a backup capture keeps path and presence only, and each path must
+hold the case's project id.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import psycopg
@@ -27,6 +31,36 @@ from tests.contracts.recorder_v3_support import (
 
 if TYPE_CHECKING:
     from tests.contracts.recorder_v3 import RunDatabase
+
+FILES_ROOT = "files"
+BACKUP_ROOT = "backups"
+HOME_ROOTS = frozenset({FILES_ROOT, BACKUP_ROOT})
+
+
+def home_files_root(home: Path, match: Mapping[str, Any]) -> Path:
+    """The directory a ``files_home_write`` capture snapshots; it must lie under the run home."""
+    root = match.get("root", FILES_ROOT)
+    if root not in HOME_ROOTS:
+        raise RecorderError(f"a files_home_write capture names an unknown root {root!r}")
+    target = (home / root).resolve()
+    if not target.is_relative_to(home.resolve()):
+        raise RecorderError(f"the {root} capture root lies outside the run home")
+    return target
+
+
+def check_home_captures(
+    items: Sequence[Mapping[str, Any]], match: Mapping[str, Any], *, project_id: str | None
+) -> int:
+    """Refuse a backup capture whose path does not start with the case's project id.
+
+    Returns how many capture paths were checked against the project: none for a ``files`` root.
+    """
+    if match.get("root", FILES_ROOT) != BACKUP_ROOT:
+        return 0
+    for item in items:
+        if not project_id or str(item["path"]).split("/", 1)[0] != project_id:
+            raise RecorderError("a backup capture path does not hold the case project id")
+    return len(items)
 
 
 class _Drainer:
