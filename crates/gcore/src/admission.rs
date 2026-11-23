@@ -8,8 +8,10 @@
 use std::borrow::Cow;
 
 use axum::body::Body;
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
-use axum::http::{Response, StatusCode};
+use axum::http::{HeaderValue, Response, StatusCode};
+use serde::Serialize;
 
 /// Python's login guidance, the message for a refusal with no code or with one of the
 /// codes `missing_auth`, `invalid_token` and `session_invalid`.
@@ -136,46 +138,85 @@ pub struct AgentClaims {
     pub exp: i64,
 }
 
-static UNSET: Admission = Admission::Unauthenticated;
+/// What an absent admission reads as: a wiring bug, refused rather than served.
+static UNAVAILABLE: Admission = Admission::Rejected(Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: Some(ADMISSION_UNAVAILABLE),
+    message: Cow::Borrowed(REQUEST_REJECTED),
+});
+
+/// The codes whose default message is the login guidance, besides no code at all.
+const LOGIN_CODES: [&str; 3] = ["missing_auth", "invalid_token", "session_invalid"];
 
 /// The admission attached to `parts`. An absent value reads as a 503
 /// `admission_unavailable` refusal.
 pub fn of(parts: &Parts) -> &Admission {
-    let _ = parts;
-    &UNSET
+    parts.extensions.get::<Admission>().unwrap_or(&UNAVAILABLE)
 }
 
 impl Admission {
     /// The admitted caller's class, or `None` when the request was not admitted.
     pub fn class(&self) -> Option<CallerClass> {
-        let _ = self;
-        Some(CallerClass::Operator)
+        match self {
+            Self::Admitted(caller) => Some(caller.class()),
+            Self::Unauthenticated | Self::Rejected(_) => None,
+        }
     }
+}
+
+/// The refusal body in Python's key order: `error`, then `code` when there is one.
+#[derive(Serialize)]
+struct RefusalBody<'a> {
+    error: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
 }
 
 impl Refusal {
     /// A refusal whose message is Python's default for `code`: the login guidance for no
     /// code and for the login codes, and "Request rejected" otherwise.
     pub fn new(status: StatusCode, code: Option<&'static str>) -> Self {
+        let message = match code {
+            Some(code) if !LOGIN_CODES.contains(&code) => REQUEST_REJECTED,
+            _ => LOGIN_GUIDANCE,
+        };
         Self {
             status,
             code,
-            message: Cow::Borrowed(""),
+            message: Cow::Borrowed(message),
         }
     }
 
-    /// The JSON response for this refusal.
+    /// The JSON response for this refusal: compact `{"error":..,"code":..}` served as
+    /// `application/json`, the bytes Python's `JSONResponse` renders.
     pub fn into_response(self) -> Response<Body> {
-        let _ = self;
-        Response::new(Body::empty())
+        let body = RefusalBody {
+            error: &self.message,
+            code: self.code,
+        };
+        // Two string fields always serialize, so the fallback is never taken.
+        let bytes = serde_json::to_vec(&body).unwrap_or_default();
+        let mut response = Response::new(Body::from(bytes));
+        *response.status_mut() = self.status;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        response
     }
 }
 
 impl Caller {
-    /// The caller's class.
+    /// The caller's class. The match is exhaustive, so a new variant needs a class.
     pub fn class(&self) -> CallerClass {
-        let _ = self;
-        CallerClass::Operator
+        match self {
+            Self::Operator { .. } => CallerClass::Operator,
+            Self::LocalOperator => CallerClass::LocalOperator,
+            Self::Browser { .. } => CallerClass::Browser,
+            Self::BrowserConfined(_) => CallerClass::BrowserConfined,
+            Self::Agent(_) => CallerClass::Agent,
+            Self::Internal { .. } => CallerClass::Internal,
+            Self::DaemonOwned { .. } => CallerClass::DaemonOwned,
+        }
     }
 }
 
