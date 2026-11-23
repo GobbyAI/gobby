@@ -303,8 +303,10 @@ async def _submit_command(
         pending_payload=command,
     )
     if result.error_code == _COMMAND_NOT_SUBMITTED_ERROR_CODE:
-        logger.error(
-            "Session %s did not submit the set_handoff compact command %s: %s",
+        # Only the screen says the command stayed; the provider boundary decides.
+        logger.warning(
+            "Session %s still showed the set_handoff compact command %s after every "
+            "Enter; awaiting the provider boundary: %s",
             session_id,
             command,
             result.reason,
@@ -548,9 +550,12 @@ async def _send_terminal_compaction_command_locked(
     does, with ``composer_not_clean`` and nothing typed. A wipe no frame confirmed
     empty still types the command once, and the success detail then carries
     ``submit_unverified`` so only the provider boundary proves it. ``composer_read`` then
-    reads the composer back after Enter, so a command the CLI typed but
-    never submitted fails with ``command_not_submitted`` instead of reporting
-    success on the strength of the write outcome. ``seat_left`` is checked
+    reads the composer back after Enter. A frame that proves the submit reports
+    success; one that is unreadable, shows other text, or still shows the command
+    after every Enter retry is capture-only evidence, so the delivery succeeds with
+    ``submit_unverified`` and stays pending the provider boundary rather than failing.
+    The ledger keeps the typed command meanwhile, so a retry sends a bare Enter and
+    never types it twice. ``seat_left`` is checked
     immediately before every key and text write, including the first interrupt
     and each write after a wait: a CLI that left its pane fails the delivery with
     ``no_terminal_target`` before its shell or successor receives anything.
@@ -687,11 +692,14 @@ async def _send_terminal_compaction_command_locked(
         submit_unverified = (
             not ok
             and submit_detail is not None
-            and submit_detail.get("error_code") == SUBMIT_UNVERIFIED_ERROR_CODE
+            and submit_detail.get("error_code")
+            in (SUBMIT_UNVERIFIED_ERROR_CODE, _COMMAND_NOT_SUBMITTED_ERROR_CODE)
         )
         if submit_unverified:
             # Write and Enter were delivered but no read proved the command left the
-            # composer. Never retype it: confirm a modal if one shows, watch for a
+            # composer: the frame was unreadable, showed other text, or still showed
+            # the command after every Enter. That is the screen's evidence, not the
+            # provider's. Never retype it: confirm a modal if one shows, watch for a
             # rejection, and leave the provider boundary as the only proof.
             ok = True
         elif ok and wipe_unconfirmed:
