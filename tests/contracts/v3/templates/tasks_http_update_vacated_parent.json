@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_vacated_parent",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1202",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "9ae9ee7a-de57-5660-8f8b-4f954496e30e"},
+    "body": {"parent_task_id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1203"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_update_vacated_parent.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "parent_task_id", "path_cache", "closed_reason", "closed_in_session_id", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

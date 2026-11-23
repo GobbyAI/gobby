@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_labels",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b0201",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "7a3c23a3-fa66-5f77-9ff0-8032948c879b"},
+    "body": {"labels": ["synthetic-blue", "synthetic-green"]}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_update_labels.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "labels", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}
