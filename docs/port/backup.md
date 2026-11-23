@@ -207,8 +207,9 @@ Two staging databases sit on the hub's own server (container `gobby-postgres`), 
      swap, because daemon startup opens a read-write connection and applies the schema
      (`crates/gdaemon/src/startup/hub.rs:271-297`). Instead, connect to `R` as the role the
      live daemon connects as, and in one `BEGIN READ ONLY` transaction read one row of each of
-     the five tables, `sessions` and `projects`, plus one row of a table in each schema it holds
-     `USAGE` on (`gobby_agent_auth` among them). Then `ROLLBACK`. Every read must succeed.
+     the five tables, `sessions` and `projects`. Then `ROLLBACK`. Every read must succeed.
+     Schemas the role reaches only through functions, such as `gobby_agent_auth` (`USAGE`
+     and `EXECUTE`, with no table `SELECT`), are covered by the privilege matrix above.
    - These checks are the last access to `R` before the swap. If anything writes `R` after
      them, run all of step 7 again.
    - Any failure is reported to Josh, the live hub stays as it is, and the daemon stays
