@@ -99,14 +99,20 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
     let mut anchor = |directory: &OwnedFd, walked: &Path| -> Result<(), FilesHomeError> {
         let status = sys::fstat(directory.as_fd())?;
         #[cfg(test)]
-        let status = match super::hook::fire(hooks, super::hook::Point::HoldAncestor) {
+        let (status, euid) = match super::hook::fire(hooks, super::hook::Point::HoldAncestor) {
             super::hook::Action::Fail(error) => return Err(error.into()),
             super::hook::Action::ForeignOwner => {
                 let mut forged = status;
                 forged.st_uid = if euid == 1 { 2 } else { 1 };
-                forged
+                (forged, euid)
             }
-            _ => status,
+            super::hook::Action::EffectiveOwner => {
+                let stand_in = if euid == 0 { 1 } else { euid };
+                let mut forged = status;
+                forged.st_uid = stand_in;
+                (forged, stand_in)
+            }
+            _ => (status, euid),
         };
         check_ancestor(&status, euid)?;
         ancestors.push(Anchor {

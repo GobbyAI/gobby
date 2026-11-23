@@ -434,6 +434,11 @@ pub mod hook {
         /// `HoldAncestor`: read that ancestor's owner as a uid that is neither 0 nor the
         /// effective uid.
         ForeignOwner,
+        /// At `HoldAncestor`: read that ancestor as owned by a non-zero effective uid. The real
+        /// effective uid is used unless it is 0; then a stand-in non-zero uid is both the owner
+        /// and the effective uid for that ancestor's check, so the rule for an ancestor a
+        /// non-root effective uid owns applies under any uid.
+        EffectiveOwner,
         /// At `HoldCapture`: read the capture directory's device as another device.
         ForeignDevice,
     }

@@ -114,6 +114,27 @@ fn at_points(mut steps: Vec<(Point, Box<dyn FnMut() -> Action + Send>)>) -> Hook
     )
 }
 
+/// A hook that runs `action` at `HoldAncestor` for the root's immediate parent and proceeds
+/// everywhere else, so every other ancestor reads its real owner.
+fn at_parent(root: &Path, mut action: impl FnMut() -> Action + Send + 'static) -> Hook {
+    let parent = root.parent().expect("the root has a parent");
+    // One anchor per component of the parent path, `/` included; the last one is the parent.
+    let parent_index = parent.components().count() - 1;
+    let mut seen = 0;
+    Box::new(move |at| {
+        if at != Point::HoldAncestor {
+            return Action::Proceed;
+        }
+        let index = seen;
+        seen += 1;
+        if index == parent_index {
+            action()
+        } else {
+            Action::Proceed
+        }
+    })
+}
+
 fn eio() -> Action {
     Action::Fail(io::Error::from_raw_os_error(libc::EIO))
 }
@@ -129,6 +150,36 @@ fn mkfifo(path: &Path) {
 /// The number of descriptors this process holds open.
 fn open_descriptors() -> usize {
     fs::read_dir("/dev/fd").expect("list /dev/fd").count()
+}
+
+/// Set in the child process `in_isolated_process` starts.
+const ISOLATED_ENV: &str = "GOBBY_FILES_HOME_ISOLATED_TEST";
+
+/// Runs the test `name` of this module alone in a fresh run of this test binary, with one test
+/// thread, so no concurrent test opens or closes a descriptor while it counts them. Returns true
+/// inside that child, where the caller runs its body. In the parent it asserts that the child
+/// ran exactly that one test and it passed, then returns false.
+fn in_isolated_process(name: &str) -> bool {
+    if std::env::var_os(ISOLATED_ENV).is_some() {
+        return true;
+    }
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, rest)| rest);
+    let test = format!("{module}::{name}");
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([test.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+        .env(ISOLATED_ENV, "1")
+        .output()
+        .expect("run the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{test} alone in its own process passes: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
 }
 
 /// Holds `root` and streams `bytes` to `rel` with no cancellation.
@@ -265,24 +316,8 @@ fn hold_refuses_a_foreign_owned_root() {
 fn hold_refuses_an_ancestor_owned_by_neither_uid_0_nor_the_effective_uid() {
     let (_temp, base) = scratch();
     let root = private_root(&base);
-    let parent = root.parent().expect("the root has a parent");
-    // One anchor per component of the parent path, `/` included; the last one is the parent.
-    let parent_index = parent.components().count() - 1;
-    let mut seen = 0;
-    let hook: Hook = Box::new(move |at| {
-        if at != Point::HoldAncestor {
-            return Action::Proceed;
-        }
-        let index = seen;
-        seen += 1;
-        if index == parent_index {
-            Action::ForeignOwner
-        } else {
-            Action::Proceed
-        }
-    });
 
-    let held = FilesHome::hold_hooked(&root, hook);
+    let held = FilesHome::hold_hooked(&root, at_parent(&root, || Action::ForeignOwner));
 
     assert!(
         matches!(
@@ -349,8 +384,10 @@ fn hold_refuses_a_root_under_a_group_or_other_writable_parent_without_sticky() {
     );
 }
 
-/// A sticky writable parent is trusted only when uid 0 owns it: one the effective uid owns is
-/// refused.
+/// A sticky writable parent is trusted only when uid 0 owns it: one a non-root effective uid owns
+/// is refused. The parent's owner comes from a stub on its fstat that reads it as the effective
+/// uid, with a non-zero stand-in when the tests run as uid 0, so the refusal is exercised under
+/// any uid.
 #[test]
 fn hold_refuses_a_root_under_a_sticky_writable_parent_the_effective_uid_owns() {
     let (_temp, base) = scratch();
@@ -363,7 +400,7 @@ fn hold_refuses_a_root_under_a_sticky_writable_parent_the_effective_uid_owns() {
         "the parent is sticky and world-writable"
     );
 
-    let held = FilesHome::hold(&root);
+    let held = FilesHome::hold_hooked(&root, at_parent(&root, || Action::EffectiveOwner));
 
     assert!(
         matches!(
@@ -1200,9 +1237,13 @@ fn an_unlink_interrupted_after_capture_is_listed_parked_by_the_next_hold() {
 // ---------------------------------------------------------------------------------------------
 
 /// Refused operations close every descriptor they opened: repeated refusals at a deep symlinked
-/// component, a FIFO and a hard link leave the process's descriptor count unchanged.
+/// component, a FIFO and a hard link leave the process's descriptor count unchanged. The count
+/// is taken in a child process that runs only this test.
 #[test]
 fn refused_operations_close_every_descriptor() {
+    if !in_isolated_process("refused_operations_close_every_descriptor") {
+        return;
+    }
     let (_temp, base) = scratch();
     let root = private_root(&base);
     let deep = dir_with_mode(&root.join("a/b/c"), 0o700);
