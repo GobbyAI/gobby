@@ -19,6 +19,14 @@
   ],
   "db_delta": [
     {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "updated_at", "state_bucket"],
+      "normalizers": {"updated_at": "ts_rank"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
       "table": "task_dependencies",
       "key": ["task_id", "depends_on", "dep_type"],
       "columns": ["task_id", "depends_on", "dep_type"],

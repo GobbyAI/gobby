@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:90f17f32c0b52bcddec06181a5f99ff3f97091d5"
+    "head:bead87defd35db1442c771702c3ec973262d30a3"
   ],
   "ledger_key": "HTTP POST /api/tasks/{task_id}/dependencies",
   "request": {
@@ -35,7 +35,7 @@
       "content-type": "application/json"
     },
     "body": {
-      "id": "@mask@",
+      "id": 901201,
       "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1201",
       "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1202",
       "dep_type": "blocks",
@@ -43,6 +43,42 @@
     }
   },
   "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1201"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    },
     {
       "table": "task_dependencies",
       "key": [
@@ -74,7 +110,5 @@
       "recorded": []
     }
   ],
-  "mask": [
-    "/response/body/id"
-  ]
+  "mask": []
 }
