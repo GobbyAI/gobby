@@ -1,0 +1,556 @@
+//! The Unix implementation of [`FilesHome`]: every descendant is reached by `openat` below a
+//! held descriptor, and every name-based check is backed by a (dev, ino) comparison.
+
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::ops::Range;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::FileExt as _;
+use std::path::{Component, Path, PathBuf};
+
+use uuid::Uuid;
+
+use super::sys::{self, DIRECTORY_FLAGS, TEMP_FLAGS};
+use super::{
+    Admitted, Cancel, CaptureStep, Durability, FilesHome, FilesHomeError, Hooks, Identity,
+    Published, RelName, RelPath, Unlinked, Untrusted,
+};
+
+/// The size of one streamed read or write.
+const CHUNK: usize = 64 * 1024;
+
+/// A path and the (dev, ino) it named when it was held.
+#[derive(Debug)]
+struct Anchor {
+    path: CString,
+    identity: Identity,
+}
+
+/// What `hold` keeps: the root descriptor, its anchor, the anchors of every ancestor from `/`
+/// down to the root's parent, and the capture directory's descriptor when it is usable.
+#[derive(Debug)]
+pub(super) struct Held {
+    root: OwnedFd,
+    root_anchor: Anchor,
+    ancestors: Vec<Anchor>,
+    capture: Option<OwnedFd>,
+}
+
+/// A descendant's parent directory, reached from the root, and the leaf name below it.
+struct Parent {
+    directory: OwnedFd,
+    names: Vec<CString>,
+    leaf: CString,
+}
+
+fn effective_uid() -> libc::uid_t {
+    // SAFETY: `geteuid` takes no arguments, cannot fail and touches no memory.
+    unsafe { libc::geteuid() }
+}
+
+fn not_directory() -> FilesHomeError {
+    FilesHomeError::Untrusted(Untrusted::NotDirectory)
+}
+
+/// Whether `error` means the name is absent, a symlink or not a directory.
+fn names_no_directory(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+    )
+}
+
+/// The writer boundary for one ancestor: owned by uid 0 or the effective uid, and not writable
+/// by group or other unless uid 0 owns it and it is sticky.
+fn check_ancestor(status: &libc::stat, euid: libc::uid_t) -> Result<(), FilesHomeError> {
+    if status.st_uid != 0 && status.st_uid != euid {
+        return Err(FilesHomeError::Untrusted(Untrusted::AncestorOwner));
+    }
+    let shared_write = status.st_mode & 0o022 != 0;
+    let root_sticky = status.st_uid == 0 && status.st_mode & libc::S_ISVTX != 0;
+    if shared_write && !root_sticky {
+        return Err(FilesHomeError::Untrusted(Untrusted::AncestorWritable));
+    }
+    Ok(())
+}
+
+/// Holds `path`: walks from `/` to the root by `openat` without following a symlink, checks the
+/// writer boundary on each ancestor and on the root, and opens the sibling capture directory.
+/// The root's parent is resolved first, so a symlinked ancestor is anchored at its target; the
+/// root itself is never followed.
+pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), FilesHomeError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let name = absolute.file_name().ok_or_else(not_directory)?;
+    let parent_path = match std::fs::canonicalize(absolute.parent().ok_or_else(not_directory)?) {
+        Ok(parent) => parent,
+        Err(error) if names_no_directory(&error) => return Err(not_directory()),
+        Err(error) => return Err(error.into()),
+    };
+    let euid = effective_uid();
+    let mut walked = PathBuf::from("/");
+    let mut parent = sys::open_at(libc::AT_FDCWD, c"/", DIRECTORY_FLAGS, 0)?;
+    let mut ancestors = Vec::new();
+    let mut anchor = |directory: &OwnedFd, walked: &Path| -> Result<(), FilesHomeError> {
+        let status = sys::fstat(directory.as_fd())?;
+        check_ancestor(&status, euid)?;
+        ancestors.push(Anchor {
+            path: sys::c_name(walked.as_os_str().as_bytes())?,
+            identity: sys::identity(&status),
+        });
+        Ok(())
+    };
+    anchor(&parent, &walked)?;
+    for component in parent_path.components() {
+        let Component::Normal(component) = component else {
+            continue;
+        };
+        let component_name = sys::c_name(component.as_bytes())?;
+        parent = match sys::open_at(parent.as_raw_fd(), &component_name, DIRECTORY_FLAGS, 0) {
+            Ok(next) => next,
+            Err(error) if names_no_directory(&error) => return Err(not_directory()),
+            Err(error) => return Err(error.into()),
+        };
+        walked.push(component);
+        anchor(&parent, &walked)?;
+    }
+
+    let root_name = sys::c_name(name.as_bytes())?;
+    let root = match sys::open_at(parent.as_raw_fd(), &root_name, DIRECTORY_FLAGS, 0) {
+        Ok(root) => root,
+        Err(error) if names_no_directory(&error) => return Err(not_directory()),
+        Err(error) => return Err(error.into()),
+    };
+    let status = sys::fstat(root.as_fd())?;
+    #[cfg(test)]
+    let owner = match super::hook::fire(hooks, super::hook::Point::HoldRoot) {
+        super::hook::Action::Fail(error) => return Err(error.into()),
+        super::hook::Action::ForeignOwner => euid.wrapping_add(1),
+        _ => status.st_uid,
+    };
+    #[cfg(not(test))]
+    let owner = status.st_uid;
+    if owner != euid {
+        return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
+    }
+    if status.st_mode & 0o077 != 0 {
+        return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+    }
+    walked.push(name);
+    let root_anchor = Anchor {
+        path: sys::c_name(walked.as_os_str().as_bytes())?,
+        identity: sys::identity(&status),
+    };
+
+    let mut capture_name = b".".to_vec();
+    capture_name.extend_from_slice(name.as_bytes());
+    capture_name.extend_from_slice(b".gobby-capture");
+    let capture_name = sys::c_name(&capture_name)?;
+    let capture = open_capture(
+        &parent,
+        &capture_name,
+        root_anchor.identity.dev,
+        euid,
+        hooks,
+    );
+    let parked = match &capture {
+        Some(capture) => list_parked(capture),
+        None => Vec::new(),
+    };
+    let held = Held {
+        root,
+        root_anchor,
+        ancestors,
+        capture,
+    };
+    Ok((held, parked))
+}
+
+/// Creates the capture directory 0700 below `parent` when it is absent and opens it without
+/// following a symlink. It is usable only as a directory the effective uid owns, with no group
+/// or other bits, on the root's device; otherwise `None`, and `unlink_if` is unavailable.
+fn open_capture(
+    parent: &OwnedFd,
+    name: &CStr,
+    root_dev: u64,
+    euid: libc::uid_t,
+    hooks: &Hooks,
+) -> Option<OwnedFd> {
+    let unusable = |why: &dyn std::fmt::Display| {
+        log::warn!("files_home capture directory {name:?} is unusable: {why}");
+        None
+    };
+    match sys::mkdir_at(parent.as_raw_fd(), name) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return unusable(&error),
+    }
+    let capture = match sys::open_at(parent.as_raw_fd(), name, DIRECTORY_FLAGS, 0) {
+        Ok(capture) => capture,
+        Err(error) => return unusable(&error),
+    };
+    let status = match sys::fstat(capture.as_fd()) {
+        Ok(status) => status,
+        Err(error) => return unusable(&error),
+    };
+    let dev = sys::identity(&status).dev;
+    #[cfg(test)]
+    let dev = match super::hook::fire(hooks, super::hook::Point::HoldCapture) {
+        super::hook::Action::Fail(error) => return unusable(&error),
+        super::hook::Action::ForeignDevice => dev.wrapping_add(1),
+        _ => dev,
+    };
+    #[cfg(not(test))]
+    let _ = hooks;
+    if status.st_uid != euid {
+        return unusable(&"not owned by the effective uid");
+    }
+    if status.st_mode & 0o077 != 0 {
+        return unusable(&"group or other mode bits are set");
+    }
+    if dev != root_dev {
+        return unusable(&"on another device than the root");
+    }
+    Some(capture)
+}
+
+/// The entries an interrupted `unlink_if` left in the capture directory, each logged.
+fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
+    match sys::list_directory(capture) {
+        Ok(names) => names
+            .into_iter()
+            .map(|name| {
+                log::warn!("files_home capture directory holds parked entry {name}");
+                RelName(name)
+            })
+            .collect(),
+        Err(error) => {
+            log::warn!("files_home capture directory could not be listed: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// Why opening `name` below `directory` failed: a symlink is `Symlink`, anything else the error.
+fn refuse_component(directory: RawFd, name: &CStr, error: io::Error) -> FilesHomeError {
+    match sys::stat_at(directory, name) {
+        Ok(status) if sys::kind(&status) == libc::S_IFLNK => FilesHomeError::Symlink,
+        _ => FilesHomeError::Io(error),
+    }
+}
+
+/// Why opening the leaf `name` for reading failed: a symlink is `Symlink`, an entry that is not a
+/// regular file (a socket cannot be opened at all) is `NotRegular`, anything else the error.
+fn refuse_leaf(directory: RawFd, name: &CStr, error: io::Error) -> FilesHomeError {
+    match sys::stat_at(directory, name) {
+        Ok(status) if sys::kind(&status) == libc::S_IFLNK => FilesHomeError::Symlink,
+        Ok(status) if sys::kind(&status) != libc::S_IFREG => FilesHomeError::NotRegular,
+        _ => FilesHomeError::Io(error),
+    }
+}
+
+/// Copies exactly `range` of the admitted file into `out` through its descriptor.
+pub(super) fn read_range(
+    file: &Admitted<File>,
+    range: Range<u64>,
+    out: &mut impl Write,
+) -> Result<u64, FilesHomeError> {
+    if range.start > range.end || range.end > file.len {
+        return Err(FilesHomeError::Range);
+    }
+    let mut buffer = vec![0; CHUNK];
+    let mut offset = range.start;
+    while offset < range.end {
+        let want = usize::try_from(range.end - offset).map_or(CHUNK, |left| left.min(CHUNK));
+        let read = match file.inner.read_at(&mut buffer[..want], offset) {
+            Ok(0) => return Err(io::Error::from(ErrorKind::UnexpectedEof).into()),
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        out.write_all(&buffer[..read])?;
+        offset += read as u64;
+    }
+    Ok(range.end - range.start)
+}
+
+impl FilesHome {
+    /// Refuses when the root or any ancestor path no longer names the object held for it.
+    fn revalidate(&self) -> Result<(), FilesHomeError> {
+        let held = &self.held;
+        for anchor in held.ancestors.iter().chain([&held.root_anchor]) {
+            match sys::stat_at(libc::AT_FDCWD, &anchor.path) {
+                Ok(status) if sys::identity(&status) == anchor.identity => {}
+                _ => return Err(FilesHomeError::IdentityChanged),
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens every directory of `rel` above its leaf from the root, without following a symlink.
+    fn open_parent(&self, rel: &RelPath) -> Result<Parent, FilesHomeError> {
+        let mut names = rel
+            .components()
+            .map(|name| sys::c_name(name.as_bytes()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let leaf = names.pop().ok_or(FilesHomeError::InvalidPath)?;
+        let mut directory = self.held.root.try_clone()?;
+        for name in &names {
+            directory = match sys::open_at(directory.as_raw_fd(), name, DIRECTORY_FLAGS, 0) {
+                Ok(next) => next,
+                Err(error) => return Err(refuse_component(directory.as_raw_fd(), name, error)),
+            };
+        }
+        Ok(Parent {
+            directory,
+            names,
+            leaf,
+        })
+    }
+
+    /// Whether the root still reaches `parent` through the same names: the location evidence
+    /// for a publication, beside the identity the held descriptor proves.
+    fn still_reaches(&self, parent: &Parent) -> bool {
+        let Ok(held) = sys::fstat(parent.directory.as_fd()) else {
+            return false;
+        };
+        let Ok(mut directory) = self.held.root.try_clone() else {
+            return false;
+        };
+        for name in &parent.names {
+            match sys::open_at(directory.as_raw_fd(), name, DIRECTORY_FLAGS, 0) {
+                Ok(next) => directory = next,
+                Err(_) => return false,
+            }
+        }
+        sys::fstat(directory.as_fd())
+            .is_ok_and(|reached| sys::identity(&reached) == sys::identity(&held))
+    }
+
+    pub(super) fn open_read_unix(&self, rel: &RelPath) -> Result<Admitted<File>, FilesHomeError> {
+        self.revalidate()?;
+        let parent = self.open_parent(rel)?;
+        let directory = parent.directory.as_raw_fd();
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let opened = sys::open_at(directory, &parent.leaf, flags, 0)
+            .map_err(|error| refuse_leaf(directory, &parent.leaf, error))?;
+        let status = sys::fstat(opened.as_fd())?;
+        if sys::kind(&status) != libc::S_IFREG {
+            return Err(FilesHomeError::NotRegular);
+        }
+        if status.st_nlink > 1 {
+            return Err(FilesHomeError::HardLinked);
+        }
+        Ok(Admitted {
+            inner: File::from(opened),
+            identity: sys::identity(&status),
+            len: u64::try_from(status.st_size).unwrap_or(0),
+        })
+    }
+
+    pub(super) fn write_stream_unix(
+        &self,
+        rel: &RelPath,
+        src: impl Read,
+        limit: u64,
+        cancel: &Cancel,
+    ) -> Result<Published, FilesHomeError> {
+        self.revalidate()?;
+        let parent = self.open_parent(rel)?;
+        let directory = parent.directory.as_raw_fd();
+        let leaf = parent.leaf.to_string_lossy();
+        let temp = sys::temp_name(&leaf)?;
+        let mut file = File::from(sys::open_at(directory, &temp, TEMP_FLAGS, 0o600)?);
+        let staged =
+            stream_into(&mut file, src, limit, cancel).and_then(|()| self.publish(&parent, &temp));
+        if let Err(error) = staged {
+            if let Err(cleanup) = sys::unlink_at(directory, &temp, 0) {
+                log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
+            }
+            return Err(error);
+        }
+        pause!(&self.hooks, AfterRename);
+        let durability = match fault!(&self.hooks, DirectorySync)
+            .and_then(|()| sys::sync_directory(&parent.directory))
+        {
+            Ok(()) => Durability::Complete,
+            Err(error) => {
+                log::warn!("files_home directory fsync failed after publication: {error}");
+                Durability::Uncertain
+            }
+        };
+        let written = sys::identity(&sys::fstat(file.as_fd())?);
+        let named = sys::stat_at(directory, &parent.leaf).map(|status| sys::identity(&status));
+        if named.ok() != Some(written) {
+            return Err(FilesHomeError::Replaced);
+        }
+        if self.revalidate().is_err() || !self.still_reaches(&parent) {
+            return Err(FilesHomeError::Moved { durability });
+        }
+        Ok(Published {
+            identity: written,
+            durability,
+        })
+    }
+
+    /// Revalidates the root, every ancestor and the parent's place below the root, then renames
+    /// the fsynced temp file over the leaf.
+    fn publish(&self, parent: &Parent, temp: &CStr) -> Result<(), FilesHomeError> {
+        pause!(&self.hooks, BeforeRevalidate);
+        self.revalidate()?;
+        if !self.still_reaches(parent) {
+            return Err(FilesHomeError::IdentityChanged);
+        }
+        pause!(&self.hooks, AfterRevalidate);
+        let directory = parent.directory.as_raw_fd();
+        Ok(sys::rename_at(directory, temp, directory, &parent.leaf)?)
+    }
+
+    pub(super) fn unlink_if_unix(
+        &self,
+        rel: &RelPath,
+        expected: Identity,
+    ) -> Result<Unlinked, FilesHomeError> {
+        let capture = self
+            .held
+            .capture
+            .as_ref()
+            .ok_or(FilesHomeError::CaptureUnavailable)?;
+        self.revalidate()?;
+        let parent = match self.open_parent(rel) {
+            Ok(parent) => parent,
+            Err(FilesHomeError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                return Ok(Unlinked::Missing);
+            }
+            Err(error) => return Err(error),
+        };
+        let directory = parent.directory.as_raw_fd();
+        let captured = RelName(Uuid::new_v4().simple().to_string());
+        let captured_name = sys::c_name(captured.0.as_bytes())?;
+        let capture = capture.as_raw_fd();
+        pause!(&self.hooks, BeforeCapture);
+        match sys::rename_at(directory, &parent.leaf, capture, &captured_name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Unlinked::Missing),
+            Err(error) => return Err(error.into()),
+        }
+        pause!(&self.hooks, AfterCapture);
+        let restore = || {
+            fault!(&self.hooks, CaptureRestore).and_then(|()| {
+                sys::rename_no_replace(capture, &captured_name, directory, &parent.leaf)
+            })
+        };
+        let recover = |step: CaptureStep, error: io::Error| {
+            log::warn!("files_home unlink failed at {step:?} after capture: {error}");
+            match restore() {
+                Ok(()) => FilesHomeError::AfterCapture {
+                    step,
+                    parked: None,
+                    restored: true,
+                },
+                Err(restore_error) => {
+                    log::warn!(
+                        "files_home unlink left {} parked: restore failed: {restore_error}",
+                        captured.0
+                    );
+                    FilesHomeError::AfterCapture {
+                        step,
+                        parked: Some(captured.clone()),
+                        restored: false,
+                    }
+                }
+            }
+        };
+        let status = match fault!(&self.hooks, CaptureStat)
+            .and_then(|()| sys::stat_at(capture, &captured_name))
+        {
+            Ok(status) => status,
+            Err(error) => return Err(recover(CaptureStep::Stat, error)),
+        };
+        if sys::identity(&status) == expected {
+            let flags = if sys::kind(&status) == libc::S_IFDIR {
+                libc::AT_REMOVEDIR
+            } else {
+                0
+            };
+            return match fault!(&self.hooks, CaptureUnlink)
+                .and_then(|()| sys::unlink_at(capture, &captured_name, flags))
+            {
+                Ok(()) => Ok(Unlinked::Removed),
+                Err(error) => Err(recover(CaptureStep::Unlink, error)),
+            };
+        }
+        match restore() {
+            Ok(()) => Ok(Unlinked::Changed),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                log::warn!(
+                    "files_home unlink left {} parked: its name was taken before restore",
+                    captured.0
+                );
+                Ok(Unlinked::Conflict { parked: captured })
+            }
+            Err(error) => {
+                log::warn!(
+                    "files_home unlink left {} parked: restore failed: {error}",
+                    captured.0
+                );
+                Err(FilesHomeError::AfterCapture {
+                    step: CaptureStep::Restore,
+                    parked: Some(captured),
+                    restored: false,
+                })
+            }
+        }
+    }
+
+    pub(super) fn ensure_dir_unix(&self, rel: &RelPath) -> Result<(), FilesHomeError> {
+        self.revalidate()?;
+        let mut directory = self.held.root.try_clone()?;
+        for name in rel.components() {
+            let name = sys::c_name(name.as_bytes())?;
+            directory = match sys::open_or_create_directory(directory.as_raw_fd(), &name) {
+                Ok(next) => next,
+                Err(error) => return Err(refuse_component(directory.as_raw_fd(), &name, error)),
+            };
+        }
+        Ok(())
+    }
+}
+
+/// Streams `src` into `file` in chunks, refusing past `limit` bytes or once `cancel` is set, then
+/// fsyncs it.
+fn stream_into(
+    file: &mut File,
+    mut src: impl Read,
+    limit: u64,
+    cancel: &Cancel,
+) -> Result<(), FilesHomeError> {
+    let mut buffer = vec![0; CHUNK];
+    let mut total: u64 = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(FilesHomeError::Cancelled);
+        }
+        let read = match src.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        total += read as u64;
+        if total > limit {
+            return Err(FilesHomeError::LimitExceeded);
+        }
+        file.write_all(&buffer[..read])?;
+    }
+    if cancel.is_cancelled() {
+        return Err(FilesHomeError::Cancelled);
+    }
+    file.sync_all()?;
+    Ok(())
+}

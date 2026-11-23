@@ -42,6 +42,10 @@ impl RelPath {
     /// Parses `raw`, refusing it with [`FilesHomeError::InvalidPath`] when it is not a plain
     /// relative descendant path.
     pub fn new(raw: &str) -> Result<Self, FilesHomeError> {
+        let plain = |component: &str| !matches!(component, "" | "." | "..");
+        if raw.starts_with('/') || raw.contains('\0') || !raw.split('/').all(plain) {
+            return Err(FilesHomeError::InvalidPath);
+        }
         Ok(Self {
             raw: raw.to_owned(),
         })
@@ -50,6 +54,12 @@ impl RelPath {
     /// The path as given.
     pub fn as_str(&self) -> &str {
         &self.raw
+    }
+
+    /// The path's components, each a plain non-empty name.
+    #[cfg(unix)]
+    fn components(&self) -> std::str::Split<'_, char> {
+        self.raw.split('/')
     }
 }
 
@@ -208,29 +218,113 @@ pub enum FilesHomeError {
     Io(#[from] std::io::Error),
 }
 
+/// The per-instance test hook slot; nothing outside tests.
+#[cfg(all(test, unix))]
+type Hooks = hook::Slot;
+#[cfg(all(not(test), unix))]
+type Hooks = NoHooks;
+
+/// Outside tests an instance carries no hook.
+#[cfg(all(not(test), unix))]
+#[derive(Default)]
+struct NoHooks;
+
+/// Runs the test hook at `$point` and yields the system-call fault it injects, if any, as an
+/// `io::Result<()>`. Outside tests it is `Ok(())`.
+#[cfg(unix)]
+macro_rules! fault {
+    ($hooks:expr, $point:ident) => {{
+        #[cfg(test)]
+        let injected =
+            match $crate::files_home::hook::fire($hooks, $crate::files_home::hook::Point::$point) {
+                $crate::files_home::hook::Action::Fail(error) => Err(error),
+                _ => Ok(()),
+            };
+        #[cfg(not(test))]
+        let injected: std::io::Result<()> = {
+            let _ = $hooks;
+            Ok(())
+        };
+        injected
+    }};
+}
+
+/// Runs the test hook at `$point`, a swap point with no system call to fail. Outside tests it
+/// does nothing.
+#[cfg(unix)]
+macro_rules! pause {
+    ($hooks:expr, $point:ident) => {{
+        #[cfg(test)]
+        let _ = $crate::files_home::hook::fire($hooks, $crate::files_home::hook::Point::$point);
+        #[cfg(not(test))]
+        let _ = $hooks;
+    }};
+}
+
+#[cfg(unix)]
+pub(crate) mod sys;
+#[cfg(unix)]
+mod unix;
+
 /// A held files_home root, owned per operation.
-#[derive(Debug)]
 pub struct FilesHome {
-    _held: (),
+    #[cfg(unix)]
+    held: unix::Held,
+    parked: Vec<RelName>,
+    #[cfg(unix)]
+    hooks: Hooks,
+}
+
+impl std::fmt::Debug for FilesHome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("FilesHome");
+        #[cfg(unix)]
+        out.field("held", &self.held);
+        out.field("parked", &self.parked).finish_non_exhaustive()
+    }
 }
 
 impl FilesHome {
     /// Holds `path` as the root after checking the writer boundary, and creates or holds the
     /// sibling capture directory.
     pub fn hold(path: &Path) -> Result<Self, FilesHomeError> {
-        let _ = path;
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            Self::hold_with(path, Hooks::default())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(FilesHomeError::Unsupported)
+        }
+    }
+
+    #[cfg(unix)]
+    fn hold_with(path: &Path, hooks: Hooks) -> Result<Self, FilesHomeError> {
+        let (held, parked) = unix::hold(path, &hooks)?;
+        Ok(Self {
+            held,
+            parked,
+            hooks,
+        })
     }
 
     /// Entries left in the capture directory by an interrupted `unlink_if`, as `hold` found them.
     pub fn parked(&self) -> &[RelName] {
-        &[]
+        &self.parked
     }
 
     /// Opens `rel` for reading and admits it only when it is a regular file with one link.
     pub fn open_read(&self, rel: &RelPath) -> Result<Admitted<File>, FilesHomeError> {
-        let _ = rel;
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            self.open_read_unix(rel)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel;
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
     /// Copies exactly `range` of the admitted file into `out` and returns the byte count.
@@ -240,8 +334,15 @@ impl FilesHome {
         range: Range<u64>,
         out: &mut impl Write,
     ) -> Result<u64, FilesHomeError> {
-        let _ = (file, range, out);
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            unix::read_range(file, range, out)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, range, out);
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
     /// Streams `src` into `rel`, at most `limit` bytes, through a 0600 sibling temp file.
@@ -252,20 +353,41 @@ impl FilesHome {
         limit: u64,
         cancel: &Cancel,
     ) -> Result<Published, FilesHomeError> {
-        let _ = (rel, src, limit, cancel);
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            self.write_stream_unix(rel, src, limit, cancel)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel, src, limit, cancel);
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
     /// Unlinks `rel` only when it still names the object `expected` identifies.
     pub fn unlink_if(&self, rel: &RelPath, expected: Identity) -> Result<Unlinked, FilesHomeError> {
-        let _ = (rel, expected);
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            self.unlink_if_unix(rel, expected)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel, expected);
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
     /// Opens or creates every directory of `rel` below the root, each created 0700.
     pub fn ensure_dir(&self, rel: &RelPath) -> Result<(), FilesHomeError> {
-        let _ = rel;
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            self.ensure_dir_unix(rel)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel;
+            Err(FilesHomeError::Unsupported)
+        }
     }
 }
 
@@ -315,19 +437,51 @@ pub mod hook {
     /// A hook: called at every point, it returns the action to take.
     pub type Hook = Box<dyn FnMut(Point) -> Action + Send>;
 
+    /// Where a held instance keeps its hook.
+    pub type Slot = std::sync::Mutex<Option<Hook>>;
+
+    /// Calls the hook in `slot` at `point`; with no hook the operation proceeds. A hook that
+    /// panics poisons the slot, and the poisoned hook still runs on later points.
+    pub fn fire(slot: &Slot, point: Point) -> Action {
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(hook) => hook(point),
+            None => Action::Proceed,
+        }
+    }
+
     impl super::FilesHome {
         /// `hold` with `hook` firing during the hold and on every later operation.
         pub fn hold_hooked(
             path: &std::path::Path,
             hook: Hook,
         ) -> Result<Self, super::FilesHomeError> {
-            let _ = hook;
-            Self::hold(path)
+            #[cfg(unix)]
+            {
+                Self::hold_with(path, std::sync::Mutex::new(Some(hook)))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = hook;
+                Self::hold(path)
+            }
         }
 
         /// Replaces this instance's hook.
         pub fn set_hook(&mut self, hook: Hook) {
-            let _ = hook;
+            #[cfg(unix)]
+            {
+                *self
+                    .hooks
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = hook;
+            }
         }
     }
 }
