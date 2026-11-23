@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, Response, StatusCode};
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::lifecycle::{StartReport, start_families};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, IDENTITY_ENTRY_HEADERS,
     config_channel,
@@ -39,10 +40,11 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
 
 #[cfg(unix)]
-use gobby_core::bootstrap::RunMode;
+use gobby_core::bootstrap::{RunMode, parse_hub_database_bootstrap};
 #[cfg(unix)]
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 #[cfg(unix)]
@@ -52,7 +54,7 @@ use gobby_daemon::lease::{ActiveDaemonLease, NamedLock};
 #[cfg(unix)]
 use gobby_daemon::lifecycle::backend::BackendStatus;
 #[cfg(unix)]
-use gobby_daemon::state::RuntimeState;
+use gobby_daemon::state::{NodeServices, RuntimeState};
 #[cfg(unix)]
 use gobby_terminals::write_api::TokenSlot;
 
@@ -377,6 +379,77 @@ async fn stub_backend() -> SocketAddr {
     addr
 }
 
+/// One request as the upstream received it.
+struct Seen {
+    method: Method,
+    /// The path and query, byte for byte.
+    uri: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+/// A backend that answers every request with the body `backend` and reports each request
+/// it receives: method, path and query, headers and body bytes.
+async fn capturing_backend() -> (SocketAddr, UnboundedReceiver<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("capturing backend");
+    let addr = listener.local_addr().expect("capturing backend address");
+    let (sender, received) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let sender = sender.clone();
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let body = body
+                            .collect()
+                            .await
+                            .map(|collected| collected.to_bytes())
+                            .unwrap_or_default();
+                        let uri = parts
+                            .uri
+                            .path_and_query()
+                            .map(|path| path.as_str().to_owned())
+                            .unwrap_or_default();
+                        let _ = sender.send(Seen {
+                            method: parts.method,
+                            uri,
+                            headers: parts.headers,
+                            body,
+                        });
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                            b"backend",
+                        ))))
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, received)
+}
+
+/// The one request the upstream received since the last call. The upstream reports a
+/// request before it answers, so after a proxied answer the request is already queued.
+fn only_forwarded(seen: &mut UnboundedReceiver<Seen>, label: &str) -> Seen {
+    let first = seen.try_recv().ok();
+    let extra = seen.try_recv().is_ok();
+    assert!(
+        !extra,
+        "{label}: the upstream received more than one request"
+    );
+    first.unwrap_or_else(|| panic!("{label}: the upstream received no request"))
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
 #[tokio::test]
 async fn native_family_claims_ws_upgrade() {
     let fixture = Fixture::leak(
@@ -595,7 +668,10 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .iter()
         .map(|family| family.name())
         .collect();
-    assert_eq!(selected, ["health", "startup_progress", "terminal_ws"]);
+    assert_eq!(
+        selected,
+        ["health", "projects", "startup_progress", "terminal_ws"]
+    );
 
     let mut ranked: Vec<(u8, usize, &str)> = FAMILIES
         .iter()
@@ -644,7 +720,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 3, "one family per line in FAMILIES");
+    assert_eq!(entries.len(), 4, "one family per line in FAMILIES");
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -653,7 +729,10 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
 #[test]
 fn families_list_holds_no_surface() {
     let names: Vec<&str> = FAMILIES.iter().map(|family| family.name()).collect();
-    assert_eq!(names, ["health", "startup_progress", "terminal_ws"]);
+    assert_eq!(
+        names,
+        ["health", "projects", "startup_progress", "terminal_ws"]
+    );
 }
 
 #[tokio::test]
@@ -1124,7 +1203,7 @@ fn activation_plan_excludes_surfaces() {
     let names: Vec<&str> = resolved.iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names,
-        ["health", "startup_progress", "terminal_ws"],
+        ["health", "projects", "startup_progress", "terminal_ws"],
         "no surface is activated"
     );
 
@@ -1138,6 +1217,213 @@ fn activation_plan_excludes_surfaces() {
         health,
         Some(RouteBackend::Native),
         "a route entry decides the backend"
+    );
+}
+
+/// The paths under each Projects prefix the forwarding and composition tests use.
+const PROJECT_PATHS: [&str; 3] = [
+    "/api/projects/p1",
+    "/api/files/x",
+    "/api/chat/attachments/y",
+];
+
+fn family_names(families: &[&'static dyn RouteFamily<FrontDoorState>]) -> Vec<&'static str> {
+    families.iter().map(|family| family.name()).collect()
+}
+
+#[tokio::test]
+async fn composition_preserves_startup() {
+    let home = Path::new("/nonexistent/gobby-home");
+    let families = selectable(None, home);
+    assert_eq!(
+        family_names(&families),
+        ["health", "projects", "startup_progress", "terminal_ws"],
+        "projects sits at its sorted place without a pool"
+    );
+    #[cfg(unix)]
+    {
+        // A pool that is never dialed: selection only carries it.
+        let pool = Arc::new(
+            Pool::build(
+                "postgresql://gobby@127.0.0.1:1/unused",
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-family-seam".into(),
+                    acquire_timeout: std::time::Duration::from_secs(1),
+                },
+            )
+            .expect("lazy pool"),
+        );
+        assert_eq!(
+            family_names(&selectable(Some(&pool), home)),
+            [
+                "health",
+                "projects",
+                "startup_progress",
+                "terminal_ws",
+                "runtime"
+            ],
+            "projects sits at its sorted place with a pool"
+        );
+    }
+
+    let existing: Vec<(&str, RouteBackend)> = families
+        .iter()
+        .filter(|family| family.name() != "projects")
+        .map(|family| (family.name(), family.default_backend()))
+        .collect();
+    let state = FrontDoorState::new(common::refused_addr().await, BackendState::Down, auth(None));
+    for (routes, expected) in [
+        (BTreeMap::new(), RouteBackend::Proxy),
+        (
+            BTreeMap::from([("projects".to_owned(), RouteBackend::Native)]),
+            RouteBackend::Native,
+        ),
+        (
+            BTreeMap::from([("projects".to_owned(), RouteBackend::Compare)]),
+            RouteBackend::Compare,
+        ),
+    ] {
+        let resolved: Vec<(&str, RouteBackend)> = activation_plan(&families, &routes)
+            .iter()
+            .map(|entry| (entry.family.name(), entry.backend))
+            .collect();
+        let projects: Vec<RouteBackend> = resolved
+            .iter()
+            .filter(|(name, _)| *name == "projects")
+            .map(|(_, backend)| *backend)
+            .collect();
+        assert_eq!(projects, [expected], "projects resolves to {expected:?}");
+        let others: Vec<(&str, RouteBackend)> = resolved
+            .iter()
+            .filter(|(name, _)| *name != "projects")
+            .copied()
+            .collect();
+        assert_eq!(
+            others, existing,
+            "the existing families keep their backends and order"
+        );
+        assert_eq!(
+            unimplemented_families(&families, &routes),
+            Vec::<String>::new(),
+            "a projects route names an implemented family"
+        );
+        let table = RouteTable::new(&families, &routes, &state);
+        for path in PROJECT_PATHS {
+            assert_eq!(
+                table.claim_owner(&Method::GET, path, false),
+                None,
+                "{expected:?}: no claim row answers {path}"
+            );
+        }
+    }
+
+    let proxied: Vec<_> = activation_plan(&families, &BTreeMap::new())
+        .into_iter()
+        .filter(|entry| entry.family.name() == "projects")
+        .collect();
+    assert_eq!(
+        start_families(
+            &proxied,
+            &FamilyContext::unconfigured(),
+            std::time::Duration::from_secs(1)
+        )
+        .await,
+        Ok(StartReport::default()),
+        "a Proxy projects entry runs no start hook"
+    );
+}
+
+#[tokio::test]
+async fn projects_paths_forward_unchanged() {
+    let json_body = br#"{"name":"proj1","settings":{"x":" "}}"#;
+    for backend in [
+        RouteBackend::Proxy,
+        RouteBackend::Native,
+        RouteBackend::Compare,
+    ] {
+        let (upstream, mut seen) = capturing_backend().await;
+        let routes = BTreeMap::from([("projects".to_owned(), backend)]);
+        let state = FrontDoorState::new(upstream, BackendState::Down, auth(None));
+        let door = door(state, FAMILIES, &routes);
+
+        for path in PROJECT_PATHS {
+            let uri = format!("{path}?expand=1&x=%20");
+            let label = format!("{backend:?} GET {uri}");
+            let request = Request::get(uri.as_str())
+                .header("x-proj1-probe", "a")
+                .body(Body::empty())
+                .expect("probe request");
+            let response = send(&door, request, loopback_peer()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{label}");
+            assert_eq!(body_text(response).await, "backend", "{label}");
+            let got = only_forwarded(&mut seen, &label);
+            assert_eq!(got.method, Method::GET, "{label}");
+            assert_eq!(got.uri, uri, "{label}: path and query");
+            assert_eq!(
+                header_text(&got.headers, "x-proj1-probe"),
+                Some("a"),
+                "{label}"
+            );
+            assert!(got.body.is_empty(), "{label}: no body");
+        }
+
+        for path in ["/api/projects", "/api/files/x", "/api/chat/attachments/y"] {
+            let label = format!("{backend:?} POST {path}");
+            let request = Request::post(path)
+                .header("x-proj1-probe", "a")
+                .header("content-type", "application/json")
+                .body(Body::from(json_body.as_slice()))
+                .expect("json request");
+            let response = send(&door, request, loopback_peer()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{label}");
+            assert_eq!(body_text(response).await, "backend", "{label}");
+            let got = only_forwarded(&mut seen, &label);
+            assert_eq!(got.method, Method::POST, "{label}");
+            assert_eq!(got.uri, path, "{label}: path");
+            assert_eq!(
+                header_text(&got.headers, "x-proj1-probe"),
+                Some("a"),
+                "{label}"
+            );
+            assert_eq!(
+                header_text(&got.headers, "content-type"),
+                Some("application/json"),
+                "{label}"
+            );
+            assert_eq!(
+                got.body.as_ref(),
+                json_body.as_slice(),
+                "{label}: body bytes"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_door_relays_project_paths() {
+    let (hub, mut seen) = capturing_backend().await;
+    let home = tempfile::tempdir().expect("node home");
+    let path = common::channel::write_bootstrap(home.path(), &format!("http://{hub}"), None, None);
+    let bootstrap =
+        parse_hub_database_bootstrap(&std::fs::read_to_string(&path).expect("read node"))
+            .expect("parse node")
+            .expect("node config");
+    let (services, _claim) = NodeServices::prepare(&bootstrap, &path, home.path())
+        .expect("prepare node")
+        .expect("node claim");
+    let node = FrontDoor::node(services, false);
+
+    let response = send(&node, get("/api/projects"), loopback_peer()).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_text(response).await, "backend", "the hub answered");
+    let got = only_forwarded(&mut seen, "node GET /api/projects");
+    assert_eq!(got.method, Method::GET);
+    assert_eq!(
+        got.uri, "/api/projects",
+        "the relay forwards the project path"
     );
 }
 
