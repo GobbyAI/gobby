@@ -104,49 +104,89 @@ transaction ended before the dump finished, `pg_dump --snapshot` fails, and that
   - how long the procedure runs.
 - **Restoring for real.** A restore of this dump into the live hub is an unrehearsed recovery.
   It runs only on Josh's word (ruling 36). See the next section: a restore alone would undo
-  every task and memory change made after the dump.
+  every task and memory change made after the dump. Its steps 2-7 write only staging
+  databases, so the same dry run can rehearse them with this dump as `D1` and a later dump as
+  `D2`, if the hub server has the space.
 
 ## Recovery that keeps tasks and memories
 
 The hub goes back to the cut's dump (`D1`) for every table except the five, which take their
 state at the moment of the failure. Inserts, updates and deletes made to tasks and memories
-after `D1` all survive. Nothing here has been rehearsed. It runs only on Josh's word, and each
-refusal below stops it with the daemon stopped, `D1`, `D2` and the hub kept as they are.
+after `D1` all survive. Nothing here has been rehearsed. It runs only on Josh's word.
+
+The recovered hub is built and verified in a staging database first. The live `gobby` database
+is not written until step 8, and then only by a rename. Each refusal below stops the recovery
+with the daemon stopped and `D1`, `D2` and the live hub kept as they are.
+
+Two staging databases sit on the hub's own server (container `gobby-postgres`), beside `gobby`:
+- `R`, `gobby_recovery_$TS`, which becomes the recovered hub;
+- `R2`, `gobby_recovery_d2_$TS`, a full restore of `D2`.
 
 1. **Dump the hub as it stands.** Stop the daemon. Take `D2` by steps 1-3 into a new
    directory; with the daemon stopped, nothing writes during it. If the hub cannot be dumped,
    a lossless recovery is not possible: stop and tell Josh.
-2. **Test `D2` and fingerprint it.** Run steps 4-6 for `D2` into scratch database `S2`, and
-   keep `S2` (skip step 7). In `S2`, record for each of the five tables
-   `SELECT count(*), md5(string_agg(t::text, E'\n' ORDER BY t::text)) FROM <table> t`.
-3. **Restore `D1`** into the live hub, as Josh's recovery order says.
-4. **Replace the five tables' data with `D2`'s, in one transaction.**
-   - Copy `D2` into the hub container as `/tmp/d2.dump`.
+2. **Check space.** Run `docker exec gobby-postgres df -B1 /var/lib/postgresql/data`, and read
+   `SELECT pg_database_size('gobby')`. Go on only when the free space exceeds twice that size.
+3. **Restore `D2` into `R2` and fingerprint it.**
+   - Copy `D2` into the container as `/tmp/d2.dump`. Run `createdb -U gobby $R2`, then
+     `pg_restore -U gobby -d $R2 --no-owner --no-acl --exit-on-error /tmp/d2.dump`, with
+     `PGOPTIONS='-c event_triggers=off'` as in step 5.
+   - In `R2`, the five counts must equal `D2`'s `counts.live`.
+   - Record for each of the five tables
+     `SELECT count(*), md5(string_agg(t::text, E'\n' ORDER BY t::text)) FROM <table> t`.
+4. **Restore `D1` into `R`** the same way, from `/tmp/d1.dump`.
+5. **Replace the five tables' data in `R` with `D2`'s, in one transaction.**
    - Render the selected data to a file first, and nothing else yet: `docker exec
      gobby-postgres pg_restore --data-only -t tasks -t task_dependencies -t task_comments -t
      memories -t memory_crossrefs <-t for each sequence those tables own> -f /tmp/d2-data.sql
      /tmp/d2.dump`. The dry run lists the owned sequences.
    - Go on only when that command exited 0 and `/tmp/d2-data.sql` holds one `COPY` block for
-     each of the five tables. A failed or truncated render stops here, before any row is
-     deleted.
+     each of the five tables.
    - Write `/tmp/d2-apply.sql` in the container: the line `SET session_replication_role =
      replica;`, then `DELETE FROM memory_crossrefs; DELETE FROM memories; DELETE FROM
      task_comments; DELETE FROM task_dependencies; DELETE FROM tasks;`, then `\i
      /tmp/d2-data.sql`.
-   - Run `docker exec gobby-postgres psql -X -U gobby -d gobby -1 -v ON_ERROR_STOP=1 -f
+   - Run `docker exec gobby-postgres psql -X -U gobby -d $R -1 -v ON_ERROR_STOP=1 -f
      /tmp/d2-apply.sql`. Any error rolls the deletes and the table data back together; that
      includes a column mismatch when the cut's schema step changed one of the five tables.
-   - The sequences' `setval` calls are not transactional, so a rollback leaves them at `D2`'s
-     values. Sequences only advance, so `D2`'s values are at least `D1`'s and no restored id
-     can collide; a rerun sets them again.
-5. **Verify before the daemon serves.**
-   - On the hub, the five counts and fingerprints of step 2 must match exactly.
-   - `session_replication_role = replica` skipped foreign-key checks, so check them now: for
-     every foreign key whose table or referenced table is one of the five (`pg_constraint`,
-     `contype = 'f'`), count the child rows with no parent row. Every count must be 0. Nonzero
-     counts are reported to Josh, and the daemon stays stopped until he rules.
-6. **Serve.** Start the daemon only after step 5 passes. Then drop `S2`, and report the five
-   counts of `D1`, `D2` and the hub.
+     The sequences' `setval` calls are not transactional, but they only advance, and a rerun
+     sets them again.
+6. **Reconcile references across the boundary, in `R`, in one `psql -1 -v ON_ERROR_STOP=1`
+   transaction.** `replica` mode skipped foreign-key checks, so rows on either side of the
+   boundary can now point at a missing row. List every foreign key of `R` (`pg_constraint`,
+   `contype = 'f'`) whose table or referenced table is one of the five, and treat its orphans
+   by direction:
+   - **Outward**, where a row of the five references another table (for example
+     `tasks.created_in_session_id` to `sessions`, or `memories.project_id` to `projects`). The
+     missing parent was created after `D1`. Copy that parent row from `R2` into `R`: stream
+     `R2`'s table with `COPY (SELECT * FROM <parent>) TO STDOUT` into a temporary table
+     `CREATE TEMP TABLE rec_<parent> (LIKE <parent>)` in `R`, then insert from it only the
+     referenced rows that `R` lacks. Repeat the same rule for the copied rows' own foreign
+     keys until a pass copies nothing. `D2` was consistent, so every such parent exists in
+     `R2`.
+   - **Inbound**, where another table's row references one of the five (for example
+     `agent_runs.task_id` to `tasks`). The missing parent was deleted after `D1`. Apply that
+     foreign key's own `ON DELETE` action, as the live hub did:
+     - `SET NULL` sets the column to null (`agent_runs.task_id`, `worktrees.task_id`);
+     - `CASCADE` deletes the child rows (`session_tasks`, `checkpoints`), and their own
+       cascades follow;
+     - `NO ACTION` or `RESTRICT` refuses.
+   - Foreign keys between two of the five need nothing: `D2` holds them consistent.
+   - Record the rows each action copied, nulled or deleted.
+7. **Verify `R`.**
+   - The five counts and fingerprints in `R` must equal `R2`'s from step 3. Step 6 writes no
+     row of the five: an outward fix inserts parents in other tables, and an inbound fix
+     changes only other tables' rows.
+   - For every foreign key in `R`, count the child rows with no parent row. Every count must
+     be 0.
+   - Any failure is reported to Josh, the live hub stays as it is, and the daemon stays
+     stopped until he rules.
+8. **Swap.** On database `postgres`, end any connection to `gobby` or `$R` with
+   `pg_terminate_backend`, then run `ALTER DATABASE gobby RENAME TO gobby_failed_$TS` and
+   `ALTER DATABASE $R RENAME TO gobby`. The failed hub is kept until Josh says to drop it.
+9. **Serve.** Start the daemon. Then drop `R2`, and report the five counts of `D1`, `D2` and
+   the hub, and the row counts that step 6 recorded.
 
-Post-dump writes to the other tables (sessions, messages, runs) go back to `D1`. Ruling 36
-calls them recoverable or replaceable, and they are not re-applied.
+Post-dump writes to the other tables (sessions, messages, runs) go back to `D1`, except the
+parent rows that step 6 copies so that tasks and memories keep their references. Ruling 36
+calls them recoverable or replaceable, and the rest are not re-applied.
