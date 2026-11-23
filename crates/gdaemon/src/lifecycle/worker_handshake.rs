@@ -449,6 +449,18 @@ pub async fn perform_invoke<C: WorkerChannel>(
     into_result(&call, reply)
 }
 
+/// Sends a recovery step's op invocation and returns its encoded result. A recovery step may
+/// run longer than any command deadline, so its reply is awaited with no deadline; a lost
+/// channel is still an unknown outcome.
+pub async fn perform_recovery_invoke<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    op: &str,
+    params: Value,
+) -> Result<Value, WorkerCallError> {
+    perform_invoke(channel, session, op, params).await
+}
+
 /// Builds one request, checks its bound, makes one exchange and validates the reply.
 async fn exchange<C: WorkerChannel>(
     channel: &mut C,

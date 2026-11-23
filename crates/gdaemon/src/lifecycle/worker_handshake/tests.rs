@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::{
-    ACCEPTED_WORKER_PROTOCOL_VERSIONS, ChannelError, ContentSteps, ErrorBody, GenerationSource,
-    HandshakeField, HandshakeOutcome, MAX_DOMAIN_OP_REQUEST_BYTES, MAX_WORKER_REQUEST_BYTES,
-    PhaseReply, ProtocolViolation, SessionError, UnknownOutcome, WORKER_PROTOCOL_VERSION,
-    WorkerCallError, WorkerChannel, WorkerSession, handshake_outcome, perform_handshake,
-    perform_initialize, perform_invoke,
+    ACCEPTED_WORKER_PROTOCOL_VERSIONS, COMMAND_REPLY_DEADLINE, ChannelError, ContentSteps,
+    ErrorBody, GenerationSource, HandshakeField, HandshakeOutcome, MAX_DOMAIN_OP_REQUEST_BYTES,
+    MAX_WORKER_REQUEST_BYTES, PhaseReply, ProtocolViolation, SessionError, UnknownOutcome,
+    WORKER_PROTOCOL_VERSION, WorkerCallError, WorkerChannel, WorkerSession, handshake_outcome,
+    perform_handshake, perform_initialize, perform_invoke, perform_recovery_invoke,
 };
 #[cfg(unix)]
 use super::{RUNNER_DEFAULT, RunnerMode, WorkerHandshake};
@@ -419,6 +419,59 @@ async fn handshake_without_answer_is_channel_error_at_deadline() {
         matches!(outcome, Ok(Err(WorkerCallError::Unknown(_)))),
         "a silent peer ends the handshake as an unknown outcome at its deadline: {outcome:?}"
     );
+}
+
+/// An invoke reply for generation 7's first operation.
+const FIRST_INVOKE_REPLY: &[u8] =
+    br#"{"generation":7,"operation_id":"7:1","protocol_version":1,"result":{"ok":true}}"#;
+
+/// Past the command deadline by one second of virtual time.
+fn past_command_deadline() -> Duration {
+    COMMAND_REPLY_DEADLINE + Duration::from_secs(1)
+}
+
+/// A recovery step may run longer than any command deadline. The clock is paused, so the wait
+/// is virtual time.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_invoke_returns_a_reply_that_arrives_after_the_command_deadline() {
+    let mut channel = ScriptedChannel::replying([Ok(FIRST_INVOKE_REPLY.to_vec())])
+        .delayed(past_command_deadline());
+    let result =
+        perform_recovery_invoke(&mut channel, &mut session_at(7), "anything", json!({})).await;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            panic!("a recovery invoke waits for a reply past the command deadline: {error:?}")
+        }
+    };
+    assert_eq!(value, json!({ "ok": true }));
+    assert_eq!(channel.requests.len(), 1, "one exchange, never resent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_invoke_reports_channel_loss_as_unknown() {
+    let mut channel = ScriptedChannel::replying([Err(ChannelError)]);
+    let err = perform_recovery_invoke(&mut channel, &mut session_at(7), "anything", json!({}))
+        .await
+        .expect_err("a lost channel is not a result");
+    let outcome = unknown_outcome(err);
+    assert_eq!(outcome.command, "invoke");
+    assert_eq!(outcome.generation, 7);
+    assert_eq!(outcome.operation_id, "7:1");
+    assert_eq!(channel.requests.len(), 1, "a lost reply is never resent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_domain_invoke_still_loses_a_reply_after_the_command_deadline() {
+    let mut channel = ScriptedChannel::replying([Ok(FIRST_INVOKE_REPLY.to_vec())])
+        .delayed(past_command_deadline());
+    let err = perform_invoke(&mut channel, &mut session_at(7), "anything", json!({}))
+        .await
+        .expect_err("a domain invoke keeps its command deadline");
+    let outcome = unknown_outcome(err);
+    assert_eq!(outcome.command, "invoke");
+    assert_eq!(outcome.operation_id, "7:1");
+    assert_eq!(channel.requests.len(), 1, "a lost reply is never resent");
 }
 
 #[cfg(unix)]
