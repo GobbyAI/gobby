@@ -1,4 +1,4 @@
-//! Lease-scoped periodic work under the Rust runner (R4, #25953).
+//! Lease-scoped periodic work under the Rust runner.
 //!
 //! One driver per lease schedules every recurring Python job as one-iteration worker segments
 //! through a [`driver::WorkerPort`], and runs the native steps bound in its [`Registry`] as its
@@ -35,8 +35,8 @@ pub fn start(
     registry: Arc<Registry>,
     deps: AdmissionDeps,
 ) -> Option<DriverHandle> {
-    let _ = (registry, deps);
-    (mode == RunnerMode::Rust).then(DriverHandle::detached)
+    let _ = (mode, registry, deps);
+    Some(DriverHandle::detached())
 }
 
 #[cfg(test)]

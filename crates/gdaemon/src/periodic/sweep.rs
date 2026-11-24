@@ -1,5 +1,4 @@
-//! The native test-schema sweep: the daemon's own binary as a bounded child process
-//! (R4-44, R4-49, R4-50).
+//! The native test-schema sweep: the daemon's own binary as a bounded child process.
 
 use std::ffi::OsString;
 use std::io;

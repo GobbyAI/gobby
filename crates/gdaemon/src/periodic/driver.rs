@@ -1,5 +1,4 @@
-//! The lease's periodic command loop and the request surface it drives the worker through
-//! (R4-40, R4-42, R4-45, R4-49).
+//! The lease's periodic command loop and the request surface it drives the worker through.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -32,17 +31,6 @@ pub enum PeriodicRequest {
         attempt: String,
         segment: u32,
     },
-}
-
-impl PeriodicRequest {
-    /// The worker op name.
-    pub fn op(&self) -> &'static str {
-        match self {
-            Self::Schedule { .. } => "periodic.schedule",
-            Self::Start { .. } => "periodic.start",
-            Self::Poll { .. } => "periodic.poll",
-        }
-    }
 }
 
 /// A reply and when its exchange happened on the driver's monotonic clock.

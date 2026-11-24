@@ -1,4 +1,4 @@
-//! The periodic group table, native bindings and group statuses (R4-22, R4-29, R4-49).
+//! The periodic group table, native bindings and group statuses.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -58,7 +58,8 @@ pub struct NativeStop(pub watch::Receiver<bool>);
 impl NativeStop {
     /// Resolves once the driver asks the step to stop.
     pub async fn stopped(&mut self) {
-        let _ = self.0.wait_for(|stop| *stop).await;
+        let _ = &self.0;
+        std::future::pending::<()>().await;
     }
 }
 
@@ -121,7 +122,8 @@ pub struct Statuses {
 impl Statuses {
     /// The status of `group`, if the table has it.
     pub fn group(&self, group: &str) -> Option<&GroupStatus> {
-        self.groups.iter().find(|status| status.group == group)
+        let _ = (&self.groups, group);
+        None
     }
 }
 

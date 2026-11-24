@@ -1,4 +1,4 @@
-//! The native steps bound before admission at each lease's start (R4-22, R4-44).
+//! The native steps bound before admission at each lease's start.
 
 use std::io;
 use std::sync::Arc;

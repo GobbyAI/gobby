@@ -1,4 +1,4 @@
-//! The test-schema sweep child (plan commit 3, R4-44, R4-49, R4-50).
+//! The test-schema sweep child.
 //!
 //! A test binary's `current_exe()` is the test harness, so the bounded-child cases run a
 //! stand-in (`/bin/sh` that records its pid, then `exec`s `/bin/sleep`) through the same
@@ -148,7 +148,7 @@ fn native_steps_list_the_sweep_once_with_no_family_gate() {
     assert_eq!(
         entries,
         [(SWEEP_STEP, SWEEP_GROUP, None)],
-        "R4's one native step is the test-schema sweep, ungated by family"
+        "the one native step is the test-schema sweep, ungated by family"
     );
     let built = NATIVE_STEPS
         .first()

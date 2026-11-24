@@ -1,4 +1,4 @@
-//! Paused-clock tests for the lease's periodic driver (plan commit 3, R4-40, R4-45, R4-49).
+//! Paused-clock tests for the lease's periodic driver.
 //!
 //! The worker is a simulated one behind [`WorkerPort`]: it records every frame it is sent, with
 //! the driver's monotonic time, and runs each segment for its scripted time. Group and step
@@ -100,7 +100,7 @@ impl FakeState {
     ) -> Result<(Option<Value>, Duration), PortError> {
         match request {
             PeriodicRequest::Schedule { bound_natives, .. } => {
-                self.frame(request.op(), "", "", None);
+                self.frame("periodic.schedule", "", "", None);
                 if let Some(frame) = self.frames.last_mut() {
                     frame.bound_natives = bound_natives.clone();
                 }
@@ -120,7 +120,7 @@ impl FakeState {
                     Some(deadline) => Some(millis(*deadline - now)),
                     None => None,
                 };
-                self.frame(request.op(), group, attempt, Some(*segment));
+                self.frame("periodic.start", group, attempt, Some(*segment));
                 if let Some(frame) = self.frames.last_mut() {
                     frame.deadline_ms = deadline_ms;
                 }
@@ -150,7 +150,7 @@ impl FakeState {
                 attempt,
                 segment,
             } => {
-                self.frame(request.op(), group, attempt, Some(*segment));
+                self.frame("periodic.poll", group, attempt, Some(*segment));
                 let Some(running) = self.running.get(group) else {
                     return Err(PortError::Refused("stale_segment".to_owned()));
                 };
@@ -321,6 +321,15 @@ impl ProbeNative {
             .unwrap()
             .iter()
             .map(|run| run.began)
+            .collect()
+    }
+
+    fn ended(&self) -> Vec<Instant> {
+        self.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|run| run.ended)
             .collect()
     }
 
@@ -529,35 +538,55 @@ async fn segment_plan_runs_python_native_python_in_order() {
         .map(|frame| format!("start:{}", frame.segment.unwrap_or(u32::MAX)))
         .collect();
     events.truncate(2);
-    let native_began = probe.began().first().map(|at| *at - origin);
     assert_eq!(
         events,
         ["start:0", "start:2"],
         "the two Python segments start in plan order"
     );
-    assert_eq!(
-        native_began,
-        Some(2 * SECOND),
-        "the native segment runs when segment 0 ends"
+    // Segment 0 ends at 2 s, but the driver learns that only from the first poll that answers
+    // `finished`; the native segment starts on that observation, with no grid wait.
+    let observed = worker
+        .frames()
+        .into_iter()
+        .find(|frame| {
+            frame.op == "periodic.poll"
+                && frame.segment == Some(0)
+                && frame.at - origin >= 2 * SECOND
+        })
+        .map(|frame| frame.at - origin);
+    let native_began = probe.began().first().map(|at| *at - origin);
+    assert!(
+        observed.is_some(),
+        "segment 0's finish is observed by a poll: {:?}",
+        worker.frames()
     );
-    let segment_two = worker.starts("alpha").get(1).map(|frame| frame.at - origin);
     assert_eq!(
-        segment_two,
-        Some(3 * SECOND),
-        "segment 2 starts when the native segment ends"
+        native_began, observed,
+        "the native segment starts when segment 0's finish is observed"
+    );
+    // The native segment ends at a time the driver measures itself; segment 2 starts after it,
+    // within the 2 s observation bound.
+    let native_ended = probe.ended().first().map(|at| *at - origin);
+    let segment_two = worker.starts("alpha").get(1).map(|frame| frame.at - origin);
+    assert!(
+        native_ended
+            .zip(segment_two)
+            .is_some_and(|(ended, started)| { started >= ended && started <= ended + 2 * SECOND }),
+        "segment 2 starts within 2 s after the native segment ends: ended {native_ended:?}, \
+         segment 2 at {segment_two:?}"
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn delayed_started_reply_still_ends_at_the_true_finish() {
-    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+/// Runs one Python group whose start is dispatched at 0 and whose `started` reply arrives at
+/// 3 s, and returns its start offsets and its recorded start-skew bounds.
+async fn delayed_started_reply(start_wait: Duration) -> (Vec<Duration>, Option<Vec<SegmentSkew>>) {
     let registry = Arc::new(Registry::new(vec![group("alpha", vec![python("a")])]));
     let worker = FakeWorker::scheduling(&[("alpha", 0, &["python"])]);
     worker.script(
         "alpha",
         0,
         SegScript {
-            start_wait: SECOND,
+            start_wait,
             elapsed: 5 * SECOND,
             next_delay: 60 * SECOND,
             ..SegScript::default()
@@ -570,22 +599,53 @@ async fn delayed_started_reply_still_ends_at_the_true_finish() {
     sleep(100 * SECOND).await;
 
     let starts = offsets(&worker.starts("alpha"), origin);
+    let skew = registry
+        .statuses()
+        .group("alpha")
+        .map(|status| status.start_skew.clone());
+    (starts, skew)
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_started_reply_still_ends_at_the_true_finish() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let (starts, skew) = delayed_started_reply(Duration::ZERO).await;
+    assert_eq!(
+        starts.first().copied(),
+        Some(Duration::ZERO),
+        "the start is dispatched at 0"
+    );
+    assert_eq!(
+        starts.get(1).copied(),
+        Some(65 * SECOND),
+        "the segment ends at 0 + 5 s, not 3 s + 5 s, so the next start is 5 s + the 60 s delay"
+    );
+    assert_eq!(
+        skew,
+        Some(vec![SegmentSkew {
+            segment: 0,
+            bound: 3 * SECOND
+        }]),
+        "the status records the bound received 3 s - dispatched 0 - start wait 0"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_adds_the_reported_start_wait() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let (starts, skew) = delayed_started_reply(SECOND).await;
     assert_eq!(
         starts.get(1).copied(),
         Some(66 * SECOND),
         "next start = dispatch 0 + start wait 1 s + elapsed 5 s + delay 60 s, not the 3 s reply"
     );
-    let skew = registry
-        .statuses()
-        .group("alpha")
-        .map(|status| status.start_skew.clone());
     assert_eq!(
         skew,
         Some(vec![SegmentSkew {
             segment: 0,
             bound: 2 * SECOND
         }]),
-        "the status records received - dispatched - start wait"
+        "the status records received 3 s - dispatched 0 - start wait 1 s"
     );
 }
 
@@ -783,11 +843,15 @@ async fn native_failure_skips_the_rest_of_the_iteration() {
         "the iteration failed with the rest skipped"
     );
     sleep(40 * SECOND).await;
+    // The iteration finishes when the native segment, its last segment run, ends; the driver
+    // measures that end itself, so the next start is exact at that end + the captured 30 s.
+    let native_ended = probe.ended().first().map(|at| *at - origin);
+    assert!(native_ended.is_some(), "the native segment ran to its end");
     let second = offsets(&worker.starts("alpha"), origin).get(1).copied();
     assert_eq!(
         second,
-        Some(31 * SECOND),
-        "the next iteration starts at finish + the captured delay"
+        native_ended.map(|ended| ended + 30 * SECOND),
+        "the next iteration starts at the native segment's end + the captured delay"
     );
 }
 
@@ -828,7 +892,7 @@ async fn iteration_timeout_spans_a_native_segment_and_skips_the_rest() {
     assert_eq!(
         dropped,
         [10 * SECOND],
-        "the native segment is cut at the remaining 6 s"
+        "the native segment is cut at the 10 s iteration deadline, whenever it began"
     );
     let result = last_result(&registry, "alpha");
     assert_eq!(
@@ -912,16 +976,20 @@ async fn detach_aborts_a_sealed_admission() {
 async fn detach_drops_the_old_generation_and_its_late_completions() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let registry = Arc::new(Registry::new(vec![group("alpha", vec![python("a")])]));
+    // The old generation's segment finishes at once and fails, with a 1 s next delay, but every
+    // poll reply takes 30 s, so its finishing poll is still in flight at detach and its
+    // `finished` lands after the new generation has started.
     let old = FakeWorker::scheduling(&[("alpha", 0, &["python"])]);
     old.script(
         "alpha",
         0,
         SegScript {
-            elapsed: 50 * SECOND,
             next_delay: SECOND,
+            ok: false,
             ..SegScript::default()
         },
     );
+    old.with(|state| state.poll_reply_delay = 30 * SECOND);
     let handle = driver(&registry);
     attach(&handle, GENERATION, &old);
     sleep(10 * SECOND).await;
@@ -930,27 +998,50 @@ async fn detach_drops_the_old_generation_and_its_late_completions() {
         1,
         "the old generation started alpha"
     );
+    let detached_at = Instant::now();
+    let in_flight = old
+        .frames()
+        .iter()
+        .filter(|frame| frame.op == "periodic.poll" && frame.at + 30 * SECOND > detached_at)
+        .count();
+    assert!(
+        in_flight >= 1,
+        "an old poll, which answers finished, is still in flight at detach"
+    );
 
     handle.detach(GENERATION);
-    let detached_at = Instant::now();
     let new = FakeWorker::scheduling(&[("alpha", 5_000, &["python"])]);
     attach(&handle, GENERATION + 1, &new);
-    sleep(100 * SECOND).await;
+    // The stale `finished` lands about 20 s after detach, after the new first iteration (at
+    // 5 s) and before the new second one (at 65 s) could overwrite the result.
+    sleep(30 * SECOND).await;
+    let result = last_result(&registry, "alpha");
+    assert_eq!(
+        result.map(|result| (result.ok, result.error)),
+        Some((true, None)),
+        "the stale failed completion never becomes the group's result"
+    );
+    sleep(70 * SECOND).await;
 
     let late = old
         .frames()
         .iter()
-        .filter(|frame| frame.at > detached_at)
+        .filter(|frame| frame.at >= detached_at)
         .count();
     assert_eq!(late, 0, "nothing is sent to a detached generation");
     let starts = new.starts("alpha");
-    let first = starts
-        .first()
-        .map(|frame| (frame.at - detached_at, frame.attempt.clone()));
+    assert!(
+        starts
+            .iter()
+            .all(|frame| frame.attempt.starts_with("8:alpha:")),
+        "every new start carries the new generation's attempt ids"
+    );
+    // Had the stale `finished` advanced the new cursor, alpha would start again about 1 s after
+    // it lands instead of 60 s after the new finish.
     assert_eq!(
-        first.map(|(at, attempt)| (at, attempt.starts_with("8:alpha:"))),
-        Some((5 * SECOND, true)),
-        "the new generation starts alpha from its own first-run rule"
+        offsets(&starts, detached_at),
+        [5 * SECOND, 65 * SECOND],
+        "the new generation keeps its own first run and cadence"
     );
 }
 
