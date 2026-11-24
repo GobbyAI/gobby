@@ -32,6 +32,7 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["falkor", "pos
 deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 # The hub step's blocking client type, the one gobby-core's `connect_readwrite` returns.
 postgres = "0.19"
+gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
 gobby-terminals = { path = "../gterminals" }
 http-body-util = "0.1"

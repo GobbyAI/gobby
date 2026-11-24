@@ -5372,6 +5372,8 @@ Contract of the SEAM-FAMILY chunk (#25950), as built on its branch. The frozen t
 ### PROJ-1
 
 <!-- gport:kept found:PROJ-1 -->
+- PROJ-1 (registration): `crates/gdaemon/src/front_door/registry.rs` gains one FAMILIES line and its `use` for `gobby_projects::PROJECTS` (crates/gprojects/src/lib.rs). Proxy default, no claim rows, no other frozen file changes.
+- PROJ-1 (parity precheck): http_contracts parity precheck assumed every registered family is Native. In `parity_violations` (`crates/gdaemon/tests/http_contracts.rs`) each registered family now declares "native" (corpus cases required) or "proxy" (no cases; refused for a family with router routes or route claims); `tests/contracts/http/manifest.json` declares `projects` with parity "proxy", origin "python". A family whose native surface the trait cannot see (terminal_ws) relies on its declaration.
 <!-- gport:end found:PROJ-1 -->
 
 ### SEAM-CALLERS

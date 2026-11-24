@@ -59,6 +59,10 @@
     "startup_progress": {
       "parity": "native",
       "origin": "python"
+    },
+    "projects": {
+      "parity": "proxy",
+      "origin": "python"
     }
   }
 }

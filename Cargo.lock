@@ -2550,6 +2550,7 @@ dependencies = [
  "fancy-regex",
  "futures-util",
  "gobby-core",
+ "gobby-projects",
  "gobby-runtime",
  "gobby-terminals",
  "gobby-test-support",
