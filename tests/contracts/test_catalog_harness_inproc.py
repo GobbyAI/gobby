@@ -7,6 +7,7 @@ import itertools
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal
@@ -432,3 +433,33 @@ def test_the_catalog_directories_are_writer_targets() -> None:
     path = corpus.CATALOG_DIR / "catalog_cron" / "vectors.json"
     refusal = pilot_writer.target_refusal(path)
     assert refusal is None, f"the one writer refuses the catalog corpus: {refusal}"
+
+
+def test_a_replay_inside_a_running_event_loop_fails_loud() -> None:
+    case = {"id": "synthetic_async", "kind": "vector", "target": "async_dispatch", "args": ["j5"]}
+    observed: list[dict[str, Any]] = []
+
+    async def replay_inside_a_loop() -> None:
+        observed.append(
+            corpus.replay_case(case, targets={"async_dispatch": _synthetic_async_dispatch})
+        )
+
+    refusal = _refusal(lambda: asyncio.run(replay_inside_a_loop()), corpus.CorpusError)
+    assert refusal is not None, f"a harness error was recorded as the case's answer: {observed}"
+    assert "event loop" in refusal, f"the refusal does not name the running loop: {refusal}"
+
+
+def _enter_captures(specs: list[dict[str, Any]]) -> None:
+    with corpus.capture_calls(specs):
+        _synthetic_dispatch("j6")
+
+
+def test_two_capture_entries_for_one_target_are_refused() -> None:
+    original = globals()["_synthetic_sink"]
+    refusal = _refusal(
+        partial(_enter_captures, [{"target": SINK}, {"target": SINK, "result": "held"}]),
+        corpus.CorpusError,
+    )
+    assert globals()["_synthetic_sink"] is original, "a doubled capture left its target wrapped"
+    assert refusal is not None, "two capture entries for one target were accepted"
+    assert SINK in refusal, f"the refusal does not name the doubled target: {refusal}"

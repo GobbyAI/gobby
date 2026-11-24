@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.contracts.catalog.fakes import qdrant
 from tests.contracts.catalog.fakes.provider_http import (
     LOOPBACK_HOST,
     LoopbackProvider,
@@ -212,3 +213,37 @@ def test_a_dropped_hold_closes_the_request_without_forwarding_it() -> None:
             pending.result(timeout=10.0)
         assert _upstream_puts(upstream) == 0, "a dropped PUT reached the upstream"
         assert [entry["method"] for entry in proxy.forwarded()] == [], "a dropped PUT is logged"
+
+
+def _chunks() -> Iterator[bytes]:
+    yield b'{"points": '
+    yield b'[{"id": 1}]}'
+
+
+def test_the_proxy_forwards_a_chunked_request_body() -> None:
+    with (
+        LoopbackProvider("synthetic_qdrant", REPLIES) as upstream,
+        HoldableProxy(upstream.base_url) as proxy,
+        _client() as client,
+    ):
+        _listening(proxy, upstream)
+        answer = client.put(f"{proxy.base_url}{POINTS}", content=_chunks())
+        assert answer.status_code == 200, f"the chunked PUT answered {answer.status_code}"
+        bodies = [entry["body"] for entry in upstream.requests()]
+        assert bodies == [{"points": [{"id": 1}]}], f"the chunked body was not forwarded: {bodies}"
+
+
+def test_a_failed_container_removal_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _Runner({"rm": 1})
+    monkeypatch.setattr(qdrant, "_run_docker", runner)
+    container = QdrantContainer(run_token="synthetic", docker=_executable(tmp_path))
+    refusal: str | None = None
+    try:
+        container.__exit__(None, None, None)
+    except RuntimeError as raised:
+        refusal = str(raised)
+    assert ["rm", "-f", container.name] in [call[1:] for call in runner.calls], runner.calls
+    assert refusal is not None, "a failed container removal was not reported"
+    assert container.name in refusal, f"the report does not name the container: {refusal}"
