@@ -120,6 +120,22 @@ def _pair_matches(pair: Mapping[str, Any], method: str, route: str) -> bool:
     return pair.get("method") == method and (template == route or route_matches(template, route))
 
 
+def _routes_overlap(left: str, right: str) -> bool:
+    """Whether some path matches both routes: each segment is equal or a placeholder."""
+    first, second = left.split("/"), right.split("/")
+    return len(first) == len(second) and all(
+        a == b or _SEGMENT.fullmatch(a) is not None or _SEGMENT.fullmatch(b) is not None
+        for a, b in zip(first, second, strict=True)
+    )
+
+
+def _covers_activation(policy: Mapping[str, Any], route: str) -> bool:
+    """Whether ``route``, literally or as a template, reaches a route of the activation block,
+    whatever the method: a family admit never applies there."""
+    pairs = policy.get("routes", {}).get("activation", [])
+    return any(_routes_overlap(str(pair.get("route")), route) for pair in pairs)
+
+
 def _never_sent(policy: Mapping[str, Any], method: str, route: str) -> bool:
     return any(row.get("item") == f"{method} {route}" for row in policy.get("cannot_record", []))
 
@@ -131,10 +147,10 @@ def _check_admits(policy: Mapping[str, Any], admits: Any, name: str) -> None:
     routes = policy.get("routes", {})
     for entry in admits:
         method, route = _admits_pair(entry, name)
-        if any(_pair_matches(pair, method, route) for pair in routes.get("activation", [])):
+        if _covers_activation(policy, route):
             raise FamilyPolicyError(
-                f"{name}: {entry} is an activation route, which the pilot restricts to a session"
-                " credential; a family cannot admit it"
+                f"{name}: {entry} names or covers an activation route, which the pilot restricts"
+                " to a session credential; a family cannot admit it"
             )
         restricted = (
             any(_pair_matches(p, method, route) for p in routes.get("matrix_post_refusal_only", []))
@@ -566,7 +582,8 @@ def check_send(
 
     ``families`` are the loaded family policy files (read from the family policy directory when
     None). Their routes and tools join the inventory; a family's admits entry lets a success
-    through a route the pilot restricts, for a case of that family only.
+    through a route the pilot restricts, for a case of that family only, and never on a route
+    the activation block covers.
     """
     policy = policy if policy is not None else load_policy()
     families = families if families is not None else load_family_policies(policy=policy)
@@ -589,7 +606,7 @@ def check_send(
             if (server, tool) not in tools:
                 raise _refuse(case, f"the landed tool {server}:{tool} is not in the landed block")
         return
-    admitted = _family_admits(families, case, method, path)
+    admitted = _family_admits(families, case, method, path) and not _covers_activation(policy, path)
     matches = _matching_pairs(policy, method, path)
     if not matches and not admitted:
         raise _refuse(case, f"{method} {path} is not in the inventory")

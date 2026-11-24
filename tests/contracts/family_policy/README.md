@@ -23,6 +23,10 @@ loader in `tests/contracts/pilot_policy.py` beside `pilot_policy.json`. The reco
   route. Each one names a route the pilot restricts as refusal-only or never sent. A
   success on that route is admitted for a case of this family only. Every other case is
   judged by the pilot policy alone.
+- An `admits` entry can never name or cover an activation route, under any method. A
+  literal route of the pilot's activation block, or a template such as
+  `/api/admin/{action}` that matches one, is a load error. The send check also ignores
+  a family admit on an activation route, so the session-credential rule always holds.
 - `routes` and `tools` blocks have the shapes of the pilot's blocks. The loader merges
   them into the effective inventory as `<family>.<block>`. A block name already in use is
   a load error. So is a route pair or tool entry that the pilot or another family already
