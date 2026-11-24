@@ -1,13 +1,13 @@
-//! Cargo-level Zig gating for the gobby-terminal package (plan 1.2.8).
+//! Cargo-level Zig gating for the gobby-terminal package.
 
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// The macOS-only archive test is the one caller of `machine_zig`, and
-// `default_system_dir` reads the process env, so only build.rs calls it.
-#[allow(dead_code)]
+// The macOS-only archive test is the one caller of `machine_zig` and
+// `default_system_dir`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[path = "../build_zig.rs"]
 mod build_zig;
 
@@ -203,7 +203,10 @@ fn darwin_nonsimd_archive_links_every_member() {
         .arg(&cache)
         .arg("--global-cache-dir")
         .arg(&global_cache);
-    if let Some(system_dir) = std::env::var_os("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR") {
+    let system_dir = std::env::var_os("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR")
+        .map(PathBuf::from)
+        .or_else(|| build_zig::default_system_dir(&vendor));
+    if let Some(system_dir) = system_dir {
         command.arg("--system").arg(system_dir);
     }
     let output = command.output().expect("build non-SIMD archive with Zig");
