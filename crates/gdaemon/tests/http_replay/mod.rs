@@ -590,8 +590,8 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 
 /// The recording with each normalized token re-expanded to a raw value that the case's normalizers
 /// map back to the same token: `@uuid:N@` to a canonical UUID, `@seq@` to the next integer text in
-/// the value's order, `@ts@` to the window start, and `@ts:N@` to N seconds after it, so the ranks
-/// come back in order. Every other value, masks included, is kept.
+/// the value's order, `@seq:N@` to the integer text N, `@ts@` to the window start, and `@ts:N@` to
+/// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
 fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
@@ -634,6 +634,13 @@ fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
         return (window.start + time::Duration::seconds(rank))
             .format(&Rfc3339)
             .expect("a ranked instant formats as RFC 3339");
+    }
+    let seq_rank = text
+        .strip_prefix("@seq:")
+        .and_then(|rest| rest.strip_suffix('@'))
+        .and_then(|digits| digits.parse::<u64>().ok());
+    if let Some(seq_rank) = seq_rank {
+        return seq_rank.to_string();
     }
     let number = text
         .strip_prefix("@uuid:")

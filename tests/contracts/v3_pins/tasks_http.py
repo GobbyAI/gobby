@@ -279,4 +279,8 @@ TASKS_HTTP: tuple[str, ...] = (
     "tasks_http_create_large_body.json",
     "tasks_http_update_large_body.json",
     "tasks_http_comment_create_large_body.json",
+    "tasks_http_dependency_add_blocks.json",
+    "tasks_http_dependency_add_related.json",
+    "tasks_http_dependency_add_discovered_from.json",
+    "tasks_http_dependency_add_cookie_new_edge.json",
 )
