@@ -39,6 +39,7 @@ from tests.contracts.recorder_v3_isolation import (
     prebuild_native_bin,
     start_isolated_daemon,
 )
+from tests.contracts.recorder_v3_startup import daemon_variables
 from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
@@ -356,6 +357,7 @@ def isolated_daemon(
             edge_variables=provider_edge_variables(edge),
             audit_root=audit_root,
         )
+        env.update(daemon_variables(startup))
         with start_isolated_daemon(root, (config_path, http_port, ws_port), env=env) as instance:
             assert instance is not None
             daemon = RecorderDaemon(

@@ -313,6 +313,17 @@
     "tasks_http_close_cookie_foreign_origin.json",
     "tasks_http_reopen_cookie_foreign_origin.json",
     "tasks_http_de_escalate_cookie_foreign_origin.json",
+    "tasks_http_preflight_disallowed_origin.json",
+    "tasks_http_preflight_localhost_origin.json",
+    "tasks_http_update_parent_move.json",
+    "tasks_http_update_null_parent_task_id.json",
+    "tasks_http_create_large_body.json",
+    "tasks_http_update_large_body.json",
+    "tasks_http_comment_create_large_body.json",
+    "tasks_http_dependency_add_blocks.json",
+    "tasks_http_dependency_add_related.json",
+    "tasks_http_dependency_add_discovered_from.json",
+    "tasks_http_dependency_add_cookie_new_edge.json",
     "tasks_mcp_list_tools_gobby_tasks.json",
     "tasks_mcp_list_tools_gobby_tasks_ops.json",
     "tasks_mcp_create_task_ok.json",
@@ -474,6 +485,25 @@
         "claude": "agents/chat_ws_claude.json",
         "codex": "agents/chat_ws_codex.json",
         "grok": "agents/chat_ws_grok.json"
+      }
+    }
+  },
+  "groups": {
+    "tasks_http": {
+      "configured_origins": {"keep_cors_origins": true},
+      "open_children": {
+        "definitions": {
+          "rules": [
+            {
+              "name": "synthetic-close-open-children",
+              "definition": {
+                "event": "task_close",
+                "when": "not facts.get('children_closed', True)",
+                "effects": [{"type": "block", "reason": "synthetic-close-open-children"}]
+              }
+            }
+          ]
+        }
       }
     }
   }

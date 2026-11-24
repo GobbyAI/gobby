@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from tests.contracts import pilot_large_body
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets
 
@@ -270,6 +271,8 @@ def collect_redact_normalize(
     else:
         raw = daemon.send(case)
     window = Window(start=started, end=datetime.now(UTC))
+    # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
+    raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
     capture_response_secrets(
         daemon.registry, raw, route=_route(case), fields=response_secret_fields or ()
     )
