@@ -1,0 +1,215 @@
+"""The CLI sandbox contract: what every recorded or replayed CLI case runs inside.
+
+The probes are POSIX sh scripts that use shell builtins and absolute paths only. They print
+what the child saw (stdin, cwd, home and daemon URL) and never dial the URL they are given.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from gobby.config.bootstrap import load_bootstrap
+from gobby.utils.daemon_url import resolve_daemon_url
+from gobby.utils.local_token import read_local_api_token
+from tests.contracts import recorder_v3_cli
+from tests.contracts.http_corpus import CorpusError
+from tests.contracts.recorder_v3 import RunDatabase
+from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
+from tests.fixtures.hub_guard import harness_database_name
+
+pytestmark = pytest.mark.unit
+
+FAMILY_DAEMON_URL = "http://127.0.0.1:61234"
+HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
+SANDBOX_GOBBY_KEYS = {"GOBBY_HOME", "GOBBY_DAEMON_URL", "GOBBY_TEST_PROTECT"}
+FOREIGN_ENV = {
+    "GOBBY_PORT": "60887",
+    "GOBBY_DAEMON_PORT": "60887",
+    "GOBBY_DATABASE_URL": f"{HUB}/gobby_test",
+    "GOBBY_AGENT_API_TOKEN": "foreign-agent-token",
+    "GOBBY_SESSION_ID": "foreign-session",
+    "GOBBY_NATIVE_BIN_DIR": "/nonexistent/bin",
+    "DATABASE_URL": f"{HUB}/gobby_test",
+    "PGHOST": "127.0.0.1",
+    "PGPASSWORD": "foreign-password",
+    "PGSERVICE": "foreign-service",
+}
+PROBE = """#!/bin/sh
+while IFS= read -r line; do printf 'stdin=%s\\n' "$line"; done
+printf 'cwd=%s\\n' "$(pwd)"
+printf 'home=%s\\n' "$HOME"
+printf 'url=%s\\n' "$GOBBY_DAEMON_URL"
+: > "$HOME/probe-wrote"
+exit 3
+"""
+SLEEPER = """#!/bin/sh
+exec /bin/sleep 30
+"""
+
+
+def _run_database() -> RunDatabase:
+    name = harness_database_name(os.getpid(), uuid4().hex[:12])
+    return RunDatabase(name=name, url=f"{HUB}/{name}", base_url=f"{HUB}/gobby_test")
+
+
+def _credential() -> str:
+    return f"cli-{uuid4().hex}"
+
+
+def _sandbox(tmp_path: Path, *, run: RunDatabase | None = None) -> tuple[CliSandbox, str]:
+    credential = _credential()
+    sandbox = recorder_v3_cli.open_cli_sandbox(
+        tmp_path / "run",
+        run=run if run is not None else _run_database(),
+        daemon_url=FAMILY_DAEMON_URL,
+        credential=credential,
+    )
+    return sandbox, credential
+
+
+def _script(tmp_path: Path, name: str, text: str) -> Path:
+    path = tmp_path / name
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+def _lines(stdout: str, prefix: str) -> list[str]:
+    return [line[len(prefix) :] for line in stdout.splitlines() if line.startswith(prefix)]
+
+
+def test_the_sealed_home_names_the_family_port_the_run_database_and_a_run_time_credential(
+    tmp_path: Path,
+) -> None:
+    run = _run_database()
+    sandbox, credential = _sandbox(tmp_path, run=run)
+    path = sandbox.home / "bootstrap.yaml"
+    assert path.is_file(), f"the CLI home {sandbox.home} holds no bootstrap.yaml"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert sandbox.home.is_relative_to(tmp_path / "run")
+    bootstrap = load_bootstrap(str(path), resolve_database_url=True)
+    assert bootstrap.bind_host == "127.0.0.1"
+    assert bootstrap.daemon_port == 61234
+    assert bootstrap.database_url == run.url
+    assert read_local_api_token(path) == credential
+
+
+def test_the_cli_env_is_built_from_nothing_and_names_only_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key, value in FOREIGN_ENV.items():
+        monkeypatch.setenv(key, value)
+    sandbox, credential = _sandbox(tmp_path)
+    env = recorder_v3_cli.cli_env(sandbox)
+    assert env.get("HOME") == str(sandbox.home)
+    assert env.get("GOBBY_HOME") == str(sandbox.home)
+    assert env.get("GOBBY_DAEMON_URL") == FAMILY_DAEMON_URL
+    assert env.get("GOBBY_TEST_PROTECT") == "1"
+    gobby_keys = {key for key in env if key.startswith("GOBBY_")}
+    assert gobby_keys == SANDBOX_GOBBY_KEYS, f"inherited or extra GOBBY_* keys: {gobby_keys}"
+    assert [key for key in env if key.startswith("PG") or key == "DATABASE_URL"] == []
+    assert [key for key, value in env.items() if "60887" in value or credential in value] == []
+    assert resolve_daemon_url(env=env) == FAMILY_DAEMON_URL
+
+
+@pytest.mark.parametrize(
+    "daemon_url",
+    ["http://127.0.0.1:60887", "http://localhost:60888", "http://192.0.2.10:61234"],
+    ids=["operator-daemon-port", "operator-websocket-port", "not-loopback"],
+)
+def test_a_sandbox_refuses_a_daemon_url_off_loopback_or_on_an_operator_port(
+    tmp_path: Path, daemon_url: str
+) -> None:
+    with pytest.raises(CliSandboxError, match="daemon"):
+        recorder_v3_cli.open_cli_sandbox(
+            tmp_path / "run", run=_run_database(), daemon_url=daemon_url, credential=_credential()
+        )
+    assert not (tmp_path / "run" / "bootstrap.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        RunDatabase(name="gobby_test", url=f"{HUB}/gobby_test", base_url=f"{HUB}/gobby_test"),
+        RunDatabase(
+            name=harness_database_name(4242, "0123456789ab"),
+            url=f"{HUB}/gobby_test",
+            base_url=f"{HUB}/gobby_test",
+        ),
+    ],
+    ids=["shared-test-database", "url-names-another-database"],
+)
+def test_a_sandbox_refuses_any_database_but_the_runs_own(tmp_path: Path, run: RunDatabase) -> None:
+    with pytest.raises(CliSandboxError, match="database"):
+        recorder_v3_cli.open_cli_sandbox(
+            tmp_path / "run", run=run, daemon_url=FAMILY_DAEMON_URL, credential=_credential()
+        )
+
+
+def test_a_sandbox_root_under_the_real_home_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = tmp_path / "account"
+    account.mkdir()
+    monkeypatch.setattr(recorder_v3_cli, "real_home", lambda: account)
+    with pytest.raises(CliSandboxError, match="real home"):
+        recorder_v3_cli.open_cli_sandbox(
+            account / "run",
+            run=_run_database(),
+            daemon_url=FAMILY_DAEMON_URL,
+            credential=_credential(),
+        )
+    assert list(account.iterdir()) == []
+
+
+def test_a_cli_run_gets_an_explicit_stdin_the_sandbox_cwd_and_writes_only_under_its_home(
+    tmp_path: Path,
+) -> None:
+    sandbox, _credential_value = _sandbox(tmp_path)
+    probe = _script(tmp_path, "probe.sh", PROBE)
+    silent = recorder_v3_cli.run_cli(
+        ["status"], sandbox=sandbox, stdin=None, timeout_s=10.0, binary=probe
+    )
+    assert silent.timed_out is False, "a case with no stdin waited on an inherited stdin"
+    assert silent.response["exit"] == 3, silent.response
+    assert _lines(silent.response["stdout"], "stdin=") == []
+    assert _lines(silent.response["stdout"], "cwd=") == [str(sandbox.cwd)]
+    assert _lines(silent.response["stdout"], "home=") == [str(sandbox.home)]
+    assert _lines(silent.response["stdout"], "url=") == [FAMILY_DAEMON_URL]
+    assert (sandbox.home / "probe-wrote").is_file()
+    given = recorder_v3_cli.run_cli(
+        ["status"], sandbox=sandbox, stdin="first\nsecond\n", timeout_s=10.0, binary=probe
+    )
+    assert _lines(given.response["stdout"], "stdin=") == ["first", "second"]
+
+
+def test_an_expired_timeout_is_a_recorded_failure_not_an_exception(tmp_path: Path) -> None:
+    sandbox, _credential_value = _sandbox(tmp_path)
+    sleeper = _script(tmp_path, "sleeper.sh", SLEEPER)
+    started = time.monotonic()
+    result = recorder_v3_cli.run_cli(
+        ["status"], sandbox=sandbox, stdin="", timeout_s=0.5, binary=sleeper
+    )
+    assert time.monotonic() - started < 10
+    assert result.timed_out is True
+    assert result.response["exit"] != 0
+    assert "timed out after 0.5" in result.response["stderr"]
+
+
+def test_a_case_timeout_comes_from_its_invocation() -> None:
+    assert recorder_v3_cli.invocation_timeout({"argv": ["status"], "timeout_s": 5}) == 5.0
+    assert recorder_v3_cli.invocation_timeout({"argv": ["status"], "timeout_s": 2.5}) == 2.5
+    assert recorder_v3_cli.invocation_timeout({"argv": ["status"]}) == (
+        recorder_v3_cli.CLI_TIMEOUT_SECONDS
+    )
+
+
+@pytest.mark.parametrize("value", [0, -1, "5", True, None], ids=str)
+def test_a_case_timeout_that_is_not_a_positive_number_is_refused(value: object) -> None:
+    with pytest.raises(CorpusError, match="timeout_s"):
+        recorder_v3_cli.invocation_timeout({"argv": ["status"], "timeout_s": value})
