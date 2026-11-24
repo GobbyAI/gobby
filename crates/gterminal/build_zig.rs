@@ -5,7 +5,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Homebrew's keg-only Zig 0.16, for a machine whose PATH zig moved on: the
@@ -103,6 +103,40 @@ pub fn resolve_zig(
         version.unwrap_or("missing"),
         kegs.join(" or ")
     ))
+}
+
+/// Non-lazy package ids pinned from `manifest`, its non-lazy path
+/// dependencies and each resolved package's own manifest, that `packages`
+/// cannot resolve. Lazy tables are neither required nor walked.
+pub fn missing_pins(manifest: &Path, packages: &Path) -> Vec<String> {
+    let _ = (manifest, packages);
+    Vec::new()
+}
+
+/// The Zig package dir a `--system` build of `vendored` can use offline:
+/// `vendored/zig-pkg`, then this machine's Zig package cache, whichever
+/// first holds every non-lazy pin.
+pub fn default_system_dir(vendored: &Path) -> Option<PathBuf> {
+    let global_cache = zig_global_cache_dir(|name| env::var_os(name), cfg!(windows));
+    system_dir_among(vendored, global_cache.as_deref())
+}
+
+/// The first of `vendored/zig-pkg` and `global_cache/p` that resolves every
+/// non-lazy pin of `vendored/build.zig.zon`.
+pub fn system_dir_among(vendored: &Path, global_cache: Option<&Path>) -> Option<PathBuf> {
+    let _ = (vendored, global_cache);
+    None
+}
+
+/// Zig's global cache dir from the environment `var` reads:
+/// `ZIG_GLOBAL_CACHE_DIR`, else `%LOCALAPPDATA%\zig` on Windows, else
+/// `$XDG_CACHE_HOME/zig`, else `$HOME/.cache/zig`.
+pub fn zig_global_cache_dir(
+    var: impl Fn(&str) -> Option<OsString>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let _ = (var, windows);
+    None
 }
 
 /// What the PATH `zig` reports as its version, if it runs.

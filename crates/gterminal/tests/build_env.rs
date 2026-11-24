@@ -5,8 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// The macOS-only archive test is the one caller of `machine_zig`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// The macOS-only archive test is the one caller of `machine_zig`, and
+// `default_system_dir` reads the process env, so only build.rs calls it.
+#[allow(dead_code)]
 #[path = "../build_zig.rs"]
 mod build_zig;
 
@@ -310,4 +311,218 @@ fn no_zig_016_anywhere_names_the_brew_fix() {
     }
     let message = resolve_zig(None, || None, &kegs).expect_err("no zig at all");
     assert!(message.contains("PATH zig is missing"), "{message}");
+}
+
+/// Writes `dir/build.zig.zon` declaring `dependencies`, the body of its
+/// `.dependencies = .{ ... }` table.
+fn write_zon(dir: &Path, dependencies: &str) -> PathBuf {
+    fs::create_dir_all(dir).expect("manifest dir");
+    let manifest = dir.join("build.zig.zon");
+    fs::write(
+        &manifest,
+        format!(
+            ".{{\n    .name = .synthetic,\n    .version = \"0.0.0\",\n    \
+             .paths = .{{\"\"}},\n    .dependencies = .{{\n{dependencies}\n    }},\n}}\n"
+        ),
+    )
+    .expect("write manifest");
+    manifest
+}
+
+/// A non-lazy dependency table pinning `hash`.
+fn pin(name: &str, hash: &str) -> String {
+    format!("        .{name} = .{{ .url = \"https://example.invalid/{hash}.tar.gz\", .hash = \"{hash}\" }},")
+}
+
+/// A lazy dependency table pinning `hash`.
+fn lazy_pin(name: &str, hash: &str) -> String {
+    format!(
+        "        .{name} = .{{\n            .url = \"https://example.invalid/{hash}.tar.gz\",\n            \
+         .hash = \"{hash}\",\n            .lazy = true,\n        }},"
+    )
+}
+
+/// Unpacks package `hash` into `packages`, with its own manifest.
+fn unpack(packages: &Path, hash: &str, dependencies: &str) {
+    write_zon(&packages.join(hash), dependencies);
+}
+
+fn sorted(mut pins: Vec<String>) -> Vec<String> {
+    pins.sort();
+    pins
+}
+
+#[test]
+fn a_nested_non_lazy_pin_is_required() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vendored = temp.path().join("vendored");
+    let packages = temp.path().join("packages");
+    fs::create_dir_all(&packages).expect("packages dir");
+    let manifest = write_zon(
+        &vendored,
+        &[
+            "        .helper = .{ .path = \"./pkg/helper\" },".to_string(),
+            pin("top", "top-1"),
+        ]
+        .join("\n"),
+    );
+    write_zon(
+        &vendored.join("pkg/helper"),
+        &pin("behind_path", "behind-path-1"),
+    );
+    unpack(&packages, "top-1", &pin("deeper", "deeper-1"));
+
+    assert_eq!(
+        sorted(build_zig::missing_pins(&manifest, &packages)),
+        ["behind-path-1", "deeper-1"],
+        "a pin behind a path dependency or a resolved package is required"
+    );
+
+    unpack(&packages, "behind-path-1", "");
+    unpack(&packages, "deeper-1", "");
+    assert_eq!(
+        build_zig::missing_pins(&manifest, &packages),
+        Vec::<String>::new(),
+        "every pin resolves once each package is unpacked"
+    );
+}
+
+#[test]
+fn a_lazy_pin_is_not_required_or_walked() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vendored = temp.path().join("vendored");
+    let packages = temp.path().join("packages");
+    fs::create_dir_all(&packages).expect("packages dir");
+    let lazy_path = "        .optional = .{ .path = \"./pkg/optional\", .lazy = true },";
+    let manifest = write_zon(
+        &vendored,
+        &[
+            lazy_pin("lazy", "lazy-1"),
+            lazy_path.to_string(),
+            pin("eager", "eager-1"),
+        ]
+        .join("\n"),
+    );
+    write_zon(
+        &vendored.join("pkg/optional"),
+        &pin("behind_lazy", "behind-lazy-1"),
+    );
+
+    assert_eq!(
+        build_zig::missing_pins(&manifest, &packages),
+        ["eager-1"],
+        "only the non-lazy pin is required"
+    );
+}
+
+#[test]
+fn a_partial_package_dir_is_refused_and_the_next_candidate_wins() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vendored = temp.path().join("vendored");
+    let global_cache = temp.path().join("global-cache");
+    write_zon(
+        &vendored,
+        &[
+            pin("one", "one-1"),
+            pin("two", "two-1"),
+            lazy_pin("lazy", "lazy-1"),
+        ]
+        .join("\n"),
+    );
+    let vendored_packages = vendored.join("zig-pkg");
+    let machine_packages = global_cache.join("p");
+    unpack(&vendored_packages, "one-1", "");
+    for hash in ["one-1", "two-1"] {
+        unpack(&machine_packages, hash, "");
+    }
+
+    assert_eq!(
+        build_zig::system_dir_among(&vendored, Some(&global_cache)),
+        Some(machine_packages.clone()),
+        "a vendored dir missing a pin is refused for the complete machine cache"
+    );
+
+    unpack(&vendored_packages, "two-1", "");
+    assert_eq!(
+        build_zig::system_dir_among(&vendored, Some(&global_cache)),
+        Some(vendored_packages),
+        "a complete vendored dir comes first"
+    );
+
+    fs::remove_dir_all(vendored.join("zig-pkg/two-1")).expect("drop a vendored package");
+    fs::remove_dir_all(machine_packages.join("two-1")).expect("drop a cached package");
+    assert_eq!(
+        build_zig::system_dir_among(&vendored, Some(&global_cache)),
+        None,
+        "no candidate holds every pin"
+    );
+    assert_eq!(
+        build_zig::system_dir_among(&vendored, None),
+        None,
+        "no machine cache and a partial vendored dir"
+    );
+}
+
+fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| OsString::from(value))
+    }
+}
+
+#[test]
+fn the_zig_global_cache_dir_honors_zig_global_cache_dir_first() {
+    let all = [
+        ("ZIG_GLOBAL_CACHE_DIR", "/zig-global"),
+        ("LOCALAPPDATA", "/local-app-data"),
+        ("XDG_CACHE_HOME", "/xdg-cache"),
+        ("HOME", "/home/user"),
+    ];
+    for windows in [false, true] {
+        assert_eq!(
+            build_zig::zig_global_cache_dir(env_of(&all), windows),
+            Some(PathBuf::from("/zig-global")),
+            "ZIG_GLOBAL_CACHE_DIR wins (windows: {windows})"
+        );
+    }
+    assert_eq!(
+        build_zig::zig_global_cache_dir(env_of(&all[1..]), true),
+        Some(Path::new("/local-app-data").join("zig")),
+        "Windows reads LOCALAPPDATA next"
+    );
+    assert_eq!(
+        build_zig::zig_global_cache_dir(env_of(&all[1..]), false),
+        Some(Path::new("/xdg-cache").join("zig")),
+        "elsewhere XDG_CACHE_HOME comes next"
+    );
+    assert_eq!(
+        build_zig::zig_global_cache_dir(env_of(&all[3..]), false),
+        Some(Path::new("/home/user").join(".cache").join("zig")),
+        "then HOME's .cache"
+    );
+    assert_eq!(
+        build_zig::zig_global_cache_dir(env_of(&[]), false),
+        None,
+        "no env, no machine cache"
+    );
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vendored = temp.path().join("vendored");
+    let zig_global = temp.path().join("zig-global");
+    write_zon(&vendored, &pin("one", "one-1"));
+    unpack(&zig_global.join("p"), "one-1", "");
+    let zig_global_text = zig_global.to_str().expect("utf-8 tempdir");
+    let honored = build_zig::zig_global_cache_dir(
+        env_of(&[
+            ("ZIG_GLOBAL_CACHE_DIR", zig_global_text),
+            ("HOME", "/home/user"),
+        ]),
+        false,
+    );
+    assert_eq!(
+        build_zig::system_dir_among(&vendored, honored.as_deref()),
+        Some(zig_global.join("p")),
+        "the package dir under ZIG_GLOBAL_CACHE_DIR serves the build"
+    );
 }
