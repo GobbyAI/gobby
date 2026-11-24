@@ -4,10 +4,10 @@
 //! claim for a class B candidate at every native serving point, except claims under
 //! `/api/internal/`, so Python decides the request. Python's `authenticate`
 //! (auth_service.py:299-322) reads the class B cookie before it looks at Authorization,
-//! so a class B candidate skips bearer resolution (R25): the request reaches Python with
-//! its Authorization unchanged and no stamped identity, even when that Authorization is
+//! so a class B candidate skips bearer resolution: the request reaches Python with its
+//! Authorization unchanged and no stamped identity, even when that Authorization is
 //! malformed, names no key, or cannot be resolved. Under the native owner (a test-only
-//! configuration until CP-WAVE5-CUT, R31 item 1 and R32 Q1) the front door decides the
+//! configuration until the cutover that ends Python serving) the front door decides the
 //! cookie itself: an invalid one gets 401 `session_invalid`, a valid one is served on an
 //! allowed route and gets 403 `browser_authority_refused` on any other, and nothing reaches
 //! the backend. Requests that are not class B candidates, including every `/api/internal/`
@@ -604,8 +604,8 @@ fn rejected_authorizations(
     ]
 }
 
-/// The R25 found bug: Python reads a class B cookie before Authorization, so a rejected
-/// Authorization must not earn the front door's bearer refusal first.
+/// Python reads a class B cookie before Authorization, so a rejected Authorization must not
+/// earn the front door's bearer refusal first.
 #[tokio::test]
 async fn a_class_b_candidate_reaches_python_with_its_rejected_authorization_intact() {
     let (backend, seen) = recording_backend().await;
@@ -621,7 +621,9 @@ async fn a_class_b_candidate_reaches_python_with_its_rejected_authorization_inta
     let mut expected = Vec::new();
     let mut expected_forwarded = Vec::new();
     // `/api/health` is native here. With no Authorization, the class B cookie alone moves
-    // it from gdaemon's health handler to Python; without one, gdaemon still serves it.
+    // it from gdaemon's health handler to Python. gdaemon's health handler answers by
+    // forwarding to the backend too, so the backend records both requests and only the
+    // served-by marker tells them apart.
     let health = build(backend, None, &families);
     for (cookie, answer) in [
         (CLASS_B_COOKIE, "backend"),
@@ -799,10 +801,10 @@ fn ws_upgrade(cookie: &str) -> Request<Body> {
     )
 }
 
-/// R31 item 1 and R32 Q1: until CP-WAVE5-CUT switches the owner, Python decides a class B
+/// Until the cutover that ends Python serving switches the owner, Python decides a class B
 /// upgrade on `/ws`; under the native owner, the final native `/ws` path decides it. `/ws`
 /// is outside Python's protected prefixes, so a refused decision passes through to the
-/// WebSocket handler unauthenticated (R25 path matching), as it does in Python.
+/// WebSocket handler unauthenticated, as it does in Python.
 #[tokio::test]
 async fn the_ws_upgrade_is_proxied_under_python_and_decided_natively_under_native() {
     let (backend, seen) = recording_backend().await;

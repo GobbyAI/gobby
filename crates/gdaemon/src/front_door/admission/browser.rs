@@ -5,7 +5,7 @@
 //! active sessions in memory. While Python owns class B, the front door declines the
 //! native claim for any request that carries such a cookie, so Python serves it.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -131,6 +131,10 @@ pub struct ClassBRequest<'a> {
     pub peer: Option<IpAddr>,
     /// The `Host` header value, if any.
     pub host: Option<&'a str>,
+    /// The local address of the listener that accepted the request, if known. The host is
+    /// read from it when the `Host` header is absent, unparsable or names an invalid port,
+    /// as Starlette's `URL` falls back to the ASGI `server` address.
+    pub local: Option<SocketAddr>,
 }
 
 /// The class B decision in Python's order: the registry entry, the backing capability's

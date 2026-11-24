@@ -76,7 +76,8 @@ impl FrontDoorState {
 
     /// Sets who owns class B cookies, with the registry and liveness check the native owner
     /// decides them by. `new` keeps the compiled default, `BrowserTestingOwner::Python`;
-    /// the native owner is a test-only configuration until CP-WAVE5-CUT switches it.
+    /// the native owner is a test-only configuration until the cutover that ends Python
+    /// serving switches it.
     pub fn with_browser_testing(
         self,
         owner: admission::browser::BrowserTestingOwner,

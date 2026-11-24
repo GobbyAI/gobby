@@ -15,7 +15,7 @@
 //! `class_b_door`.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -95,7 +95,7 @@ impl CapabilityLiveness for Liveness {
     }
 }
 
-/// A GET from a loopback peer with a loopback Host.
+/// A GET from a loopback peer with a loopback Host, accepted on a loopback listener.
 fn loopback<'a>(token: &'a str, method: &'a Method, path: &'a str) -> ClassBRequest<'a> {
     ClassBRequest {
         token,
@@ -104,6 +104,7 @@ fn loopback<'a>(token: &'a str, method: &'a Method, path: &'a str) -> ClassBRequ
         websocket: false,
         peer: Some(IpAddr::from([127, 0, 0, 1])),
         host: Some("localhost:60887"),
+        local: Some(SocketAddr::from(([127, 0, 0, 1], 60887))),
     }
 }
 
@@ -525,10 +526,41 @@ async fn the_decision_follows_pythons_order() {
                 ..loopback(&valid, &get_method, "/api/tasks")
             },
         ),
+        // Without a usable Host header, the host is the accepting listener's address.
         (
-            "no host",
+            "no host, loopback listener",
             ClassBRequest {
                 host: None,
+                ..loopback(&valid, &get_method, "/api/tasks")
+            },
+        ),
+        (
+            "unparsable host, loopback listener",
+            ClassBRequest {
+                host: Some("gobby example"),
+                ..loopback(&valid, &get_method, "/api/tasks")
+            },
+        ),
+        (
+            "invalid-port host, loopback listener",
+            ClassBRequest {
+                host: Some("gobby.example:65536"),
+                ..loopback(&valid, &get_method, "/api/tasks")
+            },
+        ),
+        (
+            "no host, remote listener",
+            ClassBRequest {
+                host: None,
+                local: Some(SocketAddr::from(([10, 0, 0, 5], 60887))),
+                ..loopback(&valid, &get_method, "/api/tasks")
+            },
+        ),
+        (
+            "no host, no listener address",
+            ClassBRequest {
+                host: None,
+                local: None,
                 ..loopback(&valid, &get_method, "/api/tasks")
             },
         ),
@@ -582,7 +614,11 @@ async fn the_decision_follows_pythons_order() {
         ("no peer", AUTHORITY_REFUSED),
         ("IPv6 loopback peer", admitted.clone()),
         ("remote host", AUTHORITY_REFUSED),
-        ("no host", AUTHORITY_REFUSED),
+        ("no host, loopback listener", admitted.clone()),
+        ("unparsable host, loopback listener", admitted.clone()),
+        ("invalid-port host, loopback listener", admitted.clone()),
+        ("no host, remote listener", AUTHORITY_REFUSED),
+        ("no host, no listener address", AUTHORITY_REFUSED),
         ("IPv4 host", admitted.clone()),
         ("bracketed IPv6 host", admitted.clone()),
         ("upper-case host", admitted),
