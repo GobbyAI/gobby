@@ -335,7 +335,38 @@
     "tasks_ops_set_landing_freeze_bad_state.json",
     "tasks_mcp_land_commit_checkout_dirty.json",
     "tasks_mcp_land_commit_merge_conflict.json",
-    "tasks_mcp_authority_protected_close.json"
+    "tasks_mcp_authority_protected_close.json",
+    "chat_ws_chat_message_claude.json",
+    "chat_ws_chat_message_codex.json",
+    "chat_ws_chat_message_grok.json",
+    "chat_ws_chat_message_invalid_provider.json",
+    "chat_ws_stop_chat.json",
+    "chat_ws_ask_user_response.json",
+    "chat_ws_tool_approval_response.json",
+    "chat_ws_heartbeat.json",
+    "chat_ws_clear_chat.json",
+    "chat_ws_delete_chat.json",
+    "chat_ws_delete_chat_session.json",
+    "chat_ws_set_mode.json",
+    "chat_ws_set_mode_invalid.json",
+    "chat_ws_plan_approval_response_no_plan.json",
+    "chat_ws_plan_approval_response_bad_target.json",
+    "chat_ws_set_project.json",
+    "chat_ws_set_project_missing.json",
+    "chat_ws_set_worktree.json",
+    "chat_ws_set_worktree_missing_path.json",
+    "chat_ws_set_agent.json",
+    "chat_ws_set_agent_missing_name.json",
+    "chat_ws_set_provider.json",
+    "chat_ws_set_provider_invalid.json",
+    "chat_ws_continue_in_chat.json",
+    "chat_ws_continue_in_chat_missing_source.json",
+    "chat_ws_attach_to_session.json",
+    "chat_ws_attach_to_session_missing.json",
+    "chat_ws_detach_from_session.json",
+    "chat_ws_detach_from_session_missing.json",
+    "chat_ws_send_to_cli_session.json",
+    "chat_ws_send_to_cli_session_missing.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -345,9 +376,10 @@
     "communications": {"parity": "proxy", "origin": "python"},
     "voice": {"parity": "proxy", "origin": "python"},
     "tasks_http": {"parity": "proxy", "origin": "python"},
-    "tasks_mcp": {"parity": "proxy", "origin": "python"}
+    "tasks_mcp": {"parity": "proxy", "origin": "python"},
+    "chat_ws": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp"],
+  "shared_families": ["tasks_http", "tasks_mcp", "chat_ws"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -434,6 +466,14 @@
         "unlinked": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-unlinked", "message": "synthetic-unlinked", "files": {"synthetic/unlinked.txt": "Synthetic unlinked change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "9b398ac7fd45019839046ff86c062de1c22f188b"]},
         "diverged": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/change.txt": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "527d658c5b45519cd202a99f9a9fdce5ba5a8ca0"]},
         "conflict": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/conflict/inner.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/conflict": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "260befe4a6d593e8469544b51b78f3a147277ab7", "7276a1070947523eb1b33d9c4392453df0afdbf6"]}
+      }
+    },
+    "chat_ws": {
+      "engines": {"web_chat_sandbox": false},
+      "fake_agents": {
+        "claude": "agents/chat_ws_claude.json",
+        "codex": "agents/chat_ws_codex.json",
+        "grok": "agents/chat_ws_grok.json"
       }
     }
   }

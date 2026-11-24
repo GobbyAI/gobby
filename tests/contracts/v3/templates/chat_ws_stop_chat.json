@@ -1,0 +1,12 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_stop_chat",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "WS message stop_chat",
+  "invocation": {"frames": ["{\"type\": \"stop_chat\", \"conversation_id\": \"chat-ws-idle\"}"]},
+  "normalizers": {"/response/0/client_id": "uuid_ordinal"},
+  "mask": []
+}

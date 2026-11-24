@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_set_provider",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fb1076401280d0d6256fb5f1fcb3d777eef98b78"
+  ],
+  "ledger_key": "WS message set_provider",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"set_provider\", \"conversation_id\": \"chat-ws-idle\", \"provider\": \"codex\"}"
+    ],
+    "until": {
+      "type": "provider_switched"
+    }
+  },
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"conversation_id\":\"chat-ws-idle\",\"old_provider\":null,\"provider\":\"codex\",\"type\":\"provider_switched\"}"
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal"
+  },
+  "mask": []
+}

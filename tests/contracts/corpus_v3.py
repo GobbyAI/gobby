@@ -45,8 +45,12 @@ GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
 TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded", "debt", "scope"})
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
+# The startup keys the daemon start applies around the family startup: the engine switches
+# (recorder_v3_stores) and the fake agents it puts on the daemon's PATH (recorder_v3_agents).
+RUN_STARTUP_KEYS = frozenset({"engines", "fake_agents"})
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
-# The last five are the pilot keys the startup applier owns; the first three are applied as landed.
+# Five are the pilot keys the startup applier owns; three are applied as landed, and the run
+# startup keys are applied by the daemon start.
 STARTUP_KEYS = frozenset(
     {
         "config",
@@ -57,6 +61,7 @@ STARTUP_KEYS = frozenset(
         "break_glass",
         "git_histories",
         "sql",
+        *RUN_STARTUP_KEYS,
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.

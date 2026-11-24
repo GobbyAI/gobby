@@ -202,6 +202,8 @@ MCP_PROTOCOL_HEADER = "mcp-protocol-version"
 MCP_REPLY_TIMEOUT_SECONDS = 60.0
 MCP_INITIALIZE_ID = 1
 MCP_CALL_ID = 2
+# How long a WS case with an ``until`` invocation waits for its awaited reply frame.
+WS_UNTIL_CAP_SECONDS = 60.0
 
 
 def _initialize_message() -> dict[str, Any]:
@@ -379,14 +381,39 @@ def _stdio_reply(lines: queue.Queue[str | None]) -> dict[int, dict[str, Any]]:
                 return {int(message["id"]): message}
 
 
-def send_ws(ws_url: str, frames: Sequence[str], *, operator: Mapping[str, str]) -> list[str]:
-    """Send the frames on one connection and collect the text replies until the stream is quiet."""
+def _await_ws_frame(socket_: Any, until: Any, replies: list[str]) -> None:
+    """Collect replies until one holds every field value of ``until``, within the until cap."""
+    if not isinstance(until, Mapping) or not until:
+        raise RecorderError("invocation.until must be a non-empty object of frame field values")
+    deadline = time.monotonic() + WS_UNTIL_CAP_SECONDS
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            text = str(socket_.recv(timeout=left))
+        except TimeoutError:
+            break
+        replies.append(text)
+        frame = _parse_frame(text)
+        if isinstance(frame, dict) and all(frame.get(key) == value for key, value in until.items()):
+            return
+    raise RecorderError(f"no WS reply matched {dict(until)} within {WS_UNTIL_CAP_SECONDS}s")
+
+
+def send_ws(
+    ws_url: str, frames: Sequence[str], *, operator: Mapping[str, str], until: Any = None
+) -> list[str]:
+    """Send the frames on one connection and collect the text replies until the stream is quiet.
+
+    With ``until`` (an invocation's object of frame field values) the quiet period starts only
+    after a reply holding all of them, so a reply that comes after a slow start is collected.
+    """
     replies: list[str] = []
     port = int(ws_url.rsplit(":", 1)[1].strip("/"))
     uri, options = pilot_send.ws_connect_arguments(port)
     with connect(uri, additional_headers=dict(operator), **options) as socket_:
         for frame in frames:
             socket_.send(frame)
+        if until is not None:
+            _await_ws_frame(socket_, until, replies)
         started = time.monotonic()
         while time.monotonic() - started < CAPTURE_CAP_SECONDS:
             try:
@@ -459,7 +486,9 @@ def _normalize_response(case: Mapping[str, Any], raw: Any, window: Window) -> An
     rules = case.get("normalizers", {})
     mask = case.get("mask", [])
     if corpus_v3.case_kind(case) == "ws":
-        frames = [_parse_frame(frame) for frame in raw]
+        # Parsed in canonical key order, as the Rust replay reads a frame, so two ordinal rules
+        # on one frame number its fields in the same order on both sides.
+        frames = [json.loads(_canonical_frame(_parse_frame(frame))) for frame in raw]
         response: Any = http_corpus.redact_secrets(frames)
         if rules:
             response = normalize_document({"response": response}, rules, window=window)["response"]
@@ -696,7 +725,12 @@ def _send(
         return send_mcp_http(client, invocation, operator=operator)
     invocation = case["invocation"]
     if kind == "ws":
-        return send_ws(f"ws://127.0.0.1:{daemon.ws_port}/", invocation["frames"], operator=operator)
+        return send_ws(
+            f"ws://127.0.0.1:{daemon.ws_port}/",
+            invocation["frames"],
+            operator=operator,
+            until=invocation.get("until"),
+        )
     if kind == "cli":
         return send_cli(
             invocation["argv"],

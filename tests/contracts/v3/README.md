@@ -101,3 +101,39 @@ The voice WebSocket rows `tts_stop`, `voice_audio`, `voice_mode_toggle`, `voice_
 `voice_status_request` are not in any HTTP or MCP case. No case in this directory covers them. The
 VOICE chunk's oracle in `docs/port/map-v2.md` records their frame sequences in its own first
 checkpoint, under `tests/contracts/voice/`.
+
+## WS chat family
+
+The `chat_ws` family records the 17 chat message types of the daemon's WS dispatch table, each
+with its success path and, where the handler has one, its inline `error` frame. Its startup entry
+holds two keys that the daemon start applies around the family startup
+(`tests/contracts/recorder_v3_agents.py`):
+
+- `engines` turns the web chat sandbox off (`web_chat_sandbox.enabled` false), so the daemon runs
+  the agent binary it finds on its PATH and not an srt wrapper.
+- `fake_agents` maps `claude`, `codex` and `grok` to a session script under `agents/`. The agent
+  wire family's launcher for each binary (`tests/contracts/agent_wire/`) is written into the run's
+  `path-bin`, which leads the daemon's PATH, with the script beside it. The daemon's own binary
+  lookups find the fakes by name; no real agent CLI runs. A script is walked in order and ends
+  with a read that waits until the daemon closes the agent's stdin.
+
+A daemon that runs fake agents is ready for its first case only after it has sent its back notice
+(the `Daemon notice sent:` line of its log). The notice reaches every live session as a wake
+turn, so a session a case had already started would take a second turn in one recording order
+and not the other.
+
+The three `chat_message` stream cases and `chat_ws_continue_in_chat` start agent sessions and run
+on daemons of their own (`daemon: own`): the welcome frame lists the conversations a daemon holds
+live, so every other case shares one daemon on which no session is live and its welcome lists
+none. A case whose reply is not an inline error carries `until` in its invocation, a set of
+frame field values: the recorder collects replies until one frame holds all of them, then until
+the stream is quiet. An agent session's start, and the git lookup behind `worktree_switched`,
+can take longer than the quiet period, which would otherwise end the capture first. Only the Python recorder reads `until`;
+both loaders accept and ignore it. The streamed reply's message id and the session ref are
+per-run values and are aliased. The `chat_messages` delta of a stream case compares each row's
+conversation, sequence and text; it leaves out the role column, whose reply value is a bundled
+definition name that the name scan refuses in a case file. The `set_mode` refusal's message embeds a Python set, whose order varies
+with the interpreter's hash seed, so that message is aliased too.
+
+`POST /api/sessions/web-chat` is the sessions family's row (REC-SESSIONS-AGENTS, `sessions_http`).
+No case here records it: a `chat_message` registers its own web chat session.

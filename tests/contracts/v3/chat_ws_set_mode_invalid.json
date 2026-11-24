@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_set_mode_invalid",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fb1076401280d0d6256fb5f1fcb3d777eef98b78"
+  ],
+  "ledger_key": "WS message set_mode",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"set_mode\", \"conversation_id\": \"chat-ws-idle\", \"mode\": \"synthetic-mode\"}"
+    ]
+  },
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"code\":\"ERROR\",\"message\":\"@alias:1@\",\"type\":\"error\"}"
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal",
+    "/response/1/message": "alias"
+  },
+  "mask": []
+}

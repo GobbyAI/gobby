@@ -1,0 +1,49 @@
+{
+  "session": "chat_ws_grok",
+  "client": "grok",
+  "argv": ["grok", "agent", "--no-leader", "--always-approve", "stdio"],
+  "env": {},
+  "lines": [
+    {"dir": "stdin", "json": {"method": "initialize"}},
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": "@stdin[0].id@",
+        "result": {
+          "protocolVersion": 1,
+          "agentCapabilities": {"loadSession": false},
+          "authMethods": [{"id": "cached_token", "name": "Cached token", "description": null}]
+        }
+      }
+    },
+    {"dir": "stdin", "json": {"method": "authenticate"}},
+    {"dir": "stdout", "json": {"jsonrpc": "2.0", "id": "@stdin[1].id@", "result": {}}},
+    {"dir": "stdin", "json": {"method": "session/new"}},
+    {
+      "dir": "stdout",
+      "json": {"jsonrpc": "2.0", "id": "@stdin[2].id@", "result": {"sessionId": "session-1"}}
+    },
+    {"dir": "stdin", "json": {"method": "session/prompt"}},
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "session-1",
+          "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "hello from the fake grok agent"}
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {"jsonrpc": "2.0", "id": "@stdin[3].id@", "result": {"stopReason": "end_turn"}}
+    },
+    {"dir": "stdin", "json": {"wait": "until the daemon closes stdin"}}
+  ],
+  "exit": 0
+}

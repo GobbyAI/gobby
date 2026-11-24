@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_send_to_cli_session",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "WS message send_to_cli_session",
+  "invocation": {"frames": ["{\"type\": \"send_to_cli_session\", \"session_id\": \"@session_id:observed@\", \"content\": \"Synthetic web message.\", \"client_message_id\": \"chat-ws-client-message\"}"], "until": {"type": "send_to_cli_session_result"}},
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "observed", "agent": "synthetic-observed"}}
+  ],
+  "db_delta": [
+    {
+      "table": "inter_session_messages",
+      "key": ["id"],
+      "columns": ["id", "from_session", "to_session", "content", "message_type", "delivered_at"],
+      "normalizers": {"id": "uuid_ordinal", "from_session": "uuid_ordinal", "to_session": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal",
+    "/response/1/message_id": "uuid_ordinal",
+    "/response/1/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

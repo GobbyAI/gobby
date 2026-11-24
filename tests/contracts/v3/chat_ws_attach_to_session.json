@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_attach_to_session",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fb1076401280d0d6256fb5f1fcb3d777eef98b78"
+  ],
+  "ledger_key": "WS message attach_to_session",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"attach_to_session\", \"session_id\": \"@session_id:observed@\"}"
+    ],
+    "until": {
+      "type": "attach_to_session_result"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "observed",
+        "agent": "synthetic-observed"
+      }
+    }
+  ],
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"agent_name\":null,\"agent_run_id\":null,\"can_proxy_attach\":false,\"chat_mode\":\"plan\",\"context_usage_confidence\":null,\"context_usage_ratio\":null,\"context_usage_source\":null,\"context_used_tokens\":null,\"context_window\":null,\"external_id\":\"chat_ws_attach_to_session/observed\",\"git_branch\":null,\"last_completion_output_tokens\":null,\"last_prompt_cache_creation_tokens\":null,\"last_prompt_cache_read_tokens\":null,\"last_prompt_input_tokens\":null,\"last_prompt_uncached_input_tokens\":null,\"messages\":[],\"model\":null,\"reasoning_effort\":null,\"ref\":\"chat_ws_attach_to_session#1\",\"session_id\":\"@uuid:2@\",\"session_type\":\"terminal\",\"source\":\"claude\",\"status\":\"active\",\"total_count\":0,\"type\":\"attach_to_session_result\",\"usage_cache_creation_tokens\":0,\"usage_cache_read_tokens\":0,\"usage_input_tokens\":0,\"usage_output_tokens\":0,\"workflow_name\":null}"
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal",
+    "/response/1/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

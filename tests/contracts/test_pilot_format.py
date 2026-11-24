@@ -544,8 +544,12 @@ BAD_PILOT_SHAPES: dict[str, Any] = {
 
 
 def test_loader_and_applier_agree_on_the_startup_key_set() -> None:
+    from tests.contracts.recorder_v3_agents import FAKE_AGENTS_KEY
+    from tests.contracts.recorder_v3_stores import ENGINES_KEY
+
     landed = {"config", "channels", "secrets"}
-    expected = landed | recorder_v3_startup.PILOT_STARTUP_KEYS
+    run = {ENGINES_KEY, FAKE_AGENTS_KEY}
+    expected = landed | recorder_v3_startup.PILOT_STARTUP_KEYS | run
     assert corpus_v3.STARTUP_KEYS == expected, (
         f"the loader keys {sorted(corpus_v3.STARTUP_KEYS)} differ from {sorted(expected)}"
     )

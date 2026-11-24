@@ -29,12 +29,16 @@ from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.local_token import read_managed_signing_key
 from tests.contracts.comms.fake_edge import FakeEdge
+from tests.contracts.recorder_v3_agents import (
+    FAKE_AGENTS_KEY,
+    apply_run_startup,
+    await_back_notice,
+)
 from tests.contracts.recorder_v3_isolation import (
     isolated_daemon_env,
     prebuild_native_bin,
     start_isolated_daemon,
 )
-from tests.contracts.recorder_v3_startup import apply_family_startup
 from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
@@ -335,7 +339,7 @@ def isolated_daemon(
         # first case and the daemon reads the same key rather than creating one.
         read_managed_signing_key(home / "bootstrap.yaml")
         if startup is not None:
-            apply_family_startup(
+            apply_run_startup(
                 startup,
                 database=database,
                 home=home,
@@ -368,6 +372,8 @@ def isolated_daemon(
                 if edge is None:
                     raise RecorderDaemonError("a startup channel needs a provider edge")
                 _await_live_channel(daemon, edge)
+            if startup is not None and startup.get(FAKE_AGENTS_KEY):
+                await_back_notice(home)
             yield daemon
     finally:
         if database is not None:

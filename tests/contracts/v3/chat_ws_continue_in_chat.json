@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_continue_in_chat",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:fb1076401280d0d6256fb5f1fcb3d777eef98b78"
+  ],
+  "ledger_key": "WS message continue_in_chat",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"continue_in_chat\", \"source_session_id\": \"@session_id:source@\", \"conversation_id\": \"chat-ws-continued\"}"
+    ],
+    "until": {
+      "type": "session_continued"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "source",
+        "agent": "synthetic-source"
+      }
+    }
+  ],
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"conversation_id\":\"@uuid:2@\",\"mode\":\"plan\",\"reason\":\"session_restored\",\"type\":\"mode_changed\"}",
+    "{\"chat_mode\":\"plan\",\"conversation_id\":\"@uuid:2@\",\"db_session_id\":\"@uuid:2@\",\"model\":null,\"reasoning_effort\":null,\"ref\":\"chat_ws_continue_in_chat#1\",\"resume_notice\":null,\"resumed\":true,\"session_type\":\"web_chat\",\"source\":\"claude\",\"source_session_id\":\"@uuid:2@\",\"status\":\"active\",\"type\":\"session_continued\"}"
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_type",
+        "status",
+        "source"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "session_type",
+            "before": "terminal",
+            "after": "web_chat"
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal",
+    "/response/1/conversation_id": "uuid_ordinal",
+    "/response/2/conversation_id": "uuid_ordinal",
+    "/response/2/db_session_id": "uuid_ordinal",
+    "/response/2/source_session_id": "uuid_ordinal"
+  },
+  "mask": []
+}
