@@ -11,7 +11,10 @@ The plugin observes pytest-timeout's own timer hooks, so marker limits, ``func_o
 either timeout method are honoured as configured. Without pytest-timeout, or with no timer
 armed for the running test, the helper does nothing.
 
-PYTEST_DONT_REWRITE
+PYTEST_DONT_REWRITE: a conftest that imports a build helper before it registers this plugin
+has already imported this module, so pytest cannot rewrite it and would warn "Module already
+imported so cannot be rewritten"; this token opts the module out of rewriting, which it does
+not need because it holds no assertions.
 """
 
 from __future__ import annotations

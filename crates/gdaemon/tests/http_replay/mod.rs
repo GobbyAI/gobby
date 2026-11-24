@@ -30,8 +30,9 @@ mod summary;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use backend::{Backends, WsHop, start_listener, start_ws_hop};
+use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
 use compare::{comparison_document, first_difference, normalized_document};
 use corpus::{Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects};
 use db_delta::{DeltaError, Row, table_delta};
@@ -98,6 +99,9 @@ pub struct Transports {
     /// Bytes the WS client sends on the same connection after the stub's reply. Empty for the
     /// recording.
     pub ws_after_reply: Vec<u8>,
+    /// The wait between reading the stub's reply and writing `ws_after_reply`. Zero for the
+    /// recording.
+    pub ws_after_reply_delay: Duration,
     /// The backend an HTTP or MCP case is proxied to in place of the recording's stub, when set.
     pub http_backend: Option<std::net::SocketAddr>,
 }
@@ -110,6 +114,7 @@ impl Transports {
             ws_reply: None,
             ws_hop: None,
             ws_after_reply: Vec::new(),
+            ws_after_reply_delay: Duration::ZERO,
             http_backend: None,
         }
     }
@@ -282,12 +287,14 @@ async fn observe_request(
 ) -> Result<Observation, DriverError> {
     let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
     let request = &request;
-    let target = if let Some(backend) = backend {
-        backend
+    let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
+    let (target, recorded) = if let Some(backend) = backend {
+        (backend, None)
     } else if case.backend == "up" {
-        differential::recorded_target(&expanded(recording, window)).await
+        let recorded = differential::recorded_target_task(&expanded(recording, window)).await;
+        (recorded.addr, Some(recorded))
     } else {
-        crate::common::refused_addr().await
+        (crate::common::refused_addr().await, None)
     };
     // A backend case is sent to the backend listener itself; every other case enters through
     // the front door, which proxies its family to the backend.
@@ -295,11 +302,13 @@ async fn observe_request(
         target
     } else {
         let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
-        start_listener(FAMILIES, &backends, target, home).await
+        let (addr, task) = start_listener_task(FAMILIES, &backends, target, home).await;
+        leg.0.push(task);
+        addr
     };
-    let (status, headers, body) = send_request(addr, request, case.cors_headers)
-        .await
-        .map_err(DriverError::Differential)?;
+    let sent = send_request(addr, request, case.cors_headers).await;
+    leg.stop(recorded).await.map_err(DriverError::Io)?; // A target's serve error fails the leg.
+    let (status, headers, body) = sent.map_err(DriverError::Differential)?;
     // An MCP recording is the JSON-RPC body alone, so its observation is that body; an HTTP
     // recording is the status, the allowlisted headers and the body.
     let response = match case.kind {
@@ -374,6 +383,7 @@ async fn observe_ws(
     .await
     .map_err(|_| shape("the WS reply timed out"))?;
     if !transports.ws_after_reply.is_empty() {
+        tokio::time::sleep(transports.ws_after_reply_delay).await;
         tokio::time::timeout(
             TIMEOUT,
             tokio::io::AsyncWriteExt::write_all(&mut stream, &transports.ws_after_reply),
@@ -383,13 +393,21 @@ async fn observe_ws(
         .map_err(DriverError::Io)?;
     }
     read_until_close(&mut stream, &mut received).await?;
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(stream);
+    // Neither bound's error may read as the refusal below: each names its bound instead.
+    let unfinished = format!("the WS backend's capture did not end within {TIMEOUT:?}");
+    let dropped = format!(
+        "the WS backend dropped its capture: the client's stream stayed open past {TIMEOUT:?} \
+         or the read failed"
+    );
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
-        .map_err(|_| shape("the WS backend did not report its client leg"))?
-        .map_err(|_| shape("the WS backend's capture was dropped"))?;
-    // The backend's capture holds the client bytes it read up to the end of the client leg or its
-    // quiet window. A rewritten invocation, or a frame the client sent after the reply that arrived
-    // inside that window, is a failed replay.
+        .map_err(|_| shape(unfinished))?
+        .map_err(|_| shape(dropped))?;
+    // The backend's capture holds every client byte it read up to the end of the client leg. A
+    // rewritten invocation, or a frame the client sent after the reply however late, is a failed
+    // replay.
     if capture.received != client {
         return Err(shape("client leg changed the invocation frames"));
     }

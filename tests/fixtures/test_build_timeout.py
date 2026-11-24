@@ -82,6 +82,31 @@ def test_sleeps_past_the_limit():
 """
 
 
+BUILT_MARKER = "built.marker"
+
+_REARM_TEST = f"""
+import json
+import subprocess
+import time
+from pathlib import Path
+
+from tests.fixtures import gdaemon_binary
+
+
+def test_overruns_after_a_build(monkeypatch, tmp_path):
+    artifact = tmp_path / "gdaemon"
+    line = json.dumps({{"reason": "compiler-artifact", "executable": str(artifact)}})
+
+    def fast_cargo(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout=line + "\\n", stderr="")
+
+    monkeypatch.setattr(gdaemon_binary.subprocess, "run", fast_cargo)
+    assert gdaemon_binary.build_checkout_gdaemon(tmp_path, {{}}, "gdaemon") == artifact
+    Path("{BUILT_MARKER}").write_text("built")
+    time.sleep({BUILD_SECONDS})
+"""
+
+
 @pytest.fixture
 def inner(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.Pytester:
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
@@ -91,7 +116,10 @@ def inner(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.
     pytester.makeini(f"[pytest]\ntimeout = {TEST_TIMEOUT_SECONDS}\ntimeout_method = thread\n")
     pytester.makeconftest(_INNER_CONFTEST)
     pytester.makepyfile(
-        test_gdaemon=_GDAEMON_TEST, test_native=_NATIVE_TEST, test_unrelated=_UNRELATED_TEST
+        test_gdaemon=_GDAEMON_TEST,
+        test_native=_NATIVE_TEST,
+        test_unrelated=_UNRELATED_TEST,
+        test_rearm=_REARM_TEST,
     )
     return pytester
 
@@ -130,3 +158,16 @@ def test_a_native_build_in_the_test_body_outlasting_the_test_timeout_passes(
     assert result.ret == 0, _output(result)[-2000:]
     result.assert_outcomes(passed=1)
     _assert_unrelated_test_still_times_out(inner)
+
+
+def test_a_test_that_overruns_its_limit_after_a_build_still_times_out(
+    inner: pytest.Pytester,
+) -> None:
+    # The build lifts the limit only while it runs; the timer is armed again afterwards, so
+    # the test's own overrun past its limit still ends it.
+    result = _run(inner, "test_rearm.py")
+    assert (inner.path / BUILT_MARKER).is_file(), (
+        f"the build did not finish before the overrun: {_output(result)[-2000:]}"
+    )
+    assert result.ret != 0, f"the overrun after a build passed: {_output(result)[-2000:]}"
+    assert "Timeout" in _output(result), _output(result)[-2000:]

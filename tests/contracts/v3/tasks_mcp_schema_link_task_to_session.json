@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_link_task_to_session",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "link_task_to_session",
+      "project_id": "0acf25df-de4b-5ed8-9878-20e052b12075"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"link_task_to_session\",\n    \"description\": \"Link a task to a session. Accepts #N, N, UUID, or prefix for session_id.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID\"\n        },\n        \"session_id\": {\n          \"type\": \"string\",\n          \"description\": \"Session reference (accepts #N, N, UUID, or prefix)\",\n          \"default\": null\n        },\n        \"action\": {\n          \"type\": \"string\",\n          \"description\": \"Relationship type (worked_on, discovered, mentioned, closed, reviewing). Reviewing replaces the caller reviewer seat's assignment.\",\n          \"default\": \"worked_on\"\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "link_task_to_session",
+          "description": "Link a task to a session. Accepts #N, N, UUID, or prefix for session_id.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"
+              },
+              "session_id": {
+                "type": "string",
+                "description": "Session reference (accepts #N, N, UUID, or prefix)",
+                "default": null
+              },
+              "action": {
+                "type": "string",
+                "description": "Relationship type (worked_on, discovered, mentioned, closed, reviewing). Reviewing replaces the caller reviewer seat's assignment.",
+                "default": "worked_on"
+              }
+            },
+            "required": [
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

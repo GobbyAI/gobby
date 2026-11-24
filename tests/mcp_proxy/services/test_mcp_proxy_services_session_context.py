@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -11,6 +12,7 @@ from gobby.mcp_proxy.services.session_context import (
     should_synthesize_direct_after_tool,
 )
 from gobby.storage.projects import CHECKOUT_FREE_PROJECT_IDS
+from gobby.storage.workspace_machine_scope import MachineOwnershipMismatchError
 
 pytestmark = pytest.mark.unit
 
@@ -148,6 +150,39 @@ def test_resolve_tool_event_context_accepts_primary_session_workspace() -> None:
     assert cwd == "/tmp/main"
     assert project_id == "project-1"
     assert metadata["project_path"] == "/tmp/main"
+
+
+def test_resolve_tool_event_context_builds_for_a_foreign_machine_session() -> None:
+    """A session of another machine has no local checkout; the event builds without one."""
+    session = SimpleNamespace(
+        source="codex",
+        project_id="project-1",
+        machine_id="00000000-0000-4000-8000-0000000009f1",
+        workspace_path=None,
+        external_id="external-1",
+    )
+    session_storage = MagicMock()
+    session_storage.get.return_value = session
+    hook_manager = SimpleNamespace(_session_manager=session_storage)
+    outcome: tuple[Any, ...] | None = None
+    refusal: MachineOwnershipMismatchError | None = None
+
+    with patch(
+        "gobby.utils.project_context.get_project_context",
+        return_value={"project_path": "/tmp/main", "id": "project-main"},
+    ):
+        try:
+            outcome = resolve_tool_event_context(_Service(hook_manager), "session-1")
+        except MachineOwnershipMismatchError as exc:
+            refusal = exc
+
+    assert refusal is None, f"tool event context raised: {refusal}"
+    assert outcome is not None
+    _hook, _storage, returned_session, _source, metadata, cwd, project_id = outcome
+    assert returned_session is session
+    assert cwd == "/tmp/main"
+    assert project_id == "project-main"
+    assert metadata["external_id"] == "external-1"
 
 
 @pytest.mark.parametrize("sentinel_project_id", sorted(CHECKOUT_FREE_PROJECT_IDS))

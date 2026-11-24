@@ -1,0 +1,191 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_set_artifact",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "set_artifact",
+      "project_id": "73a4c64d-cfd9-556c-9e1f-914e4dc046d6"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"set_artifact\",\n    \"description\": \"Set one task artifact pointer field. Caller permissions are declared in policy.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"x-artifact-fields\": {\n        \"base_commit_sha\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"clone_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"clone_path\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"expansion_attempts\": {\n          \"type\": [\n            \"integer\",\n            \"null\"\n          ]\n        },\n        \"expansion_run_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"integration_branch\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"integration_clone_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"integration_workspace_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_enhancement_converged\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_enhancement_rounds\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_enhancement_rounds_completed\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_file_hash\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_file_path\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"target_branch\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"worktree_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"worktree_path\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        }\n      },\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N, path, or UUID\"\n        },\n        \"field\": {\n          \"type\": \"string\",\n          \"description\": \"Artifact field to set\",\n          \"enum\": [\n            \"base_commit_sha\",\n            \"clone_id\",\n            \"clone_path\",\n            \"expansion_attempts\",\n            \"expansion_run_id\",\n            \"integration_branch\",\n            \"integration_clone_id\",\n            \"integration_workspace_id\",\n            \"plan_enhancement_converged\",\n            \"plan_enhancement_rounds\",\n            \"plan_enhancement_rounds_completed\",\n            \"plan_file_hash\",\n            \"plan_file_path\",\n            \"target_branch\",\n            \"worktree_id\",\n            \"worktree_path\"\n          ]\n        },\n        \"value\": {\n          \"description\": \"Artifact value; null clears the field\",\n          \"anyOf\": [\n            {\n              \"type\": \"string\"\n            },\n            {\n              \"type\": \"integer\"\n            },\n            {\n              \"type\": \"null\"\n            }\n          ]\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"field\",\n        \"value\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "set_artifact",
+          "description": "Set one task artifact pointer field. Caller permissions are declared in policy.",
+          "inputSchema": {
+            "type": "object",
+            "x-artifact-fields": {
+              "base_commit_sha": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "clone_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "clone_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expansion_attempts": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "expansion_run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "integration_branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "integration_clone_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "integration_workspace_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_enhancement_converged": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_enhancement_rounds": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_enhancement_rounds_completed": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_file_hash": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_file_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N, path, or UUID"
+              },
+              "field": {
+                "type": "string",
+                "description": "Artifact field to set",
+                "enum": [
+                  "base_commit_sha",
+                  "clone_id",
+                  "clone_path",
+                  "expansion_attempts",
+                  "expansion_run_id",
+                  "integration_branch",
+                  "integration_clone_id",
+                  "integration_workspace_id",
+                  "plan_enhancement_converged",
+                  "plan_enhancement_rounds",
+                  "plan_enhancement_rounds_completed",
+                  "plan_file_hash",
+                  "plan_file_path",
+                  "target_branch",
+                  "worktree_id",
+                  "worktree_path"
+                ]
+              },
+              "value": {
+                "description": "Artifact value; null clears the field",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "task_id",
+              "field",
+              "value"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

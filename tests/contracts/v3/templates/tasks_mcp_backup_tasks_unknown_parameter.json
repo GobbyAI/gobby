@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_backup_tasks_unknown_parameter",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "ledger_key": "MCP gobby-tasks:backup_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "backup_tasks",
+    "arguments": {"synthetic_flag": true}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "writer", "agent": "synthetic-plain"}}
+  ],
+  "mask": []
+}

@@ -207,17 +207,40 @@ def _build_native_members() -> tuple[Path, ...]:
     return artifacts
 
 
-def prebuild_native_bin(run_root: Path) -> Path:
-    """Build the native members from this checkout and copy them under ``run_root``."""
+_IDENTITY_STAMPS: dict[tuple[str, int, int], bytes] = {}
+
+
+def _identity_stamp(artifact: Path, copy: Path) -> bytes:
+    """The identity stamp of ``copy``, a byte-identical copy of the cargo ``artifact``.
+
+    The probe runs once per process for each build of the artifact: a copy carries the
+    artifact's size and modification time, so a rebuilt artifact is probed again. A failed
+    probe raises and is never remembered.
+    """
     from gobby.storage.schema_identity_pin import probe_identity, stamp_bytes
+
+    stat = copy.stat()
+    key = (str(artifact), stat.st_size, stat.st_mtime_ns)
+    if key not in _IDENTITY_STAMPS:
+        _IDENTITY_STAMPS[key] = stamp_bytes(probe_identity(copy))
+    return _IDENTITY_STAMPS[key]
+
+
+def prebuild_native_bin(run_root: Path) -> Path:
+    """Build the native members from this checkout and copy them under ``run_root``.
+
+    Every run gets its own copies and stamp; the build and the identity probe run once per
+    process (see ``_build_native_members`` and ``_identity_stamp``).
+    """
     from gobby.utils.native_bin import IDENTITY_STAMP_NAME
 
     bin_dir = run_root / NATIVE_BIN_NAME
     bin_dir.mkdir(parents=True, exist_ok=True)
-    for artifact in _build_native_members():
-        shutil.copy2(artifact, bin_dir / artifact.name)
-    gdaemon = bin_dir / "gdaemon"
-    (bin_dir / IDENTITY_STAMP_NAME).write_bytes(stamp_bytes(probe_identity(gdaemon)))
+    artifacts = {artifact.name: artifact for artifact in _build_native_members()}
+    for name, artifact in artifacts.items():
+        shutil.copy2(artifact, bin_dir / name)
+    stamp = _identity_stamp(artifacts["gdaemon"], bin_dir / "gdaemon")
+    (bin_dir / IDENTITY_STAMP_NAME).write_bytes(stamp)
     return bin_dir
 
 
