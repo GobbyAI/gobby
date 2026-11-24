@@ -34,6 +34,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+use super::differential::RecordedTarget;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The answer of the test-only family's one native route.
 const NATIVE_ANSWER: &str = "native-answer";
@@ -154,6 +156,18 @@ pub async fn start_listener_task(
 /// connection still open when the process exits is closed from both ends at once, which leaves
 /// its ports in TIME_WAIT).
 pub struct Leg(pub Vec<JoinHandle<()>>);
+
+impl Leg {
+    /// Stop the leg's tasks, then `target`: the listener's proxy pool hangs up first, so the
+    /// target's connections close, and a serve error of one of them fails the leg.
+    pub async fn stop(self, target: Option<RecordedTarget>) -> std::io::Result<()> {
+        drop(self);
+        match target {
+            Some(target) => target.stop().await,
+            None => Ok(()),
+        }
+    }
+}
 
 impl Drop for Leg {
     fn drop(&mut self) {

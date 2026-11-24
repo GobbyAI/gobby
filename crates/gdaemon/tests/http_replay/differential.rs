@@ -31,6 +31,7 @@ use hyper::{Request, Response};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::common::{close_read_client, serve_http1};
@@ -239,16 +240,71 @@ pub fn record_line(case: &Case, verdict: &Verdict) -> Value {
     })
 }
 
-/// A stub backend that answers every request with the status, content type and body of
-/// `recorded`, a v2 or v3 `response` object. This is test scaffolding, not the behaviour under
-/// test, so it is real.
-pub async fn recorded_target(recorded: &Value) -> SocketAddr {
-    recorded_target_task(recorded).await.0
+/// A served stub target: its address, the task that accepts its connections, and the serve
+/// result of each connection. Dropping it stops accepting; [`RecordedTarget::stop`] also waits
+/// for every connection to close and reports the first serve error.
+pub struct RecordedTarget {
+    pub addr: SocketAddr,
+    accept: JoinHandle<()>,
+    /// Each connection task sends its serve error. The channel closes once the accept task and
+    /// every connection task it spawned are gone.
+    errors: mpsc::UnboundedReceiver<std::io::Error>,
 }
 
-/// As [`recorded_target`], and also returns the task that accepts connections, so a caller
-/// that starts many targets can stop each one.
-pub async fn recorded_target_task(recorded: &Value) -> (SocketAddr, JoinHandle<()>) {
+impl RecordedTarget {
+    /// Stop accepting, wait for every connection to close, and return the first serve error.
+    /// A connection still open after [`TIMEOUT`] is an error too.
+    pub async fn stop(mut self) -> std::io::Result<()> {
+        self.accept.abort();
+        match tokio::time::timeout(TIMEOUT, self.errors.recv()).await {
+            Ok(None) => Ok(()),
+            Ok(Some(error)) => Err(error),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the recorded target's connections did not close in time",
+            )),
+        }
+    }
+}
+
+impl Drop for RecordedTarget {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// Accept connections on `listener` and serve each with `serve` in its own task, whose error
+/// is sent to the target's channel instead of being lost in a task nobody awaits.
+fn spawn_target<F, Fut>(listener: tokio::net::TcpListener, serve: F) -> RecordedTarget
+where
+    F: Fn(TcpStream) -> Fut + Send + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    let addr = local_addr(&listener).expect("recorded target addr");
+    let (sender, errors) = mpsc::unbounded_channel();
+    let accept = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let sender = sender.clone();
+            let served = serve(stream);
+            tokio::spawn(async move {
+                if let Err(error) = served.await {
+                    let _ = sender.send(error);
+                }
+            });
+        }
+    });
+    RecordedTarget {
+        addr,
+        accept,
+        errors,
+    }
+}
+
+/// A stub backend that answers every request with the status, content type and body of
+/// `recorded`, a v2 or v3 `response` object. This is test scaffolding, not the behaviour under
+/// test, so it is real. The caller stops it, so a caller that starts many targets can stop each
+/// one, and a connection that fails to serve or close fails the caller's leg.
+pub async fn recorded_target_task(recorded: &Value) -> RecordedTarget {
     let status = u16::try_from(recorded["status"].as_u64().expect("recorded status"))
         .expect("status fits u16");
     let content_type = recorded["headers"]["content-type"]
@@ -272,35 +328,27 @@ pub async fn recorded_target_task(recorded: &Value) -> (SocketAddr, JoinHandle<(
         body => serde_json::to_vec(body).expect("serialize recorded body"),
     };
     let listener = bind_loopback(0).await.expect("bind recorded target");
-    let addr = local_addr(&listener).expect("recorded target addr");
-    let task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+    spawn_target(listener, move |stream| {
+        let headers = headers.clone();
+        let body = body.clone();
+        let service = service_fn(move |request: Request<Incoming>| {
             let headers = headers.clone();
             let body = body.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |request: Request<Incoming>| {
-                    let headers = headers.clone();
-                    let body = body.clone();
-                    async move {
-                        let _ = request.into_body().collect().await;
-                        let mut response = Response::builder().status(status);
-                        for (name, value) in &headers {
-                            response = response.header(name.as_str(), value.as_str());
-                        }
-                        Ok::<_, Infallible>(
-                            response
-                                .body(Full::new(Bytes::from(body)))
-                                .expect("recorded response"),
-                        )
-                    }
-                });
-                serve_http1(stream, service)
-                    .await
-                    .expect("close the recorded target's connection");
-            });
-        }
-    });
-    (addr, task)
+            async move {
+                let _ = request.into_body().collect().await;
+                let mut response = Response::builder().status(status);
+                for (name, value) in &headers {
+                    response = response.header(name.as_str(), value.as_str());
+                }
+                Ok::<_, Infallible>(
+                    response
+                        .body(Full::new(Bytes::from(body)))
+                        .expect("recorded response"),
+                )
+            }
+        });
+        serve_http1(stream, service)
+    })
 }
 
 fn shape(detail: impl Into<String>) -> DifferentialError {
@@ -659,7 +707,8 @@ mod tests {
     async fn health_native_leg_falls_through_when_the_backend_is_up() {
         let case = v2_case("health_ok.json");
         let recorded = case.response.clone().expect("recorded response");
-        let target = recorded_target(&recorded).await;
+        let recorded_target = recorded_target_task(&recorded).await;
+        let target = recorded_target.addr;
         let home = tempfile::tempdir().expect("home");
         let proxy = run_leg(
             &case,
@@ -693,6 +742,31 @@ mod tests {
             verdict_lines(home.path())[0]["outcome"],
             "native-fallthrough"
         );
+        recorded_target
+            .stop()
+            .await
+            .expect("the recorded target closes its connections");
+    }
+
+    #[tokio::test]
+    async fn a_serve_error_in_the_recorded_target_fails_its_leg() {
+        let listener = bind_loopback(0).await.expect("bind the target");
+        let target = spawn_target(listener, |stream| async move {
+            drop(stream);
+            Err(std::io::Error::other("injected serve error"))
+        });
+        let mut stream = TcpStream::connect(target.addr).await.expect("connect");
+        let mut raw = Vec::new();
+        // The end of stream shows the connection was accepted and served.
+        tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut raw))
+            .await
+            .expect("the target closes in time")
+            .expect("read to the end");
+        let error = Leg(Vec::new())
+            .stop(Some(target))
+            .await
+            .expect_err("a serve error fails the leg");
+        assert_eq!(error.to_string(), "injected serve error");
     }
 
     #[tokio::test]

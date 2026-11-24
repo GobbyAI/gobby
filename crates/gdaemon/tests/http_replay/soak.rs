@@ -261,15 +261,16 @@ impl Soak<'_> {
         let Some(recorded) = case.response.as_ref() else {
             return Err(leg_error("the case has no recorded response".to_owned()));
         };
-        let (proxied, proxied_task) = recorded_target_task(recorded).await;
+        let proxied = recorded_target_task(recorded).await;
         let backends = Backends::new([(case.family.as_str(), RouteBackend::Compare)]);
         let (addr, listener_task) =
-            start_listener_task(self.families, &backends, proxied, home).await;
-        let _leg = Leg(vec![proxied_task, listener_task]);
-        send(addr, &method(case), &target(case))
+            start_listener_task(self.families, &backends, proxied.addr, home).await;
+        let leg = Leg(vec![listener_task]);
+        let sent = send(addr, &method(case), &target(case)).await;
+        leg.stop(Some(proxied))
             .await
-            .map(|_| ())
-            .map_err(leg_error)
+            .map_err(|error| leg_error(format!("the recorded target: {error}")))?;
+        sent.map(|_| ()).map_err(leg_error)
     }
 }
 
@@ -686,14 +687,17 @@ async fn a_soak_case_leaves_no_loopback_port_in_time_wait() {
     let (scored, _) = partition(&cases, FAMILIES);
     let case = scored.first().expect("a scored case");
     let recorded = case.response.as_ref().expect("a recorded response");
-    let (proxied, proxied_task) = recorded_target_task(recorded).await;
+    let recorded_target = recorded_target_task(recorded).await;
+    let proxied = recorded_target.addr;
     let backends = Backends::new([(case.family.as_str(), RouteBackend::Compare)]);
     let (front, front_task) = start_listener_task(FAMILIES, &backends, proxied, home.path()).await;
-    let leg = Leg(vec![proxied_task, front_task]);
+    let leg = Leg(vec![front_task]);
     let (_, _, client) = send(front, &method(case), &target(case))
         .await
         .expect("send the case");
-    drop(leg);
+    leg.stop(Some(recorded_target))
+        .await
+        .expect("the recorded target closes its connections");
     let held = held_ports(&[front.port(), proxied.port(), client.port()]).await;
     assert!(
         held.is_empty(),
@@ -707,9 +711,10 @@ async fn the_recorded_target_resets_a_connection_its_client_hung_up_first() {
     // The front door's proxy pool keeps its backend connection alive and hangs up first, which
     // would leave the pool's own port in TIME_WAIT.
     let recorded = json!({"status": 200, "headers": {"content-type": "text/plain"}, "body": "ok"});
-    let (target, task) = recorded_target_task(&recorded).await;
-    let _target = Leg(vec![task]);
-    let mut stream = TcpStream::connect(target).await.expect("connect");
+    let recorded_target = recorded_target_task(&recorded).await;
+    let mut stream = TcpStream::connect(recorded_target.addr)
+        .await
+        .expect("connect");
     let client = stream.local_addr().expect("client addr");
     stream
         .write_all(b"GET /probe HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -735,4 +740,8 @@ async fn the_recorded_target_resets_a_connection_its_client_hung_up_first() {
         "the client's port {} was still held 2 s after it hung up",
         client.port()
     );
+    recorded_target
+        .stop()
+        .await
+        .expect("the recorded target closes the connection");
 }

@@ -287,15 +287,14 @@ async fn observe_request(
 ) -> Result<Observation, DriverError> {
     let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
     let request = &request;
-    let mut leg = Leg(Vec::new()); // Stops the case's stub and listener when it drops.
-    let target = if let Some(backend) = backend {
-        backend
+    let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
+    let (target, recorded) = if let Some(backend) = backend {
+        (backend, None)
     } else if case.backend == "up" {
-        let (addr, task) = differential::recorded_target_task(&expanded(recording, window)).await;
-        leg.0.push(task);
-        addr
+        let recorded = differential::recorded_target_task(&expanded(recording, window)).await;
+        (recorded.addr, Some(recorded))
     } else {
-        crate::common::refused_addr().await
+        (crate::common::refused_addr().await, None)
     };
     // A backend case is sent to the backend listener itself; every other case enters through
     // the front door, which proxies its family to the backend.
@@ -307,9 +306,9 @@ async fn observe_request(
         leg.0.push(task);
         addr
     };
-    let (status, headers, body) = send_request(addr, request, case.cors_headers)
-        .await
-        .map_err(DriverError::Differential)?;
+    let sent = send_request(addr, request, case.cors_headers).await;
+    leg.stop(recorded).await.map_err(DriverError::Io)?; // A target's serve error fails the leg.
+    let (status, headers, body) = sent.map_err(DriverError::Differential)?;
     // An MCP recording is the JSON-RPC body alone, so its observation is that body; an HTTP
     // recording is the status, the allowlisted headers and the body.
     let response = match case.kind {
