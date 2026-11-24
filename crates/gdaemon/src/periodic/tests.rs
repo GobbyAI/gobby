@@ -63,6 +63,9 @@ struct FakeState {
     schedule: Option<Value>,
     scripts: HashMap<(String, u32), SegScript>,
     refuse_start: HashMap<String, String>,
+    /// Keyed by `(op, group)`: the op is answered with a `refused` result carrying the reason,
+    /// the shape the worker's runner returns.
+    reply_refusals: HashMap<(&'static str, String), String>,
     frames: Vec<Frame>,
     /// `periodic.start` answers `Busy` before this time.
     busy_until: Option<Instant>,
@@ -90,6 +93,11 @@ impl FakeState {
             deadline_ms: None,
             bound_natives: Vec::new(),
         });
+    }
+
+    fn reply_refusal(&self, op: &'static str, group: &str) -> Option<Value> {
+        let reason = self.reply_refusals.get(&(op, group.to_owned()))?;
+        Some(json!({"status": "refused", "reason": reason}))
     }
 
     /// The reply the worker gives at `now`, and how long it takes to come back.
@@ -127,6 +135,9 @@ impl FakeState {
                 if let Some(reason) = self.refuse_start.get(group) {
                     return Err(PortError::Refused(reason.clone()));
                 }
+                if let Some(reply) = self.reply_refusal("periodic.start", group) {
+                    return Ok((Some(reply), Duration::ZERO));
+                }
                 let script = self
                     .scripts
                     .get(&(group.clone(), *segment))
@@ -151,6 +162,9 @@ impl FakeState {
                 segment,
             } => {
                 self.frame("periodic.poll", group, attempt, Some(*segment));
+                if let Some(reply) = self.reply_refusal("periodic.poll", group) {
+                    return Ok((Some(reply), Duration::ZERO));
+                }
                 let Some(running) = self.running.get(group) else {
                     return Err(PortError::Refused("stale_segment".to_owned()));
                 };
@@ -944,6 +958,48 @@ async fn refused_start_disables_the_group_for_the_generation() {
         Some((false, Some("refused:out_of_order".to_owned()))),
         "the group is disabled with the refusal reason"
     );
+}
+
+/// The worker's runner returns a refusal as a `refused` result, not as a port error: either
+/// reply disables the group with the worker's own reason.
+#[tokio::test(start_paused = true)]
+async fn a_refused_result_disables_the_group_with_its_reason() {
+    for (op, reason) in [
+        ("periodic.start", "out_of_order"),
+        ("periodic.poll", "stale_segment"),
+    ] {
+        let registry = Arc::new(Registry::new(vec![group("alpha", vec![python("a")])]));
+        let worker = FakeWorker::scheduling(&[("alpha", 0, &["python"])]);
+        worker.with(|state| {
+            state
+                .reply_refusals
+                .insert((op, "alpha".to_owned()), reason.to_owned())
+        });
+        worker.script(
+            "alpha",
+            0,
+            SegScript {
+                next_delay: 10 * SECOND,
+                ..SegScript::default()
+            },
+        );
+        let handle = driver(&registry);
+        attach(&handle, GENERATION, &worker);
+        // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+        sleep(60 * SECOND).await;
+
+        assert_eq!(
+            worker.starts("alpha").len(),
+            1,
+            "a group refused at {op} is never retried"
+        );
+        let status = registry.statuses().group("alpha").cloned();
+        assert_eq!(
+            status.map(|status| (status.enabled, status.refused)),
+            Some((false, Some(format!("refused:{reason}")))),
+            "a refused result at {op} disables the group with the worker's reason"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

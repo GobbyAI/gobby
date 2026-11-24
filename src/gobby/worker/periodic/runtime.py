@@ -1,13 +1,14 @@
 """The per-generation attempt runner behind ``periodic.schedule``, ``start`` and ``poll``.
 
-One ``AttemptRunner`` serves one worker generation (R4-20, R4-45). Its state per group is the
-current attempt (``<generation>:<group>:<seq>``), the next Python segment, the running segment
-and the retained result of the last finished one. ``start`` begins a segment's task and
-answers ``started`` with the worker's own start wait; it never awaits the segment's body,
-because the worker channel serves one frame at a time. ``poll`` answers ``running`` or the
-retained ``finished``. A stale or out-of-order call is answered with a ``refused`` result
-rather than an exception, because an op exception is ``OpFailed`` and retires the worker
-(R4-42). A step's exception is captured as ``finished`` with ``ok`` false.
+One ``AttemptRunner`` serves one worker generation. Its state per group is the current attempt
+(``<generation>:<group>:<seq>``), the next Python segment, the running segment and the
+retained result of the last finished one. ``start`` begins a segment's task and answers
+``started`` with the worker's own start wait; it never awaits the segment's body, because the
+worker channel serves one frame at a time. ``poll`` answers ``running`` or the retained
+``finished``; the result is retained until the group starts another segment. A stale or
+out-of-order call is answered with a ``refused`` result rather than an exception, because an
+op exception is ``OpFailed`` and retires the worker. A step's exception is captured as
+``finished`` with ``ok`` false.
 
 Every reply is a JSON object whose ``*_ms`` fields are whole integers, as the Rust driver
 reads them with ``as_u64``.

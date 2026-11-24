@@ -1,4 +1,4 @@
-"""First-run rules and segment plans for the periodic groups (R4-21, R4-45).
+"""First-run rules and segment plans for the periodic groups.
 
 A group's first run follows its Python loop's rule: at once, after a fixed delay, or after the
 deterministic maintenance startup offset. A group's segment plan splits its ordered steps at

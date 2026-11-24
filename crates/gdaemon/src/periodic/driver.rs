@@ -447,9 +447,13 @@ struct Iteration {
 
 /// A worker reply to `periodic.start` or `periodic.poll`.
 enum Reply {
-    Started { start_wait: Duration },
+    Started {
+        start_wait: Duration,
+    },
     Running,
     Finished(Finished),
+    /// A refusal the worker's runner returns as a result, with its reason.
+    Refused(String),
 }
 
 struct Finished {
@@ -504,6 +508,7 @@ fn parse_reply(reply: &Value) -> Option<Reply> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         })),
+        "refused" => Some(Reply::Refused(reply.get("reason")?.as_str()?.to_owned())),
         _ => None,
     }
 }
@@ -718,6 +723,7 @@ impl GroupTask {
             Some(Reply::Finished(finished)) => {
                 return self.finished(finished, segment, delivered.dispatched_at);
             }
+            Some(Reply::Refused(reason)) => return Err(Halt::Refused(reason)),
             None => return Err(Halt::Refused("malformed_reply".to_owned())),
         };
 
@@ -738,6 +744,7 @@ impl GroupTask {
                         return self.finished(finished, segment, anchor);
                     }
                     Some(Reply::Running | Reply::Started { .. }) => {}
+                    Some(Reply::Refused(reason)) => return Err(Halt::Refused(reason)),
                     None => return Err(Halt::Refused("malformed_reply".to_owned())),
                 },
                 Some(Err(PortError::Busy)) => {}

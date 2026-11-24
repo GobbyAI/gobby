@@ -1,4 +1,4 @@
-"""The worker's periodic group table, aggregated from the group modules (R4-4, R4-21)."""
+"""The worker's periodic group table, aggregated from the group modules."""
 
 from __future__ import annotations
 

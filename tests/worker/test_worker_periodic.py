@@ -3,11 +3,13 @@
 The ``AttemptRunner`` is driven directly with synthetic groups and a fake monotonic clock, so
 no test sleeps for a cadence. Its start wait is made by a callback that the event loop runs
 before the segment's task begins, which is how a busy worker loop delays a segment in
-production. Two tests go through ``WorkerFacade.handle`` with the allow-listed ops, to pin
-that a refusal and a body failure both come back as results, not as ``op_failed``.
+production. One test checks that the three ops are allow-listed with their parameter
+decoders, and one goes through ``WorkerFacade.handle`` to pin that a refusal and a body
+failure both come back as results, not as ``op_failed``.
 
 Wire shapes are the ones the Rust driver parses (``crates/gdaemon/src/periodic/driver.rs``
-``parse_reply`` and ``admission.rs`` ``parse_schedule``): every ``*_ms`` is a whole integer.
+``parse_reply``, whose ``started``, ``running``, ``finished`` and ``refused`` arms cover every
+reply here, and ``admission.rs`` ``parse_schedule``): every ``*_ms`` is a whole integer.
 """
 
 from __future__ import annotations
@@ -453,6 +455,11 @@ async def test_repeated_start_of_a_completed_segment_returns_the_retained_result
 
 
 async def test_poll_of_a_previous_segment_is_refused(runners: list[AttemptRunner]) -> None:
+    """A result is retained only until the group starts another segment, in any attempt.
+
+    Once segment 2 starts, segment 0's result is no longer retained, so a poll of segment 0 or
+    of the native segment 1 is a poll of a previous segment and is refused.
+    """
     effects, clock, hold = Effects(), FakeClock(), asyncio.Event()
     groups = [
         group(

@@ -1,4 +1,4 @@
-"""Recorder and replayer for the periodic corpus (R4-27), over ``recorder_v3``'s observers.
+"""Recorder and replayer for the periodic corpus, over ``recorder_v3``'s observers.
 
 Recording runs a loop's original body for successive iterations on one retained instance.
 The loop's injected sleep marks the end of each iteration: the recorder takes that

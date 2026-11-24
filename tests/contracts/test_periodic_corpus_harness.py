@@ -1,4 +1,4 @@
-"""Self-test of the periodic corpus harness on a synthetic loop (R4-27).
+"""Self-test of the periodic corpus harness on a synthetic loop.
 
 The synthetic loop keeps state across iterations, as the real loops do: each iteration writes
 the next tally row. The harness records two iterations of the original loop body on one
