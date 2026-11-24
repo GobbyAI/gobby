@@ -5,11 +5,14 @@ its rows or its cases to exist, so none passes on an absent corpus. The routes a
 HTTP keys under /api/code-index/; each has a success case and a failure case recorded on the
 run's own gcode index. The BM25 startup cases read the startup verification from the daemon
 status route: an intact index verifies healthy, and an index the pre-start state removed leaves
-the code-index BM25 service degraded. CLI rows belong to REC-CLI, so the family holds no CLI case.
+the code-index BM25 service degraded. A row the send policy keeps refusal-only owes a failure case
+and an entry in the family's own cannot-record index in place of its success. The operator CLI rows
+are recorded by the CLI family, so this family holds no CLI case.
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 from collections.abc import Mapping
@@ -40,9 +43,11 @@ BM25_CASES: dict[str, tuple[str, bool]] = {
     "healthy": ("code_index_bm25_startup_healthy", True),
     "degraded": ("code_index_bm25_startup_degraded", False),
 }
-# A damaged index needs corruption that state may not produce (R5): a case or a cannot_record.
+# A damaged index needs corruption that pre-start state may not produce: a case or an index entry.
 BM25_REPAIRED_CASE = "code_index_bm25_startup_repaired"
 BM25_REPAIRED_ITEM = "code_index BM25 startup repair of a damaged index"
+# The family pin module, whose CANNOT_RECORD lists {item, reason, owner} for what it cannot record.
+PIN_MODULE = f"{pilot_family.PIN_PACKAGE}.{PIN[0]}"
 
 
 def _rows() -> list[tuple[str, str]]:
@@ -81,6 +86,24 @@ def _policy_blocks(policy: Mapping[str, Any], method: str, route: str) -> set[st
     }
 
 
+def _refusal_only(policy: Mapping[str, Any], method: str, route: str) -> bool:
+    return REFUSAL_ONLY_BLOCK in _policy_blocks(policy, method, route)
+
+
+def _success_item(method: str, route: str) -> str:
+    return f"HTTP {method} {route} success"
+
+
+def _family_cannot_record() -> dict[str, Mapping[str, Any]]:
+    """The family's cannot-record index by item, or empty while the pin module does not exist."""
+    try:
+        module = importlib.import_module(PIN_MODULE)
+    except ModuleNotFoundError:
+        return {}
+    entries = getattr(module, "CANNOT_RECORD", ()) or ()
+    return {str(entry.get("item")): entry for entry in entries if isinstance(entry, Mapping)}
+
+
 def _front_door_http(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         case
@@ -101,17 +124,31 @@ def _verification(case: Mapping[str, Any]) -> Any:
     return code_index.get("verification") if isinstance(code_index, Mapping) else None
 
 
-def test_code_index_rows_are_admitted_for_success_by_the_send_policy() -> None:
-    rows = _rows()
+def test_code_index_rows_are_listed_by_the_send_policy() -> None:
+    _cases()
     policy = pilot_policy.load_policy()
+    missing = [
+        f"{method} {route}"
+        for method, route in [*_rows(), (STATUS_METHOD, STATUS_ROUTE)]
+        if not _policy_blocks(policy, method, route)
+    ]
+    assert not missing, f"code-index rows the send policy does not list: {missing}"
+
+
+def test_refusal_only_code_index_rows_index_their_success_as_cannot_record() -> None:
+    _cases()
+    policy = pilot_policy.load_policy()
+    entries = _family_cannot_record()
     problems: list[str] = []
-    for method, route in [*rows, (STATUS_METHOD, STATUS_ROUTE)]:
-        blocks = _policy_blocks(policy, method, route)
-        if not blocks:
-            problems.append(f"{method} {route}: not listed")
-        elif REFUSAL_ONLY_BLOCK in blocks:
-            problems.append(f"{method} {route}: refusal only")
-    assert not problems, f"code-index rows the send policy does not admit for success: {problems}"
+    for method, route in _rows():
+        if not _refusal_only(policy, method, route):
+            continue
+        entry = entries.get(_success_item(method, route))
+        if entry is None:
+            problems.append(f"{method} {route}: no cannot-record entry")
+        elif not (entry.get("reason") and entry.get("owner")):
+            problems.append(f"{method} {route}: no reason or owner")
+    assert not problems, f"refusal-only code-index rows with no indexed success: {problems}"
 
 
 def test_code_index_family_declared_with_the_code_index_engine() -> None:
@@ -127,19 +164,23 @@ def test_code_index_family_declared_with_the_code_index_engine() -> None:
     assert not wrong, f"{FAMILY} cases outside the family prefix: {wrong}"
 
 
-def test_every_code_index_route_has_a_success_and_a_failure_case() -> None:
+def test_every_code_index_route_has_its_success_and_failure_cases() -> None:
     cases = _front_door_http(_cases())
+    policy = pilot_policy.load_policy()
     missing: list[str] = []
     for method, route in _rows():
         key = f"HTTP {method} {route}"
         outcomes = {pilot_family.succeeded(c) for c in cases if c.get("ledger_key") == key}
-        if outcomes != {True, False}:
-            missing.append(key)
-    assert not missing, f"code-index routes without a success and a failure case: {missing}"
+        owed = {False} if _refusal_only(policy, method, route) else {True, False}
+        if outcomes != owed:
+            missing.append(f"{key}: outcomes {sorted(outcomes)}, owed {sorted(owed)}")
+    assert not missing, f"code-index routes without their success and failure cases: {missing}"
 
 
 def test_code_index_mutation_successes_run_on_their_own_index() -> None:
     cases = _front_door_http(_cases())
+    policy = pilot_policy.load_policy()
+    owed = {route for route in MUTATING_ROUTES if not _refusal_only(policy, "POST", route)}
     mutations = [
         case
         for case in cases
@@ -147,7 +188,7 @@ def test_code_index_mutation_successes_run_on_their_own_index() -> None:
         and any(case.get("ledger_key") == f"HTTP POST {route}" for route in sorted(MUTATING_ROUTES))
     ]
     routes = {str(case["ledger_key"]).split(" ", 2)[2] for case in mutations}
-    assert routes == MUTATING_ROUTES, f"mutating routes with a success case: {sorted(routes)}"
+    assert routes == owed, f"mutating routes with a success case: {sorted(routes)}"
     shared = [
         str(case["name"])
         for case in mutations
@@ -187,15 +228,11 @@ def test_bm25_startup_cases_record_the_status_verification() -> None:
 
 def test_bm25_repair_of_a_damaged_index_is_recorded_or_indexed() -> None:
     cases = _by_name(_cases())
-    entries = [
-        entry
-        for entry in pilot_policy.load_policy().get("cannot_record", [])
-        if isinstance(entry, Mapping) and entry.get("item") == BM25_REPAIRED_ITEM
-    ]
-    assert BM25_REPAIRED_CASE in cases or entries, (
-        "the BM25 repair of a damaged index has neither a case nor a cannot_record entry"
+    entry = _family_cannot_record().get(BM25_REPAIRED_ITEM)
+    assert BM25_REPAIRED_CASE in cases or entry is not None, (
+        "the BM25 repair of a damaged index has neither a case nor a cannot-record entry"
     )
-    for entry in entries:
+    if entry is not None:
         assert entry.get("reason") and entry.get("owner"), f"{BM25_REPAIRED_ITEM}: no owner"
 
 
@@ -205,7 +242,7 @@ def test_code_index_family_records_no_cli_case() -> None:
         for case in _cases()
         if case.get("kind") == "cli" or str(case.get("ledger_key", "")).startswith("CLI ")
     ]
-    assert not cli, f"{FAMILY} records CLI cases that belong to REC-CLI: {cli}"
+    assert not cli, f"{FAMILY} records CLI cases: {cli}"
 
 
 def test_code_index_cases_pinned() -> None:
