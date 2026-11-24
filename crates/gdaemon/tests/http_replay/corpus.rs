@@ -1849,4 +1849,78 @@ mod loader_rule_tests {
             "the loader refused a rest case: {refusal:?}"
         );
     }
+
+    /// The admin lifecycle credential recipes (R6). The recorder alone materializes them; a case
+    /// names only the recipe, so the loader must know every name.
+    const ADMIN_LIFECYCLE_RECIPES: [&str; 9] = [
+        "api_key",
+        "break_glass",
+        "break_glass_wrong",
+        "cookie_live",
+        "cookie_expired",
+        "browser_testing_live",
+        "agent_bearer",
+        "signed_restart",
+        "holder_bearer",
+    ];
+
+    #[test]
+    fn each_admin_lifecycle_credential_recipe_is_accepted() {
+        let refused: Vec<String> = ADMIN_LIFECYCLE_RECIPES
+            .iter()
+            .filter_map(|recipe| {
+                let mut value = http_case();
+                value["credential"] = json!(recipe);
+                parse_case(&value)
+                    .err()
+                    .map(|error| format!("{recipe}: {error}"))
+            })
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "the loader refused recipes: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_credential_recipe_is_still_refused() {
+        let mut value = http_case();
+        value["credential"] = json!("bogus_recipe");
+        let error = refused(&value);
+        assert!(error.to_string().contains("bogus_recipe"), "{error}");
+    }
+
+    #[test]
+    fn a_seed_step_may_name_a_recorder_fixture() {
+        let value = json!({
+            "schema_version": 3, "name": "rule_probe", "kind": "http", "family": "health",
+            "backend": "up", "credential": "none", "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "seed": [{"fixture": "probe_fixture"}],
+            "response": {"status": 200, "headers": {}, "body": null},
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused a fixture seed step: {refusal:?}"
+        );
+    }
+
+    #[test]
+    fn a_side_effect_may_name_the_shutdown_marker_channel() {
+        let value = json!({
+            "schema_version": 3, "name": "rule_probe", "kind": "http", "family": "health",
+            "backend": "up", "credential": "none", "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "response": {"status": 200, "headers": {}, "body": null},
+            "side_effects": [{"channel": "shutdown_marker", "match": {"file": "shutdown_source.json"}}],
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused a shutdown_marker side effect: {refusal:?}"
+        );
+    }
 }

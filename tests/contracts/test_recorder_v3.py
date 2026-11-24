@@ -38,6 +38,7 @@ from tests.contracts import corpus_v3, http_corpus, normalizers_v3, recorder_v3
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_support import (
     ProviderEdgeCapture,
+    recorder_credential_headers,
     send_mcp_rest,
 )
 from tests.contracts.recorder_v3_support import (
@@ -1051,3 +1052,57 @@ def test_an_http_answer_is_sorted_before_a_positional_mask_applies(tmp_path: Pat
         assert normalized["body"] == expected, (
             f"the rows {label} are recorded as {normalized['body']}, expected {expected}"
         )
+
+
+# The admin lifecycle credential recipes (R6): the recorder alone materializes them.
+ADMIN_LIFECYCLE_RECIPES = (
+    "api_key",
+    "break_glass",
+    "break_glass_wrong",
+    "cookie_live",
+    "cookie_expired",
+    "browser_testing_live",
+    "agent_bearer",
+    "signed_restart",
+    "holder_bearer",
+)
+
+
+def _unreachable_client() -> httpx.Client:
+    """A client whose every request fails the test: recipe dispatch must not send anything."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"recipe dispatch sent {request.method} {request.url}")
+
+    return httpx.Client(base_url="http://127.0.0.1:9", transport=httpx.MockTransport(refuse))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ADMIN_LIFECYCLE_RECIPES)
+def test_recorder_knows_each_admin_lifecycle_recipe(recipe: str) -> None:
+    """The recorder accepts each admin lifecycle recipe name as one it materializes.
+
+    Without the run's home and database a recipe cannot be built, so the recorder refuses it
+    as a recorder error; it must never refuse it as an unknown recipe.
+    """
+    outcome: Exception | None = None
+    with _unreachable_client() as client:
+        try:
+            recorder_credential_headers(client, recipe, {"Authorization": "Bearer probe"})
+        except (CorpusError, SupportRecorderError) as error:
+            outcome = error
+    assert not isinstance(outcome, CorpusError), f"the recorder refuses {recipe}: {outcome}"
+
+
+@pytest.mark.unit
+def test_recorder_still_refuses_an_unknown_recipe() -> None:
+    with _unreachable_client() as client, pytest.raises(CorpusError, match="bogus_recipe"):
+        recorder_credential_headers(client, "bogus_recipe", {"Authorization": "Bearer probe"})
+
+
+@pytest.mark.unit
+def test_an_unknown_recorder_fixture_seed_step_fails_the_run() -> None:
+    """A fixture seed step names a recorder fixture; an unknown name is refused by name."""
+    run = recorder_v3.RunDatabase(name="unused", url="postgresql://unused", base_url="unused")
+    with pytest.raises(recorder_v3.RecorderError, match="unknown recorder fixture 'bogus'"):
+        recorder_v3.apply_seed(run, [{"fixture": "bogus"}])

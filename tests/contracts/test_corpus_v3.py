@@ -1065,3 +1065,57 @@ def test_mcp_jsonrpc_transports_still_require_an_envelope(tmp_path: Path) -> Non
     bare = {**_mcp(), "response": []}
     with pytest.raises(CorpusError, match="wrong shape"):
         corpus_v3.load_cases(_write_corpus(tmp_path / "bare", version=3, cases=[bare]))
+
+
+# The admin lifecycle credential recipes (R6). Each is materialized by the recorder alone, at
+# send time, and never persisted; a case names only the recipe.
+ADMIN_LIFECYCLE_RECIPES = (
+    "api_key",
+    "break_glass",
+    "break_glass_wrong",
+    "cookie_live",
+    "cookie_expired",
+    "browser_testing_live",
+    "agent_bearer",
+    "signed_restart",
+    "holder_bearer",
+)
+
+
+def _load_refusal(root: Path) -> str | None:
+    """The loader's refusal for a corpus, or None when every case loads."""
+    try:
+        corpus_v3.load_cases(root)
+    except CorpusError as error:
+        return str(error)
+    return None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ADMIN_LIFECYCLE_RECIPES)
+def test_loader_accepts_each_admin_lifecycle_credential_recipe(tmp_path: Path, recipe: str) -> None:
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(credential=recipe)])
+    assert _load_refusal(root) is None, f"the loader refuses the {recipe} recipe"
+
+
+@pytest.mark.unit
+def test_loader_still_refuses_an_unknown_credential_recipe(tmp_path: Path) -> None:
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(credential="bogus_recipe")])
+    with pytest.raises(CorpusError, match=r"credential 'bogus_recipe' is unknown"):
+        corpus_v3.load_cases(root)
+
+
+@pytest.mark.unit
+def test_loader_accepts_a_recorder_fixture_seed_step(tmp_path: Path) -> None:
+    """A seed step may name a recorder fixture, which the recorder applies before the snapshot."""
+    case = _v3_http(seed=[{"fixture": "probe_fixture"}])
+    root = _write_corpus(tmp_path, version=3, cases=[case])
+    assert _load_refusal(root) is None, "the loader refuses a fixture seed step"
+
+
+@pytest.mark.unit
+def test_loader_accepts_a_shutdown_marker_side_effect(tmp_path: Path) -> None:
+    """The shutdown marker a request writes is a side effect with its own channel."""
+    effect = {"channel": "shutdown_marker", "match": {"file": "shutdown_source.json"}}
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(side_effects=[effect])])
+    assert _load_refusal(root) is None, "the loader refuses a shutdown_marker side effect"
