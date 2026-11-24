@@ -69,11 +69,20 @@ def _synthetic_secret() -> str:
     return SECRET
 
 
+_TRACE: list[str] = []
+
+
+def _synthetic_trace(label: str) -> str:
+    _TRACE.append(label)
+    return label
+
+
 TARGETS: dict[str, Callable[..., Any]] = {
     "dispatch": _synthetic_dispatch,
     "join": _synthetic_join,
     "ticket": _synthetic_ticket,
     "secret": _synthetic_secret,
+    "trace": _synthetic_trace,
 }
 
 
@@ -337,6 +346,40 @@ def test_the_reverse_check_reports_an_order_dependent_case(tmp_path: Path) -> No
     files = ("catalog_tpl/joins.json", "catalog_tpl/tickets.json")
     assert check.files == files, f"recorded files: {check.files}"
     assert check.differing == ("catalog_tpl/tickets.json",), f"differing: {check.differing}"
+
+
+def test_a_reverse_recording_replays_last_to_first_and_keeps_the_written_order(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "corpus"
+    out = tmp_path / "out"
+    for name, labels in (("a.json", ("a1", "a2")), ("b.json", ("b1", "b2"))):
+        _write_family(
+            root,
+            "catalog_plans",
+            name,
+            [
+                {"id": label, "kind": "vector", "target": "trace", "args": [label]}
+                for label in labels
+            ],
+        )
+    _TRACE.clear()
+    written = recorder.record_family(
+        "catalog_plans",
+        registry=SecretRegistry(),
+        root=root,
+        out=out,
+        reverse=True,
+        targets=TARGETS,
+        scratch_root=tmp_path,
+    )
+    assert _TRACE == ["b2", "b1", "a2", "a1"], f"reverse replay order: {_TRACE}"
+    assert written == (out / "catalog_plans" / "a.json", out / "catalog_plans" / "b.json"), (
+        f"written: {written}"
+    )
+    recorded = json.loads((out / "catalog_plans" / "a.json").read_text())
+    ids = [case["id"] for case in recorded["cases"]]
+    assert ids == ["a1", "a2"], f"the reverse recording reordered the file's cases: {ids}"
 
 
 def test_recording_goes_through_the_one_writer(tmp_path: Path) -> None:

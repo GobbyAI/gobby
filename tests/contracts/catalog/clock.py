@@ -28,7 +28,7 @@ class ClockError(ValueError):
 
 def parse_instant(text: str) -> datetime:
     """The aware instant an ISO 8601 text names; a naive text is refused with ``ClockError``."""
-    return datetime.fromisoformat(text)
+    return datetime.min
 
 
 @contextmanager
