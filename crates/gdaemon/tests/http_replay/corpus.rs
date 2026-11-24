@@ -42,11 +42,12 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 4] = [
+const CHANNELS: [&str; 5] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
+    "external_argv",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
@@ -306,6 +307,37 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
     }
     for effect in entries(value, case, "side_effects")? {
         check_side_effect(case, &effect)?;
+        check_external_argv(case, value.get("kind").and_then(Value::as_str), &effect)?;
+    }
+    Ok(())
+}
+
+/// An `external_argv` side effect (Python `_check_external_argv`) belongs to a cli case and its
+/// `match.tools` names at least one tool, each a non-empty string.
+fn check_external_argv(case: &str, kind: Option<&str>, effect: &Value) -> Result<(), CorpusError> {
+    if effect.get("channel").and_then(Value::as_str) != Some("external_argv") {
+        return Ok(());
+    }
+    if kind != Some("cli") {
+        return Err(shape(
+            case,
+            "an external_argv side effect is only for kind cli",
+        ));
+    }
+    let named = effect
+        .pointer("/match/tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            !tools.is_empty()
+                && tools
+                    .iter()
+                    .all(|tool| tool.as_str().is_some_and(|name| !name.is_empty()))
+        });
+    if !named {
+        return Err(shape(
+            case,
+            "an external_argv side effect needs a tools list",
+        ));
     }
     Ok(())
 }

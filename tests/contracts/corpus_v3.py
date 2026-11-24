@@ -32,7 +32,9 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 # JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them.
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
-CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
+CHANNELS = frozenset(
+    {"pg_notify", "ws_publish", "files_home_write", "provider_edge", "external_argv"}
+)
 FIELD_NORMALIZERS = frozenset(
     {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
 )
@@ -290,6 +292,7 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
         _check_db_delta(entry, file_name)
     for effect in case.get("side_effects", []):
         _check_side_effect(effect, file_name)
+        _check_external_argv(effect, kind, file_name)
     _check_mask_resolves(case, file_name)
 
 
@@ -678,6 +681,18 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         named = isinstance(hosts, list) and all(isinstance(host, str) and host for host in hosts)
         if not named or not hosts:
             raise CorpusError(f"{file_name}: a provider_edge side effect needs a hosts list")
+
+
+def _check_external_argv(effect: Mapping[str, Any], kind: str, file_name: str) -> None:
+    """An ``external_argv`` side effect belongs to a cli case and names at least one tool."""
+    if effect["channel"] != "external_argv":
+        return
+    if kind != "cli":
+        raise CorpusError(f"{file_name}: an external_argv side effect is only for kind cli")
+    tools = effect["match"].get("tools")
+    named = isinstance(tools, list) and all(isinstance(tool, str) and tool for tool in tools)
+    if not named or not tools:
+        raise CorpusError(f"{file_name}: an external_argv side effect needs a tools list")
 
 
 def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> None:

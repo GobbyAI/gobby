@@ -8,13 +8,22 @@ child gets an explicit stdin (the empty string when the case gives none), a per-
 whose expiry is a recorded failure rather than an exception, the sandbox cwd, and an env built
 from nothing: no GOBBY_*, PG* or DATABASE_URL variable is inherited. The sandbox root never lies
 under the account's real home.
+
+The child's PATH leads with the sandbox's stub directory. Each external tool a CLI verb shells
+out to resolves there, to a stub that appends its argv to the sandbox's capture file; a case's
+``external_argv`` side effect is the captured calls of the tools it names. A run is refused when
+any of those tools resolves anywhere else.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
+import shutil
 import signal
 import subprocess
+import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -43,10 +52,28 @@ OPERATOR_PORTS = frozenset({60887, 60888, 60889})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Each family's sandbox root is <scratch>/cli/<family>.
 CLI_ROOT_NAME = "cli"
-# The external tools a CLI case may reach. Each resolves into the sandbox's stub directory, whose
-# stub writes its argv to the sandbox's capture file and touches nothing else.
-CLI_STUB_TOOLS: tuple[str, ...] = ()
+# The external tools a CLI case may reach (R4, plus the local-model services of R16). Each
+# resolves into the sandbox's stub directory, whose stub writes its argv to the sandbox's capture
+# file and touches nothing else.
+CLI_STUB_TOOLS: tuple[str, ...] = (
+    "launchctl",
+    "docker",
+    "brew",
+    "systemctl",
+    "tailscale",
+    "pg_ctl",
+    "initdb",
+    "psql",
+    "cargo",
+    "npm",
+    "security",
+    "lms",
+    "ollama",
+)
 STUB_DIR_NAME = "stub-bin"
+# The stubs' shared capture file, under the sandbox root and outside its home.
+CAPTURE_FILE_NAME = "external-argv.jsonl"
+ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
 
 
 class CliSandboxError(RecorderError):
@@ -79,21 +106,67 @@ class ExternalArgvCapture:
 
     root: Path
     tools: tuple[str, ...]
+    offset: int = 0
 
     def drain(self) -> list[dict[str, Any]]:
         """Each named tool's ``{"tool", "argv"}`` call since the view opened, in call order."""
-        return []
+        capture = self.root / CAPTURE_FILE_NAME
+        if not capture.is_file():
+            return []
+        with capture.open("rb") as handle:
+            handle.seek(self.offset)
+            lines = handle.read().decode("utf-8").splitlines()
+        calls = [json.loads(line) for line in lines if line]
+        return [call for call in calls if call.get("tool") in self.tools]
 
 
 @contextmanager
 def external_argv_capture(root: Path, tools: Sequence[str]) -> Iterator[ExternalArgvCapture]:
-    """Open a capture view of the stubs under the family sandbox ``root`` for ``tools``."""
-    yield ExternalArgvCapture(root=root, tools=tuple(tools))
+    """Open a capture view of the stubs under the family sandbox ``root`` for ``tools``.
+
+    The view starts at the capture file's current end, so an earlier case's calls never reach it.
+    """
+    capture = root / CAPTURE_FILE_NAME
+    offset = capture.stat().st_size if capture.is_file() else 0
+    yield ExternalArgvCapture(root=root, tools=tuple(tools), offset=offset)
+
+
+def cli_sandbox_root(scratch: Path, family: str) -> Path:
+    """The resolved sandbox root of ``family``'s CLI cases under the run's ``scratch``."""
+    return (scratch / CLI_ROOT_NAME / family).resolve()
 
 
 def stub_dir(sandbox: CliSandbox) -> Path:
     """The sandbox's stub directory, first on the CLI child's PATH."""
     return sandbox.root / STUB_DIR_NAME
+
+
+def _write_stubs(root: Path) -> None:
+    """Write one argv-capturing stub per CLI_STUB_TOOLS entry into ``root``'s stub directory.
+
+    Each stub runs ARGV_STUB under this interpreter in isolated mode, so the CLI child's env
+    reaches neither the interpreter nor the capture.
+    """
+    stubs = root / STUB_DIR_NAME
+    stubs.mkdir(parents=True, exist_ok=True)
+    capture = root / CAPTURE_FILE_NAME
+    for tool in CLI_STUB_TOOLS:
+        command = shlex.join([sys.executable, "-I", str(ARGV_STUB), tool, str(capture)])
+        staged = stubs / f".{tool}.staged"
+        staged.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+        staged.chmod(0o755)
+        os.replace(staged, stubs / tool)
+
+
+def _check_stubs(sandbox: CliSandbox, path: str) -> None:
+    """Refuse a run when any stubbed tool resolves anywhere but the sandbox's stub directory."""
+    stubs = stub_dir(sandbox)
+    for tool in CLI_STUB_TOOLS:
+        resolved = shutil.which(tool, path=path)
+        if resolved != str(stubs / tool):
+            raise CliSandboxError(
+                f"the external tool {tool} resolves to {resolved}, not its stub under {stubs}"
+            )
 
 
 def _daemon_port(daemon_url: str) -> int:
@@ -164,6 +237,7 @@ def open_cli_sandbox(
     files_home = home / "files"
     for directory in (files_home, cwd):
         directory.mkdir(parents=True, exist_ok=True)
+    _write_stubs(resolved)
     _write_bootstrap(
         home / "bootstrap.yaml",
         {
@@ -190,11 +264,13 @@ def open_cli_sandbox(
 def cli_env(sandbox: CliSandbox) -> dict[str, str]:
     """The CLI child's whole environment, built from nothing for ``sandbox``.
 
-    PATH takes its system directories from the isolation module, behind the checkout's venv.
-    The database URL and the credential reach the child only through the home's bootstrap.yaml.
+    PATH leads with the sandbox's stub directory, then the checkout's venv, then the isolation
+    module's system directories. The database URL and the credential reach the child only
+    through the home's bootstrap.yaml.
     """
+    path = [str(stub_dir(sandbox)), str(CLI_ENTRY_POINT.parent), *SYSTEM_PATH_DIRS]
     return {
-        "PATH": os.pathsep.join([str(CLI_ENTRY_POINT.parent), *SYSTEM_PATH_DIRS]),
+        "PATH": os.pathsep.join(path),
         "HOME": str(sandbox.home),
         "GOBBY_HOME": str(sandbox.home),
         "GOBBY_TEST_PROTECT": "1",
@@ -225,15 +301,18 @@ def run_cli(
     """Run ``binary`` (the checkout's gobby entry point by default) in ``sandbox``.
 
     The child leads its own process group, so an expired timeout kills everything it started
-    and its pipes close; the expiry is returned as a failed run, never raised.
+    and its pipes close; the expiry is returned as a failed run, never raised. A run is refused
+    before its child starts when any stubbed external tool resolves outside the stub directory.
     """
     command = [str(binary if binary is not None else CLI_ENTRY_POINT), *argv]
+    env = cli_env(sandbox)
+    _check_stubs(sandbox, env["PATH"])
     with subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=cli_env(sandbox),
+        env=env,
         cwd=str(sandbox.cwd),
         encoding="utf-8",
         errors="replace",
@@ -263,7 +342,7 @@ def send_cli_case(
     """
     invocation = case["invocation"]
     sandbox = open_cli_sandbox(
-        scratch / CLI_ROOT_NAME / str(case["family"]),
+        cli_sandbox_root(scratch, str(case["family"])),
         run=run,
         daemon_url=daemon.http_url,
         credential=daemon.operator_token(),

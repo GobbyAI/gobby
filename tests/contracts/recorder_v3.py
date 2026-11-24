@@ -581,6 +581,13 @@ def _run_case(
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
                     )
+                elif channel == "external_argv":
+                    from tests.contracts import recorder_v3_cli
+
+                    root = recorder_v3_cli.cli_sandbox_root(scratch, str(case["family"]))
+                    captures[index] = stack.enter_context(
+                        recorder_v3_cli.external_argv_capture(root, effect["match"]["tools"])
+                    )
 
             def deliver(sent: Mapping[str, Any]) -> Any:
                 if context is None:
