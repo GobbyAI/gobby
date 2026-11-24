@@ -20,6 +20,7 @@ import pytest
 
 from gobby.agents.constants import GOBBY_TERMINAL_ID
 from gobby.storage.terminals import AttachLocator, HostEpochMismatchError, native_locator_key
+from gobby.terminals import native_runtime as native_runtime_module
 from gobby.terminals.composer_ledger import ComposerLedger, LedgerRead
 from gobby.terminals.frame_client import decode_frame
 from gobby.terminals.host_client import (
@@ -98,6 +99,8 @@ class FakeHostClient:
     snapshot_dropped: int | None = 0
     snapshot_total: int | None = None
     snapshot_error: str | None = None
+    # Raised once each, in order, before any other snapshot answer.
+    snapshot_transient: list[str] = field(default_factory=list)
     snapshot_modes: list[str] = field(default_factory=list)
     spawn_error: str | None = None
     reservation_error: str | None = None
@@ -289,6 +292,8 @@ class FakeHostClient:
         await self.ensure_connected()
         del host_terminal_id, max_bytes, max_lines
         self.snapshot_modes.append(mode)
+        if self.snapshot_transient:
+            raise HostCommandError(self.snapshot_transient.pop(0))
         if self.snapshot_error is not None:
             raise HostCommandError(self.snapshot_error)
         total = (
@@ -712,6 +717,29 @@ async def test_snapshot_of_vanished_terminal_is_empty(code: str) -> None:
     assert vanished.truncated is False
     assert vanished.dropped_bytes == 0
     assert vanished.total_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_snapshot_retries_a_capture_the_pane_output_invalidated() -> None:
+    runtime, host = _runtime()
+    terminal = _native_terminal(host)
+    host.snapshot_text = "settled screen"
+    host.snapshot_transient = ["capture_invalidated", "capture_busy"]
+    settled = await runtime.snapshot(terminal, lines=30)
+    assert settled.text == "settled screen"
+    assert host.snapshot_modes == ["text", "text", "text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["capture_invalidated", "capture_busy"])
+async def test_snapshot_raises_once_capture_retries_run_out(code: str) -> None:
+    runtime, host = _runtime()
+    terminal = _native_terminal(host)
+    host.snapshot_error = code
+    with pytest.raises(HostCommandError) as raised:
+        await runtime.snapshot(terminal, lines=30)
+    assert raised.value.error == code
+    assert len(host.snapshot_modes) == native_runtime_module.SNAPSHOT_CAPTURE_ATTEMPTS
 
 
 @pytest.mark.asyncio
