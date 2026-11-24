@@ -55,6 +55,9 @@ pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {
 #[cfg(feature = "ai")]
 pub mod ai;
 
+#[cfg(feature = "break-glass")]
+pub mod break_glass;
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 

@@ -25,7 +25,9 @@ graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
 # The `RouteFamily` seam gdaemon and its family crates share.
 route-family = ["dep:axum", "postgres-pool"]
-full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai"]
+# The loopback break-glass credential: OS-random bytes, base64url-encoded.
+break-glass = ["dep:rand", "dep:base64"]
+full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
 
 [dependencies]
 anyhow = "1"
