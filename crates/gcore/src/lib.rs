@@ -38,6 +38,7 @@ pub mod mermaid;
 pub mod progress;
 pub mod session_credential;
 pub mod startup_step;
+pub mod tailscale;
 pub mod telemetry;
 pub mod token_budget;
 pub mod tool_outcomes;
