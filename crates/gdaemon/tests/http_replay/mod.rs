@@ -278,6 +278,8 @@ async fn observe_request(
     home: &Path,
     window: &Window,
 ) -> Result<Observation, DriverError> {
+    let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
+    let request = &request;
     let target = if case.backend == "up" {
         differential::recorded_target(&expanded(recording, window)).await
     } else {
@@ -301,7 +303,7 @@ async fn observe_request(
         _ => json!({"status": status, "headers": headers, "body": body}),
     };
     Ok(Observation {
-        response,
+        response: large_body::contract(response, &lengths),
         db_delta: self_db_delta(case, window)?,
         side_effects: self_side_effects(case, window)?,
     })

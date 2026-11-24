@@ -13,24 +13,134 @@ use serde_json::Value;
 /// The size of the large text a tasks write case sends.
 pub(super) const LARGE_BODY_BYTES: usize = 1_048_576;
 
+/// The ASCII unit the generated text repeats; the Python generator uses the same unit.
+const UNIT_TEXT: &str = "synthetic large body text. ";
+
+const PREFIX: &str = "@large_body:";
+
 /// The placeholder a case writes for a generated text of `size` bytes.
 pub(super) fn placeholder(size: usize) -> String {
-    format!("@large_body:{size}@")
+    format!("{PREFIX}{size}@")
+}
+
+/// The generated text of `size` bytes: the unit repeated and cut to the size.
+fn generated(size: usize) -> String {
+    UNIT_TEXT.repeat(size / UNIT_TEXT.len() + 1)[..size].to_owned()
+}
+
+/// Each placeholder in `text` as its byte range and size, in order.
+fn placeholders(text: &str) -> Vec<(usize, usize, usize)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(PREFIX) {
+        let start = from + offset;
+        let digits_start = start + PREFIX.len();
+        let digits = text[digits_start..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(&text[digits_start..], |end| {
+                &text[digits_start..digits_start + end]
+            });
+        let end = digits_start + digits.len();
+        let closed = text[end..].starts_with('@');
+        match digits.parse::<usize>() {
+            Ok(size) if closed && size > 0 && !digits.starts_with('0') => {
+                found.push((start, end + 1, size));
+                from = end + 1;
+            }
+            _ => from = digits_start,
+        }
+    }
+    found
+}
+
+fn each_text(value: &Value, visit: &mut impl FnMut(&str)) {
+    match value {
+        Value::String(text) => visit(text),
+        Value::Array(items) => items.iter().for_each(|item| each_text(item, visit)),
+        Value::Object(map) => map.values().for_each(|item| each_text(item, visit)),
+        _ => {}
+    }
+}
+
+fn map_texts(value: Value, change: &impl Fn(String) -> String) -> Value {
+    match value {
+        Value::String(text) => Value::String(change(text)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| map_texts(item, change))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| (key, map_texts(item, change)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// The sizes of every placeholder held anywhere in `value`.
-pub(super) fn sizes(_value: &Value) -> BTreeSet<usize> {
-    BTreeSet::new()
+pub(super) fn sizes(value: &Value) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    each_text(value, &mut |text| {
+        found.extend(placeholders(text).into_iter().map(|(_, _, size)| size));
+    });
+    found
 }
 
 /// `value` with every placeholder replaced by its generated text.
 pub(super) fn expand(value: Value) -> Value {
-    value
+    map_texts(value, &|text| {
+        let found = placeholders(&text);
+        if found.is_empty() {
+            return text;
+        }
+        let mut expanded = String::with_capacity(text.len());
+        let mut at = 0;
+        for (start, end, size) in found {
+            expanded.push_str(&text[at..start]);
+            expanded.push_str(&generated(size));
+            at = end;
+        }
+        expanded.push_str(&text[at..]);
+        expanded
+    })
 }
 
-/// `value` with every generated text of one of `lengths` made its placeholder again.
-pub(super) fn contract(value: Value, _lengths: &BTreeSet<usize>) -> Value {
-    value
+/// `value` with every generated text of one of `lengths` made its placeholder again. Only exact
+/// copies are replaced, longest first, so a shorter generated text (a prefix of a longer one)
+/// never splits it; an altered or truncated echo is kept as observed.
+pub(super) fn contract(value: Value, lengths: &BTreeSet<usize>) -> Value {
+    if lengths.is_empty() {
+        return value;
+    }
+    let texts: Vec<(String, String)> = lengths
+        .iter()
+        .rev()
+        .map(|&size| (generated(size), placeholder(size)))
+        .collect();
+    map_texts(value, &|mut text| {
+        for (long, marker) in &texts {
+            if text.len() >= long.len() && text.contains(long.as_str()) {
+                text = text.replace(long.as_str(), marker);
+            }
+        }
+        text
+    })
+}
+
+/// The request a self-replay sends and the recording its stub answers, both expanded, and the
+/// placeholder sizes the observed answer is contracted with.
+pub(super) fn expanded_exchange(
+    request: &Value,
+    recording: Value,
+) -> (Value, Value, BTreeSet<usize>) {
+    let lengths = sizes(request);
+    if lengths.is_empty() {
+        return (request.clone(), recording, lengths);
+    }
+    (expand(request.clone()), expand(recording), lengths)
 }
 
 #[cfg(test)]

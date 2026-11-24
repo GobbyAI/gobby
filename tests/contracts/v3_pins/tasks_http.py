@@ -276,4 +276,7 @@ TASKS_HTTP: tuple[str, ...] = (
     "tasks_http_preflight_localhost_origin.json",
     "tasks_http_update_parent_move.json",
     "tasks_http_update_null_parent_task_id.json",
+    "tasks_http_create_large_body.json",
+    "tasks_http_update_large_body.json",
+    "tasks_http_comment_create_large_body.json",
 )
