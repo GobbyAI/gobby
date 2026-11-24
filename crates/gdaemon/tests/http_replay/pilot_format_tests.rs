@@ -343,3 +343,157 @@ fn a_case_without_the_key_keeps_only_its_allowlisted_headers() {
     let names: Vec<&str> = headers.keys().map(String::as_str).collect();
     assert_eq!(names, ["content-type"]);
 }
+
+/// The multipart parts of a platform probe request: one file part and one form field.
+fn multipart_parts() -> Value {
+    json!([
+        {"name": "file", "filename": "note.txt", "content_type": "text/plain", "text": "hello probe"},
+        {"name": "purpose", "text": "chat"}
+    ])
+}
+
+/// A POST probe request with the given extra request keys (`multipart`, `content`, `body`).
+fn probe_request(extra: &[(&str, Value)]) -> Value {
+    let mut request = json!({
+        "method": "POST", "path": "/api/chat/attachments", "query": {}, "headers": {}, "body": null
+    });
+    for (key, value) in extra {
+        request[*key] = value.clone();
+    }
+    request
+}
+
+/// An http case on the probe route with `request`, and `platform_http` right before `mask`.
+fn platform_case(platform_http: Option<Value>, request: Value) -> Value {
+    let mut object = case("pilot_probe_platform", "none", &[])
+        .as_object()
+        .expect("case object")
+        .clone();
+    object.insert(
+        "ledger_key".into(),
+        json!("HTTP POST /api/chat/attachments"),
+    );
+    object.insert("request".into(), request);
+    let mask = object.remove("mask").expect("mask");
+    if let Some(value) = platform_http {
+        object.insert("platform_http".into(), value);
+    }
+    object.insert("mask".into(), mask);
+    Value::Object(object)
+}
+
+/// A REST-transport MCP case whose invocation is `invocation`.
+fn rest_case(invocation: Value, response: Value) -> Value {
+    json!({
+        "schema_version": 3,
+        "name": "pilot_probe_rest",
+        "kind": "mcp",
+        "family": "pilot_probe",
+        "backend": "up",
+        "credential": "operator",
+        "ledger_key": "MCP gobby-probe:probe",
+        "invocation": invocation,
+        "response": response,
+        "mask": []
+    })
+}
+
+#[test]
+fn the_loader_accepts_the_platform_case_keys() {
+    // Python corpus_v3: platform_http true on an http case, a multipart or raw request body with
+    // a null body, and expected_status on a REST invocation.
+    let raw = json!({"content_type": "application/octet-stream", "base64": "AAEC"});
+    let accepted = [
+        platform_case(
+            Some(json!(true)),
+            probe_request(&[("multipart", multipart_parts())]),
+        ),
+        platform_case(None, probe_request(&[("content", raw)])),
+        rest_case(
+            json!({"transport": "rest", "server": "gobby-probe", "tool": "probe",
+                   "arguments": {}, "expected_status": 404}),
+            json!({"detail": "probe"}),
+        ),
+    ];
+    for value in &accepted {
+        let parsed = parse_case(value);
+        assert!(
+            parsed.is_ok(),
+            "the loader refuses a platform case key: {parsed:?}"
+        );
+        let checked = check_pilot_keys(value);
+        assert!(
+            checked.is_ok(),
+            "the pilot check refuses a platform case key: {checked:?}"
+        );
+    }
+}
+
+#[test]
+fn the_loader_refuses_a_malformed_platform_case_key() {
+    let raw = json!({"content_type": "application/octet-stream", "base64": "AAEC"});
+    let malformed = [
+        (
+            "multipart with a body",
+            platform_case(
+                None,
+                probe_request(&[("multipart", multipart_parts()), ("body", json!({}))]),
+            ),
+        ),
+        (
+            "multipart and content",
+            platform_case(
+                None,
+                probe_request(&[("multipart", multipart_parts()), ("content", raw)]),
+            ),
+        ),
+        (
+            "a part without a name",
+            platform_case(
+                None,
+                probe_request(&[("multipart", json!([{"text": "x"}]))]),
+            ),
+        ),
+        (
+            "a part with text and base64",
+            platform_case(
+                None,
+                probe_request(&[(
+                    "multipart",
+                    json!([{"name": "f", "text": "x", "base64": ""}]),
+                )]),
+            ),
+        ),
+        (
+            "content without base64",
+            platform_case(
+                None,
+                probe_request(&[("content", json!({"content_type": "text/plain"}))]),
+            ),
+        ),
+        (
+            "expected_status off the REST transport",
+            rest_case(
+                json!({"transport": "http", "server": "gobby-probe", "tool": "probe",
+                       "arguments": {}, "expected_status": 404}),
+                json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+            ),
+        ),
+        (
+            "an expected_status that is not an integer",
+            rest_case(
+                json!({"transport": "rest", "server": "gobby-probe", "tool": "probe",
+                       "arguments": {}, "expected_status": "404"}),
+                json!({"detail": "probe"}),
+            ),
+        ),
+        (
+            "platform_http false",
+            platform_case(Some(json!(false)), probe_request(&[])),
+        ),
+    ];
+    for (form, value) in &malformed {
+        let parsed = parse_case(value).and_then(|_| check_pilot_keys(value));
+        assert!(parsed.is_err(), "the loader accepts {form}");
+    }
+}
