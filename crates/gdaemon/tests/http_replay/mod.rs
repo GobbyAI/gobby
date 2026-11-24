@@ -19,6 +19,7 @@ mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
+mod large_body;
 mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
