@@ -30,6 +30,7 @@ mod summary;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use backend::{Backends, WsHop, start_listener, start_ws_hop};
 use compare::{comparison_document, first_difference, normalized_document};
@@ -98,6 +99,9 @@ pub struct Transports {
     /// Bytes the WS client sends on the same connection after the stub's reply. Empty for the
     /// recording.
     pub ws_after_reply: Vec<u8>,
+    /// The wait between reading the stub's reply and writing `ws_after_reply`. Zero for the
+    /// recording.
+    pub ws_after_reply_delay: Duration,
     /// The backend an HTTP or MCP case is proxied to in place of the recording's stub, when set.
     pub http_backend: Option<std::net::SocketAddr>,
 }
@@ -110,6 +114,7 @@ impl Transports {
             ws_reply: None,
             ws_hop: None,
             ws_after_reply: Vec::new(),
+            ws_after_reply_delay: Duration::ZERO,
             http_backend: None,
         }
     }
@@ -374,6 +379,7 @@ async fn observe_ws(
     .await
     .map_err(|_| shape("the WS reply timed out"))?;
     if !transports.ws_after_reply.is_empty() {
+        tokio::time::sleep(transports.ws_after_reply_delay).await;
         tokio::time::timeout(
             TIMEOUT,
             tokio::io::AsyncWriteExt::write_all(&mut stream, &transports.ws_after_reply),
