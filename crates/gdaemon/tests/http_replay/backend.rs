@@ -203,6 +203,8 @@ pub struct WsHop {
     /// Bytes written to the client after the stub's reply and its end of stream. Empty writes
     /// nothing.
     pub late_reply: Vec<u8>,
+    /// The wait between the stub's end of stream and the late write. `None` waits [`LATE_DELAY`].
+    pub late_delay: Option<Duration>,
 }
 
 /// The delay between the stub's end of stream and the hop's late write.
@@ -250,6 +252,7 @@ pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
             let _ = back_write.shutdown().await;
         });
         let late = hop.late_reply;
+        let delay = hop.late_delay.unwrap_or(LATE_DELAY);
         tokio::spawn(async move {
             let mut chunk = [0_u8; 4096];
             loop {
@@ -264,7 +267,7 @@ pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
             }
             // The stub's reply has crossed; the late bytes follow it, before the client leg closes.
             if !late.is_empty() {
-                tokio::time::sleep(LATE_DELAY).await;
+                tokio::time::sleep(delay).await;
                 if front_write.write_all(&late).await.is_err() {
                     return;
                 }
