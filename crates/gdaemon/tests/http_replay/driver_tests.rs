@@ -115,6 +115,8 @@ async fn a_cli_case_observes_the_stdout_of_its_entry_point() {
     let dir = tempfile::tempdir().expect("probe dir");
     let mut transports = Transports::recorded();
     transports.gobby = probe_script(dir.path(), "probe output");
+    // A CLI case runs its entry point only against a named daemon; nothing listens at port 1.
+    transports.cli_daemon_url = Some("http://127.0.0.1:1".to_owned());
     let home = tempfile::tempdir().expect("home");
     let observed = observe(&case, home.path(), &open_window(), &transports)
         .await

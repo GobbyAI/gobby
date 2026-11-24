@@ -14,6 +14,8 @@ mod adapters;
 mod backend;
 #[cfg(test)]
 mod cli_key_tests;
+#[cfg(test)]
+mod cli_replay_tests;
 mod compare;
 mod corpus;
 mod corpus_pilot;
@@ -98,6 +100,8 @@ impl std::fmt::Display for DriverError {
 pub struct Transports {
     /// The `gobby` entry point a CLI case runs.
     pub gobby: PathBuf,
+    /// The daemon a CLI case runs against. With none, a self-replay answers it from its recording.
+    pub cli_daemon_url: Option<String>,
     /// The text frames the WS stub sends in place of the recording's reply, when set.
     pub ws_reply: Option<Vec<String>>,
     /// A relay between the front door and the WS stub, when set.
@@ -112,6 +116,7 @@ impl Transports {
     pub fn recorded() -> Self {
         Self {
             gobby: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.venv/bin/gobby"),
+            cli_daemon_url: None,
             ws_reply: None,
             ws_hop: None,
             ws_after_reply: Vec::new(),

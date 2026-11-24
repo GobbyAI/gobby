@@ -1,0 +1,167 @@
+//! The sealed CLI replay: a CLI case never dials the default daemon port.
+//!
+//! A CLI case runs its entry point only against the daemon its replay names. That run gets its own
+//! temporary home holding a `bootstrap.yaml` bound to that daemon, and `GOBBY_DAEMON_URL` set to
+//! it, so a bootstrap reader that ignores the variable still never reaches 127.0.0.1:60887. A
+//! self-replay names no daemon: it answers the case from its recording, response, `db_delta` and
+//! side effects alike, the way the HTTP stub target answers the recording, and runs nothing.
+//!
+//! Each probe below is a POSIX `sh` script that uses only shell builtins, so it reports its
+//! environment whatever `PATH` the observer gives it.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+use super::corpus::parse_case;
+use super::corpus_pilot::V3_KEY_ORDER;
+use super::{Replay, Transports, classify, no_waivers, observe, open_window, v3_case};
+
+/// The operator daemon's default port, which no replay may dial or name.
+const DEFAULT_DAEMON_PORT: &str = "60887";
+
+/// A loopback daemon URL away from the operator's ports. The probes never dial it.
+const TARGET_PORT: u16 = 39_117;
+
+fn target_url() -> String {
+    format!("http://127.0.0.1:{TARGET_PORT}")
+}
+
+/// Writes an executable `gobby` stand-in named `name` under `dir` with `body` as its script.
+fn probe(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write probe");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod probe");
+    path
+}
+
+/// A probe that prints its daemon URL, its homes and its home's `bootstrap.yaml`, one line each.
+fn environment_probe(dir: &Path) -> PathBuf {
+    probe(
+        dir,
+        "gobby-environment-probe",
+        concat!(
+            "printf 'url=%s\\n' \"$GOBBY_DAEMON_URL\"\n",
+            "printf 'home=%s\\n' \"$HOME\"\n",
+            "printf 'gobby_home=%s\\n' \"$GOBBY_HOME\"\n",
+            "if [ -f \"$GOBBY_HOME/bootstrap.yaml\" ]; then\n",
+            "  while IFS= read -r line; do printf 'bootstrap:%s\\n' \"$line\"; done",
+            " < \"$GOBBY_HOME/bootstrap.yaml\"\n",
+            "else\n",
+            "  printf 'no-bootstrap\\n'\n",
+            "fi\n",
+        ),
+    )
+}
+
+/// The value of the first `prefix` line of `stdout`, if any.
+fn reported<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
+    stdout.lines().find_map(|line| line.strip_prefix(prefix))
+}
+
+#[tokio::test]
+async fn a_cli_case_runs_in_a_sealed_home_bound_to_its_daemon_url() {
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let mut transports = Transports::recorded();
+    transports.gobby = environment_probe(dir.path());
+    transports.cli_daemon_url = Some(target_url());
+    let shared = tempfile::tempdir().expect("shared home");
+    let observed = observe(&case, shared.path(), &open_window(), &transports)
+        .await
+        .expect("observe");
+    let stdout = observed.response["stdout"]
+        .as_str()
+        .expect("the probe's stdout is text")
+        .to_owned();
+
+    assert_eq!(
+        reported(&stdout, "url="),
+        Some(target_url().as_str()),
+        "the CLI does not get the replay's daemon URL as GOBBY_DAEMON_URL:\n{stdout}"
+    );
+    let bootstrap: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("bootstrap:"))
+        .collect();
+    assert!(
+        !bootstrap.is_empty(),
+        "the CLI runs with no bootstrap.yaml in its GOBBY_HOME:\n{stdout}"
+    );
+    assert!(
+        bootstrap.contains(&"bind_host: 127.0.0.1")
+            && bootstrap.contains(&format!("daemon_port: {TARGET_PORT}").as_str()),
+        "the sealed bootstrap.yaml is not bound to the replay's daemon:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(DEFAULT_DAEMON_PORT),
+        "the CLI's environment names the default daemon port:\n{stdout}"
+    );
+    let home = reported(&stdout, "home=").unwrap_or_default();
+    assert_eq!(
+        reported(&stdout, "gobby_home="),
+        Some(home),
+        "HOME and GOBBY_HOME differ:\n{stdout}"
+    );
+    assert!(
+        !home.is_empty() && Path::new(home) != shared.path(),
+        "the CLI does not run in a home of its own:\n{stdout}"
+    );
+}
+
+/// The recorded cli case with a recorded `db_delta` entry and side effect grafted on, in the
+/// loader's key order: a self-replay must answer all three from the recording.
+fn cli_case_with_recorded_effects() -> Value {
+    let (mut value, _) = v3_case("cli_schema_help.json");
+    let (effects, _) = v3_case("config_values_patch.json");
+    value["db_delta"] = effects["db_delta"].clone();
+    value["side_effects"] = effects["side_effects"].clone();
+    let ordered: Map<String, Value> = V3_KEY_ORDER
+        .iter()
+        .filter_map(|key| {
+            value
+                .get(*key)
+                .map(|item| ((*key).to_owned(), item.clone()))
+        })
+        .collect();
+    Value::Object(ordered)
+}
+
+#[tokio::test]
+async fn a_self_replayed_cli_case_is_answered_from_its_recording_without_running_the_cli() {
+    let value = cli_case_with_recorded_effects();
+    let case = parse_case(&value).expect("the grafted cli case loads");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let marker = dir.path().join("ran");
+    let mut transports = Transports::recorded();
+    transports.gobby = probe(
+        dir.path(),
+        "gobby-marker-probe",
+        &format!(": > '{}'\nprintf 'probe output\\n'\n", marker.display()),
+    );
+    assert_eq!(
+        transports.cli_daemon_url, None,
+        "a self-replay names no daemon"
+    );
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let observed = observe(&case, home.path(), &window, &transports)
+        .await
+        .expect("observe");
+
+    assert!(
+        !marker.exists(),
+        "a self-replay with no daemon URL ran the CLI entry point"
+    );
+    assert_eq!(
+        observed.response, value["response"],
+        "a self-replayed cli case is not answered from its recording"
+    );
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "a self-replayed cli case with a recorded db_delta and side effect does not match: \
+         {replay:?}"
+    );
+}
