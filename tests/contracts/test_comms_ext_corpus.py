@@ -5,10 +5,13 @@ and the inbound webhook only as a signature refusal. This family records, throug
 surfaces, the success of each of those tools, the webhook's challenge, ping and accepted
 branches, the attachment refusals, the operator-message recovery and decision-answer joins, and
 the WebSocket ``communications_event`` push for each event kind Python emits. State reaches each
-of them (seeded channels and callers, signed bodies at a frozen clock, the loopback provider edge,
-Python-written mailbox rows), so each needs a recorded case and no cannot-record row stands in
-for one. Every test first requires the family's cases, so none passes on an absent corpus. The
-operator CLI rows are recorded by the CLI family, so this family holds no CLI case.
+behaviour in ``MUST_RECORD`` (seeded channels and callers, signed bodies at a frozen clock, the
+loopback provider edge, Python-written mailbox rows), so each needs a recorded case, and a row in
+the family's cannot-record file never closes one. Only the compose_status_report success, whose
+daemon-run compose reads nondeterministic collectors, may close through such a row, with a reason
+and an owner; its forbidden refusal stays recorded. Every test first requires the family's cases,
+so none passes on an absent corpus. The operator CLI rows are recorded by the CLI family, so this
+family holds no CLI case.
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ FAMILY = "comms_ext"
 BASE_FAMILY = "communications"
 PIN = ("comms_ext", "COMMS_EXT")
 SERVER = "gobby-communications"
+FAMILY_POLICY = pilot_family.CONTRACTS_DIR / "family_policy" / f"{FAMILY}.json"
+COMPOSE_TOOL = "compose_status_report"
 COMMS_KEY = re.compile(rf"^(HTTP (GET|POST|PUT|DELETE) /api/comms/\S+|MCP {SERVER}:\w+)$")
 WEBHOOK_KEY = "HTTP POST /api/comms/webhooks/{channel_name}"
 ATTACHMENT_KEY = "HTTP POST /api/comms/attachment"
@@ -65,6 +70,57 @@ def _cases() -> list[dict[str, Any]]:
     cases = pilot_family.family_cases(FAMILY)
     assert cases, f"the {FAMILY} corpus has no recorded case"
     return cases
+
+
+def _success_item(tool: str) -> str:
+    return f"MCP {SERVER}:{tool} success"
+
+
+def _ws_item(event: str) -> str:
+    return f"WS {WS_EVENT_TYPE} {event}"
+
+
+def _join_item(behaviour: str) -> str:
+    return f"comms {behaviour}"
+
+
+def _family_rows() -> list[Any]:
+    """The family file's cannot-record rows as written, or none while the file does not exist."""
+    if not FAMILY_POLICY.is_file():
+        return []
+    document = json.loads(FAMILY_POLICY.read_text(encoding="utf-8"))
+    rows = document.get("cannot_record", []) if isinstance(document, Mapping) else []
+    return rows if isinstance(rows, list) else [rows]
+
+
+def _row_problem(row: Any) -> str | None:
+    """Why ``row`` is not in the pilot row shape (item, reason, owner), or None when it is."""
+    if not isinstance(row, Mapping):
+        return f"{row!r}: not a row"
+    blank = [
+        key
+        for key in ("item", "reason", "owner")
+        if not isinstance(row.get(key), str) or not row[key].strip()
+    ]
+    return f"{row.get('item')!r}: the row needs {blank}" if blank else None
+
+
+def _family_cannot_record() -> dict[str, Mapping[str, Any]]:
+    """The family file's well-formed cannot-record rows by item."""
+    return {
+        str(row["item"]): row
+        for row in _family_rows()
+        if isinstance(row, Mapping) and _row_problem(row) is None
+    }
+
+
+def _entry_problem(item: str, entries: Mapping[str, Mapping[str, Any]]) -> str | None:
+    """Why ``item`` has neither a case nor a cannot-record row that may close it, or None."""
+    if item in MUST_RECORD:
+        return f"{item}: no case"
+    if item not in entries:
+        return f"{item}: no case and no cannot-record entry"
+    return None
 
 
 def _response(case: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -163,8 +219,30 @@ ATTACHMENT_BEHAVIOURS = (
 )
 
 
+# The behaviours seeded state reaches, which only a recorded case covers: every webhook and
+# attachment branch, every communications_event kind, the mailbox joins and the success of each
+# refusal-only tool but compose_status_report.
+MUST_RECORD = frozenset(
+    {
+        *(behaviour.item for behaviour in (*WEBHOOK_BEHAVIOURS, *ATTACHMENT_BEHAVIOURS)),
+        *(_ws_item(event) for event in WS_EVENTS),
+        *(_join_item(behaviour) for behaviour in JOIN_CASES),
+        *(_success_item(tool) for tool in REFUSAL_ONLY_TOOLS if tool != COMPOSE_TOOL),
+    }
+)
+# The one behaviour a family-file row may close: the compose reads git, the load average and live
+# collectors, so no recording of its success is deterministic.
+MAY_INDEX = frozenset({_success_item(COMPOSE_TOOL)})
+
+
 def _uncovered(behaviours: tuple[Behaviour, ...], cases: list[dict[str, Any]]) -> list[str]:
-    return [f"{behaviour.item}: no case" for behaviour in behaviours if not behaviour.shows(cases)]
+    entries = _family_cannot_record()
+    return [
+        problem
+        for behaviour in behaviours
+        if not behaviour.shows(cases)
+        and (problem := _entry_problem(behaviour.item, entries)) is not None
+    ]
 
 
 def _captured_types(effect: Any) -> list[str]:
@@ -228,15 +306,39 @@ def test_each_refusal_only_tool_records_its_success() -> None:
     assert refused == sorted(REFUSAL_ONLY_TOOLS), (
         f"the {BASE_FAMILY} family's refusal-only tools are {refused}"
     )
+    entries = _family_cannot_record()
     missing = [
-        tool
+        problem
         for tool in REFUSAL_ONLY_TOOLS
         if not any(
             c.get("ledger_key") == f"MCP {SERVER}:{tool}" and pilot_family.succeeded(c)
             for c in cases
         )
+        and (problem := _entry_problem(_success_item(tool), entries)) is not None
     ]
     assert not missing, f"refusal-only tools without a success case: {missing}"
+    compose_key = f"MCP {SERVER}:{COMPOSE_TOOL}"
+    forbidden = [
+        c
+        for c in (*base, *cases)
+        if c.get("ledger_key") == compose_key and _response(c).get("code") == "forbidden"
+    ]
+    assert forbidden, f"no case records the {COMPOSE_TOOL} forbidden refusal"
+
+
+def test_family_cannot_record_rows_close_no_must_record_behaviour() -> None:
+    _cases()
+    problems: list[str] = []
+    for row in _family_rows():
+        if (problem := _row_problem(row)) is not None:
+            problems.append(problem)
+            continue
+        item = str(row["item"])
+        if item in MUST_RECORD:
+            problems.append(f"{item}: a must-record behaviour has a cannot-record row")
+        elif item not in MAY_INDEX:
+            problems.append(f"{item}: names no behaviour a cannot-record row may close")
+    assert not problems, f"{FAMILY_POLICY.name} cannot-record rows: {problems}"
 
 
 def test_webhook_challenge_ping_and_accepted_branches_are_recorded() -> None:
