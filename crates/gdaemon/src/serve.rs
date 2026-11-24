@@ -1,54 +1,48 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
-use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::body::Body;
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
-    HubDatabaseBootstrap, RouteBackend, read_hub_database_bootstrap_file,
+    HubDatabaseBootstrap, read_hub_database_bootstrap_file,
 };
 #[cfg(unix)]
 use gobby_core::bootstrap::{RunMode, backend_ports, bootstrap_path};
 #[cfg(unix)]
 use gobby_core::family::Extensions;
-use gobby_core::family::FamilyContext;
+#[cfg(unix)]
 use gobby_core::route_family::RouteFamily;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
 
 #[cfg(unix)]
 use crate::family_start::ActiveConfigSource;
+#[cfg(unix)]
 use crate::front_door::auth::AuthState;
 #[cfg(unix)]
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
+#[cfg(unix)]
 use crate::front_door::compare::CompareLog;
-use crate::front_door::health::BackendState;
 #[cfg(unix)]
 use crate::front_door::registry::selectable;
-use crate::front_door::routes::{FAMILIES, RouteTable};
 #[cfg(unix)]
 use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
 #[cfg(unix)]
 use crate::front_door::tls;
+#[cfg(unix)]
 use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendConfig;
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
+#[cfg(unix)]
 use crate::nodes::NativeRoutes;
+#[cfg(unix)]
 use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::hub::PgHubConnector;
@@ -58,9 +52,27 @@ use crate::startup::readiness::{ReadinessProbes, StoredConfigReader};
 use crate::startup::sequence::{BeforeBind, NativeContentSteps, PgHubStep, StartOutcome};
 #[cfg(unix)]
 use crate::websocket::broker::BroadcastBrokerPublisher;
+#[cfg(unix)]
 use crate::websocket::transport::NativeWs;
 #[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
+
+mod doors;
+
+#[cfg(unix)]
+use doors::{ListenerShared, serve_with_runtime, shutdown_signal};
+pub use doors::{serve, serve_doors};
+// The unit tests reach these through `use super::*`; the moved door code imports its own.
+#[cfg(test)]
+use crate::front_door::health::BackendState;
+#[cfg(test)]
+use crate::front_door::routes::{FAMILIES, RouteTable};
+#[cfg(test)]
+use doors::accept;
+#[cfg(test)]
+use gobby_core::{bootstrap::RouteBackend, family::FamilyContext};
+#[cfg(test)]
+use std::collections::BTreeMap;
 
 /// How long an accepted connection may take to send its first byte and, for
 /// TLS, finish the handshake before it is dropped.
@@ -727,220 +739,6 @@ async fn bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
             let family = if ipv6 { "IPv6" } else { "IPv4" };
             format!("bind host {host} has no {family} address")
         })
-}
-
-/// Serve every listener until `shutdown` resolves. With `tls`, a connection
-/// opening with a TLS handshake is served over TLS from any peer, and any
-/// other connection is served in plaintext only to a loopback peer.
-pub async fn serve(
-    listeners: Vec<PublicListener>,
-    routes: &BTreeMap<String, RouteBackend>,
-    tls: Option<Arc<ServerConfig>>,
-    auth: Arc<AuthState>,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()> {
-    let shared = ListenerShared {
-        families: FAMILIES,
-        ..ListenerShared::default()
-    };
-    serve_with_runtime(listeners, routes, tls, auth, shared, shutdown).await
-}
-
-/// What `run` adds to every listener's [`FrontDoorState`]; `serve` sets only `families`.
-#[derive(Default)]
-struct ListenerShared {
-    #[cfg(unix)]
-    runtime: Option<Arc<crate::state::RuntimeState>>,
-    native: NativeRoutes,
-    compare_log: Option<Arc<CompareLog>>,
-    families: &'static [&'static dyn RouteFamily<FrontDoorState>],
-    /// One transport shared by every listener; drained after the doors stop.
-    native_ws: Option<NativeWs>,
-    /// The process's family context; without one each door keeps the unconfigured one.
-    context: Option<Arc<FamilyContext>>,
-    /// The start form each listener's proxy client is built for; `None` keeps the worker's.
-    start_form: Option<StartForm>,
-}
-
-async fn serve_with_runtime(
-    listeners: Vec<PublicListener>,
-    routes: &BTreeMap<String, RouteBackend>,
-    tls: Option<Arc<ServerConfig>>,
-    auth: Arc<AuthState>,
-    shared: ListenerShared,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()> {
-    let mut doors = Vec::with_capacity(listeners.len());
-    for PublicListener {
-        listener,
-        backend,
-        ws_listener,
-    } in listeners
-    {
-        let mut state = FrontDoorState {
-            #[cfg(unix)]
-            runtime: shared.runtime.clone(),
-            native: shared.native.clone(),
-            compare_log: shared.compare_log.clone(),
-            ws_listener,
-            ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
-        };
-        if let Some(native_ws) = &shared.native_ws {
-            state.native_ws = native_ws.clone();
-        }
-        if let Some(context) = &shared.context {
-            state.context = Arc::clone(context);
-        }
-        if let Some(form) = shared.start_form {
-            state.client = crate::front_door::proxy::client_for(form);
-        }
-        let table = RouteTable::new(shared.families, routes, &state);
-        doors.push((listener, FrontDoor::new(state, table)));
-    }
-    let result = serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await;
-    if let Some(native_ws) = &shared.native_ws {
-        native_ws.shutdown().await;
-    }
-    result
-}
-
-/// Serve prepared backend or node doors on their public listeners.
-pub async fn serve_doors(
-    doors: Vec<(TcpListener, FrontDoor)>,
-    tls: Option<Arc<ServerConfig>>,
-    mut heartbeat: crate::heartbeat::HeartbeatHost,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()> {
-    heartbeat.start()?;
-    let acceptor = tls.map(TlsAcceptor::from);
-    let mut accept_loops = JoinSet::new();
-    for (listener, door) in doors {
-        accept_loops.spawn(accept(listener, door, acceptor.clone()));
-    }
-    let result = tokio::select! {
-        () = shutdown => Ok(()),
-        Some(finished) = accept_loops.join_next() => {
-            match finished {
-                Ok(result) => result,
-                Err(error) => Err(error).context("front door accept loop panicked"),
-            }
-        }
-    };
-    accept_loops.abort_all();
-    heartbeat.stop().await?;
-    result
-}
-
-/// Accept connections forever. The loop itself never reads: the first-byte
-/// peek and TLS handshake run in each connection's own task, under
-/// [`PREAUTH_DEADLINE`], so a stalled peer cannot hold up the listener.
-async fn accept(
-    listener: impl AcceptSource,
-    front_door: FrontDoor,
-    acceptor: Option<TlsAcceptor>,
-) -> Result<()> {
-    let mut last_warning: Option<std::time::Instant> = None;
-    let mut suppressed = 0u64;
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) if transient_accept_error(&error) => {
-                if last_warning.is_none_or(|at| at.elapsed() >= ACCEPT_WARNING_INTERVAL) {
-                    tracing::warn!(
-                        target: TARGET,
-                        "gdaemon serve: accept failed, retrying in {}ms \
-                         ({suppressed} similar failures suppressed): {error}",
-                        ACCEPT_BACKOFF.as_millis()
-                    );
-                    last_warning = Some(std::time::Instant::now());
-                    suppressed = 0;
-                } else {
-                    suppressed += 1;
-                }
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
-                continue;
-            }
-            Err(error) => return Err(error).context("accept failed"),
-        };
-        let front_door = front_door.clone();
-        let acceptor = acceptor.clone();
-        tokio::spawn(async move {
-            let Some(acceptor) = acceptor else {
-                return serve_connection(stream, peer, false, front_door).await;
-            };
-            match tokio::time::timeout(PREAUTH_DEADLINE, preauth(stream, peer, &acceptor)).await {
-                Ok(Ok(Preauth::Tls(stream))) => {
-                    serve_connection(stream, peer, true, front_door).await
-                }
-                Ok(Ok(Preauth::Plain(stream))) => {
-                    serve_connection(stream, peer, false, front_door).await
-                }
-                Ok(Ok(Preauth::Refused) | Err(_)) | Err(_) => {}
-            }
-        });
-    }
-}
-
-enum Preauth {
-    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
-    Plain(TcpStream),
-    Refused,
-}
-
-async fn preauth(
-    stream: TcpStream,
-    peer: SocketAddr,
-    acceptor: &TlsAcceptor,
-) -> std::io::Result<Preauth> {
-    let mut first = [0_u8; 1];
-    if stream.peek(&mut first).await? == 0 {
-        return Ok(Preauth::Refused);
-    }
-    if first[0] == TLS_HANDSHAKE {
-        return Ok(Preauth::Tls(Box::new(acceptor.accept(stream).await?)));
-    }
-    if plaintext_allowed(peer.ip()) {
-        Ok(Preauth::Plain(stream))
-    } else {
-        Ok(Preauth::Refused)
-    }
-}
-
-async fn serve_connection<S>(stream: S, peer: SocketAddr, https: bool, front_door: FrontDoor)
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-        let front_door = front_door.clone();
-        async move { Ok::<_, Infallible>(front_door.handle(request.map(Body::new), peer, https).await) }
-    });
-    let _ = http1::Builder::new()
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await;
-}
-
-#[cfg(unix)]
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 #[cfg(test)]
