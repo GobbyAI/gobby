@@ -1,0 +1,2078 @@
+{
+  "cases": [
+    {
+      "id": "observer_interrupt_key_then_matching_output",
+      "kind": "observer",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "agy",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "provider_turn_key": "synthetic-turn-1",
+              "turn_state": "open",
+              "prior_status": "idle"
+            }
+          }
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "delivered",
+          "input_seq": 7
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "\u001b[31m⎿  Interrupted · What should Antigravity CLI do instead?\u001b[0m"
+        }
+      ],
+      "terminals": [
+        {
+          "terminal_id": "synthetic-terminal-1",
+          "run_id": "synthetic-run-1",
+          "state": "live"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_attention_row"
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": 7,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "observe_output",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "cursor": 7,
+                  "generation": 1,
+                  "open_tools": [],
+                  "started_at": null,
+                  "turn_state": "terminal",
+                  "disposition": "user_interrupted",
+                  "request_ids": [],
+                  "prior_status": "idle",
+                  "provider_error": null,
+                  "evidence_source": "mediated_terminal",
+                  "provider_turn_key": "synthetic-turn-1",
+                  "outstanding_wait_tokens": []
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "interrupted",
+              "transcript_processed": false,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@session@",
+                    "run_id": null,
+                    "session_id": "@session@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": null,
+                    "payload": {
+                      "turn_lifecycle": {
+                        "cursor": 7,
+                        "generation": 1,
+                        "open_tools": [],
+                        "started_at": null,
+                        "turn_state": "terminal",
+                        "disposition": "user_interrupted",
+                        "request_ids": [],
+                        "prior_status": "idle",
+                        "provider_error": null,
+                        "evidence_source": "mediated_terminal",
+                        "provider_turn_key": "synthetic-turn-1",
+                        "outstanding_wait_tokens": []
+                      }
+                    },
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_status_writes",
+                "method": "update_session_status",
+                "args": [
+                  "@session@",
+                  "interrupted"
+                ],
+                "kwargs": {
+                  "activity_confirmed": true
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_change_notifications",
+                "method": "session_change",
+                "args": [
+                  "session_updated",
+                  "@session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_change_notifications",
+                "method": "status_transition",
+                "args": [
+                  {
+                    "session_id": "@session@",
+                    "status": "interrupted",
+                    "source": "agy",
+                    "transitioned_at": "2026-11-23T12:00:00+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "observer_refused_write_and_intervening_input",
+      "kind": "observer",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "agy",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "provider_turn_key": "synthetic-turn-1",
+              "turn_state": "open",
+              "prior_status": "idle"
+            }
+          }
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "refused"
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u001b",
+          "outcome": "indeterminate"
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "x",
+          "outcome": "delivered"
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        }
+      ],
+      "terminals": [
+        {
+          "terminal_id": "synthetic-terminal-1",
+          "run_id": "synthetic-run-1",
+          "state": "live"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_attention_row"
+          },
+          {
+            "op": "record_mediated_input",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "record_mediated_input",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "observer_stale_candidate_dropped",
+      "kind": "observer",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "agy",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "provider_turn_key": "synthetic-turn-1",
+              "turn_state": "open",
+              "prior_status": "idle"
+            }
+          }
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        },
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 2,
+              "provider_turn_key": "synthetic-turn-2",
+              "turn_state": "open",
+              "prior_status": "active"
+            }
+          }
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        },
+        {
+          "op": "set_session_status",
+          "status": "idle"
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        }
+      ],
+      "terminals": [
+        {
+          "terminal_id": "synthetic-terminal-1",
+          "run_id": "synthetic-run-1",
+          "state": "live"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_attention_row"
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "seed_attention_row"
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 2,
+                  "turn_state": "open",
+                  "prior_status": "active",
+                  "provider_turn_key": "synthetic-turn-2"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 2,
+                  "turn_state": "open",
+                  "prior_status": "active",
+                  "provider_turn_key": "synthetic-turn-2"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 2,
+                "provider_turn_key": "synthetic-turn-2",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "set_session_status"
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 2,
+                  "turn_state": "open",
+                  "prior_status": "active",
+                  "provider_turn_key": "synthetic-turn-2"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "idle",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "observer_unsupported_provider_or_unbound_terminal",
+      "kind": "observer",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "provider_turn_key": "synthetic-turn-1",
+              "turn_state": "open",
+              "prior_status": "idle"
+            }
+          }
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-unbound",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-sessionless",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        }
+      ],
+      "terminals": [
+        {
+          "terminal_id": "synthetic-terminal-1",
+          "run_id": "synthetic-run-1",
+          "state": "live"
+        },
+        {
+          "terminal_id": "synthetic-terminal-sessionless",
+          "session": false
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_attention_row"
+          },
+          {
+            "op": "record_mediated_input",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "record_mediated_input",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-unbound"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "record_mediated_input",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-sessionless"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "observer_non_matching_output_keeps_candidate",
+      "kind": "observer",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "agy",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "provider_turn_key": "synthetic-turn-1",
+              "turn_state": "open",
+              "prior_status": "idle"
+            }
+          }
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u001b",
+          "outcome": "delivered"
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "Artifact review · Esc to close"
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": ""
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        }
+      ],
+      "terminals": [
+        {
+          "terminal_id": "synthetic-terminal-1",
+          "run_id": "synthetic-run-1",
+          "state": "live"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_attention_row"
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": "Artifact review · Esc to close"
+              }
+            ]
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": "Artifact review · Esc to close"
+              }
+            ]
+          },
+          {
+            "op": "observe_output",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "cursor": null,
+                  "generation": 1,
+                  "open_tools": [],
+                  "started_at": null,
+                  "turn_state": "terminal",
+                  "disposition": "user_interrupted",
+                  "request_ids": [],
+                  "prior_status": "idle",
+                  "provider_error": null,
+                  "evidence_source": "mediated_terminal",
+                  "provider_turn_key": "synthetic-turn-1",
+                  "outstanding_wait_tokens": []
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "interrupted",
+              "transcript_processed": false,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@session@",
+                    "run_id": null,
+                    "session_id": "@session@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": null,
+                    "payload": {
+                      "turn_lifecycle": {
+                        "cursor": null,
+                        "generation": 1,
+                        "open_tools": [],
+                        "started_at": null,
+                        "turn_state": "terminal",
+                        "disposition": "user_interrupted",
+                        "request_ids": [],
+                        "prior_status": "idle",
+                        "provider_error": null,
+                        "evidence_source": "mediated_terminal",
+                        "provider_turn_key": "synthetic-turn-1",
+                        "outstanding_wait_tokens": []
+                      }
+                    },
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_status_writes",
+                "method": "update_session_status",
+                "args": [
+                  "@session@",
+                  "interrupted"
+                ],
+                "kwargs": {
+                  "activity_confirmed": true
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_change_notifications",
+                "method": "session_change",
+                "args": [
+                  "session_updated",
+                  "@session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_change_notifications",
+                "method": "status_transition",
+                "args": [
+                  {
+                    "session_id": "@session@",
+                    "status": "interrupted",
+                    "source": "agy",
+                    "transitioned_at": "2026-11-23T12:00:00+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "observer_candidate_expires_at_timeout",
+      "kind": "observer",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "agy",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "provider_turn_key": "synthetic-turn-1",
+              "turn_state": "open",
+              "prior_status": "idle"
+            }
+          }
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 4.5
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "synthetic progress"
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 0.5
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        }
+      ],
+      "terminals": [
+        {
+          "terminal_id": "synthetic-terminal-1",
+          "run_id": "synthetic-run-1",
+          "state": "live"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_attention_row"
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": "synthetic progress"
+              }
+            ]
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "observer_run_output_and_clear",
+      "kind": "observer",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "agy",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "provider_turn_key": "synthetic-turn-1",
+              "turn_state": "open",
+              "prior_status": "idle"
+            }
+          }
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        },
+        {
+          "op": "observe_run_output",
+          "run_id": "synthetic-run-missing",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        },
+        {
+          "op": "clear_terminal",
+          "terminal_id": "synthetic-terminal-1"
+        },
+        {
+          "op": "observe_run_output",
+          "run_id": "synthetic-run-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        },
+        {
+          "op": "clear_session"
+        },
+        {
+          "op": "observe_output",
+          "terminal_id": "synthetic-terminal-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        },
+        {
+          "op": "record_mediated_input",
+          "terminal_id": "synthetic-terminal-1",
+          "payload": "\u0003",
+          "outcome": "delivered"
+        },
+        {
+          "op": "observe_run_output",
+          "run_id": "synthetic-run-1",
+          "output": "⎿  Interrupted · What should Antigravity CLI do instead?"
+        }
+      ],
+      "terminals": [
+        {
+          "terminal_id": "synthetic-terminal-1",
+          "run_id": "synthetic-run-1",
+          "state": "live"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_attention_row"
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "observe_run_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "fetchone",
+                "args": [
+                  [
+                    "synthetic-run-missing"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "clear_terminal",
+            "result": null,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "observe_run_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "fetchone",
+                "args": [
+                  [
+                    "synthetic-run-1"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "clear_session",
+            "result": null,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "observe_output",
+            "result": false,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [],
+            "logs": [],
+            "candidates": []
+          },
+          {
+            "op": "record_mediated_input",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open",
+                  "prior_status": "idle",
+                  "provider_turn_key": "synthetic-turn-1"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "active",
+              "transcript_processed": true,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "get",
+                "args": [
+                  "synthetic-terminal-1"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": [
+              {
+                "terminal_id": "synthetic-terminal-1",
+                "session_id": "@session@",
+                "provider": "agy",
+                "generation": 1,
+                "provider_turn_key": "synthetic-turn-1",
+                "input_seq": null,
+                "created_at": 1000.0,
+                "output": ""
+              }
+            ]
+          },
+          {
+            "op": "observe_run_output",
+            "result": true,
+            "attention_row": {
+              "entry_id": "session:@session@",
+              "run_id": null,
+              "session_id": "@session@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "cursor": null,
+                  "generation": 1,
+                  "open_tools": [],
+                  "started_at": null,
+                  "turn_state": "terminal",
+                  "disposition": "user_interrupted",
+                  "request_ids": [],
+                  "prior_status": "idle",
+                  "provider_error": null,
+                  "evidence_source": "mediated_terminal",
+                  "provider_turn_key": "synthetic-turn-1",
+                  "outstanding_wait_tokens": []
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "session": {
+              "status": "interrupted",
+              "transcript_processed": false,
+              "last_activity": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_store",
+                "method": "fetchone",
+                "args": [
+                  [
+                    "synthetic-run-1"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@session@",
+                    "run_id": null,
+                    "session_id": "@session@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": null,
+                    "payload": {
+                      "turn_lifecycle": {
+                        "cursor": null,
+                        "generation": 1,
+                        "open_tools": [],
+                        "started_at": null,
+                        "turn_state": "terminal",
+                        "disposition": "user_interrupted",
+                        "request_ids": [],
+                        "prior_status": "idle",
+                        "provider_error": null,
+                        "evidence_source": "mediated_terminal",
+                        "provider_turn_key": "synthetic-turn-1",
+                        "outstanding_wait_tokens": []
+                      }
+                    },
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_status_writes",
+                "method": "update_session_status",
+                "args": [
+                  "@session@",
+                  "interrupted"
+                ],
+                "kwargs": {
+                  "activity_confirmed": true
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_change_notifications",
+                "method": "session_change",
+                "args": [
+                  "session_updated",
+                  "@session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_change_notifications",
+                "method": "status_transition",
+                "args": [
+                  {
+                    "session_id": "@session@",
+                    "status": "interrupted",
+                    "source": "agy",
+                    "transitioned_at": "2026-11-23T12:00:00+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": [],
+            "candidates": []
+          }
+        ]
+      }
+    }
+  ]
+}

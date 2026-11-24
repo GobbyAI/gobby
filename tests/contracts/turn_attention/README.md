@@ -30,18 +30,34 @@ and pane-fingerprint vectors join this family in later slices.
 }
 ```
 
-- `session` is `null` for a case whose session has no row. Every identity (`external_id`,
-  `terminal_id`, `run_id`, `project`) starts with `synthetic-`.
+- `cases/reducer_turns_and_waits.json` (begin, wait, stale-evidence and resume cases) and
+  `cases/reducer_ends_and_failures.json` (end, provider-failure, queued-prompt and read cases)
+  hold the reducer cases, `cases/lock_order.json` the row-lock case and `cases/observer.json`
+  the terminal turn observer cases. The reducer cases span two files to keep each file under
+  the repository's 500 KB added-file limit.
+- `session` is `null` for a reducer case whose session has no row; observer and lock-order
+  cases always seed one. `session.transcript` is `"file"` (an empty transcript under the case's
+  temporary HOME, which `write_queued_prompt` appends to) or `"missing"` (a transcript path with
+  no file). Every identity (`external_id`, `terminal_id`, `run_id`, `project`) starts with
+  `synthetic-`.
+- Reducer cases use reducer and seed steps; observer cases use observer and seed steps (the
+  turn is opened with `seed_attention_row`, and an observer case's `terminals` lists the
+  terminal-to-session bindings and agent-run rows its terminal store double answers with); a
+  lock-order case's `steps` are seed steps only.
 - Every `evidence` names its `event_time`: `TurnEvidence`'s default factory reads the real clock,
   which no module patch reaches.
 - Seed steps (`set_session_status`, `arm_coordination_wait`, `write_queued_prompt`,
   `seed_attention_row`, `advance_clock`) record only their op.
-- Each reducer or observer call records its return as `result` (or `raised` with the error type
+- Each recorded reducer or observer entry in `expect.steps` carries its `op`, and each such call
+  records its return as `result` (or `raised` with the error type
   and message), the `attention_states` row after the call (`attention_row`), the session's
   status columns after the call (`session`), the collaborator calls it made in order (`calls`:
   attention events and notifications, session status writes and change notifications,
-  coordination-wait and transcript reads) and its log lines (`logs`). Generated ids are written
-  as `@uuid:<n>@` ordinals.
+  coordination-wait and transcript reads, terminal store reads) and its log lines (`logs`). An
+  observer call also records the observer's interrupt candidates after the call
+  (`candidates`). Generated ids are written as `@uuid:<n>@` ordinals, or as seeded aliases
+  (`@session@`, `@owner-session@`, `@machine@`, `@project@`, `@user@`); the temporary HOME is
+  written as `@home@`.
 - A case's optional `failure` (`{"collaborator", "method"}`) makes that collaborator raise; the
   reducer's coordination-wait read and the transcript's queued-prompt read are the two it
   swallows.

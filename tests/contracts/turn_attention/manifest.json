@@ -47,8 +47,8 @@
   },
   "platform_record": {
     "macos": "recorded and replayed on macOS arm64",
-    "linux": "not run for this commit; the replay uses no macOS-only path",
-    "windows-x64": "not run for this commit",
-    "windows-arm64": "not run for this commit"
+    "linux": "not recorded or replayed at this commit",
+    "windows-x64": "not recorded or replayed at this commit",
+    "windows-arm64": "not recorded or replayed at this commit"
   }
 }
