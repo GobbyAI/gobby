@@ -4,6 +4,7 @@
 //! Proxy until GW-2 binds Compare. No Native entry can exist without a bound
 //! `PreDispatch`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -68,46 +69,73 @@ impl fmt::Display for RoutingError {
 impl std::error::Error for RoutingError {}
 
 /// Each server:tool's compiled backend, with the policy Native entries use.
-pub struct BackendTable {}
+/// The policy is present whenever any entry is Native; `new` enforces that.
+pub struct BackendTable {
+    entries: BTreeMap<ToolKey, Backend>,
+    policy: Option<Arc<dyn PreDispatch>>,
+}
 
 impl BackendTable {
-    /// Builds the table from explicit entries. Fails with `NativeWithoutPolicy`
-    /// when any entry is Native and `policy` is none.
+    /// Builds the table from explicit entries; a later entry for the same
+    /// server:tool replaces an earlier one. Fails with `NativeWithoutPolicy`,
+    /// naming the first Native entry in server:tool order, when any resulting
+    /// entry is Native and `policy` is none.
     pub fn new(
         entries: impl IntoIterator<Item = (ToolKey, Backend)>,
         policy: Option<Arc<dyn PreDispatch>>,
     ) -> Result<Self, RoutingError> {
-        // Red stub: plan commit 12 builds the table.
-        let _ = (entries.into_iter(), policy);
-        Ok(Self {})
+        let entries: BTreeMap<ToolKey, Backend> = entries.into_iter().collect();
+        if policy.is_none()
+            && let Some((key, _)) = entries
+                .iter()
+                .find(|(_, backend)| **backend == Backend::Native)
+        {
+            return Err(RoutingError::NativeWithoutPolicy {
+                server: key.server.clone(),
+                tool: key.tool.clone(),
+            });
+        }
+        Ok(Self { entries, policy })
     }
 
     /// The compiled default: every tool `registry` composes, on Proxy, with no
     /// policy bound.
     pub fn compiled_default(registry: &ToolRegistry) -> Self {
-        // Red stub: plan commit 12 builds the table.
-        let _ = registry;
-        Self {}
+        let entries = registry
+            .servers()
+            .flat_map(|(server, _)| {
+                registry
+                    .tools(server)
+                    .map(move |tool| (ToolKey::new(server, tool.name()), Backend::Proxy))
+            })
+            .collect();
+        Self {
+            entries,
+            policy: None,
+        }
     }
 
     /// The compiled backend of `server:tool`; a tool with no entry is Proxy.
     pub fn backend(&self, server: &str, tool: &str) -> Backend {
-        // Red stub: plan commit 12 reads the table.
-        let _ = (server, tool);
-        Backend::Proxy
+        self.entries
+            .get(&ToolKey::new(server, tool))
+            .copied()
+            .unwrap_or(Backend::Proxy)
     }
 
     /// How a call to `server:tool` is dispatched: Native with the bound
     /// policy, or Proxy for a Proxy, Compare or missing entry.
     pub fn dispatch(&self, server: &str, tool: &str) -> Dispatch {
-        // Red stub: plan commit 12 reads the table.
-        let _ = (server, tool);
-        Dispatch::Proxy
+        match (self.backend(server, tool), &self.policy) {
+            (Backend::Native, Some(policy)) => Dispatch::Native(Arc::clone(policy)),
+            // `new` refuses a Native entry without a policy, and Compare
+            // dispatches as Proxy until GW-2 binds it (R24).
+            _ => Dispatch::Proxy,
+        }
     }
 
     /// Every entry in server:tool order.
     pub fn entries(&self) -> impl Iterator<Item = (&ToolKey, Backend)> {
-        // Red stub: plan commit 12 reads the table.
-        std::iter::empty()
+        self.entries.iter().map(|(key, backend)| (key, *backend))
     }
 }
