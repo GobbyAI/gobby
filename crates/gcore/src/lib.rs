@@ -62,6 +62,8 @@ pub mod postgres;
 
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
+#[cfg(feature = "postgres-pool")]
+pub mod session_variables;
 
 #[cfg(feature = "postgres")]
 pub mod schema;

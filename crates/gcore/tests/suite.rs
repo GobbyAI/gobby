@@ -36,5 +36,9 @@ mod public_boundary;
 #[path = "route_claims.rs"]
 mod route_claims;
 
+#[cfg(feature = "postgres-pool")]
+#[path = "session_variables.rs"]
+mod session_variables;
+
 #[path = "tool_outcomes_vectors.rs"]
 mod tool_outcomes_vectors;

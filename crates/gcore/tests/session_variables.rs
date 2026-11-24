@@ -1,0 +1,545 @@
+//! The native `unlocked_tools` append against Python's lock key and row delta (R14, D19).
+//!
+//! The lock-key vectors and every expected row are hard-coded from a one-off run
+//! of the Python daemon's own `advisory_lock_keys` and
+//! `SessionVariableManager.append_to_set_variable(preserve_order=True)` over the
+//! same seed (GW-1 plan commit 7 evidence), so no Python runs at test time. Each
+//! database case runs on its own run database of the isolated test hub, with the
+//! schema applied; it skips when `DATABASE_URL` is unset. Fixture names are synthetic.
+
+use std::future::Future;
+use std::time::Duration;
+
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings};
+use gobby_core::schema::SchemaRunner;
+use gobby_core::session_variables::{
+    SessionVariableMutation, UNLOCKED_TOOLS, advisory_lock_keys, append_unlocked_tool,
+};
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const USER: &str = "7c000000-0000-4000-8000-000000000001";
+const MACHINE: &str = "7c000000-0000-4000-8000-000000000002";
+const PROJECT: &str = "7a000000-0000-4000-8000-000000000001";
+const OTHER_PROJECT: &str = "7a000000-0000-4000-8000-000000000002";
+const ENTRY: &str = "fixture-alpha:first_tool";
+/// A stored `updated_at` older than any write a case makes.
+const SEEDED_AT: &str = "2001-01-01T00:00:00Z";
+
+/// One `session_variable_defaults` row of the Python run's seed.
+struct SeedDefault {
+    name: &'static str,
+    project: Option<&'static str>,
+    enabled: bool,
+    deleted: bool,
+    /// jsonb text, or none for SQL NULL.
+    value: Option<&'static str>,
+}
+
+/// A live, enabled, global default.
+const fn global(name: &'static str, value: Option<&'static str>) -> SeedDefault {
+    SeedDefault {
+        name,
+        project: None,
+        enabled: true,
+        deleted: false,
+        value,
+    }
+}
+
+/// The defaults seed of the Python run.
+const DEFAULTS: &[SeedDefault] = &[
+    global("fixture_scalar", Some("1")),
+    global("fixture_object", Some(r#"{"k": [1, 2]}"#)),
+    global("fixture_sql_null", None),
+    global("fixture_json_null", Some("null")),
+    global("fixture_shadow", Some(r#""global""#)),
+    SeedDefault {
+        project: Some(PROJECT),
+        ..global("fixture_shadow", Some(r#""project""#))
+    },
+    SeedDefault {
+        project: Some(PROJECT),
+        ..global("fixture_project_only", Some("true"))
+    },
+    SeedDefault {
+        project: Some(OTHER_PROJECT),
+        ..global("fixture_other_project", Some("true"))
+    },
+    SeedDefault {
+        enabled: false,
+        ..global("fixture_disabled", Some("true"))
+    },
+    SeedDefault {
+        deleted: true,
+        ..global("fixture_deleted", Some("1"))
+    },
+    global("unlocked_tools", Some(r#"["fixture-seed:seed_tool"]"#)),
+];
+
+/// Every enabled, live default for the session's project, as Python writes them into the row.
+fn materialized_defaults() -> serde_json::Map<String, Value> {
+    let Value::Object(map) = json!({
+        "fixture_json_null": null,
+        "fixture_object": {"k": [1, 2]},
+        "fixture_project_only": true,
+        "fixture_scalar": 1,
+        "fixture_shadow": "project",
+        "fixture_sql_null": null,
+    }) else {
+        unreachable!("an object literal");
+    };
+    map
+}
+
+/// The materialized defaults plus `extra`, which wins on a shared key.
+fn row_with(extra: Value) -> Value {
+    let mut map = materialized_defaults();
+    if let Value::Object(extra) = extra {
+        map.extend(extra);
+    }
+    Value::Object(map)
+}
+
+/// A run database with the schema, one project's session parents and the defaults seed.
+struct Hub {
+    client: postgres::Client,
+    run: RunDatabase,
+    runtime: tokio::runtime::Runtime,
+    next_session: u32,
+}
+
+fn hub() -> Option<Hub> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let run = start_run_database(&guard).expect("start a run database");
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
+    SchemaRunner::new(&mut client, "public")
+        .and_then(|mut runner| runner.apply())
+        .expect("apply the schema");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ('{USER}', 'fixture@example.test', 'fixture', 'fixture'); \
+             INSERT INTO machines (id, hostname, owner_user_id) \
+             VALUES ('{MACHINE}', 'fixture-host', '{USER}'); \
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture-project'), \
+             ('{OTHER_PROJECT}', 'fixture-other-project');"
+        ))
+        .expect("seed the session parents");
+    for (index, seed) in DEFAULTS.iter().enumerate() {
+        let id = Uuid::parse_str(&format!("7d000000-0000-4000-8000-{index:012}")).unwrap();
+        let project = seed
+            .project
+            .map(|project| Uuid::parse_str(project).unwrap());
+        let source = if project.is_some() {
+            "project"
+        } else {
+            "installed"
+        };
+        client
+            .execute(
+                "INSERT INTO session_variable_defaults \
+                 (id, project_id, name, enabled, default_value, deleted_at, source) \
+                 VALUES ($1, $2, $3, $4, $5::text::jsonb, \
+                 CASE WHEN $6 THEN now() END, $7)",
+                &[
+                    &id,
+                    &project,
+                    &seed.name,
+                    &seed.enabled,
+                    &seed.value,
+                    &seed.deleted,
+                    &source,
+                ],
+            )
+            .expect("seed a default");
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    Some(Hub {
+        client,
+        run,
+        runtime,
+        next_session: 0,
+    })
+}
+
+impl Hub {
+    /// A new session of the fixture project, with no variables row.
+    fn session(&mut self) -> Uuid {
+        self.next_session += 1;
+        let id = Uuid::parse_str(&format!(
+            "5e000000-0000-4000-8000-{:012}",
+            self.next_session
+        ))
+        .unwrap();
+        self.client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id) \
+                 VALUES ($1, $2, $3, 'codex', $4)",
+                &[
+                    &id,
+                    &format!("fixture-session-{}", self.next_session),
+                    &Uuid::parse_str(MACHINE).unwrap(),
+                    &Uuid::parse_str(PROJECT).unwrap(),
+                ],
+            )
+            .expect("insert a session");
+        id
+    }
+
+    /// A stored variables row: `payload` is jsonb text, or SQL NULL.
+    fn seed(&mut self, session_id: Uuid, payload: Option<&str>) {
+        self.client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1, $2::text::jsonb, $3::text::timestamptz)",
+                &[&session_id, &payload, &SEEDED_AT],
+            )
+            .expect("seed a variables row");
+    }
+
+    fn pool(&self) -> Pool {
+        Pool::build(
+            self.run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-test-session-variables".to_string(),
+                acquire_timeout: Duration::from_secs(10),
+            },
+        )
+        .expect("build the pool")
+    }
+
+    fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    fn append(&self, session_id: Uuid, entry: &str) {
+        let pool = self.pool();
+        self.block_on(append_unlocked_tool(&pool, session_id, entry))
+            .expect("the append commits");
+    }
+
+    /// The stored row as (variables, whether updated_at moved past the seed), or none.
+    fn row(&mut self, session_id: Uuid) -> Option<(Value, bool)> {
+        self.client
+            .query_opt(
+                "SELECT variables::text, updated_at > $2::text::timestamptz \
+                 FROM session_variables WHERE session_id = $1",
+                &[&session_id, &SEEDED_AT],
+            )
+            .expect("read the variables row")
+            .map(|row| {
+                let text: String = row.get(0);
+                (
+                    serde_json::from_str(&text).expect("stored JSON"),
+                    row.get(1),
+                )
+            })
+    }
+
+    fn variables(&mut self, session_id: Uuid) -> Value {
+        let row = self.row(session_id);
+        assert!(
+            row.is_some(),
+            "the append must write a variables row, as Python's does"
+        );
+        let (variables, updated) = row.unwrap();
+        assert!(
+            updated,
+            "the append must move updated_at, as Python's write does"
+        );
+        variables
+    }
+}
+
+#[test]
+fn lock_key_is_pythons_session_variable_mutation_key() {
+    // Python: advisory_lock_keys(SessionVariableMutation(session_id=...)) and its PRIORITY.
+    let vectors = [
+        (
+            "5f0c1e2a-3b4d-4e6f-8a9b-0c1d2e3f4a5b",
+            "session_variable:5f0c1e2a-3b4d-4e6f-8a9b-0c1d2e3f4a5b",
+        ),
+        (
+            "00000000-0000-4000-8000-0000000000a1",
+            "session_variable:00000000-0000-4000-8000-0000000000a1",
+        ),
+    ];
+    for (session_id, key) in vectors {
+        let lock = SessionVariableMutation {
+            session_id: Uuid::parse_str(session_id).unwrap(),
+        };
+        assert_eq!(
+            advisory_lock_keys(&lock),
+            vec![key.to_string()],
+            "{session_id}"
+        );
+        assert_eq!(lock.keys(), vec![key.to_string()], "{session_id}");
+        assert_eq!(
+            lock.priority(),
+            950,
+            "Python's SessionVariableMutation.PRIORITY"
+        );
+    }
+    assert_eq!(UNLOCKED_TOOLS, "unlocked_tools");
+}
+
+#[test]
+fn append_waits_for_pythons_lock_on_the_session() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    let pool = hub.pool();
+    let url = hub.run.url().to_string();
+    hub.block_on(async {
+        let (holder, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect the lock holder");
+        tokio::spawn(connection);
+        let key = format!("session_variable:{session_id}");
+        holder
+            .execute("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+            .await
+            .expect("hold Python's lock");
+        let mut append = tokio::spawn(async move {
+            append_unlocked_tool(&pool, session_id, ENTRY)
+                .await
+                .map(|_| ())
+        });
+        // A waiter on exactly this key's advisory lock, in this run database.
+        let waiting_on_key = async {
+            let mut poll = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                poll.tick().await;
+                let waiting: i64 = holder
+                    .query_one(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                         AND NOT granted AND objsubid = 1 \
+                         AND ((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint \
+                         AND database = \
+                         (SELECT oid FROM pg_database WHERE datname = current_database())",
+                        &[&key],
+                    )
+                    .await
+                    .expect("read pg_locks")
+                    .get(0);
+                if waiting > 0 {
+                    return waiting;
+                }
+            }
+        };
+        let observed = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut append => None,
+                waiting = waiting_on_key => Some(waiting),
+            }
+        })
+        .await
+        .expect("within 10 s the append either ends or waits on the lock");
+        assert_eq!(
+            observed,
+            Some(1),
+            "the append finished while Python's SessionVariableMutation lock was held"
+        );
+        holder
+            .execute("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+            .await
+            .expect("release Python's lock");
+        tokio::time::timeout(Duration::from_secs(10), append)
+            .await
+            .expect("the append ends once the lock is free")
+            .expect("the append task")
+            .expect("the append commits");
+    });
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({UNLOCKED_TOOLS: ["fixture-seed:seed_tool", ENTRY]}))
+    );
+}
+
+#[test]
+fn new_row_takes_every_enabled_default_then_the_entry() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.append(session_id, ENTRY);
+    // Python NEW_ROW: the unlocked_tools default seeds the list before the append.
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({UNLOCKED_TOOLS: ["fixture-seed:seed_tool", ENTRY]}))
+    );
+}
+
+#[test]
+fn existing_row_keeps_its_keys_and_gains_the_missing_defaults() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.seed(
+        session_id,
+        Some(r#"{"fixture_other": {"kept": [1, "x"]}, "fixture_shadow": "stored"}"#),
+    );
+    hub.append(session_id, ENTRY);
+    // Python EXISTING: every default the row lacks is written; stored keys win.
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({
+            "fixture_other": {"kept": [1, "x"]},
+            "fixture_shadow": "stored",
+            UNLOCKED_TOOLS: ["fixture-seed:seed_tool", ENTRY],
+        }))
+    );
+}
+
+#[test]
+fn duplicate_append_keeps_one_entry_and_drops_non_strings() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.seed(
+        session_id,
+        Some(r#"{"unlocked_tools": ["b:x", "a:y", "b:x", 7, null]}"#),
+    );
+    hub.append(session_id, "a:y");
+    // Python STORED_DUPLICATES_THEN_DUP_APPEND.
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({UNLOCKED_TOOLS: ["b:x", "a:y"]}))
+    );
+    hub.append(session_id, "c:z");
+    hub.append(session_id, "b:x");
+    // Python THEN_C_THEN_B.
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({UNLOCKED_TOOLS: ["b:x", "a:y", "c:z"]}))
+    );
+}
+
+#[test]
+fn appends_keep_first_seen_order() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    for entry in ["zeta:last", "alpha:first", "mid:middle", "alpha:first"] {
+        hub.append(session_id, entry);
+    }
+    // Python ORDER: first-seen order, never sorted.
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({
+            UNLOCKED_TOOLS: ["fixture-seed:seed_tool", "zeta:last", "alpha:first", "mid:middle"],
+        }))
+    );
+}
+
+#[test]
+fn stored_scalar_and_non_object_roots_are_replaced() {
+    let Some(mut hub) = hub() else { return };
+    // Python ROOT_LIST, ROOT_JSON_NULL, ROOT_SQL_NULL, ROOT_STRING: the root reads as {}.
+    for payload in [Some("[1]"), Some("null"), None, Some(r#""x""#)] {
+        let session_id = hub.session();
+        hub.seed(session_id, payload);
+        hub.append(session_id, ENTRY);
+        assert_eq!(
+            hub.variables(session_id),
+            row_with(json!({UNLOCKED_TOOLS: ["fixture-seed:seed_tool", ENTRY]})),
+            "root {payload:?}"
+        );
+    }
+    // Python STORED_SCALAR: a stored non-list is discarded, and the default does not apply.
+    let session_id = hub.session();
+    hub.seed(
+        session_id,
+        Some(r#"{"unlocked_tools": "fixture-alpha:first_tool"}"#),
+    );
+    hub.append(session_id, ENTRY);
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({UNLOCKED_TOOLS: [ENTRY]}))
+    );
+}
+
+#[test]
+fn active_task_without_history_gains_pythons_selection_entry() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.seed(session_id, Some(r#"{"active_task_id": "fixture-task"}"#));
+    hub.append(session_id, ENTRY);
+    let variables = hub.variables(session_id);
+    let epoch = variables["task_selection_history"][0]["epoch"]
+        .as_str()
+        .map(str::to_string);
+    // Python ACTIVE_TASK_NO_HISTORY: record_task_selection adds one entry stamped
+    // with the write's own now, isoformat with +00:00.
+    assert_eq!(
+        variables,
+        row_with(json!({
+            "active_task_id": "fixture-task",
+            "task_selection_history": [{"task_id": "fixture-task", "epoch": epoch}],
+            UNLOCKED_TOOLS: ["fixture-seed:seed_tool", ENTRY],
+        }))
+    );
+    let epoch = epoch.expect("a string epoch");
+    assert!(
+        epoch.ends_with("+00:00"),
+        "Python's isoformat offset: {epoch}"
+    );
+    let same_instant: bool = hub
+        .client
+        .query_one(
+            "SELECT $2::text::timestamptz = updated_at FROM session_variables \
+             WHERE session_id = $1",
+            &[&session_id, &epoch],
+        )
+        .expect("compare the epoch")
+        .get(0);
+    assert!(
+        same_instant,
+        "the epoch is the write's updated_at, as Python's now is"
+    );
+
+    // Python ACTIVE_TASK_WITH_HISTORY: a present history is kept unchanged.
+    let session_id = hub.session();
+    hub.seed(
+        session_id,
+        Some(
+            r#"{"active_task_id": "fixture-task",
+                "task_selection_history": [{"task_id": "fixture-task", "epoch": "e0"}]}"#,
+        ),
+    );
+    hub.append(session_id, ENTRY);
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({
+            "active_task_id": "fixture-task",
+            "task_selection_history": [{"task_id": "fixture-task", "epoch": "e0"}],
+            UNLOCKED_TOOLS: ["fixture-seed:seed_tool", ENTRY],
+        }))
+    );
+}
+
+#[test]
+fn append_for_an_unknown_session_fails_and_writes_nothing() {
+    let Some(mut hub) = hub() else { return };
+    let unknown = Uuid::parse_str("5e000000-0000-4000-8000-0000000009ff").unwrap();
+    let pool = hub.pool();
+    let outcome = hub.block_on(append_unlocked_tool(&pool, unknown, ENTRY));
+    // Python's INSERT fails the sessions foreign key and raises.
+    assert!(
+        outcome.is_err(),
+        "an append for a session with no sessions row must fail, as Python's does"
+    );
+    assert_eq!(hub.row(unknown), None);
+}
