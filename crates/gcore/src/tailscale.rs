@@ -7,18 +7,176 @@
 //! call passes no `env=`. Every failure answers none and logs one warning,
 //! as `_admitted_mcp_hosts` in src/gobby/servers/app_factory.py does.
 
+use std::io::{self, Read};
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
 
 /// The deadline of `tailscale status --json`, Python's `_READ_TIMEOUT_SECONDS`.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often the deadline loop polls the child for its exit.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Runs `<command> status --json` under `timeout` and returns `Self.DNSName`
 /// without its trailing dots, or none with a warning on any failure.
 pub fn node_name(command: &Path, timeout: Duration) -> Option<String> {
-    // Red stub: plan commit 6 implements the read.
-    let _ = (command, timeout);
-    None
+    match read_node_name(command, timeout) {
+        Ok(name) => Some(name),
+        Err(reason) => {
+            log::warn!(
+                "/mcp exposure host not admitted; Tailscale node name unavailable: {reason}"
+            );
+            None
+        }
+    }
+}
+
+/// `_read_node_info`: every check answers Python's `UiExposeError` text.
+fn read_node_name(command: &Path, timeout: Duration) -> Result<String, String> {
+    let status = run_json(command, &["status", "--json"], timeout)?;
+    if status.get("BackendState").and_then(Value::as_str) != Some("Running") {
+        return Err("Tailscale backend is not running".to_string());
+    }
+
+    let tailnet = required_mapping(status.get("CurrentTailnet"), "CurrentTailnet")?;
+    match tailnet.get("MagicDNSEnabled") {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => return Err("Tailscale MagicDNS is disabled".to_string()),
+        Some(_) => return Err("Tailscale MagicDNS state is malformed".to_string()),
+    }
+
+    let self_status = required_mapping(status.get("Self"), "Self")?;
+    match self_status.get("DNSName").and_then(Value::as_str) {
+        Some(name) if !name.trim_matches('.').is_empty() => {
+            Ok(name.trim_end_matches('.').to_string())
+        }
+        _ => Err("Tailscale status is missing this node's MagicDNS name".to_string()),
+    }
+}
+
+fn required_mapping<'a>(
+    value: Option<&'a Value>,
+    label: &str,
+) -> Result<&'a Map<String, Value>, String> {
+    value
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("Tailscale {label} state is malformed"))
+}
+
+/// `_run_json`: runs the command with captured output under one deadline that
+/// covers both its exit and the end of its output, as `subprocess.run` does.
+fn run_json(
+    command: &Path,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Result<Map<String, Value>, String> {
+    let deadline = Instant::now() + timeout;
+    // No env is set, so the child inherits this process's environment, as
+    // Python's call passes no `env=`.
+    let mut child = Command::new(command)
+        .args(arguments)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => "tailscale executable was not found".to_string(),
+            _ => format!("tailscale command failed: {error}"),
+        })?;
+    // Both pipes drain while the child runs, so a large status cannot block it.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+
+    let exit = wait_until(&mut child, deadline)?;
+    let stdout = collect(&stdout, deadline)?;
+    let stderr = collect(&stderr, deadline)?;
+
+    if !exit.success() {
+        let detail = [&stderr, &stdout]
+            .into_iter()
+            .map(|stream| text_detail(stream))
+            .find(|detail| !detail.is_empty())
+            .unwrap_or_else(|| "unknown error".to_string());
+        return Err(format!("tailscale command failed: {detail}"));
+    }
+    let text = std::str::from_utf8(&stdout)
+        .map_err(|_| "tailscale returned malformed JSON".to_string())?;
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(payload)) => Ok(payload),
+        _ => Err("tailscale returned malformed JSON".to_string()),
+    }
+}
+
+/// Reads one child pipe to its end on its own thread.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8>>> {
+    let (sender, receiver) = mpsc::channel();
+    match pipe {
+        Some(mut pipe) => {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+                // The receiver is gone only after a deadline already answered.
+                let _ = sender.send(result);
+            });
+        }
+        None => {
+            let _ = sender.send(Ok(Vec::new()));
+        }
+    }
+    receiver
+}
+
+/// Waits for the child until `deadline`, killing it once the deadline passes.
+fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill(child);
+                    return Err("tailscale command timed out".to_string());
+                }
+                std::thread::sleep(POLL_INTERVAL.min(deadline - now));
+            }
+            Err(error) => {
+                kill(child);
+                return Err(format!("tailscale command failed: {error}"));
+            }
+        }
+    }
+}
+
+fn kill(child: &mut Child) {
+    // The child may already have exited; either way it is reaped here.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// One pipe's bytes, or the deadline's answer when a process that outlived the
+/// child still holds the pipe open.
+fn collect(stream: &Receiver<io::Result<Vec<u8>>>, deadline: Instant) -> Result<Vec<u8>, String> {
+    match stream.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(format!("tailscale command failed: {error}")),
+        Err(RecvTimeoutError::Timeout) => Err("tailscale command timed out".to_string()),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("tailscale command failed: output pipe closed unread".to_string())
+        }
+    }
+}
+
+/// A failure detail as Python's `text=True` read and `str.strip()` give it:
+/// universal newlines, then Python's whitespace set (Rust's plus U+001C..U+001F).
+fn text_detail(stream: &[u8]) -> String {
+    String::from_utf8_lossy(stream)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+        .to_string()
 }
 
 #[cfg(all(test, unix))]
