@@ -1,0 +1,585 @@
+{
+  "version": 1,
+  "about": "R4's loop list (#25953): every recurring Python job, as a group of ordered steps the gdaemon periodic driver runs one iteration at a time, or as a non-op row with its marked-worker start and stop owner. Read by tests/contracts/test_periodic_loop_list.py, the Rust step table (crates/gdaemon/src/periodic/steps.rs), the Python step table (src/gobby/worker/periodic/steps.py) and the corpus coverage test. It supersedes the map's count of 45 ops and its drifted cites. Paths are relative to the repository root.",
+  "conventions": {
+    "group": "One Python loop iteration (R4-2, R4-21). Before any native binding an op group is one Python segment; agent-monitor has a native segment (A2, R4-25) and test-schema-sweep is one native step (R4-44).",
+    "segments": "Static plan with R4's own natives bound. Segment ids are 0-based indices; periodic.schedule recomputes the plan from the bound natives (R4-45).",
+    "step.kind": "op = a Python step the worker runs; native = a Rust step the driver runs.",
+    "step.skip_rest_on_error": "true: an exception from this step ends the steps after it that share its error_scope (Python's try block). false: the step catches its own errors. caught lists the exception classes a step swallows when it catches only some.",
+    "step.embedded": "Another owner's work inside the same callee. The worker calls the callee as one unit; the first of its owners to port splits it.",
+    "cadence.first_run": "immediate | delay (first_run_ms) | deterministic_offset (blake2s of offset_name over a 300 s window, runner_maintenance_recurring.py:33-41).",
+    "cadence.next": "after_finish: next start = iteration finish + next_ms (or the captured config value), with no catch-up (R4-45, R4-49).",
+    "gates.slots": "RecoverySlot variants that must be in this spawn's succeeded set (f5-table.md); a missing slot withholds the group as withheld:<slot>. node_slots replace slots on a node.",
+    "gates.hub_only": "The group is in Python's node-mode skip set (runner_lifecycle_periodic.py:20-41) or its start is a hub-only recovery phase.",
+    "gates.config": "Config and dependency gates that stay in the executable inventory (R4-26). checked: at_start (Python decided once when it started the loop) or per_iteration.",
+    "rows": "Non-op entries (kind service, cron or retired) with start_owner and stop_owner in the marked worker (R4-26).",
+    "R6:ordered_stop": "No R6 stop list is named in R4's inputs. Every worker-hosted service and one-shot uses this one name for R6's ordered stop, which ends the worker process."
+  },
+  "groups": [
+    {
+      "group": "test-schema-sweep",
+      "module": "native",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:156-165",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": null, "cite": "src/gobby/runner_maintenance/storage_hygiene.py:26"},
+      "iteration_timeout_ms": 300000,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false, "needs_worker": false},
+      "seams": {"clocks": ["tokio paused clock"], "effects": ["stand-in child process (commit 3)", "postgres::Client schema snapshot (commit 25)"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "native", "steps": [
+          {"step": "sweep-test-schemas", "owner": "R4", "cut": "CP-RUNNER-CUT", "kind": "native", "cite": "src/gobby/runner_maintenance/storage_hygiene.py:37-60", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.storage_hygiene:sweep_test_schemas_loop", "skip_rest_on_error": false, "error_scope": "sweep", "note": "Child process sweep_program() schema sweep-test-schemas --age-hours 24, killed at 300 s, kill and reap within 5 s at drain and lease loss (R4-44, R4-49, R4-50)."}
+        ]}
+      ]
+    },
+    {
+      "group": "metrics-cleanup",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:148-155",
+      "cadence": {"first_run": "deterministic_offset", "offset_name": "metrics-cleanup", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance_recurring.py:65-101"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "first-run offset"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "tool-metrics-cleanup", "owner": "OBS", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance_recurring.py:65", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance_recurring:metrics_cleanup_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "tool-result-cleanup",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:166-174",
+      "cadence": {"first_run": "deterministic_offset", "offset_name": "tool-result-cleanup", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance_recurring.py:104-142"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "first-run offset"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "tool-result-cleanup", "owner": "MCP-FLIP", "cut": "CP-WAVE5-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance_recurring.py:104", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance_recurring:tool_result_cleanup_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "The config capture is outside the loop's try, so a capture failure ends the Python task; the worker reports it as ok:false."}
+        ]}
+      ]
+    },
+    {
+      "group": "workflow-audit-cleanup",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:175-183",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance_audit.py:20-50"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "workflow-audit-retention", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance_audit.py:20", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance_audit:workflow_audit_cleanup_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "metrics-archive",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:184-190",
+      "cadence": {"first_run": "deterministic_offset", "offset_name": "metrics-archive", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance_recurring.py:145-187"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "first-run offset"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "metrics-archive", "owner": "OBS", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance_recurring.py:145", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance_recurring:metrics_archive_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "span-cleanup",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:232-239",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance/telemetry_loops.py:19-46"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "span-cleanup", "owner": "OBS", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/telemetry_loops.py:19", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.telemetry_loops:span_cleanup_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "Sync DB call on the event loop in Python."}
+        ]}
+      ]
+    },
+    {
+      "group": "unmodeled-observation-cleanup",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:240-247",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance/telemetry_loops.py:48-80"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "unmodeled-observation-cleanup", "owner": "OBS", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/telemetry_loops.py:48", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.telemetry_loops:unmodeled_observation_cleanup_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "loop-progress-cleanup",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:248-255",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance/telemetry_loops.py:83-115"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "loop-progress-cleanup", "owner": "SES-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/telemetry_loops.py:83", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.telemetry_loops:loop_progress_cleanup_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "memory-reconcile",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:257-265",
+      "cadence": {"first_run": "deterministic_offset", "offset_name": "memory-reconcile", "next": "after_finish", "next_ms": 86400000, "next_ms_on_error": 300000, "config_key": null, "cite": "src/gobby/runner_maintenance_recurring.py:190-246"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [{"key": "memory_manager present", "default": null, "checked": "at_start", "cite": "src/gobby/runner_lifecycle_periodic.py:257-258"}], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "first-run offset"], "effects": ["table_delta"], "state": ["memory manager resolved per cycle"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "memory-reconcile", "owner": "MEM-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance_recurring.py:190", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance_recurring:memory_reconcile_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "A Qdrant error or an exception sets the next delay to 300 s (runner_maintenance_recurring.py:222, :240)."}
+        ]}
+      ]
+    },
+    {
+      "group": "skill-retention-purge",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:281-289",
+      "cadence": {"first_run": "deterministic_offset", "offset_name": "deleted-skill-purge", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance/storage_hygiene.py:63-109"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "first-run offset", "datetime.now (module attribute gobby.runner_maintenance.storage_hygiene.datetime)"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "skill-retention-purge", "owner": "SKILLS", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/storage_hygiene.py:63", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.storage_hygiene:purge_deleted_skills_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "chat-attachment-cleanup",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:290-298",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": "chat.attachment_gc_interval_minutes", "config_unit": "minutes", "cite": "src/gobby/runner_maintenance/storage_hygiene.py:148-165"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "datetime.now (module attribute gobby.runner_maintenance.storage_hygiene.datetime)"], "effects": ["table_delta", "files_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "chat-attachment-sweep", "owner": "CHAT-1", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/storage_hygiene.py:120", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.storage_hygiene:cleanup_chat_attachments_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "metric-snapshot",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:308-315",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 60000, "config_key": null, "cite": "src/gobby/runner_maintenance/telemetry_loops.py:118-150"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "metric-snapshot", "owner": "OBS", "cut": "CP-WAVE5-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/telemetry_loops.py:118", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.telemetry_loops:metric_snapshot_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "One try over update, save and prune; a save failure skips the prune (telemetry_loops.py:137-150)."}
+        ]}
+      ]
+    },
+    {
+      "group": "resource-monitor",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:323-330",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 300000, "config_key": null, "cite": "src/gobby/runner_maintenance_resources.py:125-162"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": false, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["files_delta (logs dir sizes)", "degraded_services"], "state": ["previous log sizes carried across iterations (runner_maintenance_resources.py:138)"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "resource-monitor", "owner": "OBS", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance_resources.py:125", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance_resources:resource_monitor_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "Per machine."}
+        ]}
+      ]
+    },
+    {
+      "group": "approval-timeout-expiry",
+      "module": "maintenance",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:361-368",
+      "cadence": {"first_run": "delay", "first_run_ms": 60000, "next": "after_finish", "next_ms": 60000, "config_key": null, "cite": "src/gobby/runner_maintenance/storage_hygiene.py:168-209"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": ["PipelineRecovery"], "hub_only": true, "config": [], "run_changing": true},
+      "seams": {"clocks": ["asyncio.sleep", "SQL NOW() (aged rows plus tolerance)"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "approval-timeout-expiry", "owner": "PIPE-2", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/storage_hygiene.py:168", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.storage_hygiene:expire_approval_timeouts_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "Per-step try; the approval overwrite race stays in Python until PIPE-2 (cross-chunk h)."}
+        ]}
+      ]
+    },
+    {
+      "group": "hook-inbox-drain",
+      "module": "messaging",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:331-336",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 60000, "jitter_ms": 5000, "config_key": null, "cite": "src/gobby/hooks/inbox_maintenance.py:125-162"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": false, "config": [], "run_changing": true},
+      "seams": {"clocks": ["asyncio.sleep", "time.monotonic (prune cursor)", "loop.time (drain budget)"], "effects": ["files_delta (hook inbox)", "table_delta"], "state": ["next_prune_at, a monotonic cursor held by the singleton (inbox_maintenance.py:148)"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "hook-inbox-drain", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/hooks/inbox_maintenance.py:153", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:drain_hook_inbox_loop", "skip_rest_on_error": true, "error_scope": "pass", "note": "Per machine. A drain failure skips that iteration's prune."},
+          {"step": "hook-inbox-prune", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/hooks/inbox_maintenance.py:156-158", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:drain_hook_inbox_loop", "skip_rest_on_error": true, "error_scope": "pass", "every_ms": 3600000, "note": "Runs when the monotonic prune cursor is due; Python's first iteration prunes after the initial drain's first sleep."}
+        ]}
+      ]
+    },
+    {
+      "group": "hook-quarantine-retention",
+      "module": "messaging",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:337-340",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": null, "cite": "src/gobby/hooks/quarantine_retention.py:135-155"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": false, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "file mtimes"], "effects": ["files_delta (hook inbox quarantine)"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "hook-quarantine-retention", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/hooks/quarantine_retention.py:142", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:hook_quarantine_retention_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "Per machine."}
+        ]}
+      ]
+    },
+    {
+      "group": "hook-receipt-retention",
+      "module": "messaging",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:341-348",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": null, "cite": "src/gobby/runner_maintenance/messaging.py:48-83"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "hook-receipt-retention", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/messaging.py:58", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:hook_receipt_retention_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "zombie-message-cleanup",
+      "module": "messaging",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:267-272",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 21600000, "config_key": null, "cite": "src/gobby/runner_maintenance/messaging.py:86-129"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "SQL NOW() and CURRENT_TIMESTAMP (aged rows plus tolerance)"], "effects": ["table_delta:inter_session_messages"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "zombie-message-cleanup", "owner": "AG-3", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/messaging.py:101-114", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:cleanup_zombie_messages_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "Sync db.execute on the event loop in Python."}
+        ]}
+      ]
+    },
+    {
+      "group": "comms-message-cleanup",
+      "module": "messaging",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:273-280",
+      "cadence": {"first_run": "deterministic_offset", "offset_name": "comms-message-cleanup", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_maintenance/messaging.py:132-211"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["first-run offset", "sleep parameter", "datetime.now (module attribute gobby.runner_maintenance.messaging.datetime)", "time.time (communications/attachments.py cutoff)"], "effects": ["table_delta", "files_delta (communication attachments)"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "comms-messages", "owner": "COMMS-1", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/messaging.py:163-168", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:cleanup_comms_messages_loop", "skip_rest_on_error": true, "error_scope": "pass"},
+          {"step": "comms-message-attachment-files", "owner": "COMMS-1", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/messaging.py:169-172", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:cleanup_comms_messages_loop", "skip_rest_on_error": true, "error_scope": "pass", "note": "Deletes the attachment files the messages step returned."},
+          {"step": "delivered-mailbox-retention", "owner": "AG-3", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/messaging.py:173-178", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:cleanup_comms_messages_loop", "skip_rest_on_error": true, "error_scope": "pass"},
+          {"step": "comms-old-attachments", "owner": "COMMS-2", "cut": "CP-WAVE5-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/messaging.py:179-183", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.messaging:cleanup_comms_messages_loop", "skip_rest_on_error": true, "error_scope": "pass", "note": "Callee communications/attachments.py:79 (cleanup_old)."}
+        ]}
+      ]
+    },
+    {
+      "group": "expired-isolation-cleanup",
+      "module": "isolation",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:299-307",
+      "cadence": {"first_run": "delay", "first_run_ms": 3600000, "next": "after_finish", "next_ms": 3600000, "config_key": null, "cite": "src/gobby/runner_maintenance/isolation.py:54-146"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": false, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "SQL cleanup_after (aged rows plus tolerance)"], "effects": ["table_delta", "files_delta (worktree and clone trees)"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "expired-worktrees", "owner": "AG-4", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/isolation.py:74-102", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.isolation:cleanup_expired_isolation_loop", "skip_rest_on_error": true, "error_scope": "pass", "note": "Per machine. Each worktree has its own try; a failing candidate query ends the pass."},
+          {"step": "expired-clones", "owner": "AG-4", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/isolation.py:104-131", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.isolation:cleanup_expired_isolation_loop", "skip_rest_on_error": true, "error_scope": "pass", "note": "Each clone has its own try. The check-then-delete window is handed to AG-4 (cross-chunk i)."},
+          {"step": "remote-workspace-expiry", "owner": "AG-4", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/isolation.py:133", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.isolation:cleanup_expired_isolation_loop", "skip_rest_on_error": true, "error_scope": "pass"},
+          {"step": "missing-isolation-records", "owner": "AG-4", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/isolation.py:135-140", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.isolation:cleanup_expired_isolation_loop", "skip_rest_on_error": true, "error_scope": "pass"},
+          {"step": "isolation-registry-reconcile", "owner": "AG-4", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/runner_maintenance/isolation.py:141", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.isolation:cleanup_expired_isolation_loop", "skip_rest_on_error": true, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "session-expire",
+      "module": "sessions",
+      "starter": "src/gobby/sessions/lifecycle.py:109-112",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": "session_lifecycle.expire_check_interval_minutes", "config_unit": "minutes", "cite": "src/gobby/sessions/lifecycle.py:175-186"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": ["CoreServices"], "node_slots": ["NodeMachineLocalLifecycle"], "hub_only": false, "config": [], "run_changing": true},
+      "seams": {"clocks": ["asyncio.sleep", "time.time against prompt file mtimes (module attribute gobby.sessions.lifecycle.time)", "SQL NOW() via older_than_now_expr (aged rows plus tolerance)", "utc_now"], "effects": ["table_delta:sessions,agent_step_instances,pending_interactions,session_variables", "files_delta (gobby-prompts temp dir)"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "idle-inactive-sessions", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:312-314", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true},
+          {"step": "expire-orphaned-handoffs", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:320-322", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true},
+          {"step": "compact-workflow-prune", "owner": "PIPE-1", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:323-327", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true, "note": "Callee storage/session_lifecycle.py:337. Runs before the state cleanup."},
+          {"step": "expired-session-state", "owner": "CHAT-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:328", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true, "note": "The pending_interactions step (storage/session_lifecycle.py:389).", "embedded": [{"owner": "PIPE-1", "cut": "CP-WAVE4-CUT", "work": "session-variables delete, after PIPE-1's compact prune", "cite": "src/gobby/storage/session_lifecycle.py:402-416", "owner_source": "c79188f1"}]},
+          {"step": "expire-stale-sessions", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:331-333", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true},
+          {"step": "retire-hook-effects", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:334-340", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": false, "error_scope": "expire-pass", "hub_only": true},
+          {"step": "prune-startup-marks", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:341-345", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "caught": ["psycopg.Error"], "error_scope": "expire-pass", "hub_only": true},
+          {"step": "prune-thread-hosts", "owner": "unowned", "cut": null, "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:346-349", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "caught": ["psycopg.Error"], "error_scope": "expire-pass", "hub_only": true, "note": "No chunk owns it yet; it stays a Python op until the chunk that ports src/gobby/storage/codex_thread_hosts.py:151 takes it (map R4 goal)."},
+          {"step": "expire-empty-sessions", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:353", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true},
+          {"step": "prune-empty-sessions", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:354", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true},
+          {"step": "soft-deleted-definition-purge", "owner": "TPL", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:195-198", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": false, "error_scope": "definition-purge", "hub_only": true, "note": "Callee sessions/lifecycle.py:386; each definition manager has its own try."},
+          {"step": "dream-hidden-purge", "owner": "MEM-3", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:421-434", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": false, "error_scope": "dream-purge", "hub_only": true, "note": "Ungated: it runs whatever dream.enabled says (sessions/lifecycle.py:414-416, R4-26). Each action has its own try."},
+          {"step": "dream-run-history-prune", "owner": "MEM-3", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:436-442", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": false, "error_scope": "dream-purge", "hub_only": true, "owner_source": "c79188f1"},
+          {"step": "prompt-file-cleanup", "owner": "AG-1", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:182", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": false, "error_scope": "prompt-files", "hub_only": false, "note": "Per machine; runs on a node too. It is outside any try in Python, so a non-OSError ends the task; the worker reports ok:false."}
+        ]}
+      ]
+    },
+    {
+      "group": "session-process",
+      "module": "sessions",
+      "starter": "src/gobby/sessions/lifecycle.py:115-118",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 300000, "config_key": "session_lifecycle.transcript_processing_interval_minutes", "config_unit": "minutes", "cite": "src/gobby/sessions/lifecycle.py:205-219"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": ["CoreServices"], "node_slots": ["NodeMachineLocalLifecycle"], "hub_only": false, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta"], "state": ["transcript processing cursor, a singleton for the generation"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "transcript-processing", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:209-212", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._process_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "session-kg",
+      "module": "sessions",
+      "starter": "src/gobby/sessions/lifecycle.py:120-129",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 1800000, "config_key": "knowledge_graph_queue.interval_minutes", "config_unit": "minutes", "cite": "src/gobby/sessions/lifecycle.py:221-233"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": ["CoreServices"], "hub_only": true, "config": [{"key": "memory_manager.kg_service present and not machine_local_only", "default": null, "checked": "at_start", "cite": "src/gobby/sessions/lifecycle.py:121-125"}, {"key": "memory_manager.kg_service present", "default": null, "checked": "per_iteration", "cite": "src/gobby/sessions/lifecycle.py:241-246"}], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta"], "state": ["per-memory attempt counts in the DB"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "graph-queue", "owner": "MEM-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:225-228", "census": null, "reason": {"code": "config-gated", "cite": "src/gobby/sessions/lifecycle.py:121-125"}, "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "agent-monitor",
+      "module": "agents",
+      "starter": "src/gobby/agents/lifecycle_monitor.py:354-357",
+      "cadence": {"first_run": "delay", "first_run_ms": 5000, "next": "after_finish", "next_ms": 30000, "config_key": null, "cite": "src/gobby/agents/lifecycle_monitor.py:372-427"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": ["AgentLifecycleMonitor"], "hub_only": false, "config": [], "run_changing": true},
+      "seams": {"clocks": ["asyncio.sleep", "time.monotonic (module attribute gobby.agents.lifecycle_monitor.time)", "utc_now"], "effects": ["table_delta", "terminal and process effects"], "state": ["iteration counter: advances only when the monitor-pass scope completes; the stale sweep runs when it is a positive multiple of 10 (lifecycle_monitor.py:377, :409, :420)", "_stuck_interventions, _unsettled_completions, _dispatch_refresh_cursor, RemoteRunReconciler._swept: singletons for the generation"]},
+      "counters": [{"name": "iteration", "owner": "AG-2", "advances": "when the monitor-pass scope finishes without an exception", "cite": "src/gobby/agents/lifecycle_monitor.py:420"}],
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "credential-rotation", "owner": "A1-RUNTIME", "cut": "CP-TEMPLATE-READS-CUT", "kind": "op", "cite": "src/gobby/runner_lifecycle_callbacks.py:25", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "reconcile-callback", "note": "Callee runner_lifecycle_reconcile.py:40. First in the iteration (runner_lifecycle_callbacks.py:22-24)."}
+        ]},
+        {"segment": 1, "kind": "native", "steps": [
+          {"step": "reconciliation-pending-reclassify", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "native", "cite": "src/gobby/runner_lifecycle_callbacks.py:26", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "reconcile-callback", "note": "A2: R3's reclassify_fenced_runs through ExchangeClient::Lend, gated on its own fresh settled outcome, no wake op (R4-25). Replaces the Python callee runner_lifecycle_reconcile.py:443-483. Lands in commit 24."}
+        ]},
+        {"segment": 2, "kind": "python", "steps": [
+          {"step": "closed-team-teardown", "owner": "AG-5", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/runner_lifecycle_callbacks.py:27", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": false, "error_scope": "reconcile-callback", "note": "Callee runner_lifecycle_callbacks.py:30-42 catches its own errors."},
+          {"step": "parked-non-task-resume", "owner": "AG-WAIT", "cut": "CP-WAVE5-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:386-390", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": false, "error_scope": "resume-callback", "note": "Callee runner_lifecycle_agents.py:334 (D78)."},
+          {"step": "reconcile-pending-terminations", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:391", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "reap-stale-pending", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:392", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "trust-prompts", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:393", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "loop-prompts", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:394", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "approval-prompts", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:395", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "queued-continuation-prompts", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:396", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "periodic-enters", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:397", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "attention-agents", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:398", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "unhealthy-agents", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:399", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass", "embedded": [{"owner": "NODEHUB", "cut": "CP-WAVE5-CUT", "work": "remote run reconcile, in its own try; stays a NODEHUB step in this group until CP-WAVE5-CUT (cross-chunk c)", "cite": "src/gobby/agents/agent_health.py:456-459"}]},
+          {"step": "daemon-stop-orphans", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:400", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "terminal-run-sessions", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:401", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass", "note": "Calls recover_tasks_from_terminal_agents first (lifecycle_monitor.py:443, :540-542), proposed to AG-2.", "owner_source": "c79188f1"},
+          {"step": "initialization-timeout", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:402", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "idle-agents", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:403", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "provider-stalls", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:404", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "completed-task-agents", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:405", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "autonomous-stuck-agents", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:406", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "dispatch-mutex-refresh", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:407", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "monitor-pass"},
+          {"step": "acknowledged-stale-sweep", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/agents/lifecycle_monitor.py:409-418", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": false, "error_scope": "monitor-pass", "every_nth": 10, "counter": "iteration", "owner_source": "c79188f1", "note": "Own try. Runs when iteration > 0 and iteration % 10 == 0, with running 30 min and pending 60 min. Its shielded child is census outside row agents.agent_cleanup:AgentCleanupHandler.run_acknowledged_stale_sweeps.<locals>.operation."}
+        ]}
+      ]
+    },
+    {
+      "group": "cron-tick",
+      "module": "cron",
+      "starter": "src/gobby/scheduler/scheduler.py:92-95",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 60000, "config_key": "cron.check_interval_seconds", "config_unit": "seconds", "cite": "src/gobby/scheduler/scheduler.py:253-265"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": ["CronScheduler"], "hub_only": true, "config": [{"key": "cron.enabled", "default": true, "checked": "per_iteration", "cite": "src/gobby/scheduler/scheduler.py:258"}], "run_changing": true},
+      "seams": {"clocks": ["asyncio.sleep", "utc_now and datetime.now (module attribute gobby.scheduler.scheduler.datetime)", "seeded next_run_at"], "effects": ["table_delta:cron_runs,cron_jobs", "ws_publish_capture"], "state": ["CronScheduler and CronExecutor singletons: _scheduler_owner, _active_run_ids, _active_tasks, _background_tasks (awaited by the corpus)"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "check-due-jobs", "owner": "CRON", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/scheduler/scheduler.py:257-261", "census": "task|gobby.scheduler.scheduler:CronScheduler.start|gobby.scheduler.scheduler:CronScheduler._check_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "Callee scheduler.py:288: removed-job delete, sweeps, due query, admission CAS under CronRunAdmission, execute. One dispatch per occurrence; per-job backoff is in the DB."}
+        ]}
+      ]
+    },
+    {
+      "group": "cron-cleanup",
+      "module": "cron",
+      "starter": "src/gobby/scheduler/scheduler.py:96-99",
+      "cadence": {"first_run": "delay", "first_run_ms": 21600000, "next": "after_finish", "next_ms": 21600000, "config_key": null, "cite": "src/gobby/scheduler/scheduler.py:267-286"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": ["CronScheduler"], "hub_only": true, "config": [{"key": "cron.enabled", "default": true, "checked": "per_iteration", "cite": "src/gobby/scheduler/scheduler.py:278"}], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep", "SQL clock (aged rows plus tolerance)"], "effects": ["table_delta:cron_runs"], "state": ["CronScheduler singleton"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "run-history-cleanup", "owner": "CRON", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/scheduler/scheduler.py:275-286", "census": "task|gobby.scheduler.scheduler:CronScheduler.start|gobby.scheduler.scheduler:CronScheduler._cleanup_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "Config is captured after the 6 h sleep, which is the start of the worker's iteration."}
+        ]}
+      ]
+    },
+    {
+      "group": "system-automation",
+      "module": "automation",
+      "starter": "src/gobby/system_automation.py:94-97",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 60000, "config_key": "system_loops.automation.interval_seconds", "config_unit": "seconds", "cite": "src/gobby/system_automation.py:195-204"},
+      "iteration_timeout_ms": 120000,
+      "gates": {"slots": ["SystemAutomationStart", "PipelineRecovery"], "hub_only": true, "config": [{"key": "system_loops.automation.enabled", "default": true, "checked": "per_iteration", "cite": "src/gobby/system_automation.py:197-200"}], "run_changing": true},
+      "seams": {"clocks": ["asyncio.sleep", "time.perf_counter (module attribute gobby.system_automation.time)", "datetime.now"], "effects": ["table_delta"], "state": ["_tick_lock across both steps; the group cursor is the same exclusion once a step is native (R4-22)", "_tick_count, _last_error, _last_success_at for status_snapshot"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "stale-claim-sweep", "owner": "B0-WRITE", "cut": "CP-TEMPLATE-WRITES-CUT", "kind": "op", "cite": "src/gobby/system_automation.py:157", "census": "task|gobby.system_automation:SystemAutomationLoop.start|gobby.system_automation:SystemAutomationLoop._run_loop", "skip_rest_on_error": true, "error_scope": "tick", "note": "Callee system_automation.py:206. A failure skips pipeline maintenance (system_automation.py:156-176)."},
+          {"step": "pipeline-maintenance", "owner": "PIPE-2", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/system_automation.py:158", "census": "task|gobby.system_automation:SystemAutomationLoop.start|gobby.system_automation:SystemAutomationLoop._run_loop", "skip_rest_on_error": true, "error_scope": "tick", "note": "Callee system_automation.py:209-221: stalled executions, stale tasks, running count, in order; the first failure skips the rest."}
+        ]}
+      ]
+    },
+    {
+      "group": "model-metadata-refresh",
+      "module": "families",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:198-205",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/runner_model_metadata_refresh.py:139-149"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep"], "effects": ["table_delta", "provider fetch edge"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "fetch-models", "owner": "AI-1C", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_model_metadata_refresh.py:117-120", "census": "task|gobby.llm.model_registry:fetch_models_async|anyio._core._tasks:TaskHandle._run_coro", "skip_rest_on_error": true, "error_scope": "pass", "note": "No models ends the iteration with the cache kept. An exception outside fetch_models_async's own catch set ends the Python task (no try in the loop)."},
+          {"step": "replace-model-metadata", "owner": "AI-1C", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_model_metadata_refresh.py:121-127", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_model_metadata_refresh:model_metadata_refresh_loop", "skip_rest_on_error": true, "caught": ["Exception"], "error_scope": "pass", "note": "A write failure is caught and ends the iteration with the cache kept."},
+          {"step": "coverage-audit", "owner": "AI-1C", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/runner_model_metadata_refresh.py:129-135", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_model_metadata_refresh:model_metadata_refresh_loop", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "provider-capability-refresh",
+      "module": "families",
+      "starter": "src/gobby/runner_lifecycle_periodic.py:206-219",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 86400000, "config_key": null, "cite": "src/gobby/providers/capabilities/refresh.py:146-152"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [{"key": "provider_capabilities.refresh_enabled", "default": true, "checked": "at_start", "cite": "src/gobby/runner_lifecycle_periodic.py:208-212"}, {"key": "provider_capability_service present", "default": null, "checked": "at_start", "cite": "src/gobby/runner_lifecycle_periodic.py:207-209"}], "run_changing": false},
+      "seams": {"clocks": ["injected _sleep and _monotonic"], "effects": ["table_delta", "provider CLI edge"], "state": ["capability attempt counts in the DB", "_recollected_at cooldowns on the coordinator"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "provider-capability-refresh", "owner": "AI-1C", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/providers/capabilities/refresh.py:149", "census": "unobserved|provider-capability-refresh", "skip_rest_on_error": false, "error_scope": "pass", "note": "refresh_all has a per-provider try (refresh.py:154-185)."}
+        ]}
+      ]
+    },
+    {
+      "group": "mcp-oauth-keepalive",
+      "module": "families",
+      "starter": "src/gobby/runner_init/services.py:484",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 60000, "config_key": null, "cite": "src/gobby/mcp_proxy/oauth_keepalive.py:231-238"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": false, "config": [{"key": "worker/gate.py in_worker() skips the create-time start", "default": false, "checked": "at_start", "cite": "src/gobby/runner_init/services.py:484"}], "run_changing": false},
+      "seams": {"clocks": ["time.time (module attribute gobby.mcp_proxy.oauth_keepalive.time)", "asyncio.sleep"], "effects": ["table_delta (secret store)", "OAuth token endpoint edge"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "oauth-keepalive", "owner": "MUX-1", "cut": "CP-WAVE5-CUT", "kind": "op", "cite": "src/gobby/mcp_proxy/oauth_keepalive.py:205-228", "census": "task|gobby.mcp_proxy.oauth_keepalive:_replace_keepalive_task|gobby.mcp_proxy.oauth_keepalive:oauth_keepalive_loop", "skip_rest_on_error": false, "error_scope": "pass", "note": "Exactly once per iteration in worker mode, where the create-time task is not scheduled (R4-15, R4-28)."}
+        ]}
+      ]
+    },
+    {
+      "group": "code-index-maintenance",
+      "module": "families",
+      "starter": "src/gobby/runner_startup_code_index.py:85-135",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": "code_index.maintenance_interval_seconds", "config_unit": "seconds", "cite": "src/gobby/code_index/maintenance.py:36-97"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": false, "config": [{"key": "code_index.enabled", "default": true, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:24"}, {"key": "runner.code_indexer present", "default": null, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:85"}], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep or shutdown_flag wait"], "effects": ["table_delta", "code index graph and vector edges"], "state": ["missing_root_observations carried across iterations (code_index/maintenance.py:59)"]},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:75-85", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    }
+  ],
+  "rows": [
+    {"id": "generation-endpoint-health", "owner": "AI-1C", "cut": "CP-WAVE1-CUT", "kind": "service", "cite": "src/gobby/servers/generation_endpoint_health.py:60", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks|gobby.servers.generation_endpoint_health:GenerationEndpointHealthCoordinator.run", "start_owner": "R5:generation_endpoint_health", "stop_owner": "R6:ordered_stop", "note": "R5 start entry right after web_chat_runtime (R5 G3, cross-chunk g). AI-1C retires it at CP-WAVE1-CUT. R4 has no group for it."},
+    {"id": "bin-freshness", "owner": "retired", "cut": "CP-RUNNER-CUT", "kind": "retired", "cite": "src/gobby/runner_maintenance/binaries.py:33", "census": "task|gobby.runner_lifecycle_periodic:start_periodic_tasks.<locals>.spawn|gobby.runner_maintenance.binaries:bin_freshness_loop", "start_owner": "retired", "stop_owner": "retired", "note": "D96: no step and no native job. It runs under the Python runner until CP-RUNNER-CUT and stops there."},
+    {"id": "tmux-window-repair", "owner": "retired", "cut": null, "kind": "retired", "cite": "docs/port/rulings.md:21", "census": null, "reason": {"code": "gone", "cite": "docs/port/rulings.md:21"}, "start_owner": "retired", "stop_owner": "retired", "note": "Ruling 8, gone with #25486. The map's cite runner_maintenance/isolation.py:67 now lands in live AG-4 code."},
+    {"id": "runner-main-wait-loop", "owner": "retired", "cut": "CP-RUNNER-CUT", "kind": "retired", "cite": "src/gobby/runner_lifecycle.py:315", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/runner_lifecycle.py:113"}, "start_owner": "retired", "stop_owner": "retired", "note": "R-RETIRE. It is run_daemon's own wait, with no census row of its own."},
+    {"id": "retired-cron-rows", "owner": "retired", "cut": null, "kind": "retired", "cite": "src/gobby/runner_init/cron.py:18", "census": null, "reason": {"code": "gone", "cite": "src/gobby/runner_init/cron.py:18"}, "start_owner": "retired", "stop_owner": "retired"},
+    {"id": "restart-recovery-umbrella", "owner": "R3", "cut": "CP-RUNNER-CUT", "kind": "retired", "cite": "src/gobby/runner_lifecycle_subsystems.py:644", "census": "task|gobby.runner_lifecycle_subsystems:init_subsystems|gobby.runner_lifecycle_subsystems:_recover_after_restart", "start_owner": "retired", "stop_owner": "retired", "note": "Never started in a marked worker; R3's ordered recovery replaces it."},
+    {"id": "subsystem-init-umbrella", "owner": "R5", "cut": "CP-RUNNER-CUT", "kind": "retired", "cite": "src/gobby/runner_lifecycle.py:287", "census": "task|gobby.runner_lifecycle:run_daemon|gobby.runner_lifecycle:_init_subsystems", "start_owner": "retired", "stop_owner": "retired", "note": "Never started in a marked worker; R5's start list and R3's ordered recovery replace it."},
+
+    {"id": "composer-ledger-persist", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/terminals/composer_ledger.py:823", "census": "task|gobby.runner_lifecycle_subsystems:_start_terminal_host|gobby.terminals.composer_ledger:persist_ledger", "start_owner": "R5:terminal_host", "stop_owner": "R6:ordered_stop", "note": "Per machine. The map's cite composer_ledger.py:724 is record_composer_wipe."},
+    {"id": "config-revision-listener", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/config/runtime.py:851", "census": "task|gobby.config.runtime:ConfigRuntime.start|gobby.config.runtime:ConfigRuntime._listen", "start_owner": "R2:config_runtime", "stop_owner": "R6:ordered_stop"},
+    {"id": "config-revision-poll", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/config/runtime.py:806", "census": "task|gobby.config.runtime:ConfigRuntime.start|gobby.config.runtime:ConfigRuntime._poll_revisions", "start_owner": "R2:config_runtime", "stop_owner": "R6:ordered_stop", "note": "30 s timer inside the service; started in create (runner.py:304)."},
+    {"id": "definition-revision-listener", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/storage/definitions/notifications.py:133", "census": "task|gobby.storage.definitions.notifications:DefinitionRevisionListener.start|gobby.storage.definitions.notifications:DefinitionRevisionListener._listen", "start_owner": "R2:runtime_services", "stop_owner": "R6:ordered_stop", "note": "Started by init_stateful_services (runner_init/services.py:75)."},
+    {"id": "definition-revision-poll", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/storage/definitions/notifications.py:151", "census": "task|gobby.storage.definitions.notifications:DefinitionRevisionListener.start|gobby.storage.definitions.notifications:DefinitionRevisionListener._poll", "start_owner": "R2:runtime_services", "stop_owner": "R6:ordered_stop"},
+    {"id": "code-index-sync-worker", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "service", "cite": "src/gobby/code_index/sync_worker.py:286", "census": "unobserved|code-index-sync-worker", "start_owner": "R5:code_index_tasks", "stop_owner": "R6:ordered_stop", "note": "Gated by code_index.enabled and runner.code_indexer (runner_startup_code_index.py:24, :138)."},
+    {"id": "mcp-health-monitor", "owner": "MCP-FLIP", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/mcp_proxy/manager.py:350", "census": "task|gobby.mcp_proxy.client_manager.connections:connect_all|gobby.mcp_proxy.manager:MCPClientManager._monitor_health", "start_owner": "R5:mcp_connections", "stop_owner": "R6:ordered_stop", "note": "Delegates to mcp_proxy/client_manager/health.py:126. No native successor."},
+    {"id": "message-processor-start", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "service", "cite": "src/gobby/sessions/processor_lifecycle.py:49", "census": "task|gobby.runner:main|gobby.sessions.processor_lifecycle:ProcessorLifecycleMixin.start", "start_owner": "R5:message_processor", "stop_owner": "R6:ordered_stop"},
+    {"id": "message-processor-loop", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "service", "cite": "src/gobby/sessions/processor_lifecycle.py:371", "census": "task|gobby.sessions.processor_lifecycle:ProcessorLifecycleMixin.start|gobby.sessions.processor_lifecycle:ProcessorLifecycleMixin._loop", "start_owner": "R5:message_processor", "stop_owner": "R6:ordered_stop"},
+    {"id": "ws-loop-lag-sampler", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/servers/websocket/native_publish.py:575", "census": "task|gobby.servers.websocket.native_publish:NativePublisher._spawn|gobby.servers.websocket.native_publish:NativePublisher._sample_loop_lag", "start_owner": "R5:websocket_server", "stop_owner": "R6:ordered_stop", "owner_source": "c79188f1", "note": "Joins the WS bridge pumps on the no-successor list (R4-11)."},
+    {"id": "ws-bridge-pumps", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/servers/websocket/native_publish.py:434", "census": "task|gobby.servers.websocket.native_publish:NativePublisher.bind|anyio._core._tasks:TaskHandle._run_coro", "start_owner": "R5:websocket_server", "stop_owner": "R6:ordered_stop", "note": "Send loop (native_publish.py:434), rebind loop (:558) and the proxy relay (proxy_relay.py:112, :233)."},
+    {"id": "web-chat-idle-cleanup", "owner": "CHAT-2", "cut": "CP-WAVE3-CUT", "kind": "service", "cite": "src/gobby/servers/websocket/handlers/session_lifecycle.py:211", "census": "task|gobby.servers.websocket.server:WebSocketServer.start|gobby.servers.websocket.session_control:SessionControlMixin._cleanup_idle_sessions", "start_owner": "R5:websocket_server", "stop_owner": "R6:ordered_stop"},
+    {"id": "lease-publication", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/terminals/leases.py:290", "census": "task|gobby.terminals.leases:TerminalLeaseRegistry.start_lifecycle_publication|gobby.terminals.leases:TerminalLeaseRegistry._run_lifecycle_publication", "start_owner": "R5:websocket_server", "stop_owner": "R6:ordered_stop", "note": "Started from WebSocketServer.start (servers/websocket/server.py:702)."},
+    {"id": "websocket-server", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/servers/websocket/server.py:691", "census": "task|gobby.runner_lifecycle_subsystems:_start_websocket_server|gobby.servers.websocket.server:WebSocketServer.start", "start_owner": "R5:websocket_server", "stop_owner": "R6:ordered_stop"},
+    {"id": "host-event-reader", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/terminals/host_event_reader.py:99", "census": "task|gobby.terminals.host_event_reader:arm_events|gobby.terminals.host_event_reader:event_reader_loop", "start_owner": "R5:terminal_host", "stop_owner": "R6:ordered_stop"},
+    {"id": "host-manager-health", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/terminals/host_manager.py:875", "census": "task|gobby.terminals.host_manager:TerminalHostManager._arm_health|gobby.terminals.host_manager:TerminalHostManager._health_loop", "start_owner": "R5:terminal_host", "stop_owner": "R6:ordered_stop"},
+    {"id": "host-client-reader", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/terminals/host_client.py:322", "census": "task|gobby.terminals.host_client:HostClient.__init__|gobby.terminals.host_client:HostClient._reader_loop", "start_owner": "R5:terminal_host", "stop_owner": "R6:ordered_stop"},
+    {"id": "host-gap-cut-inventory", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/terminals/host_events.py:141", "census": "task|gobby.terminals.host_events:collect_gap_cut|gobby.terminals.host_client:HostClient.list_inventory", "start_owner": "R5:terminal_host", "stop_owner": "R6:ordered_stop", "note": "Bounded child of the host event reader's gap cut."},
+    {"id": "host-gap-cut-events", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/terminals/host_events.py:141", "census": "task|gobby.terminals.host_events:collect_gap_cut|gobby.terminals.host_events:HostEventStream.__anext__", "start_owner": "R5:terminal_host", "stop_owner": "R6:ordered_stop", "note": "Bounded child of the host event reader's gap cut."},
+    {"id": "frame-client", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/terminals/frame_client.py:510", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/terminals/frame_client.py:510"}, "start_owner": "R5:terminal_host", "stop_owner": "R6:ordered_stop", "note": "The map's cite (frame_client.py:535) is the handshake; no long-lived reader loop was found."},
+    {"id": "session-liveness-monitor", "owner": "TERM-HOST", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/sessions/liveness_monitor.py:133", "census": "task|gobby.sessions.liveness_monitor:SessionLivenessMonitor.start|gobby.sessions.liveness_monitor:SessionLivenessMonitor._poll_loop", "start_owner": "R5:session_liveness_monitor", "stop_owner": "R6:ordered_stop", "note": "Per machine."},
+    {"id": "interactive-attention-monitor", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "service", "cite": "src/gobby/agents/interactive_attention_monitor.py:134", "census": "task|gobby.agents.interactive_attention_monitor:InteractiveAttentionMonitor.start|gobby.agents.interactive_attention_monitor:InteractiveAttentionMonitor._poll_loop", "start_owner": "R5:interactive_attention_monitor", "stop_owner": "R6:ordered_stop"},
+    {"id": "vision-temp-sweep", "owner": "AI-1B", "cut": "CP-WAVE1-CUT", "kind": "service", "cite": "src/gobby/servers/routes/llm.py:546", "census": "task|gobby.servers.routes.llm:start_vision_temp_cleanup_task|gobby.servers.routes.llm:_vision_temp_cleanup_loop", "start_owner": "R5:vision_temp_sweep", "stop_owner": "R6:ordered_stop"},
+    {"id": "evaluation-runtime", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "service", "cite": "src/gobby/workflows/evaluation_runtime.py:170", "census": "thread|gobby.workflows.evaluation_runtime:WorkflowEvaluationRuntime.__init__|gobby.workflows.evaluation_runtime:WorkflowEvaluationRuntime._run_loop", "start_owner": "R5:http_serve", "stop_owner": "R6:ordered_stop", "note": "Built in the lifespan's factory (cross-chunk g); its thread starts in __init__ (evaluation_runtime.py:81-86)."},
+    {"id": "hook-health-monitor", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/hooks/health_monitor.py:81", "census": "thread|gobby.hooks.health_monitor:HealthMonitor.start|threading:Timer.run", "start_owner": "R5:http_serve", "stop_owner": "R6:ordered_stop", "note": "Starts in HookManager.__init__, which the lifespan builds (cross-chunk g)."},
+    {"id": "rule-allow-audit-writer", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "service", "cite": "src/gobby/telemetry/rule_allow_audit.py:162", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/telemetry/rule_allow_audit.py:162"}, "start_owner": "R2:construction", "stop_owner": "R6:ordered_stop", "note": "Configured at logging setup and started lazily on the first recorded allow; a construction row stopped by shutdown_rule_allow_audit (cross-chunk g)."},
+    {"id": "admission-watchdog", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "service", "cite": "src/gobby/hooks/adapter_execution.py:205", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/hooks/adapter_execution.py:198"}, "start_owner": "R2:construction", "stop_owner": "R6:ordered_stop", "note": "A thread started lazily by the hook adapter executor (adapter_execution.py:198)."},
+    {"id": "edit-trigger", "owner": "HOOK-2", "cut": "CP-WAVE4-CUT", "kind": "service", "cite": "src/gobby/code_index/trigger.py:141", "census": null, "reason": {"code": "service", "cite": "src/gobby/code_index/trigger.py:141"}, "start_owner": "R2:construction", "stop_owner": "R6:ordered_stop", "note": "Event-driven batches that only Python's hook handlers start, not a timer."},
+    {"id": "coordination-wait-consumer", "owner": "AG-WAIT", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/events/coordination_waits.py:36", "census": "task|gobby.events.coordination_waits:CoordinationWaitService.start|gobby.events.coordination_waits:CoordinationWaitService._consume", "start_owner": "R5:coordination_waits", "stop_owner": "R6:ordered_stop"},
+    {"id": "coordination-wait-listener", "owner": "AG-WAIT", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/events/coordination_waits.py:36", "census": "task|gobby.events.coordination_waits:CoordinationWaitService.start|gobby.events.coordination_waits:CoordinationWaitService._listen", "start_owner": "R5:coordination_waits", "stop_owner": "R6:ordered_stop"},
+    {"id": "comms-polling-manager", "owner": "COMMS-2", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/communications/polling.py:91", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/communications/polling.py:56"}, "start_owner": "R3:communications_start", "stop_owner": "R6:ordered_stop", "note": "Runs only for configured polling channels."},
+    {"id": "comms-channel-activation-retry", "owner": "COMMS-2", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/communications/lifecycle.py:166", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/communications/lifecycle.py:160"}, "start_owner": "R3:communications_start", "stop_owner": "R6:ordered_stop"},
+    {"id": "comms-answer-retry", "owner": "COMMS-2", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/communications/responder.py:479", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/communications/responder.py:479"}, "start_owner": "R3:communications_start", "stop_owner": "R6:ordered_stop"},
+    {"id": "discord-gateway", "owner": "COMMS-2", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/communications/adapters/discord.py:196", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/communications/adapters/discord.py:339"}, "start_owner": "R3:communications_start", "stop_owner": "R6:ordered_stop", "note": "Gateway and heartbeat (discord.py:196, :339); runs only when the adapter is configured."},
+    {"id": "embedding-lease-renewal", "owner": "MCP-FLIP", "cut": "CP-WAVE5-CUT", "kind": "service", "cite": "src/gobby/runner_init/embedding_lease.py:219", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/runner_init/services.py:336-337"}, "start_owner": "R2:runtime_services", "stop_owner": "R6:ordered_stop", "note": "Only the executor row is censused. Activated by the memory_services subscriber during create (cross-chunk d); AI-2's lease is the native holder (#25542)."},
+    {"id": "db-saturation-watchdog", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/storage/concurrency_watchdog.py:64", "census": "thread|gobby.storage.concurrency_watchdog:DatabaseSaturationWatchdog.start|gobby.storage.concurrency_watchdog:DatabaseSaturationWatchdog._run", "start_owner": "R2:runtime_services", "stop_owner": "R6:ordered_stop", "note": "Created by init_runtime_capacity (runner_init/storage.py:98, :126)."},
+    {"id": "pool-activity-census", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/storage/hub/pool_census.py:70", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/storage/hub/pool_census.py:70"}, "start_owner": "R2:storage_and_config", "stop_owner": "R6:ordered_stop"},
+    {"id": "hub-pool-scheduler-thread", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/storage/hub/postgres.py:163", "census": "thread|gobby.storage.hub.postgres:PostgresHubDatabase.open|psycopg_pool.sched:Scheduler.run", "start_owner": "R2:storage_and_config", "stop_owner": "R6:ordered_stop", "note": "psycopg_pool library thread of the hub pool."},
+    {"id": "hub-pool-worker-thread", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/storage/hub/postgres.py:163", "census": "thread|gobby.storage.hub.postgres:PostgresHubDatabase.open|psycopg_pool.pool:ConnectionPool.worker", "start_owner": "R2:storage_and_config", "stop_owner": "R6:ordered_stop", "note": "psycopg_pool library thread of the hub pool."},
+    {"id": "transcript-evidence-pool", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/tasks/transcript_evidence_pool.py:70", "census": "thread|gobby.tasks.transcript_evidence_pool:prewarm_transcript_evidence_pool.<locals>.submit_probes|concurrent.futures.process:_ExecutorManagerThread.run", "start_owner": "R5:transcript_pool_prewarm", "stop_owner": "R6:ordered_stop", "note": "Started by start_background_services (runner_background_services.py:13)."},
+    {"id": "supervisor-lifeline", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/runner.py:467", "census": "task|gobby.runner:run_gobby|gobby.runner_backend:watch_supervisor", "start_owner": "no-successor", "stop_owner": "no-successor", "note": "Never created in a marked worker: run_gobby returns at runner.py:432-437, before :467. The map's cite runner.py:452 is stale."},
+    {"id": "worker-process-entry", "owner": "R2", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner.py:393", "census": "task|gobby.runner:main|gobby.runner:run_gobby", "start_owner": "R2:construction", "stop_owner": "R6:ordered_stop", "note": "The worker branch of run_gobby (runner.py:432-437) serves the worker; not a loop."},
+    {"id": "blocking-startup-phase-thread", "owner": "R2", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner.py:110", "census": "task|gobby.runner:_run_blocking_startup_phase|asyncio.threads:to_thread", "start_owner": "R2:storage_and_config", "stop_owner": "R2:storage_and_config", "note": "Transient to_thread of a construct phase; it returns with the phase."},
+    {"id": "runner-gate-connect-pipes", "owner": "R6", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_gate.py:235", "census": "task|gobby.runner_gate:acquire_runner_gate|asyncio.base_subprocess:BaseSubprocessTransport._connect_pipes", "start_owner": "R6:runner_gate", "stop_owner": "R6:runner_gate", "note": "acquire_runner_gate runs only from run_daemon (runner_lifecycle.py:182); in Rust mode gdaemon owns the startup predecessor gate (map R6 goal)."},
+    {"id": "runner-gate-feed-stdin", "owner": "R6", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_gate.py:235", "census": "task|gobby.runner_gate:acquire_runner_gate|asyncio.subprocess:Process._feed_stdin", "start_owner": "R6:runner_gate", "stop_owner": "R6:runner_gate"},
+    {"id": "runner-gate-read-stream", "owner": "R6", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_gate.py:235", "census": "task|gobby.runner_gate:acquire_runner_gate|asyncio.subprocess:Process._read_stream", "start_owner": "R6:runner_gate", "stop_owner": "R6:runner_gate"},
+    {"id": "runner-gate-child-watcher", "owner": "R6", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_gate.py:235", "census": "thread|gobby.runner_gate:acquire_runner_gate|asyncio.unix_events:_ThreadedChildWatcher._do_waitpid", "start_owner": "R6:runner_gate", "stop_owner": "R6:runner_gate"},
+    {"id": "subprocess-child-watcher", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/utils/spawn.py:312", "census": "thread|gobby.utils.spawn:create_subprocess_exec|asyncio.unix_events:_ThreadedChildWatcher._do_waitpid", "start_owner": "no-successor", "stop_owner": "no-successor", "note": "asyncio's per-child watcher thread for any subprocess the worker spawns; it ends with its child."},
+    {"id": "http-listener-getaddrinfo", "owner": "R5", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_lifecycle.py:104", "census": "task|gobby.runner_lifecycle:_serve_http|asyncio.base_events:BaseEventLoop._create_server_getaddrinfo", "start_owner": "R5:http_serve", "stop_owner": "R6:ordered_stop"},
+    {"id": "http-lifespan", "owner": "R5", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_lifecycle.py:104", "census": "task|gobby.runner_lifecycle:_serve_http|uvicorn.lifespan.on:LifespanOn.main", "start_owner": "R5:http_serve", "stop_owner": "R6:ordered_stop"},
+    {"id": "http-serve", "owner": "R5", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_lifecycle.py:257", "census": "task|gobby.runner_lifecycle:run_daemon|gobby.runner_lifecycle:_serve_http", "start_owner": "R5:http_serve", "stop_owner": "R6:ordered_stop"},
+    {"id": "session-change-broadcast", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/servers/_app_lifecycle.py:179", "census": "outside|gobby.servers._app_lifecycle:create_lifespan.<locals>.lifespan.<locals>._broadcast_session_change.<locals>._schedule|gobby.servers.websocket.broadcast:BroadcastMixin.broadcast_session_event", "start_owner": "R5:http_serve", "stop_owner": "R6:ordered_stop", "note": "Event-driven (wake=event), scheduled by the lifespan's session-change hook."},
+    {"id": "codex-session-sync", "owner": "no-successor", "cut": "CP-PREDELETE-CUT", "kind": "service", "cite": "src/gobby/servers/_app_lifecycle.py:250", "census": "outside|gobby.servers._app_lifecycle:create_lifespan.<locals>.lifespan|gobby.servers._app_lifecycle:create_lifespan.<locals>.lifespan.<locals>._sync_existing_codex_sessions", "start_owner": "R5:http_serve", "stop_owner": "R6:ordered_stop", "note": "Lifespan one-shot (_app_lifecycle.py:277)."},
+    {"id": "hook-replay-barrier", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "service", "cite": "src/gobby/hooks/inbox.py:729", "census": "task|gobby.hooks.background_tasks:create_background_task|gobby.hooks.inbox:_replay_inbox_holding_lock", "start_owner": "R3:hook_inbox_drain", "stop_owner": "R6:ordered_stop", "note": "Startup one-shot; HOOK-3 replaces only the drain entry at CP-WAVE4-CUT."},
+    {"id": "workflow-skill-prewarm", "owner": "no-successor", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/workflows/engine/core.py:182", "census": "task|gobby.hooks.background_tasks:create_background_task|gobby.workflows.engine.core:RuleEngine.prewarm_skill_scripts", "start_owner": "no-successor", "stop_owner": "no-successor", "note": "Startup one-shot scheduled only from init_subsystems (runner_lifecycle_subsystems.py:564), which a marked worker never reaches; R5's start list records no owner, so it does not run under the Rust runner."},
+    {"id": "scoped-embedding-backfill", "owner": "R2", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_init/mcp_stack.py:157", "census": "task|gobby.runner_init.mcp_stack:schedule_scoped_embedding_backfill|gobby.runner_init.mcp_stack:schedule_scoped_embedding_backfill.<locals>._run", "start_owner": "R2:runtime_services", "stop_owner": "R6:ordered_stop", "note": "Create-path one-shot (runner_init/servers.py:279-281)."},
+    {"id": "memory-projection-scope-repair", "owner": "R2", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/memory/facade.py:598", "census": "task|gobby.memory.manager:MemoryManager.schedule_background_task|gobby.memory.facade:MemoryManagerFacadeMethods.repair_secondary_scope_projections", "start_owner": "R2:runtime_services", "stop_owner": "R6:ordered_stop", "note": "Create-path one-shot (runner_init/services.py:720)."},
+    {"id": "sandbox-run-root-sweep", "owner": "R3", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_lifecycle_agents.py:227", "census": "task|gobby.runner_lifecycle_agents:_reap_orphaned_srt_runners_on_startup|gobby.runner_lifecycle_agents:_sweep_sandbox_run_roots_on_startup", "start_owner": "R3:sandbox_reaping", "stop_owner": "R6:ordered_stop", "note": "Startup one-shot."},
+    {"id": "worktree-delete-recovery", "owner": "R3", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/runner_lifecycle_subsystems.py:773", "census": "task|gobby.runner_lifecycle_subsystems:init_subsystems|gobby.runner_lifecycle_subsystems:_recover_deleting_worktrees_after_start", "start_owner": "R3:worktree_delete_recovery", "stop_owner": "R6:ordered_stop", "note": "Startup one-shot."},
+    {"id": "qdrant-compatibility-check", "owner": "R5", "cut": "CP-RUNNER-CUT", "kind": "service", "cite": "src/gobby/memory/vectorstore.py:47", "census": "thread|gobby.memory.vectorstore:_new_qdrant_client|qdrant_client.qdrant_remote:QdrantRemote._check_compatibility", "start_owner": "R5:vector_store", "stop_owner": "R6:ordered_stop", "note": "Library one-shot thread when the vector store client is built."},
+
+    {"id": "project-purge-cron", "owner": "PROJ-2", "cut": "CP-WAVE1-CUT", "kind": "cron", "cite": "src/gobby/projects/purge.py:399", "census": null, "reason": {"code": "cron-fired", "cite": "src/gobby/runner_init/project_purge.py:76"}, "start_owner": "R3:cron_scheduler", "stop_owner": "R6:ordered_stop", "note": "Fires from the cron-tick group, which the CronScheduler slot admits."},
+    {"id": "agent-workspaces-cron", "owner": "AG-1", "cut": "CP-WAVE2-CUT", "kind": "cron", "cite": "src/gobby/agents/workspace_backups.py:420", "census": null, "reason": {"code": "cron-fired", "cite": "src/gobby/agents/workspace_backups.py:476"}, "start_owner": "R3:cron_scheduler", "stop_owner": "R6:ordered_stop"},
+    {"id": "memory-dream-cron", "owner": "MEM-3", "cut": "CP-WAVE3-CUT", "kind": "cron", "cite": "src/gobby/memory/dream/cron.py:73", "census": null, "reason": {"code": "cron-fired", "cite": "src/gobby/runner_init/cron.py:147"}, "start_owner": "R3:cron_scheduler", "stop_owner": "R6:ordered_stop", "note": "Config-gated by the memory dream config and its coordinator."},
+    {"id": "code-index-nightly-repair-cron", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "cron", "cite": "src/gobby/code_index/nightly_repair.py:203", "census": null, "reason": {"code": "cron-fired", "cite": "src/gobby/runner_init/cron.py:243"}, "start_owner": "R3:cron_scheduler", "stop_owner": "R6:ordered_stop", "note": "Config-gated by code_index."},
+    {"id": "code-index-prune-cron", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "cron", "cite": "src/gobby/code_index/prune.py:458", "census": null, "reason": {"code": "cron-fired", "cite": "src/gobby/runner_init/cron.py:220"}, "start_owner": "R3:cron_scheduler", "stop_owner": "R6:ordered_stop", "note": "Config-gated by code_index; retires in favour of CIX-2's native job."},
+    {"id": "feedback-review-cron", "owner": "AG-WAIT", "cut": "CP-WAVE5-CUT", "kind": "cron", "cite": "src/gobby/feedback/cron.py:47", "census": null, "reason": {"code": "cron-fired", "cite": "src/gobby/runner_init/cron.py:198"}, "start_owner": "R3:cron_scheduler", "stop_owner": "R6:ordered_stop"}
+  ],
+  "accepted_handoffs": [
+    {"message": "c79188f1", "cite": "src/gobby/storage/session_lifecycle.py:402-416", "what": "gobby#22918 accepted R4's owner proposals (cross-chunk a-f): session-variables delete to PIPE-1, recover_tasks_from_terminal_agents and the monitor stale sweep to AG-2, the dream run-history prune to MEM-3, NativePublisher._sample_loop_lag to the no-successor list."},
+    {"message": "b2a4810b", "cite": "src/gobby/servers/generation_endpoint_health.py:60", "what": "gobby#22918 round 1 additions: generation-endpoint-health is R5's start entry generation_endpoint_health (R5 G3)."}
+  ]
+}
