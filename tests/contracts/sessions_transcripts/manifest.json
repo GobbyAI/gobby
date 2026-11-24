@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "layer": "sessions_transcripts",
+  "case_kinds": [
+    "parsed",
+    "normalized",
+    "statistics",
+    "token_event",
+    "window",
+    "search",
+    "index",
+    "status",
+    "path",
+    "archive",
+    "observation",
+    "cursor",
+    "compact_boundary",
+    "processor"
+  ],
+  "cli_formats": [
+    "claude",
+    "codex",
+    "droid",
+    "grok",
+    "agy"
+  ],
+  "edge_cases": [
+    "unicode_line_separators",
+    "truncated_final_line",
+    "unknown_record_types",
+    "interrupted_turns",
+    "gzip_archive_seek_index",
+    "above_rendered_size_limit"
+  ],
+  "fixtures": {}
+}
