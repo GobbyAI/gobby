@@ -301,7 +301,7 @@ REVIEW_TOOL = ("gobby-memory", "review_task_memories")
 REVIEW_KEY = "MCP gobby-memory:review_task_memories"
 FOREIGN_CLOSURE = "foreign_session_closure"
 # Who closed the reviewed task, relative to the reviewing session, and the error the gate
-# answers (None for an accepted review).
+# answers (None when the tool accepts the call).
 LINEAGE_CASES: dict[str, str | None] = {
     "memory_mcp_review_task_memories_closed_by_caller": None,
     "memory_mcp_review_task_memories_closed_by_descendant": None,
@@ -420,6 +420,21 @@ def _searched(answer: Any) -> bool:
     return isinstance(answer, Mapping) and "reshow_after_injections" in answer
 
 
+def _accepted_review(answer: Mapping[str, Any]) -> bool:
+    """Whether a review_task_memories answer is an acceptance.
+
+    The daemon strips a top-level ``success: true`` from internal tool results, so an
+    acceptance is told by the absence of an error and the fields only an acceptance returns.
+    """
+    return (
+        answer.get("success") is not False
+        and "error" not in answer
+        and isinstance(answer.get("task_id"), str)
+        and bool(answer["task_id"])
+        and isinstance(answer.get("candidates"), list)
+    )
+
+
 def test_every_memory_mcp_row_has_a_success_and_a_failure_case() -> None:
     rows = _mcp_rows()
     registries = _registries()
@@ -507,15 +522,14 @@ def test_memory_mcp_schemas_record_the_registry_definition_hash() -> None:
 
 def test_surface_memories_turn_prompts_under_the_floor_return_the_empty_answer() -> None:
     cases = _surface_turn_cases()
-    under = {
-        len(text.split()): answer
-        for text, answer in cases
-        if 0 < len(text.split()) < TURN_MIN_PROMPT_WORDS
-    }
+    under = [
+        (text, answer) for text, answer in cases if 0 < len(text.split()) < TURN_MIN_PROMPT_WORDS
+    ]
+    lengths = {len(text.split()) for text, _ in under}
     bounds = {1, TURN_MIN_PROMPT_WORDS - 1}
-    assert bounds <= set(under), f"under-floor prompt lengths recorded: {sorted(under)}"
+    assert bounds <= lengths, f"under-floor prompt lengths recorded: {sorted(lengths)}"
     empty = {"trigger": "turn", "count": 0, "memories": []}
-    wrong = {words: answer for words, answer in under.items() if answer != empty}
+    wrong = [(text, answer) for text, answer in under if answer != empty]
     assert not wrong, f"under-floor prompts that did not return the empty answer: {wrong}"
 
 
@@ -529,7 +543,7 @@ def test_surface_memories_floor_prompt_is_searched() -> None:
     assert all(_searched(answer) for answer in floor), f"floor prompts not searched: {floor}"
 
 
-def test_surface_memories_falls_back_to_the_last_assistant_text() -> None:
+def test_surface_memories_falls_back_to_the_last_agent_reply() -> None:
     cases = _surface_turn_cases()
     fallbacks = {
         "six-word non-substantive": [
@@ -547,7 +561,7 @@ def test_surface_memories_falls_back_to_the_last_assistant_text() -> None:
             count = answer.get("count") if isinstance(answer, Mapping) else None
             if not _searched(answer) or not isinstance(count, int) or count < 1:
                 problems.append(f"{label} prompt: {answer}")
-    assert not problems, f"turn prompts that did not search the assistant text: {problems}"
+    assert not problems, f"turn prompts that did not search the last agent reply: {problems}"
 
 
 def test_review_task_memories_lineage_cases() -> None:
@@ -564,8 +578,8 @@ def test_review_task_memories_lineage_cases() -> None:
         answer = _answer(case)
         if not isinstance(answer, Mapping):
             problems.append(f"{name}: answer {answer}")
-        elif error is None and (answer.get("success") is not True or "error" in answer):
-            problems.append(f"{name}: refused with {answer.get('error')}")
+        elif error is None and not _accepted_review(answer):
+            problems.append(f"{name}: refused with {answer.get('error')}: {answer}")
         elif error is not None and answer.get("error") != error:
             problems.append(f"{name}: answered {answer.get('error')} instead of {error}")
     assert not problems, f"review_task_memories lineage cases: {problems}"
