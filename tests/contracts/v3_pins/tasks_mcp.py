@@ -195,4 +195,10 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_record_attestation_claim_flow_refusal_1.json",
     "tasks_mcp_record_attestation_claim_flow_refusal_2.json",
     "tasks_mcp_record_attestation_claim_flow_refusal_3.json",
+    "tasks_mcp_claim_task_epic_root_confined.json",
+    "tasks_mcp_claim_task_epic_team_confined.json",
+    "tasks_mcp_hand_off_task_claim_ok.json",
+    "tasks_mcp_hand_off_task_claim_team_refusal.json",
+    "tasks_mcp_hand_off_task_claim_transfer_refusal.json",
+    "tasks_mcp_authority_team_seat_label_add_other.json",
 )

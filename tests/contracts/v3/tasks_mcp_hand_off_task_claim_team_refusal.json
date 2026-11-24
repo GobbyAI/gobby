@@ -1,0 +1,121 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_hand_off_task_claim_team_refusal",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:coordinator",
+  "tags": [
+    "head:598a264ccfc3aca7ede161fbafe23a36e0c1e193"
+  ],
+  "ledger_key": "MCP gobby-tasks:hand_off_task_claim",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "hand_off_task_claim",
+    "arguments": {
+      "task_id": "#1",
+      "holder_session_ref": "#2",
+      "recipient_session_ref": "#3",
+      "reason": "Synthetic hand-off to the recipient"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "coordinator",
+        "agent": "synthetic-coordinator"
+      }
+    },
+    {
+      "sql": "tasks_mcp_hand_off_task_claim_team_refusal.sql"
+    }
+  ],
+  "response": {
+    "error": "Caller does not manage this task's team",
+    "error_code": "team_manager_required",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "claimed_by_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": [
+        "task_id",
+        "from_state",
+        "to_state"
+      ],
+      "columns": [
+        "task_id",
+        "from_state",
+        "to_state",
+        "reason",
+        "by_actor"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
