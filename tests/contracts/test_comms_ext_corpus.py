@@ -4,10 +4,11 @@ The communications family records every comms route and tool, but twelve tools o
 and the inbound webhook only as a signature refusal. This family records, through the same
 surfaces, the success of each of those tools, the webhook's challenge, ping and accepted
 branches, the attachment refusals, the operator-message recovery and decision-answer joins, and
-the WebSocket ``communications_event`` push for each event kind Python emits. A behaviour that a
-recording cannot reach owes an entry in the family's own cannot-record file instead, with a
-reason and an owner. Every test first requires the family's cases, so none passes on an absent
-corpus. The operator CLI rows are recorded by the CLI family, so this family holds no CLI case.
+the WebSocket ``communications_event`` push for each event kind Python emits. State reaches each
+of them (seeded channels and callers, signed bodies at a frozen clock, the loopback provider edge,
+Python-written mailbox rows), so each needs a recorded case and no cannot-record row stands in
+for one. Every test first requires the family's cases, so none passes on an absent corpus. The
+operator CLI rows are recorded by the CLI family, so this family holds no CLI case.
 """
 
 from __future__ import annotations
@@ -25,8 +26,6 @@ FAMILY = "comms_ext"
 BASE_FAMILY = "communications"
 PIN = ("comms_ext", "COMMS_EXT")
 SERVER = "gobby-communications"
-FAMILY_POLICY = pilot_family.CONTRACTS_DIR / "family_policy" / f"{FAMILY}.json"
-OWNERS = frozenset({"COMMS-1", "COMMS-2"})
 COMMS_KEY = re.compile(rf"^(HTTP (GET|POST|PUT|DELETE) /api/comms/\S+|MCP {SERVER}:\w+)$")
 WEBHOOK_KEY = "HTTP POST /api/comms/webhooks/{channel_name}"
 ATTACHMENT_KEY = "HTTP POST /api/comms/attachment"
@@ -46,12 +45,12 @@ REFUSAL_ONLY_TOOLS = (
     "send_proactive_message",
     "set_channel_project",
 )
-# Each communications event Python broadcasts, and whether a recording must hold its push.
-WS_EVENTS: dict[str, bool] = {
-    "comms.message_sent": True,
-    "comms.attachment_sent": True,
-    "comms.message_received": False,
-}
+# Each communications event Python broadcasts; an accepted webhook emits the received event.
+WS_EVENTS = (
+    "comms.message_sent",
+    "comms.attachment_sent",
+    "comms.message_received",
+)
 # The mailbox joins, recorded through a comms surface by a case of this name, each touching the
 # comms message and the inter-session mailbox row it joins.
 JOIN_CASES: dict[str, str] = {
@@ -66,25 +65,6 @@ def _cases() -> list[dict[str, Any]]:
     cases = pilot_family.family_cases(FAMILY)
     assert cases, f"the {FAMILY} corpus has no recorded case"
     return cases
-
-
-def _family_cannot_record() -> dict[str, Mapping[str, Any]]:
-    """The family file's cannot-record rows by item, or empty while the file does not exist."""
-    if not FAMILY_POLICY.is_file():
-        return {}
-    document = json.loads(FAMILY_POLICY.read_text(encoding="utf-8"))
-    rows = document.get("cannot_record", []) if isinstance(document, Mapping) else []
-    return {str(row.get("item")): row for row in rows if isinstance(row, Mapping)}
-
-
-def _entry_problem(item: str, entries: Mapping[str, Mapping[str, Any]]) -> str | None:
-    """Why ``item`` has no usable cannot-record row, or None when it has one."""
-    entry = entries.get(item)
-    if entry is None:
-        return f"{item}: no case and no cannot-record entry"
-    if not entry.get("reason") or entry.get("owner") not in OWNERS:
-        return f"{item}: the cannot-record entry needs a reason and an owner in {sorted(OWNERS)}"
-    return None
 
 
 def _response(case: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -139,28 +119,24 @@ def _is_accepted(case: Mapping[str, Any]) -> bool:
 
 @dataclass(frozen=True)
 class Behaviour:
-    """A recorded behaviour: its index item, the cases that show it, and whether it may be indexed."""
+    """A behaviour the family must record: its name and the cases that show it."""
 
     item: str
     shows: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
-    indexable: bool
 
 
 WEBHOOK_BEHAVIOURS = (
     Behaviour(
         f"{WEBHOOK_KEY} url_verification challenge",
         lambda cases: [c for c in _keyed(cases, WEBHOOK_KEY, 200) if _is_challenge(c)],
-        True,
     ),
     Behaviour(
         f"{WEBHOOK_KEY} interaction_ping",
         lambda cases: [c for c in _keyed(cases, WEBHOOK_KEY, 200) if _is_ping(c)],
-        True,
     ),
     Behaviour(
         f"{WEBHOOK_KEY} accepted",
         lambda cases: [c for c in _keyed(cases, WEBHOOK_KEY, 200) if _is_accepted(c)],
-        True,
     ),
 )
 ATTACHMENT_BEHAVIOURS = (
@@ -171,7 +147,6 @@ ATTACHMENT_BEHAVIOURS = (
             for c in _keyed(cases, ATTACHMENT_KEY, 400)
             if _detail(c) == "filename must be a bare .txt or .log name"
         ],
-        False,
     ),
     Behaviour(
         f"{ATTACHMENT_KEY} 413 oversize",
@@ -180,27 +155,16 @@ ATTACHMENT_BEHAVIOURS = (
             for c in _keyed(cases, ATTACHMENT_KEY, 413)
             if _detail(c).startswith("content exceeds ")
         ],
-        False,
     ),
     Behaviour(
         f"{ATTACHMENT_KEY} 502 delivery failed",
         lambda cases: _keyed(cases, ATTACHMENT_KEY, 502),
-        True,
     ),
 )
 
 
 def _uncovered(behaviours: tuple[Behaviour, ...], cases: list[dict[str, Any]]) -> list[str]:
-    entries = _family_cannot_record()
-    problems: list[str] = []
-    for behaviour in behaviours:
-        if behaviour.shows(cases):
-            continue
-        if not behaviour.indexable:
-            problems.append(f"{behaviour.item}: no case")
-        elif (problem := _entry_problem(behaviour.item, entries)) is not None:
-            problems.append(problem)
-    return problems
+    return [f"{behaviour.item}: no case" for behaviour in behaviours if not behaviour.shows(cases)]
 
 
 def _captured_types(effect: Any) -> list[str]:
@@ -249,7 +213,7 @@ def test_comms_ext_records_only_communications_surfaces() -> None:
     )
 
 
-def test_each_refusal_only_tool_records_its_success_or_indexes_it() -> None:
+def test_each_refusal_only_tool_records_its_success() -> None:
     cases = _cases()
     base = [c for c in pilot_family.family_cases(BASE_FAMILY) if c.get("kind") == "mcp"]
     refused = sorted(
@@ -264,18 +228,18 @@ def test_each_refusal_only_tool_records_its_success_or_indexes_it() -> None:
     assert refused == sorted(REFUSAL_ONLY_TOOLS), (
         f"the {BASE_FAMILY} family's refusal-only tools are {refused}"
     )
-    entries = _family_cannot_record()
-    problems: list[str] = []
-    for tool in REFUSAL_ONLY_TOOLS:
-        key = f"MCP {SERVER}:{tool}"
-        if any(c.get("ledger_key") == key and pilot_family.succeeded(c) for c in cases):
-            continue
-        if (problem := _entry_problem(f"{key} success", entries)) is not None:
-            problems.append(problem)
-    assert not problems, f"refusal-only tools without a success case: {problems}"
+    missing = [
+        tool
+        for tool in REFUSAL_ONLY_TOOLS
+        if not any(
+            c.get("ledger_key") == f"MCP {SERVER}:{tool}" and pilot_family.succeeded(c)
+            for c in cases
+        )
+    ]
+    assert not missing, f"refusal-only tools without a success case: {missing}"
 
 
-def test_webhook_challenge_ping_and_accepted_branches_are_recorded_or_indexed() -> None:
+def test_webhook_challenge_ping_and_accepted_branches_are_recorded() -> None:
     problems = _uncovered(WEBHOOK_BEHAVIOURS, _cases())
     assert not problems, f"webhook branches missing: {problems}"
 
@@ -288,17 +252,8 @@ def test_attachment_refusals_are_recorded() -> None:
 def test_each_communications_event_kind_records_its_push() -> None:
     cases = _cases()
     events = {str(frame.get("event")) for case in cases for frame in _ws_frames(case)}
-    entries = _family_cannot_record()
-    problems: list[str] = []
-    for event, required in WS_EVENTS.items():
-        if event in events:
-            continue
-        item = f"WS {WS_EVENT_TYPE} {event}"
-        if required:
-            problems.append(f"{item}: no case")
-        elif (problem := _entry_problem(item, entries)) is not None:
-            problems.append(problem)
-    assert not problems, f"communications_event pushes missing: {problems}"
+    missing = [event for event in WS_EVENTS if event not in events]
+    assert not missing, f"{WS_EVENT_TYPE} pushes missing: {missing}"
     renamed = [
         str(case["name"])
         for case in cases
@@ -308,15 +263,13 @@ def test_each_communications_event_kind_records_its_push() -> None:
     assert not renamed, f"cases capture a comms_event push Python never sends: {renamed}"
 
 
-def test_mailbox_joins_are_recorded_through_their_surfaces_or_indexed() -> None:
+def test_mailbox_joins_are_recorded_through_their_surfaces() -> None:
     by_name = {str(case["name"]): case for case in _cases()}
-    entries = _family_cannot_record()
     problems: list[str] = []
     for behaviour, name in JOIN_CASES.items():
         case = by_name.get(name)
         if case is None:
-            if (problem := _entry_problem(f"comms {behaviour}", entries)) is not None:
-                problems.append(problem)
+            problems.append(f"{behaviour}: no case {name}")
             continue
         tables = {
             table
