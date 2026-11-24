@@ -39,7 +39,7 @@ use super::headers;
 pub(super) const USER: &str = "user-1";
 const PROJECT: &str = "proj-a";
 const SESSION: &str = "sess-1";
-const NOW: f64 = 1_700_000_000.0;
+pub(super) const NOW: f64 = 1_700_000_000.0;
 pub(super) const FORGED: &str = "browser-testing.forged.0000";
 
 pub(super) fn claims() -> AgentClaims {
