@@ -1,0 +1,64 @@
+{
+  "family": "agents_http",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "http": [
+      {
+        "method": "GET",
+        "route": "/api/agents/running"
+      },
+      {
+        "method": "GET",
+        "route": "/api/agents/runs"
+      },
+      {
+        "method": "GET",
+        "route": "/api/agents/runs/{run_id}"
+      },
+      {
+        "method": "GET",
+        "route": "/api/agents/runs/{run_id}/name"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/cleanup"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/runs/{run_id}/cancel"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/spawn"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/spawn/batch"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/spawn/prompt-preview"
+      }
+    ],
+    "attention": [
+      {
+        "method": "GET",
+        "route": "/api/attention/roster"
+      },
+      {
+        "method": "POST",
+        "route": "/api/attention/{entry_id}/metadata"
+      },
+      {
+        "method": "POST",
+        "route": "/api/attention/{entry_id}/seen"
+      },
+      {
+        "method": "POST",
+        "route": "/api/attention/{entry_id}/respond"
+      }
+    ]
+  },
+  "tools": {}
+}

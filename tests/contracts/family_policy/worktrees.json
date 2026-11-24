@@ -1,0 +1,175 @@
+{
+  "family": "worktrees",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "http": [
+      {
+        "method": "GET",
+        "route": "/api/source-control/worktrees"
+      },
+      {
+        "method": "POST",
+        "route": "/api/source-control/worktrees"
+      },
+      {
+        "method": "GET",
+        "route": "/api/source-control/worktrees/stats"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/source-control/worktrees/{worktree_id}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/source-control/worktrees/cleanup"
+      },
+      {
+        "method": "POST",
+        "route": "/api/source-control/worktrees/{worktree_id}/sync"
+      },
+      {
+        "method": "GET",
+        "route": "/api/source-control/clones"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/source-control/clones/{clone_id}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/source-control/clones/{clone_id}/sync"
+      }
+    ]
+  },
+  "tools": {
+    "worktrees": [
+      {
+        "server": "gobby-worktrees",
+        "tool": "create_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "get_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "list_worktrees"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "get_worktree_stats"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "get_worktree_by_task"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "claim_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "release_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "delete_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "mark_worktree_merged"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "abandon_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "reactivate_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "link_task_to_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "set_worktree_note"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "sync_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "merge_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "push_branch"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "detect_stale_worktrees"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "cleanup_stale_worktrees"
+      }
+    ],
+    "clones": [
+      {
+        "server": "gobby-clones",
+        "tool": "create_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "get_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "list_clones"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "claim_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "release_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "get_clone_by_task"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "link_task_to_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "get_clone_stats"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "detect_stale_clones"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "cleanup_stale_clones"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "delete_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "sync_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "merge_clone"
+      }
+    ]
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "family": "sessions_mcp",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {},
+  "tools": {
+    "sessions": [
+      {
+        "server": "gobby-sessions",
+        "tool": "get_session"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_current_session"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "list_sessions"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "session_stats"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_usage_breakdown"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_session_commits"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "mark_loop_complete"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_session_messages"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "search_session_messages"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "query_readonly"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "register_session"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "hold_session_claims"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "release_session_claims_hold"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "restore_session_transcript"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_transcript_status"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_handoff"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "feedback"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "set_handoff"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "release_composer"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "set_status_line"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "capture_output"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "send_keys"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "send_wake"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "terminate_terminal"
+      },
+      {
+        "server": "gobby-hub",
+        "tool": "list_cross_project_sessions"
+      }
+    ]
+  }
+}

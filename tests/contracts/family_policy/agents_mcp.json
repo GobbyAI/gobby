@@ -1,0 +1,77 @@
+{
+  "family": "agents_mcp",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {},
+  "tools": {
+    "agents": [
+      {
+        "server": "gobby-agents",
+        "tool": "send_message"
+      },
+      {
+        "server": "gobby-agents",
+        "tool": "send_attachment"
+      },
+      {
+        "server": "gobby-agents",
+        "tool": "get_attachment"
+      },
+      {
+        "server": "gobby-agents",
+        "tool": "get_inter_session_message"
+      },
+      {
+        "server": "gobby-agents",
+        "tool": "get_inter_session_messages"
+      },
+      {
+        "server": "gobby-agents",
+        "tool": "wait_for_coordination"
+      },
+      {
+        "server": "gobby-agents",
+        "tool": "admit_team"
+      },
+      {
+        "server": "gobby-agents",
+        "tool": "check_runbook_seats"
+      }
+    ]
+  },
+  "synthetic_definitions": [
+    {
+      "name": "synthetic-open-recipient",
+      "capabilities": [],
+      "message_sender_capabilities": []
+    },
+    {
+      "name": "synthetic-restricted-recipient",
+      "capabilities": [],
+      "message_sender_capabilities": [
+        "synthetic_message_sender"
+      ]
+    },
+    {
+      "name": "synthetic-capable-sender",
+      "capabilities": [
+        "synthetic_message_sender"
+      ],
+      "message_sender_capabilities": []
+    },
+    {
+      "name": "synthetic-wildcard-sender",
+      "capabilities": [
+        "*"
+      ],
+      "message_sender_capabilities": []
+    },
+    {
+      "name": "synthetic-uncapable-sender",
+      "capabilities": [
+        "synthetic_other_capability"
+      ],
+      "message_sender_capabilities": []
+    }
+  ]
+}

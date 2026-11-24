@@ -1,0 +1,257 @@
+{
+  "family": "sessions_http",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "http": [
+      {
+        "method": "GET",
+        "route": "/api/sessions"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/usage"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/{session_id}"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/{session_id}/token-events"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/{session_id}/changes"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/{session_id}/changes/diff"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/{session_id}/messages"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/{session_id}/transcript/status"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/{session_id}/transcript"
+      },
+      {
+        "method": "GET",
+        "route": "/api/sessions/{session_id}/stop"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/sessions/{session_id}/stop"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_id}/stop"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/update_summary"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_id}/generate-summary"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/web-chat"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/register"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/bulk-move"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/find_current"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/find_by_terminal_context"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/update_status"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_id}/expire"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_id}/release-composer"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_id}/restore-transcript"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_id}/acp/close"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_id}/acp/delete"
+      }
+    ],
+    "operator_only": [
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_ref}/dirty-path-approvals"
+      },
+      {
+        "method": "POST",
+        "route": "/api/sessions/{session_ref}/native-terminal-binding"
+      }
+    ],
+    "preflight": [
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/usage",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/token-events",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/changes",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/changes/diff",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/messages",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/transcript/status",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/transcript",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/stop",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/update_summary",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/generate-summary",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/web-chat",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/register",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/bulk-move",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/find_current",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/find_by_terminal_context",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/update_status",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/expire",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/release-composer",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/restore-transcript",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/acp/close",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/acp/delete",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/variables/set",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_id}/variables/get",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_ref}/dirty-path-approvals",
+        "reason": "CORS preflight of the sessions route"
+      },
+      {
+        "method": "OPTIONS",
+        "route": "/api/sessions/{session_ref}/native-terminal-binding",
+        "reason": "CORS preflight of the sessions route"
+      }
+    ]
+  },
+  "tools": {}
+}
