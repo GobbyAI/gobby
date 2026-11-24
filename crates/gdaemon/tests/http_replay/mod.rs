@@ -307,7 +307,7 @@ async fn observe_request(
         addr
     };
     let sent = send_request(addr, request, case.cors_headers).await;
-    leg.stop(recorded).await.map_err(DriverError::Io)?; // A target's serve error fails the leg.
+    leg.stop(recorded).await.map_err(DriverError::Io)?; // A target's accept or serve error fails the leg.
     let (status, headers, body) = sent.map_err(DriverError::Differential)?;
     // An MCP recording is the JSON-RPC body alone, so its observation is that body; an HTTP
     // recording is the status, the allowlisted headers and the body.

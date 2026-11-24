@@ -240,20 +240,21 @@ pub fn record_line(case: &Case, verdict: &Verdict) -> Value {
     })
 }
 
-/// A served stub target: its address, the task that accepts its connections, and the serve
-/// result of each connection. Dropping it stops accepting; [`RecordedTarget::stop`] also waits
-/// for every connection to close and reports the first serve error.
+/// A served stub target: its address, the task that accepts its connections, and the accept and
+/// serve results. Dropping it stops accepting; [`RecordedTarget::stop`] also waits for every
+/// connection to close and reports the first accept or serve error.
 pub struct RecordedTarget {
     pub addr: SocketAddr,
     accept: JoinHandle<()>,
-    /// Each connection task sends its serve error. The channel closes once the accept task and
-    /// every connection task it spawned are gone.
+    /// The accept task sends the error that ends it, and each connection task sends its serve
+    /// error. The channel closes once the accept task and every connection task it spawned are
+    /// gone.
     errors: mpsc::UnboundedReceiver<std::io::Error>,
 }
 
 impl RecordedTarget {
-    /// Stop accepting, wait for every connection to close, and return the first serve error.
-    /// A connection still open after [`TIMEOUT`] is an error too.
+    /// Stop accepting, wait for every connection to close, and return the first accept or serve
+    /// error. A connection still open after [`TIMEOUT`] is an error too.
     pub async fn stop(mut self) -> std::io::Result<()> {
         self.accept.abort();
         match tokio::time::timeout(TIMEOUT, self.errors.recv()).await {
@@ -273,17 +274,45 @@ impl Drop for RecordedTarget {
     }
 }
 
-/// Accept connections on `listener` and serve each with `serve` in its own task, whose error
-/// is sent to the target's channel instead of being lost in a task nobody awaits.
-fn spawn_target<F, Fut>(listener: tokio::net::TcpListener, serve: F) -> RecordedTarget
+/// What a recorded target accepts its connections from: a bound listener, or in a test one
+/// whose accept fails.
+trait Accept: Send + 'static {
+    fn addr(&self) -> std::io::Result<SocketAddr>;
+    fn accept(&mut self) -> impl Future<Output = std::io::Result<TcpStream>> + Send;
+}
+
+impl Accept for tokio::net::TcpListener {
+    fn addr(&self) -> std::io::Result<SocketAddr> {
+        local_addr(self)
+    }
+
+    async fn accept(&mut self) -> std::io::Result<TcpStream> {
+        tokio::net::TcpListener::accept(self)
+            .await
+            .map(|(stream, _)| stream)
+    }
+}
+
+/// Accept connections on `listener` and serve each with `serve` in its own task. An accept
+/// error ends accepting and each serve error ends its connection; both are sent to the target's
+/// channel instead of being lost in a task nobody awaits.
+fn spawn_target<L, F, Fut>(mut listener: L, serve: F) -> RecordedTarget
 where
+    L: Accept,
     F: Fn(TcpStream) -> Fut + Send + 'static,
     Fut: Future<Output = std::io::Result<()>> + Send + 'static,
 {
-    let addr = local_addr(&listener).expect("recorded target addr");
+    let addr = listener.addr().expect("recorded target addr");
     let (sender, errors) = mpsc::unbounded_channel();
     let accept = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = match listener.accept().await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    let _ = sender.send(error);
+                    break;
+                }
+            };
             let sender = sender.clone();
             let served = serve(stream);
             tokio::spawn(async move {
@@ -767,6 +796,43 @@ mod tests {
             .await
             .expect_err("a serve error fails the leg");
         assert_eq!(error.to_string(), "injected serve error");
+    }
+
+    /// A listener whose accept fails once, as an exhausted descriptor table would.
+    struct FailingAccept(Option<std::io::Error>);
+
+    impl Accept for FailingAccept {
+        fn addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+        }
+
+        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+            match self.0.take() {
+                Some(error) => Err(error),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accept_error_in_the_recorded_target_fails_its_leg() {
+        let target = spawn_target(
+            FailingAccept(Some(std::io::Error::other("injected accept error"))),
+            |_stream| async { Ok(()) },
+        );
+        // The accept task ends once its accept has failed; stop must still report why.
+        tokio::time::timeout(TIMEOUT, async {
+            while !target.accept.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failing accept ends the accept task in time");
+        let error = Leg(Vec::new())
+            .stop(Some(target))
+            .await
+            .expect_err("an accept error fails the leg");
+        assert_eq!(error.to_string(), "injected accept error");
     }
 
     #[tokio::test]
