@@ -1,4 +1,4 @@
-"""REC-PLATFORM's harness extensions (rulings R10 and R14).
+"""The platform families' harness extensions.
 
 The platform families answer what the pilot's harness cannot record: API-key plaintext, session
 cookies, redirect and file headers, binary bodies, multipart and raw request bodies, REST tool

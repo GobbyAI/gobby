@@ -1,4 +1,4 @@
-"""REC-PLATFORM's opt-in recording forms (rulings R10 and R14).
+"""The platform families' opt-in recording forms.
 
 An http case with ``platform_http: true`` records what the pilot's form drops:
 

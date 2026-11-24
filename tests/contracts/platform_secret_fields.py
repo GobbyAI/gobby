@@ -1,4 +1,4 @@
-"""The response secret fields REC-PLATFORM's families add to the pilot's.
+"""The response secret fields the platform families add to the pilot's.
 
 The pilot's ``RESPONSE_SECRET_FIELDS`` live in ``pilot_policy.json``, which no family edits, and
 a family policy file cannot hold secret fields. The platform families (auth above all) answer
