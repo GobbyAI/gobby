@@ -110,6 +110,50 @@ mod unix {
         );
     }
 
+    /// Python's `realpath` walks with `lstat` and `readlink`, so it keeps the spelling it was
+    /// given, where `realpath(3)` (and so `fs::canonicalize`) answers the on-disk case on a
+    /// case-insensitive volume. Recorded with Python 3.14 on APFS, a tree of `real/`,
+    /// `link -> <root>/real`, `loop1 -> loop2`, `loop2 -> loop1` and
+    /// `abs -> <root>/REAL/../link`:
+    ///
+    /// ```text
+    /// <root>/REAL         -> <root>/REAL          (realpath(3): <root>/real)
+    /// <root>/REAL/child   -> <root>/REAL/child
+    /// <root>/loop1/x      -> <root>/loop1/x
+    /// <root>/abs/child    -> <root>/real/child
+    /// ```
+    #[test]
+    fn deployment_token_walks_links_like_python_realpath() {
+        let dir = tempfile::tempdir().expect("temporary root");
+        let root = dir.path().canonicalize().expect("canonical root");
+        std::fs::create_dir(root.join("real")).expect("real");
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).expect("link");
+        std::os::unix::fs::symlink("loop2", root.join("loop1")).expect("loop1");
+        std::os::unix::fs::symlink("loop1", root.join("loop2")).expect("loop2");
+        std::os::unix::fs::symlink(root.join("REAL").join("..").join("link"), root.join("abs"))
+            .expect("abs");
+
+        assert_eq!(
+            deployment_token(&root.join("loop1").join("x")),
+            token_of(&root.join("loop1").join("x")),
+            "a symlink loop keeps the looping link's path, as realpath does"
+        );
+        assert_eq!(
+            deployment_token(&root.join("abs").join("child")),
+            token_of(&root.join("real").join("child")),
+            "an absolute target restarts at the root and is walked in turn"
+        );
+        let variant = root.join("REAL");
+        if variant.exists() {
+            // A case-insensitive volume: the given spelling is kept.
+            assert_eq!(deployment_token(&variant), token_of(&variant));
+            assert_eq!(
+                deployment_token(&variant.join("child")),
+                token_of(&variant.join("child"))
+            );
+        }
+    }
+
     /// The token of an already-resolved path, the way Python hashes `str(root)`.
     fn token_of(resolved: &Path) -> String {
         use sha2::{Digest as _, Sha256};

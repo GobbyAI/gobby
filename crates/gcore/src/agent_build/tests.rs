@@ -22,6 +22,21 @@ mod unix {
         path.to_str().expect("utf-8 path").to_owned()
     }
 
+    /// Python's `resolve` keeps the given spelling, so on a case-insensitive volume a
+    /// case-variant spelling of an existing directory is canonical to Python.
+    #[test]
+    fn agent_build_accepts_a_case_variant_spelling_like_python() {
+        let (_dir, root) = canonical_dir();
+        fs::create_dir(root.join("builds")).expect("build root");
+        let variant = root.join("BUILDS");
+        if variant.exists() {
+            assert_eq!(
+                validate_build_root(Some(&text(&variant))),
+                Ok(Some(variant.clone()))
+            );
+        }
+    }
+
     #[test]
     fn agent_build_accepts_an_existing_canonical_directory() {
         assert_eq!(AGENT_BUILD_ROOT_KEY, "agent_build.build_root");
