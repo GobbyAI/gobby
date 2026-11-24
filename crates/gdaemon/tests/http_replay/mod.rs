@@ -6,7 +6,8 @@
 //!
 //! Proxy self-replay is the fixture-validity gate. The observation is the recording itself, with
 //! each normalized token re-expanded to a raw value that the case's normalizers map back to the
-//! same token. The transport (the front door, the WS route, the CLI process) is real; the
+//! same token. The transport (the front door, the WS route) is real; a CLI case runs its process
+//! only against a daemon its replay names (`cli_observe`), so its self-replay is the recording. The
 //! database and `pg_notify` are not observed in-process, so their observed values come from the
 //! recording (the full-daemon leg owns those observers, a found line).
 
@@ -14,6 +15,7 @@ mod adapters;
 mod backend;
 #[cfg(test)]
 mod cli_key_tests;
+mod cli_observe;
 #[cfg(test)]
 mod cli_replay_tests;
 mod compare;
@@ -34,7 +36,6 @@ mod summary;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use backend::{Backends, WsHop, start_listener, start_ws_hop};
@@ -78,6 +79,10 @@ pub enum DriverError {
     Waiver(String),
     Io(std::io::Error),
     Shape(String),
+    /// The `gobby` entry point a CLI case runs does not exist.
+    MissingCli {
+        path: PathBuf,
+    },
 }
 
 impl std::fmt::Display for DriverError {
@@ -90,6 +95,11 @@ impl std::fmt::Display for DriverError {
             Self::Waiver(detail) => write!(f, "waiver: {detail}"),
             Self::Io(error) => write!(f, "io: {error}"),
             Self::Shape(detail) => write!(f, "shape: {detail}"),
+            Self::MissingCli { path } => write!(
+                f,
+                "cli: no gobby entry point at {}; run `uv sync --frozen` in the checkout",
+                path.display()
+            ),
         }
     }
 }
@@ -152,7 +162,7 @@ pub async fn observe(
             observe_request(case, &request, recording, home, window).await
         }
         Kind::Ws => observe_ws(case, window, transports).await,
-        Kind::Cli => observe_cli(case, home, &transports.gobby),
+        Kind::Cli => cli_observe::observe_cli(case, window, transports),
     }
 }
 
@@ -484,45 +494,6 @@ fn decode_text_frames(mut bytes: &[u8]) -> Result<Vec<String>, DriverError> {
         bytes = &bytes[header + length..];
     }
     Ok(payloads)
-}
-
-/// A CLI observation: the sealed environment of `composer_proof.py` (no database URL, a temporary
-/// home), the repo's `gobby` entry point, and the recorded exit, stdout and stderr.
-fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, DriverError> {
-    let invocation = case
-        .invocation
-        .as_ref()
-        .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
-    let argv = text_list(&invocation["argv"], &case.name)?;
-    let stdin = invocation["stdin"].as_str().map(str::to_owned);
-    let mut command = Command::new(binary);
-    command
-        .args(&argv)
-        .env_clear()
-        .env("HOME", home)
-        .env("GOBBY_HOME", home)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(DriverError::Io)?;
-    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        std::io::Write::write_all(&mut pipe, text.as_bytes()).map_err(DriverError::Io)?;
-    }
-    let output = child.wait_with_output().map_err(DriverError::Io)?;
-    Ok(Observation {
-        response: json!({
-            "exit": output.status.code().unwrap_or(-1),
-            "stdout": String::from_utf8_lossy(&output.stdout),
-            "stderr": String::from_utf8_lossy(&output.stderr),
-        }),
-        db_delta: Vec::new(),
-        side_effects: Vec::new(),
-    })
 }
 
 /// The observed `db_delta` of a self-replay: each entry's recorded rows, rebuilt as the before and

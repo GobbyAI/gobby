@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
-use super::{Replay, Transports, classify, no_waivers, observe, open_window, v3_case};
+use super::{DriverError, Replay, Transports, classify, no_waivers, observe, open_window, v3_case};
 
 /// The operator daemon's default port, which no replay may dial or name.
 const DEFAULT_DAEMON_PORT: &str = "60887";
@@ -163,5 +163,56 @@ async fn a_self_replayed_cli_case_is_answered_from_its_recording_without_running
         matches!(replay, Ok(Replay::Match)),
         "a self-replayed cli case with a recorded db_delta and side effect does not match: \
          {replay:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_cli_entry_point_is_a_typed_error_naming_its_path_and_uv_sync() {
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let absent = dir.path().join(".venv/bin/gobby");
+    let mut transports = Transports::recorded();
+    transports.gobby = absent.clone();
+    transports.cli_daemon_url = Some(target_url());
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("a missing entry point is refused");
+
+    assert!(
+        matches!(&error, DriverError::MissingCli { path } if *path == absent),
+        "a missing entry point is not the typed MissingCli error: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&absent.display().to_string()) && message.contains("uv sync --frozen"),
+        "the error names neither the missing path nor `uv sync --frozen`: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_cli_daemon_url_on_the_default_port_is_refused_before_the_cli_runs() {
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let marker = dir.path().join("ran");
+    let mut transports = Transports::recorded();
+    transports.gobby = probe(
+        dir.path(),
+        "gobby-marker-probe",
+        &format!(": > '{}'\n", marker.display()),
+    );
+    transports.cli_daemon_url = Some(format!("http://127.0.0.1:{DEFAULT_DAEMON_PORT}"));
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("the default port is refused");
+
+    assert!(
+        matches!(&error, DriverError::Shape(detail) if detail.contains("default port")),
+        "a daemon URL on the default port is not refused as such: {error:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "the CLI ran against the default daemon port"
     );
 }

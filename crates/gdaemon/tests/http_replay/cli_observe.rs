@@ -1,0 +1,138 @@
+//! The sealed CLI observer.
+//!
+//! A CLI case runs its entry point only against the daemon its replay names in
+//! [`Transports::cli_daemon_url`]. The run gets a temporary home of its own holding a
+//! `bootstrap.yaml` bound to that daemon, `HOME` and `GOBBY_HOME` set to that home, and
+//! `GOBBY_DAEMON_URL` set to the daemon, so neither the variable nor the bootstrap file can lead
+//! the CLI to the operator daemon's default port. With no daemon named (the self-replay), the case
+//! is answered from its recording, as the HTTP stub target answers an HTTP case, and nothing runs.
+//!
+//! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
+//! either leg come from the recording, as they do for an HTTP observation.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::json;
+
+use super::corpus::Case;
+use super::differential::Observation;
+use super::normalize::Window;
+use super::{
+    DriverError, Transports, expanded, recorded_response, self_db_delta, self_side_effects, shape,
+    text_list,
+};
+
+/// The operator daemon's default port, which no replay may name.
+const DEFAULT_DAEMON_PORT: u16 = 60_887;
+
+/// The `PATH` the CLI runs with.
+const CLI_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Observe a CLI case: the run against the named daemon, or the recording when none is named.
+pub(super) fn observe_cli(
+    case: &Case,
+    window: &Window,
+    transports: &Transports,
+) -> Result<Observation, DriverError> {
+    let response = match transports.cli_daemon_url.as_deref() {
+        None => expanded(recorded_response(case)?, window),
+        Some(url) => run_sealed(case, &transports.gobby, url)?,
+    };
+    Ok(Observation {
+        response,
+        db_delta: self_db_delta(case, window)?,
+        side_effects: self_side_effects(case, window)?,
+    })
+}
+
+/// The loopback host and port of a daemon URL `http(s)://<host>:<port>[/]`. The host must be a
+/// plain name or address, so it is written into the bootstrap file unquoted, and the port must be
+/// explicit and not the operator daemon's default.
+fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
+    let authority = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .map(|rest| rest.trim_end_matches('/'))
+        .ok_or_else(|| {
+            shape(format!(
+                "the CLI daemon URL {url:?} is not an http(s) origin"
+            ))
+        })?;
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| shape(format!("the CLI daemon URL {url:?} names no port")))?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+    if host.is_empty() || !host.chars().all(plain) {
+        return Err(shape(format!(
+            "the CLI daemon URL {url:?} has a host that is not a plain name or address"
+        )));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| shape(format!("the CLI daemon URL {url:?} has no numeric port")))?;
+    if port == DEFAULT_DAEMON_PORT {
+        return Err(shape(format!(
+            "the CLI daemon URL {url:?} names the operator daemon's default port"
+        )));
+    }
+    Ok((host, port))
+}
+
+/// The CLI entry point, resolved once before the run: a missing file is a typed error that names
+/// the path and the command that creates it.
+fn resolved_binary(binary: &Path) -> Result<PathBuf, DriverError> {
+    binary
+        .canonicalize()
+        .ok()
+        .filter(|path| path.is_file())
+        .ok_or_else(|| DriverError::MissingCli {
+            path: binary.to_path_buf(),
+        })
+}
+
+/// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and stderr.
+fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value, DriverError> {
+    let invocation = case
+        .invocation
+        .as_ref()
+        .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
+    let argv = text_list(&invocation["argv"], &case.name)?;
+    let stdin = invocation["stdin"].as_str().map(str::to_owned);
+    let (host, port) = daemon_endpoint(url)?;
+    let binary = resolved_binary(binary)?;
+    let home = tempfile::Builder::new()
+        .prefix("gobby-cli-home-")
+        .tempdir()
+        .map_err(DriverError::Io)?;
+    std::fs::write(
+        home.path().join("bootstrap.yaml"),
+        format!("bind_host: {host}\ndaemon_port: {port}\n"),
+    )
+    .map_err(DriverError::Io)?;
+    let mut command = Command::new(&binary);
+    command
+        .args(&argv)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("GOBBY_HOME", home.path())
+        .env("GOBBY_DAEMON_URL", url)
+        .env("PATH", CLI_PATH)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(DriverError::Io)?;
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        std::io::Write::write_all(&mut pipe, text.as_bytes()).map_err(DriverError::Io)?;
+    }
+    let output = child.wait_with_output().map_err(DriverError::Io)?;
+    Ok(json!({
+        "exit": output.status.code().unwrap_or(-1),
+        "stdout": String::from_utf8_lossy(&output.stdout),
+        "stderr": String::from_utf8_lossy(&output.stderr),
+    }))
+}
