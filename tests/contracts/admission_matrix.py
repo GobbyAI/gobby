@@ -1,11 +1,12 @@
 """The admission matrix builder: one credential cell per caller class on each inventoried route.
 
 The HTTP families of the sessions, agents and worktree corpora record each route's answer for
-every caller class the map names (rulings R6, C4). The rows come from a route inventory, read by
-path prefix: any mapping with a ``routes`` key of route blocks, which is ``pilot_policy.json``,
-a family's own ``family_policy/<family>.json`` (rulings F2, F3), or the two merged. The builder
-crosses the rows with the caller classes in a fixed order, so a family's cell list, and each
-cell's case name, is the same on every run.
+every caller class the map names, through one public API that every recording family shares.
+The rows come from a route inventory, read by path prefix: any mapping with a ``routes`` key of
+route blocks, which is ``pilot_policy.json``, a family's own ``family_policy/<family>.json``, or
+the two merged. The builder crosses the rows with the caller classes in a fixed order, so a
+family's cell list, and each cell's case name, is the same on every run, and no two cells share
+a case name.
 """
 
 from __future__ import annotations
@@ -56,21 +57,30 @@ def build_cells(
 ) -> list[Cell]:
     """The cells of ``rows`` (``(method, route)`` pairs), rows in order, callers then ``extra``.
 
-    Raises ``ValueError`` on a repeated row, on an extra outside the ruled extras, and on an
-    extra that repeats a caller class or another extra, since each would name two cells alike.
+    Raises ``ValueError`` on a repeated row, on an extra outside the ruled extras, on an extra
+    that repeats a caller class or another extra, and on two distinct rows that name a cell
+    alike (routes that differ only in punctuation slug alike), since each would give two cells
+    one case name.
     """
     callers = _callers(extra)
     seen: set[tuple[str, str]] = set()
+    named: dict[str, tuple[str, str]] = {}
     cells: list[Cell] = []
     for method, route in rows:
         if (method, route) in seen:
             raise ValueError(f"admission matrix: the row {method} {route} repeats")
         seen.add((method, route))
         stem = f"{family}_admission_{method.lower()}_{_slug(route)}"
-        cells.extend(
-            Cell(route=route, method=method, caller=caller, case_name=f"{stem}_{caller}")
-            for caller in callers
-        )
+        for caller in callers:
+            case_name = f"{stem}_{caller}"
+            earlier = named.get(case_name)
+            if earlier is not None:
+                raise ValueError(
+                    f"admission matrix: the rows {earlier[0]} {earlier[1]} and {method} {route}"
+                    f" both name the case {case_name}"
+                )
+            named[case_name] = (method, route)
+            cells.append(Cell(route=route, method=method, caller=caller, case_name=case_name))
     return cells
 
 

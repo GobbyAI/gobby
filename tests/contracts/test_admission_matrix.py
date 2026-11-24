@@ -1,14 +1,14 @@
 """The admission matrix builder and the sessions, agents and worktree policy inventory.
 
-The builder's public API is fixed by ruling C4 so the sibling REC chunks can match it. The
-inventory half pins the route and tool rows this chunk keeps in its own per-family policy files
-under ``tests/contracts/family_policy/`` (pilot ruling O17, chunk rulings F1-F5), read here with
-plain ``json``: the live sessions rows with their two operator-only rows and one preflight per
-route, the agents rows outside the definition routes (C1), the attention rows, the worktree and
-clone rows, and the gobby-sessions, gobby-worktrees and gobby-clones registrations.
-``pilot_policy.json`` stays as it was at the chunk's base, and no family file repeats a pair or
-a tool the pilot already lists (F5: the two sessions variables pairs and the two sessions wait
-tools are the pilot's).
+The builder's public API is fixed so every recording family that builds admission cells can
+match it. The inventory half pins the route and tool rows this chunk keeps in its own per-family
+policy files under ``tests/contracts/family_policy/``, which are separate from the pilot's
+inventory and are read here with plain ``json``: the live sessions rows with their two
+operator-only rows and one preflight per route, the agents rows outside the definition routes
+(those belong to the template families), the attention rows, the worktree and clone rows, and
+the gobby-sessions, gobby-worktrees and gobby-clones registrations. ``pilot_policy.json`` stays
+as it was at the chunk's base, and no family file repeats a pair or a tool the pilot already
+lists (the two sessions variables pairs and the two sessions wait tools are the pilot's).
 """
 
 from __future__ import annotations
@@ -38,9 +38,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FAMILY_DIR = REPO_ROOT / "tests" / "contracts" / "family_policy"
 FAMILIES = ("sessions_http", "sessions_mcp", "agents_http", "agents_mcp", "worktrees")
 FAMILY_KEYS = {"family", "cannot_record", "admits", "routes", "tools"}
-# The family that also lists its synthetic recipient definitions (F2).
+# The family that also lists its synthetic recipient definitions.
 DEFINITIONS_FAMILY = "agents_mcp"
-# sha256 of tests/contracts/pilot_policy.json at the chunk base a51b12f7d6 (rulings B0, F1).
+# sha256 of tests/contracts/pilot_policy.json at the chunk's base; this chunk never edits it.
 PILOT_POLICY_SHA256 = "88f706a8e534c458789c71ff1e275b5add0f3610dc90ab317d904b37dc19df1a"
 CANNOT_RECORD_REQUIRED = {"item", "reason", "owner"}
 CANNOT_RECORD_OPTIONAL = {"rows", "rest_cases"}
@@ -87,7 +87,8 @@ SESSIONS_FAMILY = {
     ("POST", "/api/sessions/{session_id}/acp/close"),
     ("POST", "/api/sessions/{session_id}/acp/delete"),
 }
-# The two sessions rows the pilot already lists (block matrix_post_safe), in its spelling (F5).
+# The two sessions rows the pilot already lists (block matrix_post_safe), in its spelling; the
+# family files use the pilot's entries instead of repeating them.
 SESSIONS_PILOT = {
     ("POST", "/api/sessions/*/variables/set"),
     ("POST", "/api/sessions/*/variables/get"),
@@ -100,7 +101,7 @@ SESSIONS_OPERATOR_ONLY = {
     ("POST", "/api/sessions/{session_ref}/dirty-path-approvals"),
     ("POST", "/api/sessions/{session_ref}/native-terminal-binding"),
 }
-# Ledger rows dropped with no handler (#25485) or retired to a 404 (#19319): drop cases, no cells.
+# Ledger rows dropped with no handler or retired to a 404: drop cases, no cells.
 SESSIONS_DROPPED = {
     ("POST", "/api/sessions/{session_id}/rename"),
     ("POST", "/api/sessions/statusline"),
@@ -133,7 +134,7 @@ WORKTREE_ROWS = {
     ("DELETE", "/api/source-control/clones/{clone_id}"),
     ("POST", "/api/source-control/clones/{clone_id}/sync"),
 }
-# (family, bare block name) -> the pairs that block holds; the loader prefixes "<family>." (F5).
+# (family, bare block name) -> the pairs that block holds; the loader prefixes "<family>.".
 ROUTE_BLOCKS = {
     ("sessions_http", "http"): SESSIONS_FAMILY,
     ("sessions_http", "operator_only"): SESSIONS_OPERATOR_ONLY,
@@ -206,7 +207,7 @@ CLONE_TOOLS = {
 
 
 def _family(name: str) -> dict[str, Any]:
-    """One family policy file, read with plain ``json`` (no pilot loader yet, F3)."""
+    """One family policy file, read with plain ``json`` so it needs no pilot loader."""
     path = FAMILY_DIR / f"{name}.json"
     assert path.is_file(), f"the family policy file {path.relative_to(REPO_ROOT)} does not exist"
     document = json.loads(path.read_text())
@@ -215,7 +216,7 @@ def _family(name: str) -> dict[str, Any]:
 
 
 def _effective() -> dict[str, Any]:
-    """The pilot inventory plus every family's blocks under ``<family>.<block>`` (F5)."""
+    """The pilot inventory plus every family's blocks under ``<family>.<block>``."""
     pilot = pilot_policy.load_policy()
     routes = dict(pilot["routes"])
     tools = dict(pilot["tools"])
@@ -245,10 +246,10 @@ def _ledger_keys() -> set[str]:
 
 
 def test_caller_classes_and_extras_are_the_ruled_tuples() -> None:
-    assert CALLER_CLASSES == RULED_CALLERS, "the caller classes differ from ruling C4"
-    assert SESSIONS_EXTRA == ("cors_preflight",), "the sessions extra differs from ruling C4"
+    assert CALLER_CLASSES == RULED_CALLERS, "the caller classes differ from the shared ten"
+    assert SESSIONS_EXTRA == ("cors_preflight",), "the sessions extra differs from the preflight"
     assert OPERATOR_ONLY_EXTRA == ("forged_identity", "wrong_break_glass"), (
-        "the operator-only extra differs from ruling C4"
+        "the operator-only extra differs from the forged identity and wrong break-glass callers"
     )
 
 
@@ -337,7 +338,7 @@ def test_family_policy_files_have_the_ruled_keys_and_shapes() -> None:
     for name in FAMILIES:
         document = _family(name)
         keys = FAMILY_KEYS | ({"synthetic_definitions"} if name == DEFINITIONS_FAMILY else set())
-        assert set(document) == keys, f"{name}.json keys differ from ruling F2"
+        assert set(document) == keys, f"{name}.json keys differ from the family file keys"
         assert document["family"] == name, f"{name}.json names another family"
         for row in document["cannot_record"]:
             assert CANNOT_RECORD_REQUIRED <= set(row), f"{name}: a cannot_record row lacks a key"
@@ -363,7 +364,7 @@ def test_family_policy_files_have_the_ruled_keys_and_shapes() -> None:
 def test_family_files_keep_the_pilot_unchanged_and_repeat_none_of_its_pairs_or_tools() -> None:
     pilot_path = REPO_ROOT / "tests" / "contracts" / "pilot_policy.json"
     digest = hashlib.sha256(pilot_path.read_bytes()).hexdigest()
-    assert digest == PILOT_POLICY_SHA256, "pilot_policy.json differs from the chunk base (F1)"
+    assert digest == PILOT_POLICY_SHA256, "pilot_policy.json differs from the chunk base"
     pilot = pilot_policy.load_policy()
     seen_pairs = {
         _shape(pair["method"], pair["route"])
@@ -378,12 +379,12 @@ def test_family_files_keep_the_pilot_unchanged_and_repeat_none_of_its_pairs_or_t
         for block, pairs in document["routes"].items():
             for pair in pairs:
                 shape = _shape(pair["method"], pair["route"])
-                assert shape not in seen_pairs, f"{name}.{block} repeats {shape} (F5)"
+                assert shape not in seen_pairs, f"{name}.{block} repeats {shape}"
                 seen_pairs.add(shape)
         for block, entries in document["tools"].items():
             for entry in entries:
                 tool = (entry["server"], entry["tool"])
-                assert tool not in seen_tools, f"{name}.{block} repeats the tool {tool} (F5)"
+                assert tool not in seen_tools, f"{name}.{block} repeats the tool {tool}"
                 seen_tools.add(tool)
 
 
@@ -421,7 +422,7 @@ def test_agents_attention_and_worktree_inventories_hold_their_rows() -> None:
     agents_http = _family("agents_http")
     agents = policy_rows(agents_http, "/api/agents")
     assert set(agents) == AGENTS_ROWS and len(agents) == len(AGENTS_ROWS), (
-        "the agents rows differ from the nine rows outside the definition routes (C1)"
+        "the agents rows differ from the nine rows outside the definition routes"
     )
     assert not [route for _m, route in agents if route.startswith("/api/agents/definitions")]
     assert set(policy_rows(agents_http, "/api/attention")) == ATTENTION_ROWS
