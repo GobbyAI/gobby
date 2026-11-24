@@ -84,7 +84,16 @@ pub const INVALID_FORMS: [&str; 12] = [
 ];
 
 /// The per-case seed step kinds (Python `SEED_KINDS`).
-pub const SEED_KINDS: [&str; 6] = ["http", "sql", "project", "principal", "git", "team"];
+pub const SEED_KINDS: [&str; 8] = [
+    "http",
+    "sql",
+    "project",
+    "principal",
+    "git",
+    "team",
+    "file",
+    "symlink",
+];
 
 const TARGETS: [&str; 2] = ["front_door", "backend"];
 const TAG_PREFIXES: [&str; 5] = [
@@ -116,8 +125,16 @@ fn is_label(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// The keys a `git` seed step may carry beside `git`.
-const GIT_STEP_KEYS: [&str; 3] = ["git", "worktrees", "dirty"];
+/// The keys a `git` seed step may carry beside `git` (Python `corpus_v3.GIT_STEP_KEYS`).
+const GIT_STEP_KEYS: [&str; 7] = [
+    "git",
+    "worktrees",
+    "dirty",
+    "staged",
+    "removed",
+    "origin",
+    "hooks",
+];
 
 /// Whether one seed step is a single object of a known seed kind, or a `git` step with its
 /// `worktrees` and `dirty` keys.
@@ -238,6 +255,38 @@ fn shape_error(case: &str, detail: impl Into<String>) -> CorpusError {
         case: case.to_owned(),
         detail: detail.into(),
     }
+}
+
+/// A `git_delta` side effect lists the repositories it snapshots, each a relative path with no
+/// `..` part, so it stays under the run root (Python `corpus_v3._check_git_delta`).
+pub fn check_git_delta(case: &str, effect: &Value) -> Result<(), CorpusError> {
+    if effect.get("channel").and_then(Value::as_str) != Some("git_delta") {
+        return Ok(());
+    }
+    let named = effect
+        .pointer("/match/repos")
+        .and_then(Value::as_array)
+        .is_some_and(|repos| {
+            !repos.is_empty()
+                && repos
+                    .iter()
+                    .all(|repo| repo.as_str().is_some_and(is_run_relative))
+        });
+    if named {
+        Ok(())
+    } else {
+        Err(shape_error(
+            case,
+            "a git_delta side effect needs a repos list of paths under the run root",
+        ))
+    }
+}
+
+fn is_run_relative(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path.split('/').all(|part| part != "..")
 }
 
 /// A `provider_loopback` side effect lists the loopback fakes it captures (Python

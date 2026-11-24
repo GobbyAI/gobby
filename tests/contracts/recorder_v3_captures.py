@@ -10,7 +10,9 @@ hold the case's project id.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import subprocess
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -236,6 +238,8 @@ def ws_publish_capture(
         yield capture
 
 
+GIT_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
 # The in-progress operation markers a git state reports when present in a repository's git dir.
 GIT_MARKERS = (
     "CHERRY_PICK_HEAD",
@@ -255,8 +259,80 @@ def git_state(repo: Path, *, run_root: Path, paths: Sequence[str] = ()) -> dict[
     ``unmerged`` (``ls-files -u`` lines), ``markers`` (the ``GIT_MARKERS`` present, sorted),
     ``worktrees`` (linked worktrees as ``{path, branch}``, paths relative to the run root) and
     ``files`` (each named path to the sha256 of its bytes, null when absent).
+
+    The snapshot takes no optional git locks, so reading a state never rewrites the index.
     """
-    return {}
+    head_ref = _git_lines(repo, "symbolic-ref", "-q", "HEAD", run_root=run_root, strict=False)
+    head_sha = _git_lines(
+        repo, "rev-parse", "-q", "--verify", "HEAD", run_root=run_root, strict=False
+    )
+    listed = _git_lines(
+        repo, "for-each-ref", "--format=%(refname) %(objectname)", run_root=run_root
+    )
+    git_dir = Path(_git_lines(repo, "rev-parse", "--absolute-git-dir", run_root=run_root)[0])
+    status = _git_lines(
+        repo, "status", "--porcelain=v1", "--untracked-files=all", run_root=run_root
+    )
+    files: dict[str, str | None] = {}
+    for relative in paths:
+        target = repo / relative
+        found = target.is_file()
+        files[relative] = hashlib.sha256(target.read_bytes()).hexdigest() if found else None
+    refs: dict[str, str] = {}
+    for line in listed:
+        name, _, sha = line.partition(" ")
+        refs[name] = sha
+    return {
+        "head": {
+            "ref": head_ref[0] if head_ref else None,
+            "sha": head_sha[0] if head_sha else None,
+        },
+        "refs": refs,
+        "status": status,
+        "unmerged": _git_lines(repo, "ls-files", "-u", run_root=run_root),
+        "markers": sorted(marker for marker in GIT_MARKERS if (git_dir / marker).exists()),
+        "worktrees": _linked_worktrees(repo, run_root=run_root),
+        "files": files,
+    }
+
+
+def _git_lines(repo: Path, *args: str, run_root: Path, strict: bool = True) -> list[str]:
+    """The non-empty stdout lines of one git command, unstripped, run with no user config."""
+    env = {
+        "PATH": GIT_SYSTEM_PATH,
+        "HOME": str(run_root),
+        "LANG": "C",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+    result = subprocess.run(
+        ["git", *args], cwd=repo, env=env, capture_output=True, text=True, timeout=60, check=False
+    )
+    if result.returncode != 0:
+        if not strict:
+            return []
+        raise RecorderError(f"git {args[0]} failed in {repo.name}: {result.stderr.strip()}")
+    return [line for line in result.stdout.splitlines() if line]
+
+
+def _linked_worktrees(repo: Path, *, run_root: Path) -> list[dict[str, Any]]:
+    """The repository's linked worktrees, the main one left out, paths relative to the run root."""
+    blocks: list[dict[str, str]] = []
+    for line in _git_lines(repo, "worktree", "list", "--porcelain", run_root=run_root):
+        key, _, value = line.partition(" ")
+        if key == "worktree":
+            blocks.append({"path": value})
+        elif blocks:
+            blocks[-1][key] = value
+    root = run_root.resolve()
+    linked: list[dict[str, Any]] = []
+    for block in blocks[1:]:
+        path = Path(block["path"]).resolve()
+        shown = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+        linked.append({"path": shown, "branch": block.get("branch")})
+    return linked
 
 
 def git_state_delta(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
@@ -266,4 +342,22 @@ def git_state_delta(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict
     ``{before, after}``), each present only when non-empty; any other changed key maps to
     ``{before, after}``.
     """
-    return {}
+    delta: dict[str, Any] = {}
+    for key in sorted(set(before) | set(after)):
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        if key == "refs" and isinstance(old, Mapping) and isinstance(new, Mapping):
+            parts = {
+                "added": {ref: new[ref] for ref in new if ref not in old},
+                "removed": {ref: old[ref] for ref in old if ref not in new},
+                "changed": {
+                    ref: {"before": old[ref], "after": new[ref]}
+                    for ref in old
+                    if ref in new and old[ref] != new[ref]
+                },
+            }
+            delta[key] = {part: found for part, found in parts.items() if found}
+        else:
+            delta[key] = {"before": old, "after": new}
+    return delta

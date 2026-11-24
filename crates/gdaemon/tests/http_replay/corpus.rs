@@ -16,7 +16,7 @@ use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
-use super::corpus_pilot::{check_multipart, check_provider_loopback};
+use super::corpus_pilot::{check_git_delta, check_multipart, check_provider_loopback};
 use super::corpus_pilot::{check_pilot_keys, is_known_credential, is_seed_step, target_of};
 use super::normalize::parse_unordered;
 
@@ -43,12 +43,13 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 5] = [
+const CHANNELS: [&str; 6] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
     "provider_loopback",
+    "git_delta",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
@@ -393,6 +394,7 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
         check_pointer_keys(normalizers, case)?;
     }
     check_provider_loopback(case, effect)?;
+    check_git_delta(case, effect)?;
     Ok(())
 }
 

@@ -9,12 +9,14 @@ cluster-wide. Templates name principals by label and the send path resolves the 
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,7 @@ from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
-SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team"})
+SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team", "file", "symlink"})
 PRINCIPAL_KINDS = frozenset({"session", "agent_run"})
 HOME_NAME = ".gobby-home"
 
@@ -171,6 +173,11 @@ def _apply_case_seeds(
             try:
                 apply_git_seed(body, checkout=checkout, run_root=run_root, histories=histories)
             except GitHistoryError as error:
+                raise SeedError(f"{name}: {error}") from error
+        elif kind in FILE_SEED_KINDS:
+            try:
+                apply_file_seed(kind, body, checkout=checkout)
+            except SeedError as error:
                 raise SeedError(f"{name}: {error}") from error
         else:
             from tests.contracts.recorder_v3_team import seed_team
@@ -325,4 +332,45 @@ def apply_file_seed(kind: str, body: Mapping[str, Any], *, checkout: Path) -> Pa
     target's). A path outside the checkout, an absolute path, a target that escapes it, and a
     missing or naive mtime are refused with ``SeedError``.
     """
-    return checkout
+    if kind not in FILE_SEED_KINDS:
+        raise SeedError(f"unknown file seed kind {kind!r}; known: {sorted(FILE_SEED_KINDS)}")
+    if not isinstance(body, Mapping):
+        raise SeedError(f"a {kind} seed body is an object")
+    relative = str(body.get("path", ""))
+    root = checkout.resolve()
+    if not relative or Path(relative).is_absolute():
+        raise SeedError(f"a {kind} seed path {relative!r} lies outside the checkout")
+    target = checkout / relative
+    if not _inside(root / relative, root):
+        raise SeedError(f"a {kind} seed path {relative!r} lies outside the checkout")
+    instant = _seed_mtime(kind, body.get("mtime"))
+    if kind == "symlink":
+        link_target = str(body.get("target", ""))
+        if not link_target or not _inside((root / relative).parent / link_target, root):
+            raise SeedError(f"a symlink seed target {link_target!r} lies outside the checkout")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(link_target)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(body.get("text", "")), encoding="utf-8")
+    nanos = int(instant.timestamp()) * 1_000_000_000 + instant.microsecond * 1_000
+    os.utime(target, ns=(nanos, nanos), follow_symlinks=False)
+    return target
+
+
+def _inside(path: Path, root: Path) -> bool:
+    """Whether ``path``, with ``..`` folded lexically, lies under ``root``."""
+    return Path(os.path.normpath(path)).is_relative_to(root)
+
+
+def _seed_mtime(kind: str, value: Any) -> datetime:
+    """The aware instant a file seed sets as its mtime."""
+    if not isinstance(value, str) or not value:
+        raise SeedError(f"a {kind} seed needs an mtime")
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise SeedError(f"a {kind} seed mtime {value!r} is not ISO 8601") from error
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        raise SeedError(f"a {kind} seed mtime {value!r} is naive")
+    return instant

@@ -10,6 +10,7 @@ a SHA difference, then adds the linked worktrees and writes the dirty files the 
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -138,6 +139,7 @@ def apply_git_seed(
         target = checkout / str(relative)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(str(text))
+    apply_git_steps(step, checkout=checkout, run_root=run_root)
     return built
 
 
@@ -165,5 +167,77 @@ def apply_git_steps(step: Mapping[str, Any], *, checkout: Path, run_root: Path) 
     (``{path: text}``) writes and stages files; ``removed`` (``[path]``) stages deletions. An
     origin outside the run root, an unknown hook name and a path outside the checkout are refused
     with ``GitHistoryError``.
+
+    Every key is checked before anything is changed. The checkout's own hooks are installed last,
+    so a seeded ``pre-push`` or ``pre-commit`` hook guards the case and not the seed.
     """
-    return None
+    staged: Mapping[str, Any] = step.get("staged") or {}
+    removed = [str(path) for path in step.get("removed", []) or []]
+    hooks: Mapping[str, Any] = step.get("hooks") or {}
+    origin: Mapping[str, Any] | None = step.get("origin")
+    for relative in [*map(str, staged), *removed]:
+        _checked_path(checkout, relative)
+    _checked_hooks(hooks, CHECKOUT_HOOKS, "checkout")
+    bare: Path | None = None
+    if origin is not None:
+        bare = (run_root / str(origin.get("dir", ""))).resolve()
+        if not str(origin.get("dir", "")) or not bare.is_relative_to(run_root.resolve()):
+            raise GitHistoryError("a git origin lies outside the run root")
+        _checked_hooks(origin.get("hooks") or {}, ORIGIN_HOOKS, "origin")
+    if origin is not None and bare is not None:
+        _apply_origin(origin, bare, checkout=checkout, home=run_root)
+    for relative, text in staged.items():
+        target = checkout / str(relative)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(text))
+    if staged:
+        _git(checkout, "add", "--", *map(str, staged), home=run_root)
+    if removed:
+        _git(checkout, "rm", "-q", "--", *removed, home=run_root)
+    _install_hooks(checkout / ".git" / "hooks", hooks)
+
+
+def _checked_path(checkout: Path, relative: str) -> None:
+    root = checkout.resolve()
+    if not relative or Path(relative).is_absolute():
+        raise GitHistoryError(f"the seed path {relative!r} lies outside the checkout")
+    if not Path(os.path.normpath(root / relative)).is_relative_to(root):
+        raise GitHistoryError(f"the seed path {relative!r} lies outside the checkout")
+
+
+def _checked_hooks(hooks: Mapping[str, Any], known: frozenset[str], where: str) -> None:
+    unknown = sorted(str(name) for name in hooks if name not in known)
+    if unknown:
+        raise GitHistoryError(f"unknown {where} hook {unknown}; known: {sorted(known)}")
+
+
+def _install_hooks(directory: Path, hooks: Mapping[str, Any]) -> None:
+    for name, script in hooks.items():
+        directory.mkdir(parents=True, exist_ok=True)
+        hook = directory / str(name)
+        hook.write_text(str(script))
+        hook.chmod(0o755)
+
+
+def _apply_origin(origin: Mapping[str, Any], bare: Path, *, checkout: Path, home: Path) -> None:
+    """Make the bare origin, push each named rev to its branch, track it, then add its hooks."""
+    bare.mkdir(parents=True, exist_ok=True)
+    _git(bare, "init", "-q", "--bare", "-b", TRUNK, home=home)
+    _git(checkout, "remote", "add", "origin", str(bare), home=home)
+    pushes: Mapping[str, Any] = origin.get("push") or {}
+    for branch, rev in pushes.items():
+        _git(checkout, "push", "-q", "origin", f"{rev}:refs/heads/{branch}", home=home)
+    if pushes:
+        _git(checkout, "fetch", "-q", "origin", home=home)
+    local = _branches(checkout, home)
+    for branch in pushes:
+        if str(branch) in local:
+            _git(
+                checkout,
+                "branch",
+                "-q",
+                f"--set-upstream-to=origin/{branch}",
+                str(branch),
+                home=home,
+            )
+    _install_hooks(bare / "hooks", origin.get("hooks") or {})
