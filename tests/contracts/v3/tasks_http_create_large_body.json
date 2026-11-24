@@ -1,0 +1,235 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_large_body",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:03d99dc3ade82f6740527fde5d96bd86fca507be"
+  ],
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "10e41e8c-0310-51cc-a9a3-00f9cb5eab48"
+    },
+    "body": {
+      "title": "Synthetic large task",
+      "description": "@large_body:1048576@",
+      "project_id": "10e41e8c-0310-51cc-a9a3-00f9cb5eab48"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ref": "#1",
+      "project_id": "10e41e8c-0310-51cc-a9a3-00f9cb5eab48",
+      "title": "Synthetic large task",
+      "state": {
+        "name": "open",
+        "hold_state": null,
+        "follow_up_at": null,
+        "owner_session_id": null,
+        "is_claimed": false,
+        "is_closed": false,
+        "is_escalated": false,
+        "is_blocked": false,
+        "closed_at": null,
+        "closed_reason": null,
+        "closed_in_session_id": null,
+        "closed_commit_sha": null,
+        "escalated_at": null,
+        "escalation_reason": null,
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": null
+      },
+      "priority": 2,
+      "task_type": "task",
+      "created_at": "@ts:1@",
+      "updated_at": "@ts:1@",
+      "description": "@large_body:1048576@",
+      "parent_task_id": null,
+      "created_in_session_id": null,
+      "claimed_by_session_id": null,
+      "delegated_to_session_id": null,
+      "delegated_by_session_id": null,
+      "delegation_reason": null,
+      "delegated_at": null,
+      "closed_in_session_id": null,
+      "closed_commit_sha": null,
+      "closed_at": null,
+      "labels": [],
+      "closed_reason": null,
+      "review_status": "pending",
+      "review_feedback": null,
+      "category": null,
+      "validation_criteria": null,
+      "review_fail_count": 0,
+      "review_epoch": 1,
+      "validation_override_reason": null,
+      "merge_in_progress": false,
+      "blocked_by_merge": false,
+      "commits": null,
+      "escalated_at": null,
+      "escalation_reason": null,
+      "is_escalated": false,
+      "seq_num": 1,
+      "path_cache": "1",
+      "start_date": null,
+      "due_date": null,
+      "assigned_agent": null,
+      "implementation_domain": null,
+      "additional_skills": null,
+      "id": "@uuid:1@",
+      "owner_session_ref": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "description",
+        "path_cache",
+        "parent_task_id",
+        "state_bucket"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "10e41e8c-0310-51cc-a9a3-00f9cb5eab48",
+            "seq_num": 1,
+            "title": "Synthetic large task",
+            "description": "@large_body:1048576@",
+            "path_cache": "1",
+            "parent_task_id": null,
+            "state_bucket": "open"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task_id": "uuid_ordinal",
+        "/task/id": "uuid_ordinal",
+        "/task/created_at": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_created",
+          "task_id": "@uuid:1@",
+          "timestamp": "@ts:2@",
+          "task": {
+            "ref": "#1",
+            "project_id": "10e41e8c-0310-51cc-a9a3-00f9cb5eab48",
+            "title": "Synthetic large task",
+            "state": {
+              "name": "open",
+              "hold_state": null,
+              "follow_up_at": null,
+              "owner_session_id": null,
+              "is_claimed": false,
+              "is_closed": false,
+              "is_escalated": false,
+              "is_blocked": false,
+              "closed_at": null,
+              "closed_reason": null,
+              "closed_in_session_id": null,
+              "closed_commit_sha": null,
+              "escalated_at": null,
+              "escalation_reason": null,
+              "assigned_agent": null,
+              "implementation_domain": null,
+              "additional_skills": null
+            },
+            "priority": 2,
+            "task_type": "task",
+            "created_at": "@ts:1@",
+            "updated_at": "@ts:1@",
+            "description": "@large_body:1048576@",
+            "parent_task_id": null,
+            "created_in_session_id": null,
+            "claimed_by_session_id": null,
+            "delegated_to_session_id": null,
+            "delegated_by_session_id": null,
+            "delegation_reason": null,
+            "delegated_at": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "closed_at": null,
+            "labels": [],
+            "closed_reason": null,
+            "review_status": "pending",
+            "review_feedback": null,
+            "category": null,
+            "validation_criteria": null,
+            "review_fail_count": 0,
+            "review_epoch": 1,
+            "validation_override_reason": null,
+            "merge_in_progress": false,
+            "blocked_by_merge": false,
+            "commits": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "is_escalated": false,
+            "seq_num": 1,
+            "path_cache": "1",
+            "start_date": null,
+            "due_date": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null,
+            "id": "@uuid:1@",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

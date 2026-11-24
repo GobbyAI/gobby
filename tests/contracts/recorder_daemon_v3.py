@@ -10,6 +10,7 @@ the daemon tree stops first, then the caller drops the per-run database.
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -17,30 +18,28 @@ import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.hub.postgres import PostgresHubDatabase
-from gobby.utils.dev import WORKTREE_DAEMON_OVERRIDE_ENV
+from gobby.utils.local_token import read_managed_signing_key
 from tests.contracts.comms.fake_edge import FakeEdge
-from tests.contracts.recorder_v3_support import (
-    CAPTURE_QUIET_SECONDS,
-    E2E_MACHINE_ID,
-    apply_startup,
+from tests.contracts.recorder_v3_isolation import (
+    isolated_daemon_env,
+    prebuild_native_bin,
+    start_isolated_daemon,
 )
+from tests.contracts.recorder_v3_startup import apply_family_startup, daemon_variables
+from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
-from tests.fixtures.postgres import (
-    TEST_USER_EMAIL,
-    TEST_USER_ID,
-    TEST_USER_NAME,
-    TEST_USER_PASSWORD_HASH,
-)
+from tests.fixtures.postgres import TEST_USER_EMAIL, TEST_USER_ID, TEST_USER_NAME
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # The fixed row id of the startup Slack channel, written before the daemon starts.
@@ -64,6 +63,10 @@ class RecorderDaemon:
     home: Path
     project_dir: Path
     pid: int
+    test_user_password: str = field(default="", repr=False)
+    test_user_password_hash: str = field(default="", repr=False)
+    # The startup's named git histories, which a case's git seed builds in its checkout.
+    git_histories: Mapping[str, Any] = field(default_factory=dict)
 
     def operator_headers(self) -> dict[str, str]:
         """Bearer headers for the bootstrap key, read from the isolated home."""
@@ -183,8 +186,11 @@ def _apply_schema(database_url: str, home: Path) -> None:
         raise RecorderDaemonError(f"gdaemon schema apply failed: {result.stderr.strip()}")
 
 
-def _seed_rows(database: PostgresHubDatabase) -> None:
-    """Insert the user and the machine the isolated daemon registers as, as the hub seed does."""
+def _seed_rows(database: PostgresHubDatabase, password_hash: str) -> None:
+    """Insert the user and the machine the isolated daemon registers as, as the hub seed does.
+
+    The user's password hash is computed from a password the run generates.
+    """
     with database.transaction() as connection:
         connection.execute(
             """
@@ -192,7 +198,7 @@ def _seed_rows(database: PostgresHubDatabase) -> None:
             VALUES (%s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING
             """,
-            (TEST_USER_ID, TEST_USER_EMAIL, TEST_USER_NAME, TEST_USER_PASSWORD_HASH),
+            (TEST_USER_ID, TEST_USER_EMAIL, TEST_USER_NAME, password_hash),
         )
         connection.execute(
             """
@@ -204,23 +210,12 @@ def _seed_rows(database: PostgresHubDatabase) -> None:
         )
 
 
-@contextmanager
-def _worktree_override(base_url: str) -> Iterator[None]:
-    """Allow the linked-worktree daemon for this run only, when the hub guard accepts the base.
+def worktree_override_accepted(base_url: str) -> bool:
+    """Whether the hub guard accepts the base URL for the linked-worktree daemon override.
 
-    The daemon refuses a linked worktree unless GOBBY_ALLOW_WORKTREE_DAEMON is set. The guard
-    sets it only for an accepted base URL, and the previous value is restored on exit.
+    The guard is given a copy of this environment, so nothing here writes ``os.environ``.
     """
-    previous = os.environ.get(WORKTREE_DAEMON_OVERRIDE_ENV)
-    if not guard_worktree_override(os.environ, base_url, None):
-        raise RecorderDaemonError("the hub guard refused the worktree daemon override")
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(WORKTREE_DAEMON_OVERRIDE_ENV, None)
-        else:
-            os.environ[WORKTREE_DAEMON_OVERRIDE_ENV] = previous
+    return guard_worktree_override(dict(os.environ), base_url, None)
 
 
 @contextmanager
@@ -238,38 +233,25 @@ def recorder_daemon(
     is one family's startup block: its config, channel rows and secrets are written before the
     daemon starts. ``edge`` is the provider edge the daemon's outbound HTTPS is routed through.
     """
-    with _daemon(database_url, base_url, startup, edge) as daemon:
+    with isolated_daemon(database_url, base_url, startup, edge) as daemon:
         yield daemon
 
 
-@contextmanager
-def _provider_edge_environment(edge: FakeEdge | None) -> Iterator[None]:
-    """Route this process's HTTPS through the edge while a daemon starts, then restore it.
+def provider_edge_variables(edge: FakeEdge | None) -> dict[str, str]:
+    """The child-map variables that route the daemon's HTTPS through the edge.
 
-    The daemon copies the environment when it is spawned, so the variables need to be set only
-    for the start. The loopback addresses stay direct, and the test authority is the trust root.
+    The loopback addresses stay direct, and the test authority is the trust root.
     """
     if edge is None:
-        yield
-        return
+        return {}
     host, port = edge.address
-    values = {
+    return {
         "HTTPS_PROXY": f"http://{host}:{port}",
         "https_proxy": f"http://{host}:{port}",
         "NO_PROXY": PROXY_NO_PROXY,
         "no_proxy": PROXY_NO_PROXY,
         "SSL_CERT_FILE": str(edge.ca_path()),
     }
-    previous = {name: os.environ.get(name) for name in values}
-    os.environ.update(values)
-    try:
-        yield
-    finally:
-        for name, value in previous.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
 
 
 def _await_quiet(edge: FakeEdge) -> None:
@@ -291,8 +273,13 @@ def _await_live_channel(daemon: RecorderDaemon, edge: FakeEdge) -> None:
     """
     deadline = time.monotonic() + LIVE_CHANNEL_CAP_SECONDS
     status: dict[str, Any] = {}
+    # A readiness poll of the daemon's own loopback port, never proxied.
     with httpx.Client(
-        base_url=daemon.http_url, headers=daemon.operator_headers(), timeout=10.0
+        base_url=daemon.http_url,
+        headers=daemon.operator_headers(),
+        timeout=10.0,
+        trust_env=False,
+        follow_redirects=False,
     ) as client:
         while True:
             response = client.get(f"/api/comms/channels/{CORPUS_SLACK_CHANNEL_ID}/status")
@@ -307,16 +294,29 @@ def _await_live_channel(daemon: RecorderDaemon, edge: FakeEdge) -> None:
 
 
 @contextmanager
-def _daemon(
+def isolated_daemon(
     database_url: str,
     base_url: str,
     startup: Mapping[str, Any] | None,
     edge: FakeEdge | None,
+    *,
+    run_root: Path | None = None,
+    audit_root: Path | None = None,
 ) -> Iterator[RecorderDaemon]:
-    root = Path(tempfile.mkdtemp(prefix="gobby_v3_")).resolve()
+    """Start one daemon through the recorder's own launcher, with an explicit child map.
+
+    The run root is the e2e project directory and holds the run home, the run-owned native bin
+    directory and the write-audit log. A root the caller does not pass is a fresh temporary
+    directory, removed on exit; a passed root is left for the caller.
+    """
+    if not worktree_override_accepted(base_url):
+        raise RecorderDaemonError("the hub guard refused the worktree daemon override")
+    owned = run_root is None
+    root = (run_root or Path(tempfile.mkdtemp(prefix="gobby_v3_"))).resolve()
+    root.mkdir(parents=True, exist_ok=True)
     socket_dir = e2e.create_host_socket_dir()
-    gen: Any = None
     database: PostgresHubDatabase | None = None
+    password = secrets.token_urlsafe(32)
     try:
         e2e.build_e2e_project(root)
         home = root / ".gobby-home"
@@ -324,33 +324,56 @@ def _daemon(
         config_path = _write_home(
             home, database_url=database_url, http_port=http_port, ws_port=ws_port
         )
+        prebuild_native_bin(root)
         _apply_schema(database_url, home)
         database = PostgresHubDatabase(database_url)
-        _seed_rows(database)
+        password_hash = hash_password(password)
+        _seed_rows(database, password_hash)
         e2e._seed_e2e_runtime_state(database, root, terminal_host_socket_dir=socket_dir)
         ensure_local_api_key(database, E2E_MACHINE_ID, home / "bootstrap.yaml")
+        # The persistent capability key exists before the start, so it is registered before the
+        # first case and the daemon reads the same key rather than creating one.
+        read_managed_signing_key(home / "bootstrap.yaml")
         if startup is not None:
-            apply_startup(startup, database=database, home=home, machine_id=E2E_MACHINE_ID)
-        with _worktree_override(base_url), _provider_edge_environment(edge):
-            gen = e2e._start_daemon_instance(root, (config_path, http_port, ws_port))
-            instance = next(gen)
-        daemon = RecorderDaemon(
-            http_url=instance.http_url,
-            ws_port=instance.ws_port,
-            home=home,
-            project_dir=root,
-            pid=instance.pid,
+            apply_family_startup(
+                startup,
+                database=database,
+                home=home,
+                project_root=root,
+                machine_id=E2E_MACHINE_ID,
+            )
+        # The seeding pool is closed before the start: a daemon a replay module shares across
+        # its tests holds no pool of this process open past the test that started it.
+        database.close()
+        database = None
+        env = isolated_daemon_env(
+            home,
+            base_url=base_url,
+            edge_variables=provider_edge_variables(edge),
+            audit_root=audit_root,
         )
-        if startup is not None and startup.get("channels"):
-            if edge is None:
-                raise RecorderDaemonError("a startup channel needs a provider edge")
-            _await_live_channel(daemon, edge)
-        yield daemon
+        env.update(daemon_variables(startup))
+        with start_isolated_daemon(root, (config_path, http_port, ws_port), env=env) as instance:
+            assert instance is not None
+            daemon = RecorderDaemon(
+                http_url=instance.http_url,
+                ws_port=instance.ws_port,
+                home=home,
+                project_dir=root,
+                pid=instance.pid,
+                test_user_password=password,
+                test_user_password_hash=password_hash,
+                git_histories=dict((startup or {}).get("git_histories") or {}),
+            )
+            if startup is not None and startup.get("channels"):
+                if edge is None:
+                    raise RecorderDaemonError("a startup channel needs a provider edge")
+                _await_live_channel(daemon, edge)
+            yield daemon
     finally:
-        if gen is not None:
-            next(gen, None)
         if database is not None:
             database.close()
         e2e.stop_terminal_host(socket_dir)
         shutil.rmtree(socket_dir, ignore_errors=True)
-        shutil.rmtree(root, ignore_errors=True)
+        if owned:
+            shutil.rmtree(root, ignore_errors=True)

@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_list_cookie",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:9e0bd2342acac86ef0410f337aa0c47484eb83c5"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000000401/dependencies",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "6dacad40-48c1-5f35-953d-26435bbad869"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependencies_list_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "c0c0e512-4a1b-4c2d-8e3f-000000000401",
+      "blockers": [
+        {
+          "id": "c0c0e512-4a1b-4c2d-8e3f-000000000402",
+          "ref": "#2",
+          "title": "Synthetic cookie blocker",
+          "task_type": "task"
+        }
+      ],
+      "blocking": [
+        {
+          "id": "c0c0e512-4a1b-4c2d-8e3f-000000000403",
+          "ref": "#3",
+          "title": "Synthetic cookie blocked task",
+          "task_type": "task"
+        }
+      ],
+      "ref": "#1",
+      "title": "Synthetic cookie root task",
+      "task_type": "task"
+    }
+  },
+  "mask": []
+}

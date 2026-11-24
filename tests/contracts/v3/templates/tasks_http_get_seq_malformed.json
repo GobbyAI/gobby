@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_seq_malformed",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/%23x",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "5d129fb0-7c00-5d58-9653-4890bcb951f9"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "mask": []
+}

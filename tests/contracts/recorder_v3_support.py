@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -96,17 +97,34 @@ def apply_startup(
         secrets.set(str(name), f"corpus-fake-{uuid.uuid4()}")
 
 
+@contextmanager
+def declared_step(client: httpx.Client, method: str, path: str, credential: str) -> Iterator[None]:
+    """Check the requests inside the block as one declared step of the client's bound case.
+
+    A client that does not send through the send policy (a unit test's mock) is used as it is.
+    """
+    from tests.contracts.pilot_send import PolicyTransport
+
+    transport = getattr(client, "_transport", None)
+    if not isinstance(transport, PolicyTransport):
+        yield
+        return
+    with transport.declaring({"method": method, "path": path}, credential=credential):
+        yield
+
+
 def mint_runtime_grant(client: httpx.Client, *, operator: Mapping[str, str]) -> str:
     """Ask the daemon's handshake for a runtime grant and return its presentation header value.
 
     The operator bearer authenticates the request. The daemon issues the grant for the recording
     machine and project, and the header is the grant's canonical encoding.
     """
-    response = client.post(
-        HANDSHAKE_PATH,
-        json={"machine_id": E2E_MACHINE_ID, "project_id": E2E_PROJECT_ID},
-        headers=dict(operator),
-    )
+    with declared_step(client, "POST", HANDSHAKE_PATH, "operator"):
+        response = client.post(
+            HANDSHAKE_PATH,
+            json={"machine_id": E2E_MACHINE_ID, "project_id": E2E_PROJECT_ID},
+            headers=dict(operator),
+        )
     if response.status_code != 200:
         raise RecorderError(f"the runtime handshake answered HTTP {response.status_code}")
     grant = GrantBundle.model_validate(response.json()["grant"])
@@ -128,17 +146,34 @@ def recorder_credential_headers(
 
 
 def send_seed_http(
-    client: httpx.Client, step: Mapping[str, Any], *, operator: Mapping[str, str]
+    client: httpx.Client,
+    step: Mapping[str, Any],
+    *,
+    operator: Mapping[str, str],
+    context: Any = None,
 ) -> None:
     """Send one seed step and refuse a failed answer.
 
-    Every seed answers HTTP 200. A seed on the REST tool route must also answer a JSON body whose
-    ``success`` is true, because that route answers a tool-level failure with HTTP 200 as well.
+    Every seed answers HTTP 200, or 201 for a create. A seed on the REST tool route must also
+    answer a JSON body whose ``success`` is true, because that route answers a tool-level failure
+    with HTTP 200 as well. With a recipe ``context`` the step's credential sends its recipe's
+    headers, then the step's own headers.
     """
-    headers = recorder_credential_headers(client, step["credential"], operator)
-    response = client.request(step["method"], step["path"], headers=headers, json=step.get("body"))
+    from tests.contracts.recorder_v3_case import case_headers
+
     path = step["path"]
-    if response.status_code != 200:
+    with declared_step(client, step["method"], path, step["credential"]):
+        headers = case_headers(
+            str(step["credential"]),
+            context=context,
+            landed=lambda: recorder_credential_headers(client, step["credential"], operator),
+        )
+        if context is not None:
+            headers.update(step.get("headers") or {})
+        response = client.request(
+            step["method"], path, headers=headers, params=step.get("query"), json=step.get("body")
+        )
+    if response.status_code not in (200, 201):
         raise RecorderError(f"seed {path} answered {response.status_code}")
     if not path.startswith(REST_TOOL_PREFIX):
         return
@@ -188,6 +223,9 @@ def recorded_db_delta(value: Mapping[str, Any], case_name: str) -> dict[str, Any
     changed: list[dict[str, Any]] = []
     for item in value["changed"]:
         column = item["column"]
+        if item.get("change") == "changed" and "before" not in item and "after" not in item:
+            changed.append({**item, "key": http_corpus.redact_secrets(item["key"])})
+            continue
         if (
             column in http_corpus.SECRET_KEYS
             or _carries_secret(item["before"])

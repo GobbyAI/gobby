@@ -1,0 +1,250 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_vacated_parent",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a32b217168cb6836477ea1c16229ee3ab26fb545"
+  ],
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1202",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "9ae9ee7a-de57-5660-8f8b-4f954496e30e"
+    },
+    "body": {
+      "parent_task_id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1203"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_update_vacated_parent.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ref": "#2",
+      "project_id": "9ae9ee7a-de57-5660-8f8b-4f954496e30e",
+      "title": "Synthetic only child",
+      "state": {
+        "name": "open",
+        "hold_state": null,
+        "follow_up_at": null,
+        "owner_session_id": null,
+        "is_claimed": false,
+        "is_closed": false,
+        "is_escalated": false,
+        "is_blocked": false,
+        "closed_at": null,
+        "closed_reason": null,
+        "closed_in_session_id": null,
+        "closed_commit_sha": null,
+        "escalated_at": null,
+        "escalation_reason": null,
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": null
+      },
+      "priority": 2,
+      "task_type": "task",
+      "created_at": "2026-01-02T00:00:00+00:00",
+      "updated_at": "@ts:1@",
+      "description": null,
+      "parent_task_id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1203",
+      "created_in_session_id": null,
+      "claimed_by_session_id": null,
+      "delegated_to_session_id": null,
+      "delegated_by_session_id": null,
+      "delegation_reason": null,
+      "delegated_at": null,
+      "closed_in_session_id": null,
+      "closed_commit_sha": null,
+      "closed_at": null,
+      "labels": [],
+      "closed_reason": null,
+      "review_status": "pending",
+      "review_feedback": null,
+      "category": "docs",
+      "validation_criteria": null,
+      "review_fail_count": 0,
+      "review_epoch": 1,
+      "validation_override_reason": null,
+      "merge_in_progress": false,
+      "blocked_by_merge": false,
+      "commits": null,
+      "escalated_at": null,
+      "escalation_reason": null,
+      "is_escalated": false,
+      "seq_num": 2,
+      "path_cache": "3.2",
+      "start_date": null,
+      "due_date": null,
+      "assigned_agent": null,
+      "implementation_domain": null,
+      "additional_skills": null,
+      "id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1202",
+      "owner_session_ref": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "parent_task_id",
+        "path_cache",
+        "closed_reason",
+        "closed_in_session_id",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1201"
+            },
+            "column": "closed_reason",
+            "before": null,
+            "after": "done"
+          },
+          {
+            "key": {
+              "id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1201"
+            },
+            "column": "state_bucket",
+            "before": "open",
+            "after": "closed"
+          },
+          {
+            "key": {
+              "id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1202"
+            },
+            "column": "parent_task_id",
+            "before": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1201",
+            "after": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1203"
+          },
+          {
+            "key": {
+              "id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1202"
+            },
+            "column": "path_cache",
+            "before": "1.2",
+            "after": "3.2"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_updated",
+          "task_id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1202",
+          "timestamp": "@ts:2@",
+          "task": {
+            "ref": "#2",
+            "project_id": "9ae9ee7a-de57-5660-8f8b-4f954496e30e",
+            "title": "Synthetic only child",
+            "state": {
+              "name": "open",
+              "hold_state": null,
+              "follow_up_at": null,
+              "owner_session_id": null,
+              "is_claimed": false,
+              "is_closed": false,
+              "is_escalated": false,
+              "is_blocked": false,
+              "closed_at": null,
+              "closed_reason": null,
+              "closed_in_session_id": null,
+              "closed_commit_sha": null,
+              "escalated_at": null,
+              "escalation_reason": null,
+              "assigned_agent": null,
+              "implementation_domain": null,
+              "additional_skills": null
+            },
+            "priority": 2,
+            "task_type": "task",
+            "created_at": "2026-01-02T00:00:00+00:00",
+            "updated_at": "@ts:1@",
+            "description": null,
+            "parent_task_id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1203",
+            "created_in_session_id": null,
+            "claimed_by_session_id": null,
+            "delegated_to_session_id": null,
+            "delegated_by_session_id": null,
+            "delegation_reason": null,
+            "delegated_at": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "closed_at": null,
+            "labels": [],
+            "closed_reason": null,
+            "review_status": "pending",
+            "review_feedback": null,
+            "category": "docs",
+            "validation_criteria": null,
+            "review_fail_count": 0,
+            "review_epoch": 1,
+            "validation_override_reason": null,
+            "merge_in_progress": false,
+            "blocked_by_merge": false,
+            "commits": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "is_escalated": false,
+            "seq_num": 2,
+            "path_cache": "3.2",
+            "start_date": null,
+            "due_date": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null,
+            "id": "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1202",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

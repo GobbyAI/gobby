@@ -1,0 +1,152 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_claim_already_claimed",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:add139af5b81194af33d04ea62d0c63801fef026"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/claim",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0902/claim",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "f2f27a65-6777-5b24-8633-ebf2dbb83def"
+    },
+    "body": {
+      "session_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "claimer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_http_claim_already_claimed.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0902/claim",
+        "credential": "operator",
+        "headers": {
+          "X-Gobby-Project-Id": "f2f27a65-6777-5b24-8633-ebf2dbb83def"
+        },
+        "body": {
+          "session_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2e09f2"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task 19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0902 is already claimed by session '19c6eaf2-7f5d-4a01-82d4-6f8a0b2e09f2'"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "claimed_by_session_id",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": [
+        "task_id",
+        "to_state"
+      ],
+      "columns": [
+        "task_id",
+        "from_state",
+        "to_state",
+        "reason"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "message_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

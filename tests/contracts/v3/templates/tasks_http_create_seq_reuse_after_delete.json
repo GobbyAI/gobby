@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_seq_reuse_after_delete",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "b05671f3-296d-5e3e-a7b1-edabbb2271da"},
+    "body": {"title": "Synthetic reused number task", "project_id": "b05671f3-296d-5e3e-a7b1-edabbb2271da"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_create_seq_reuse_after_delete.sql"},
+    {
+      "http": {
+        "method": "DELETE",
+        "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c72",
+        "credential": "operator"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "path_cache", "state_bucket"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task_id": "uuid_ordinal",
+        "/task/id": "uuid_ordinal",
+        "/task/created_at": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

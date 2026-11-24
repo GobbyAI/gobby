@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_list_truncated",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0",
+    "set_recorded:no-tie-break"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e2201/dependencies",
+    "query": {
+      "max_depth": "1"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "bacf3ef4-13b0-5e70-86e7-10e4a1df2f9e"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependencies_list_truncated.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e2201",
+      "blockers": [
+        {
+          "id": "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e2202",
+          "_truncated": true,
+          "ref": "#2",
+          "title": "Synthetic chained blocker",
+          "task_type": "bug"
+        },
+        {
+          "id": "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e2204",
+          "_truncated": true,
+          "ref": "#4",
+          "title": "Synthetic leaf blocker",
+          "task_type": "task"
+        }
+      ],
+      "ref": "#1",
+      "title": "Synthetic root task",
+      "task_type": "task"
+    }
+  },
+  "normalizers": {
+    "/response/body/blockers": {
+      "name": "unordered",
+      "key": "title"
+    }
+  },
+  "mask": []
+}

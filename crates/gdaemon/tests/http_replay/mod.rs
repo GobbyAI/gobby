@@ -14,11 +14,15 @@ mod adapters;
 mod backend;
 mod compare;
 mod corpus;
+mod corpus_pilot;
 mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
+mod large_body;
 mod normalize;
+#[cfg(test)]
+mod pilot_format_tests;
 mod side_effects;
 mod soak;
 mod summary;
@@ -274,14 +278,22 @@ async fn observe_request(
     home: &Path,
     window: &Window,
 ) -> Result<Observation, DriverError> {
+    let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
+    let request = &request;
     let target = if case.backend == "up" {
         differential::recorded_target(&expanded(recording, window)).await
     } else {
         crate::common::refused_addr().await
     };
-    let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
-    let addr = start_listener(FAMILIES, &backends, target, home).await;
-    let (status, headers, body) = send_request(addr, request)
+    // A backend case is sent to the backend listener itself; every other case enters through
+    // the front door, which proxies its family to the backend.
+    let addr = if case.target == "backend" {
+        target
+    } else {
+        let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
+        start_listener(FAMILIES, &backends, target, home).await
+    };
+    let (status, headers, body) = send_request(addr, request, case.cors_headers)
         .await
         .map_err(DriverError::Differential)?;
     // An MCP recording is the JSON-RPC body alone, so its observation is that body; an HTTP
@@ -291,7 +303,7 @@ async fn observe_request(
         _ => json!({"status": status, "headers": headers, "body": body}),
     };
     Ok(Observation {
-        response,
+        response: large_body::contract(response, &lengths),
         db_delta: self_db_delta(case, window)?,
         side_effects: self_side_effects(case, window)?,
     })
@@ -550,8 +562,15 @@ fn rows_of_recording(recorded: &Value) -> Result<(Vec<Row>, Vec<Row>), DriverErr
         let (left, right) = pairs
             .entry(identity)
             .or_insert_with(|| (key.clone(), key.clone()));
-        left.insert(column.to_owned(), change["before"].clone());
-        right.insert(column.to_owned(), change["after"].clone());
+        // A denied column's change carries no values: two distinct stand-ins re-derive it.
+        let changed_only = change.get("change").is_some();
+        let side = |name: &str| match change.get(name) {
+            Some(value) => value.clone(),
+            None if changed_only => json!(format!("@denied:{name}@")),
+            None => Value::Null,
+        };
+        left.insert(column.to_owned(), side("before"));
+        right.insert(column.to_owned(), side("after"));
     }
     for (left, right) in pairs.into_values() {
         before.push(left);
@@ -571,7 +590,8 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 
 /// The recording with each normalized token re-expanded to a raw value that the case's normalizers
 /// map back to the same token: `@uuid:N@` to a canonical UUID, `@seq@` to the next integer text in
-/// the value's order, and `@ts@` to the window start. Every other value, masks included, is kept.
+/// the value's order, `@seq:N@` to the integer text N, `@ts@` to the window start, and `@ts:N@` to
+/// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
 fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
@@ -605,6 +625,22 @@ fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
             .start
             .format(&Rfc3339)
             .expect("the window start formats as RFC 3339");
+    }
+    let rank = text
+        .strip_prefix("@ts:")
+        .and_then(|rest| rest.strip_suffix('@'))
+        .and_then(|digits| digits.parse::<i64>().ok());
+    if let Some(rank) = rank {
+        return (window.start + time::Duration::seconds(rank))
+            .format(&Rfc3339)
+            .expect("a ranked instant formats as RFC 3339");
+    }
+    let seq_rank = text
+        .strip_prefix("@seq:")
+        .and_then(|rest| rest.strip_suffix('@'))
+        .and_then(|digits| digits.parse::<u64>().ok());
+    if let Some(seq_rank) = seq_rank {
+        return seq_rank.to_string();
     }
     let number = text
         .strip_prefix("@uuid:")
@@ -702,6 +738,31 @@ async fn v2_proxy_driver_replay() {
         }
         assert_eq!(replay, Replay::Match, "{} (proxy mode)", case.name);
     }
+}
+
+#[tokio::test]
+async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
+    let (mut value, _) = v3_case("comms_channel_status.json");
+    value["target"] = json!("backend");
+    let ordered: serde_json::Map<String, Value> = corpus_pilot::V3_KEY_ORDER
+        .iter()
+        .filter_map(|key| {
+            value
+                .get(*key)
+                .map(|item| ((*key).to_owned(), item.clone()))
+        })
+        .collect();
+    let case = parse_case(&Value::Object(ordered)).expect("a backend case loads");
+    assert_eq!(case.target, "backend");
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let observed = observe(&case, home.path(), &window, &Transports::recorded())
+        .await
+        .expect("observe");
+    assert_eq!(
+        classify(&case, &no_waivers(), &observed, &window).expect("classify"),
+        Replay::Match
+    );
 }
 
 #[tokio::test]

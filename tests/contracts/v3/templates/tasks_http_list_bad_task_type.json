@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_bad_task_type",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "5a2cf1e4-b48e-54f7-9794-69a61e4b9999", "task_type": "synthetic-kind"},
+    "headers": {"X-Gobby-Project-Id": "5a2cf1e4-b48e-54f7-9794-69a61e4b9999"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "mask": []
+}

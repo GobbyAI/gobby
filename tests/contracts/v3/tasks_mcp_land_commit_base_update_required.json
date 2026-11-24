@@ -1,0 +1,119 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_land_commit_base_update_required",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:lander",
+  "tags": [
+    "head:12c3da0cb2d8a3345e42e82b3e66aff713670b54"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:land_commit",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "land_commit",
+    "arguments": {
+      "task_id": "#1",
+      "commit_sha": "427e27558468e475b080b5455c10a46e38c1733b"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "lander",
+        "agent": "synthetic-lander-in"
+      }
+    },
+    {
+      "git": "diverged"
+    },
+    {
+      "sql": "tasks_mcp_land_commit_base_update_required.sql"
+    }
+  ],
+  "response": {
+    "landed": false,
+    "commit_sha": "427e27558468e475b080b5455c10a46e38c1733b",
+    "activation_class": "none",
+    "shared_paths": [
+      "synthetic/change.txt"
+    ],
+    "missing_schema_carriers": [],
+    "blockers": [
+      "base_update_required"
+    ],
+    "error": "base_update_required",
+    "escalated": true,
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "commits",
+        "is_escalated",
+        "escalation_reason",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c41"
+            },
+            "column": "escalation_reason",
+            "before": null,
+            "after": "{\"kind\": \"landing_conflict\", \"commit_sha\": \"427e27558468e475b080b5455c10a46e38c1733b\", \"blockers\": [\"base_update_required\"], \"shared_paths\": [\"synthetic/change.txt\"]}"
+          },
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c41"
+            },
+            "column": "is_escalated",
+            "before": false,
+            "after": true
+          },
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c41"
+            },
+            "column": "state_bucket",
+            "before": "open",
+            "after": "escalated"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

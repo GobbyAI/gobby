@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_protected_close",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:guarded",
+  "tags": [
+    "head:e4e8a5544010ff5bb65b0f625cd015f724c138b8"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "#1",
+      "reason": "done"
+    }
+  },
+  "seed": [
+    {
+      "project": {
+        "policy": {
+          "foreign_claims": true,
+          "labels": [
+            "synthetic-protected-label"
+          ],
+          "subtree_roots": [
+            "#1"
+          ]
+        }
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "guarded",
+        "agent": "synthetic-protected"
+      }
+    },
+    {
+      "sql": "tasks_mcp_authority_protected_close.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4e31",
+    "preview": false,
+    "can_close": false,
+    "closed": false,
+    "blocking_reasons": [],
+    "policy_revision": null,
+    "snapshot_revision": null,
+    "commit_shas": [],
+    "candidate_commit_sha": null,
+    "error": "task_protected",
+    "message": "task #1 is a protected subtree root"
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

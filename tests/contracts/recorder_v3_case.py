@@ -1,0 +1,127 @@
+"""A pilot case's preparation: its per-case seeds, its materialized request and its recipes.
+
+A pilot case is one that seeds a project, a principal, a git history or a team, declares a
+credential the landed recorder never sent, or holds a send-time placeholder. Its per-case
+seeds run first, then its sql and http steps in order; every placeholder of its request, its
+invocation and its http seed steps resolves against what the seeds produced; and its
+credential's headers come from the recipe, minted from the run home at send time. A landed case
+passes through unchanged, so its recording is the landed recorder's.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from tests.contracts import recorder_v3_credentials, recorder_v3_seeds
+from tests.contracts.recorder_v3_redact import SecretRegistry
+from tests.contracts.recorder_v3_seeds import SeededCase
+
+LANDED_CREDENTIALS = frozenset({"none", "operator", "grant"})
+PILOT_SEED_KINDS = frozenset(recorder_v3_seeds.SEED_KINDS - {"http", "sql"})
+PLACEHOLDER_MARKERS = ("@session_id:", "@run_id:", "@fail_once_key@")
+RUN_TOKEN_LENGTH = 8
+
+
+@dataclass
+class Prepared:
+    """What a case sends: its resolved form, its recipe context and what its seeds produced."""
+
+    sent: dict[str, Any]
+    context: recorder_v3_credentials.RecipeContext | None = None
+    seeded: SeededCase = field(default_factory=SeededCase)
+
+
+def _seed_kind(step: Mapping[str, Any]) -> str:
+    return "git" if "git" in step else next(iter(step), "")
+
+
+def is_pilot(case: Mapping[str, Any]) -> bool:
+    """Whether the case needs the pilot preparation."""
+    if any(_seed_kind(step) in PILOT_SEED_KINDS for step in case.get("seed", []) or []):
+        return True
+    if str(case.get("credential", "none")) not in LANDED_CREDENTIALS:
+        return True
+    text = json.dumps(case)
+    return any(marker in text for marker in PLACEHOLDER_MARKERS)
+
+
+def run_token(run_name: str) -> str:
+    """The run token seeds put into agent-run ids: the head of the run database's own token."""
+    return run_name.rsplit("_", 1)[-1][:RUN_TOKEN_LENGTH]
+
+
+def operator_token(operator: Mapping[str, str]) -> str:
+    """The bootstrap key inside the operator bearer mapping."""
+    value = next((v for k, v in operator.items() if k.lower() == "authorization"), "")
+    return value.removeprefix("Bearer ").strip()
+
+
+def resolve_step(step: Mapping[str, Any], prepared: Prepared, case_name: str) -> dict[str, Any]:
+    """An http seed step with its placeholders resolved."""
+    if prepared.context is None:
+        return dict(step)
+    resolved: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
+        dict(step), seeded=prepared.seeded, case_name=case_name
+    )
+    return resolved
+
+
+def prepare_case(
+    run: Any,
+    daemon: Any,
+    case: Mapping[str, Any],
+    *,
+    client: httpx.Client,
+    registry: SecretRegistry,
+    operator: Mapping[str, str],
+) -> Prepared:
+    """Apply the case's per-case seeds and build what it sends; a landed case is left as it is."""
+    if not is_pilot(case):
+        return Prepared(sent=dict(case))
+    name = str(case["name"])
+    seeded = SeededCase()
+    if any(_seed_kind(step) in PILOT_SEED_KINDS for step in case.get("seed", []) or []):
+        from gobby.storage.hub.postgres import PostgresHubDatabase
+
+        database = PostgresHubDatabase(run.url)
+        try:
+            seeded = recorder_v3_seeds.apply_case_seeds(
+                case,
+                database=database,
+                run_root=daemon.home.parent,
+                run_token=run_token(run.name),
+                histories=getattr(daemon, "git_histories", {}) or {},
+            )
+        finally:
+            database.close()
+    sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
+        copy.deepcopy(dict(case)), seeded=seeded, case_name=name
+    )
+    context = recorder_v3_credentials.RecipeContext(
+        run_home=daemon.home,
+        client=client,
+        operator=operator_token(operator),
+        registry=registry,
+        principals=seeded.principals,
+        project_id=seeded.project_id or "",
+    )
+    return Prepared(sent=sent, context=context, seeded=seeded)
+
+
+def case_headers(
+    credential: str,
+    *,
+    context: recorder_v3_credentials.RecipeContext | None,
+    landed: Any,
+) -> dict[str, str]:
+    """The credential headers of one send: the recipe's for a pilot case, else the landed ones."""
+    if context is None or credential in LANDED_CREDENTIALS:
+        headers: dict[str, str] = landed()
+        return headers
+    return recorder_v3_credentials.credential_headers(credential, context=context)

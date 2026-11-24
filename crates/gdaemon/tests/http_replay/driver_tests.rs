@@ -7,19 +7,22 @@
 //! recording: the rewritten client leg, the CLI stdout, the stub's reply, the late frame, and the
 //! client frame sent after the reply. `a_ws_client_leg_without_a_hop_is_the_invocation` is a
 //! control and passes under an echo by design. The three waiver and native-extension tests call
-//! `classify` alone, so they never reach `observe`.
+//! `classify` alone, so they never reach `observe`. The two ranked-sequence tests cover the
+//! self-replay's token expansion: a `@seq:<n>@` token comes back as the integer text `<n>`, so a
+//! document-level `seq_rank` pointer replays as recorded.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use gobby_daemon::front_door::waivers::WaiverManifest;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::backend::WsHop;
 use super::corpus::parse_case;
+use super::corpus_pilot::V3_KEY_ORDER;
 use super::{
-    Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, frame, no_waivers,
-    observe, open_window, v3_case,
+    Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
+    frame, no_waivers, observe, open_window, v3_case,
 };
 
 /// Flips the first byte of each client chunk: a rewrite that keeps the length of the bytes.
@@ -283,4 +286,48 @@ fn a_waived_case_without_its_native_answer_is_a_shape_error() {
     )
     .expect_err("no native answer");
     assert!(matches!(error, DriverError::Shape(_)), "{error:?}");
+}
+
+#[test]
+fn a_ranked_sequence_token_expands_to_its_integer() {
+    let window = open_window();
+    let mut sequence = 0_u64;
+    assert_eq!(expand_token("@seq:7@", &window, &mut sequence), "7");
+    assert_eq!(
+        sequence, 0,
+        "a ranked token leaves the unranked sequence alone"
+    );
+    let document = expanded(json!({"first": "@seq:2@", "second": "@seq:1@"}), &window);
+    assert_eq!(
+        document,
+        json!({"first": "2", "second": "1"}),
+        "each rank expands to its own integer, order kept"
+    );
+}
+
+#[tokio::test]
+async fn a_document_seq_rank_pointer_self_replays() {
+    // A recorded dependency add whose answer `id` is ranked instead of written as a literal.
+    let (mut value, _) = v3_case("tasks_http_dependency_add_repeat.json");
+    value["response"]["body"]["id"] = json!("@seq:1@");
+    value["normalizers"] = json!({"/response/body/id": "seq_rank"});
+    let ordered: Map<String, Value> = V3_KEY_ORDER
+        .iter()
+        .filter_map(|key| {
+            value
+                .get(*key)
+                .map(|item| ((*key).to_owned(), item.clone()))
+        })
+        .collect();
+    let case = parse_case(&Value::Object(ordered)).expect("a seq_rank case loads");
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let observed = observe(&case, home.path(), &window, &Transports::recorded())
+        .await
+        .expect("observe");
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "a ranked sequence token self-replays: {replay:?}"
+    );
 }

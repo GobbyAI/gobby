@@ -1,0 +1,104 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_cross_project_tasks_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:plain",
+  "daemon": "own",
+  "tags": [
+    "head:c07b808df415af427c0e96cec7fb4cfe546583e5"
+  ],
+  "ledger_key": "MCP gobby-hub:list_cross_project_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_cross_project_tasks",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "plain",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_list_cross_project_tasks_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "count": 2,
+      "tasks": [
+        {
+          "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4cc2",
+          "project_id": "4f5968af-5650-5aa3-a186-82556bab850b",
+          "title": "Synthetic peer project task",
+          "state": {
+            "name": "open",
+            "hold_state": null,
+            "follow_up_at": null,
+            "owner_session_id": null,
+            "is_claimed": false,
+            "is_closed": false,
+            "is_escalated": false,
+            "is_blocked": false,
+            "closed_at": null,
+            "closed_reason": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null
+          },
+          "task_type": "task",
+          "priority": 2,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-02T00:00:00+00:00"
+        },
+        {
+          "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4cc1",
+          "project_id": "f20958f8-d2cf-5f2f-817c-70220fe19c6f",
+          "title": "Synthetic home project task",
+          "state": {
+            "name": "open",
+            "hold_state": null,
+            "follow_up_at": null,
+            "owner_session_id": null,
+            "is_claimed": false,
+            "is_closed": false,
+            "is_escalated": false,
+            "is_blocked": false,
+            "closed_at": null,
+            "closed_reason": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null
+          },
+          "task_type": "task",
+          "priority": 2,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

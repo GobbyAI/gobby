@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_authority_foreign_project_update_patch",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4cb1",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "6d6e5d6f-1c6e-5bbb-a516-a0039c728245"},
+    "body": {"title": "Synthetic retitled peer task"}
+  },
+  "seed": [
+    {"project": {}},
+    {"project": {"as": "peer"}},
+    {"sql": "tasks_http_authority_foreign_project_update_patch.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

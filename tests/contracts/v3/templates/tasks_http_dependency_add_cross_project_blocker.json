@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_add_cross_project_blocker",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c81/dependencies",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "12177cb9-f9bb-5919-9a10-18e5fa42dad4"},
+    "body": {"depends_on": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c82", "dep_type": "blocks"}
+  },
+  "seed": [
+    {"project": {}},
+    {"project": {"as": "peer"}},
+    {"sql": "tasks_http_dependency_add_cross_project_blocker.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": ["task_id", "depends_on"],
+      "columns": ["task_id", "depends_on", "dep_type"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

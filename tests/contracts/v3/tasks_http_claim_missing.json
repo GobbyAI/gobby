@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_claim_missing",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:add139af5b81194af33d04ea62d0c63801fef026",
+    "intent_review:TASK-404-400"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/claim",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2eff07/claim",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "dce65535-943a-5c9d-8c9c-733453810779"
+    },
+    "body": {
+      "session_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task 19c6eaf2-7f5d-4a01-82d4-6f8a0b2eff07 not found"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

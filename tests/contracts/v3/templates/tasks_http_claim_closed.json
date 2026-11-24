@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_claim_closed",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/claim",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0904/claim",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "fc514f41-2725-5915-90ce-2a09d3aff0b2"},
+    "body": {"session_id": "#1"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "claimer", "agent": "synthetic-plain"}},
+    {"sql": "tasks_http_claim_closed.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "claimed_by_session_id", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action"],
+      "order": "set"
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": ["task_id", "to_state"],
+      "columns": ["task_id", "from_state", "to_state", "reason"],
+      "order": "set"
+    },
+    {
+      "table": "inter_session_messages",
+      "key": ["id"],
+      "columns": ["id", "message_type"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

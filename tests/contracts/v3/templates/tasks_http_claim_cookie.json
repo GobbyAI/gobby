@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_claim_cookie",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/claim",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000002001/claim",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "1eca4e50-e47b-501c-a7df-fc6391f5efb0"},
+    "body": {"session_id": "#1"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "claimer", "agent": "synthetic-plain"}},
+    {"sql": "tasks_http_claim_cookie.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "updated_at", "state_bucket"],
+      "normalizers": {"updated_at": "ts_rank"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action", "created_at"],
+      "normalizers": {"session_id": "uuid_ordinal", "created_at": "ts_rank"},
+      "order": "set"
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": ["task_id", "to_state"],
+      "columns": ["task_id", "from_state", "to_state", "reason", "by_actor", "created_at"],
+      "normalizers": {"by_actor": "uuid_ordinal", "created_at": "ts_rank"},
+      "order": "set"
+    },
+    {
+      "table": "inter_session_messages",
+      "key": ["id"],
+      "columns": ["id", "from_session", "to_session", "content", "priority", "message_type", "sent_at"],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal",
+        "sent_at": "ts_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank",
+        "/task/state/owner_session_id": "uuid_ordinal",
+        "/task/claimed_by_session_id": "uuid_ordinal",
+        "/task/owner_session_ref/session_id": "uuid_ordinal"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank",
+    "/response/body/state/owner_session_id": "uuid_ordinal",
+    "/response/body/claimed_by_session_id": "uuid_ordinal",
+    "/response/body/owner_session_ref/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

@@ -10,6 +10,7 @@
 //! each leg come from the caller (`Extras`), because their observers need a database or a
 //! listener that only the full-daemon leg has. No native family writes yet.
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -43,6 +44,10 @@ use super::normalize::{NormalizeError, Window};
 
 /// The longest a leg may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The response header prefix a case keeps when it sets `cors_headers` (Python
+/// `http_corpus.CORS_HEADER_PREFIX`).
+const CORS_HEADER_PREFIX: &str = "access-control-";
 
 /// The file every verdict line is appended to, under the home.
 pub const DIFFERENTIAL_FILE: &str = "differential.jsonl";
@@ -172,7 +177,7 @@ pub async fn run_leg(
         .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
     let backends = Backends::new([(case.family.as_str(), backend)]);
     let addr = start_listener(families, &backends, target, home).await;
-    let (status, headers, body) = send_request(addr, request).await?;
+    let (status, headers, body) = send_request(addr, request, case.cors_headers).await?;
     Ok(Observation {
         response: json!({"status": status, "headers": headers, "body": body}),
         db_delta: extras.db_delta,
@@ -313,10 +318,12 @@ fn append_line(home: &Path, line: &Value) -> Result<(), DifferentialError> {
 }
 
 /// Send one case request over a fresh connection and read the whole answer. The response is
-/// `(status, body)`: a JSON body when its content type is JSON, otherwise its text.
+/// `(status, headers, body)`: a JSON body when its content type is JSON, otherwise its text, and
+/// the headers [`parse_response_for_case`] keeps for `cors_headers`.
 pub(super) async fn send_request(
     addr: SocketAddr,
     request: &Value,
+    cors_headers: bool,
 ) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
     let method = request["method"]
         .as_str()
@@ -352,10 +359,21 @@ pub(super) async fn send_request(
         .await
         .map_err(|_| shape("the leg did not answer in time"))?
         .map_err(DifferentialError::Io)?;
-    parse_response(&raw)
+    parse_response_for_case(&raw, cors_headers)
 }
 
+#[cfg(test)]
 fn parse_response(raw: &[u8]) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
+    parse_response_for_case(raw, false)
+}
+
+/// Parse one raw answer into `(status, headers, body)`: the allowlisted headers, and for a case
+/// whose `cors_headers` key is true also every `access-control-` header after them, by name
+/// (Python `http_corpus.normalize_response`).
+pub(super) fn parse_response_for_case(
+    raw: &[u8],
+    cors_headers: bool,
+) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -397,10 +415,23 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Map<String, Value>, Value), Differ
     } else {
         Value::String(String::from_utf8_lossy(&body).into_owned())
     };
-    let headers: Map<String, Value> = RESPONSE_HEADER_ALLOWLIST
+    let mut headers: Map<String, Value> = RESPONSE_HEADER_ALLOWLIST
         .iter()
         .filter_map(|name| Some(((*name).to_owned(), Value::String(header(name)?))))
         .collect();
+    if cors_headers {
+        let names: BTreeSet<String> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| Some(line.split_once(':')?.0.trim().to_ascii_lowercase()))
+            .filter(|name| name.starts_with(CORS_HEADER_PREFIX))
+            .collect();
+        for name in names {
+            if let Some(value) = header(&name) {
+                headers.insert(name, Value::String(value));
+            }
+        }
+    }
     Ok((status, headers, value))
 }
 
@@ -465,6 +496,7 @@ mod tests {
             schema_version: 3,
             kind: Kind::Http,
             family: family.to_owned(),
+            target: "front_door".to_owned(),
             backend: backend.to_owned(),
             ledger_key: Some(format!("HTTP GET {path}")),
             request: Some(
@@ -474,6 +506,7 @@ mod tests {
             response: None,
             db_delta: Vec::new(),
             side_effects: Vec::new(),
+            cors_headers: false,
             normalizers: Map::new(),
             mask: json!([]),
             waiver: None,
@@ -489,6 +522,7 @@ mod tests {
             schema_version: 2,
             kind: Kind::Http,
             family: document["family"].as_str().expect("family").to_owned(),
+            target: "front_door".to_owned(),
             backend: document["backend"].as_str().expect("backend").to_owned(),
             ledger_key: None,
             request: Some(document["request"].clone()),
@@ -496,6 +530,7 @@ mod tests {
             response: Some(document["response"].clone()),
             db_delta: Vec::new(),
             side_effects: Vec::new(),
+            cors_headers: false,
             normalizers: Map::new(),
             mask: document["mask"].clone(),
             waiver: None,

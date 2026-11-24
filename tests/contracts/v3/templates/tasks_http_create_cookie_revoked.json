@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_cookie_revoked",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "ec4e78f3-e341-5f6c-a424-379ecfd497f3"},
+    "body": {"title": "Synthetic revoked cookie task", "project_id": "ec4e78f3-e341-5f6c-a424-379ecfd497f3"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_create_cookie_revoked.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "path_cache", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

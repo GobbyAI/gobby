@@ -1,0 +1,171 @@
+{
+  "schema_version": 3,
+  "description": "The landing freeze file at <git-common-dir>/gobby/landing-freeze.json: each write row is the file write_freeze stores (two-space JSON, keys in this order, a final newline) and the state read_freeze returns for it; each read row is the state read_freeze returns for a missing file or the given text.",
+  "path": "gobby/landing-freeze.json",
+  "writes": [
+    {
+      "arguments": {
+        "on": true,
+        "reason": "synthetic freeze",
+        "task_id": null
+      },
+      "file": {
+        "on": true,
+        "reason": "synthetic freeze",
+        "set_by_session_id": "@uuid:1@",
+        "set_at": "@ts:1@",
+        "task_id": null
+      },
+      "read": {
+        "on": true,
+        "reason": "synthetic freeze",
+        "set_by_session_id": "@uuid:1@",
+        "set_at": "@ts:1@",
+        "task_id": null
+      }
+    },
+    {
+      "arguments": {
+        "on": true,
+        "reason": "synthetic bound freeze",
+        "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c99"
+      },
+      "file": {
+        "on": true,
+        "reason": "synthetic bound freeze",
+        "set_by_session_id": "@uuid:1@",
+        "set_at": "@ts:1@",
+        "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c99"
+      },
+      "read": {
+        "on": true,
+        "reason": "synthetic bound freeze",
+        "set_by_session_id": "@uuid:1@",
+        "set_at": "@ts:1@",
+        "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c99"
+      }
+    },
+    {
+      "arguments": {
+        "on": false,
+        "reason": "synthetic thaw",
+        "task_id": null
+      },
+      "file": {
+        "on": false,
+        "reason": "synthetic thaw",
+        "set_by_session_id": "@uuid:1@",
+        "set_at": "@ts:1@",
+        "task_id": null
+      },
+      "read": {
+        "on": false,
+        "reason": "synthetic thaw",
+        "set_by_session_id": "@uuid:1@",
+        "set_at": "@ts:1@",
+        "task_id": null
+      }
+    }
+  ],
+  "reads": [
+    {
+      "label": "missing",
+      "text": null,
+      "read": {
+        "on": false,
+        "reason": "",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    },
+    {
+      "label": "not_json",
+      "text": "{",
+      "read": {
+        "on": true,
+        "reason": "unreadable landing freeze file",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    },
+    {
+      "label": "not_an_object",
+      "text": "[]",
+      "read": {
+        "on": true,
+        "reason": "unreadable landing freeze file",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    },
+    {
+      "label": "on_not_a_boolean",
+      "text": "{\"on\": \"yes\", \"reason\": \"synthetic\", \"set_by_session_id\": null, \"set_at\": null}",
+      "read": {
+        "on": true,
+        "reason": "unreadable landing freeze file",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    },
+    {
+      "label": "reason_not_a_string",
+      "text": "{\"on\": true, \"reason\": 1, \"set_by_session_id\": null, \"set_at\": null}",
+      "read": {
+        "on": true,
+        "reason": "unreadable landing freeze file",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    },
+    {
+      "label": "setter_not_a_string",
+      "text": "{\"on\": true, \"reason\": \"synthetic\", \"set_by_session_id\": 1, \"set_at\": null}",
+      "read": {
+        "on": true,
+        "reason": "unreadable landing freeze file",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    },
+    {
+      "label": "set_at_not_a_string",
+      "text": "{\"on\": true, \"reason\": \"synthetic\", \"set_by_session_id\": null, \"set_at\": 1}",
+      "read": {
+        "on": true,
+        "reason": "unreadable landing freeze file",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    },
+    {
+      "label": "task_not_a_string",
+      "text": "{\"on\": true, \"reason\": \"synthetic\", \"set_by_session_id\": null, \"set_at\": null, \"task_id\": 1}",
+      "read": {
+        "on": true,
+        "reason": "unreadable landing freeze file",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    },
+    {
+      "label": "minimal",
+      "text": "{\"on\": true, \"reason\": \"synthetic\", \"set_by_session_id\": null, \"set_at\": null}",
+      "read": {
+        "on": true,
+        "reason": "synthetic",
+        "set_by_session_id": null,
+        "set_at": null,
+        "task_id": null
+      }
+    }
+  ]
+}

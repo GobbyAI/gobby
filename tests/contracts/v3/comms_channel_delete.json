@@ -48,11 +48,7 @@
             "channel_type": "slack",
             "name": "corpus-slack",
             "enabled": true,
-            "config_json": {
-              "bot_token": "$secret:corpus_slack_bot_token",
-              "signing_secret": "$secret:corpus_slack_signing_secret",
-              "default_destination": "C0CORPUS0001"
-            }
+            "config_json": "@denied@"
           }
         ],
         "changed": []

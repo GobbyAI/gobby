@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_escalate_ok",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0911/escalate",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "371d339a-d4df-5be4-a86c-87a0e3d65f30"},
+    "body": {"reason": "Synthetic escalation reason."}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "holder", "agent": "synthetic-plain"}},
+    {"sql": "tasks_http_escalate_ok.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "updated_at", "state_bucket", "is_escalated", "escalation_reason"],
+      "normalizers": {"updated_at": "ts_rank"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank",
+        "/task/escalated_at": "ts_rank",
+        "/task/state/escalated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank",
+    "/response/body/escalated_at": "ts_rank",
+    "/response/body/state/escalated_at": "ts_rank"
+  },
+  "mask": []
+}

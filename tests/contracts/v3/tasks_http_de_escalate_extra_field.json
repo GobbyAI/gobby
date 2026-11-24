@@ -1,0 +1,92 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_de_escalate_extra_field",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4768f1674d248ae4b31c509d4cba4741b95e22f4"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/de-escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9012/de-escalate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "d7a3124b-0e35-5d18-aee5-9836048a5d67"
+    },
+    "body": {
+      "decision_context": "Synthetic decision context.",
+      "synthetic_field": "Synthetic extra value."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_de_escalate_extra_field.sql"
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "extra_forbidden",
+          "loc": [
+            "body",
+            "synthetic_field"
+          ],
+          "msg": "Extra inputs are not permitted",
+          "input": "Synthetic extra value."
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "description",
+        "updated_at",
+        "state_bucket",
+        "is_escalated",
+        "escalation_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

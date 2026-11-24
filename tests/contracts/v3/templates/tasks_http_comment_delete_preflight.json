@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_delete_preflight",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/tasks/{task_id}/comments/{comment_id}",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6d17/comments/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6e17",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "DELETE",
+      "X-Gobby-Project-Id": "9a22cbb1-1f9c-5df5-8773-d7d20c92565b"
+    },
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "cors_headers": true,
+  "mask": []
+}

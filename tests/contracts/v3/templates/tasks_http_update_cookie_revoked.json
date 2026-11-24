@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_cookie_revoked",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000000901",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "a147d16b-650e-53d3-b3a2-f23db3226c9c"},
+    "body": {"title": "Synthetic revoked cookie retitle"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_update_cookie_revoked.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

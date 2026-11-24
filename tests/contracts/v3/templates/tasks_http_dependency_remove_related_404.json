@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_remove_related_404",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}",
+  "tags": ["intent_review:F-3"],
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1801/dependencies/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1802",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "341a34d5-eeca-5427-8915-9a544bbdcc4e"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_dependency_remove_related_404.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": ["task_id", "depends_on", "dep_type"],
+      "columns": ["task_id", "depends_on", "dep_type"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_list_cookie_revoked_get",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000000501/dependencies",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "689c083a-c713-55a4-9063-ef0a8de9c413"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_dependencies_list_cookie_revoked_get.sql"}
+  ],
+  "mask": []
+}

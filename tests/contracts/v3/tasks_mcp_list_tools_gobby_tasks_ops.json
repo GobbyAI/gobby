@@ -1,0 +1,133 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_tools_gobby_tasks_ops",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:12c3da0cb2d8a3345e42e82b3e66aff713670b54"
+  ],
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "project_id": "c29ea2d4-bdc5-534e-94d1-9edbf1600a64"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"start_expansion_run\",\n      \"brief\": \"Start a background expansion run for a task. Requires: task_id\"\n    },\n    {\n      \"name\": \"reset_expansion_output\",\n      \"brief\": \"Delete generated output for the latest or specified expansion run. Requires: task_id\"\n    },\n    {\n      \"name\": \"get_expansion_run\",\n      \"brief\": \"Get the current status and stored data for an expansion run. Requires: run_id\"\n    },\n    {\n      \"name\": \"get_latest_expansion_run\",\n      \"brief\": \"Get the most recent expansion run for a task. Requires: task_id\"\n    },\n    {\n      \"name\": \"resume_expansion_run\",\n      \"brief\": \"Resume a failed or interrupted expansion run. Requires: run_id\"\n    },\n    {\n      \"name\": \"cancel_expansion_run\",\n      \"brief\": \"Cancel an active expansion run. Requires: run_id\"\n    },\n    {\n      \"name\": \"validate_expansion_run\",\n      \"brief\": \"Validate a compiled or applied expansion run. Requires: run_id\"\n    },\n    {\n      \"name\": \"save_expansion_qa_result\",\n      \"brief\": \"Persist QA findings on an expansion run. Requires: run_id, qa_result\"\n    },\n    {\n      \"name\": \"run_expansion_qa_coverage\",\n      \"brief\": \"Run plan coverage for expansion QA with task-tree=db, persist the manifest, store task artifact poin\"\n    },\n    {\n      \"name\": \"check_expansion_qa_result\",\n      \"brief\": \"Read QA findings stored on an expansion run. Requires: run_id\"\n    },\n    {\n      \"name\": \"validate_plan_file\",\n      \"brief\": \"Validate a Plan-Coverage Contract plan file. Requires: plan_file\"\n    },\n    {\n      \"name\": \"set_affected_files\",\n      \"brief\": \"Set affected files for a task. Requires: task_id, files\"\n    },\n    {\n      \"name\": \"get_affected_files\",\n      \"brief\": \"Get affected files for a task. Requires: task_id\"\n    },\n    {\n      \"name\": \"find_file_overlaps\",\n      \"brief\": \"Detect file contention between tasks. Requires: task_ids\"\n    },\n    {\n      \"name\": \"wire_affected_files_from_run\",\n      \"brief\": \"Re-apply affected files from a compiled expansion run using stable task IDs. Requires: run_id\"\n    },\n    {\n      \"name\": \"set_artifact\",\n      \"brief\": \"Set one task artifact pointer field. Requires: task_id, field, value\"\n    },\n    {\n      \"name\": \"set_artifacts_atomic\",\n      \"brief\": \"Atomically set task artifact pointer fields. Requires: task_id, fields\"\n    },\n    {\n      \"name\": \"clear_isolation_pair\",\n      \"brief\": \"Clear the worktree or clone artifact pair for callers admitted by policy. Requires: task_id, family\"\n    },\n    {\n      \"name\": \"append_description_section\",\n      \"brief\": \"Append an idempotent markdown section to tasks. Requires: task_id, heading, body\"\n    },\n    {\n      \"name\": \"get_artifacts\",\n      \"brief\": \"Get task artifact pointer fields for authorized task-artifact maintenance agents. Requires: task_id\"\n    },\n    {\n      \"name\": \"reindex_tasks\",\n      \"brief\": \"Force rebuild of the task search index.\"\n    },\n    {\n      \"name\": \"set_landing_freeze\",\n      \"brief\": \"Set or clear the landing freeze for the calling session's project. Requires: on, reason\"\n    },\n    {\n      \"name\": \"land_commit\",\n      \"brief\": \"Land a linked full commit SHA with the land_tasks capability and declared task scope. Requires: t...\"\n    }\n  ],\n  \"tool_count\": 23\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tools": [
+          {
+            "name": "start_expansion_run",
+            "brief": "Start a background expansion run for a task. Requires: task_id"
+          },
+          {
+            "name": "reset_expansion_output",
+            "brief": "Delete generated output for the latest or specified expansion run. Requires: task_id"
+          },
+          {
+            "name": "get_expansion_run",
+            "brief": "Get the current status and stored data for an expansion run. Requires: run_id"
+          },
+          {
+            "name": "get_latest_expansion_run",
+            "brief": "Get the most recent expansion run for a task. Requires: task_id"
+          },
+          {
+            "name": "resume_expansion_run",
+            "brief": "Resume a failed or interrupted expansion run. Requires: run_id"
+          },
+          {
+            "name": "cancel_expansion_run",
+            "brief": "Cancel an active expansion run. Requires: run_id"
+          },
+          {
+            "name": "validate_expansion_run",
+            "brief": "Validate a compiled or applied expansion run. Requires: run_id"
+          },
+          {
+            "name": "save_expansion_qa_result",
+            "brief": "Persist QA findings on an expansion run. Requires: run_id, qa_result"
+          },
+          {
+            "name": "run_expansion_qa_coverage",
+            "brief": "Run plan coverage for expansion QA with task-tree=db, persist the manifest, store task artifact poin"
+          },
+          {
+            "name": "check_expansion_qa_result",
+            "brief": "Read QA findings stored on an expansion run. Requires: run_id"
+          },
+          {
+            "name": "validate_plan_file",
+            "brief": "Validate a Plan-Coverage Contract plan file. Requires: plan_file"
+          },
+          {
+            "name": "set_affected_files",
+            "brief": "Set affected files for a task. Requires: task_id, files"
+          },
+          {
+            "name": "get_affected_files",
+            "brief": "Get affected files for a task. Requires: task_id"
+          },
+          {
+            "name": "find_file_overlaps",
+            "brief": "Detect file contention between tasks. Requires: task_ids"
+          },
+          {
+            "name": "wire_affected_files_from_run",
+            "brief": "Re-apply affected files from a compiled expansion run using stable task IDs. Requires: run_id"
+          },
+          {
+            "name": "set_artifact",
+            "brief": "Set one task artifact pointer field. Requires: task_id, field, value"
+          },
+          {
+            "name": "set_artifacts_atomic",
+            "brief": "Atomically set task artifact pointer fields. Requires: task_id, fields"
+          },
+          {
+            "name": "clear_isolation_pair",
+            "brief": "Clear the worktree or clone artifact pair for callers admitted by policy. Requires: task_id, family"
+          },
+          {
+            "name": "append_description_section",
+            "brief": "Append an idempotent markdown section to tasks. Requires: task_id, heading, body"
+          },
+          {
+            "name": "get_artifacts",
+            "brief": "Get task artifact pointer fields for authorized task-artifact maintenance agents. Requires: task_id"
+          },
+          {
+            "name": "reindex_tasks",
+            "brief": "Force rebuild of the task search index."
+          },
+          {
+            "name": "set_landing_freeze",
+            "brief": "Set or clear the landing freeze for the calling session's project. Requires: on, reason"
+          },
+          {
+            "name": "land_commit",
+            "brief": "Land a linked full commit SHA with the land_tasks capability and declared task scope. Requires: t..."
+          }
+        ],
+        "tool_count": 23
+      }
+    }
+  },
+  "mask": []
+}
