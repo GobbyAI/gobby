@@ -213,17 +213,20 @@ class TestAdminRoutes:
         # Mock MCP servers config
         mock_config = MagicMock()
         mock_config.name = "test-server"
+        mock_config.id = "test-server-id"
         mock_config.enabled = True
         mock_config.transport = "stdio"
         mock_config.tools = []
         pending_config = MagicMock()
         pending_config.name = "pending-server"
+        pending_config.id = "pending-server-id"
         pending_config.enabled = True
         pending_config.transport = "http"
         pending_config.tools = []
         mock_server.mcp_manager.server_configs = [mock_config, pending_config]
-        mock_server.mcp_manager.connections = ["test-server"]
-        mock_server.mcp_manager.health["test-server"] = MCPConnectionHealth(
+        # The manager keys connections and health by server id; the report is keyed by name.
+        mock_server.mcp_manager.connections = ["test-server-id"]
+        mock_server.mcp_manager.health["test-server-id"] = MCPConnectionHealth(
             name="test-server",
             state=ConnectionState.CONNECTED,
             health=HealthState.DEGRADED,
