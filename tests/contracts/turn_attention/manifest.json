@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "layer": "turn_attention",
+  "case_kinds": [
+    "reducer",
+    "lock_order",
+    "observer"
+  ],
+  "step_ops": {
+    "reducer": [
+      "get",
+      "begin_turn",
+      "enter_wait",
+      "resolve_wait",
+      "resumed_work",
+      "end_turn",
+      "record_provider_failure",
+      "block_provider_failure"
+    ],
+    "observer": [
+      "record_mediated_input",
+      "observe_output",
+      "observe_run_output",
+      "clear_terminal",
+      "clear_session"
+    ],
+    "seed": [
+      "set_session_status",
+      "arm_coordination_wait",
+      "write_queued_prompt",
+      "seed_attention_row",
+      "advance_clock"
+    ]
+  },
+  "collaborators": [
+    "attention_events",
+    "attention_notifications",
+    "session_status_writes",
+    "session_change_notifications",
+    "coordination_waits",
+    "transcript_cursor",
+    "terminal_store"
+  ],
+  "not_recorded": {
+    "async_ordering": "the observer's async wrappers order input before output with locks and worker threads; only their outcomes are checkable, and the sync methods record those",
+    "native_expected_payload": "compare-on-payload transitions have no Python emitter, so no case records them"
+  },
+  "platform_record": {
+    "macos": "recorded and replayed on macOS arm64",
+    "linux": "not run for this commit; the replay uses no macOS-only path",
+    "windows-x64": "not run for this commit",
+    "windows-arm64": "not run for this commit"
+  }
+}
