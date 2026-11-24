@@ -3,8 +3,9 @@
 Every client is built with ``trust_env=False`` and ``follow_redirects=False`` on the numeric
 loopback origin of its target, and its transport is ``PolicyTransport``, which hands each final
 request to ``pilot_policy.check_send`` immediately before the wrapped transport sends it. A fresh
-client is kept per credential, and its cookie jar keeps no cookie a response sets: a case sends
-each cookie it means to send in its own headers.
+client, with an empty cookie jar, is kept per credential. A ``platform_http`` case gets its own
+client whose jar keeps no cookie a response sets: such a case sends each cookie it means to send
+in its own headers.
 
 A case whose request declares a ``multipart`` or raw ``content`` body (``platform_http.py``) is
 checked through ``declared_body_view``: its route must carry no tool call or pipeline run, its
@@ -166,12 +167,18 @@ class ClientPool:
         self._inner = transport if transport is not None else httpx.HTTPTransport()
         self._timeout = timeout
         self._policy = policy
-        self._clients: dict[str, httpx.Client] = {}
+        self._clients: dict[tuple[str, bool], httpx.Client] = {}
 
     def client(self, case: Mapping[str, Any]) -> httpx.Client:
-        """The client for the case's credential, bound to ``case``."""
+        """The client for the case's credential, bound to ``case``.
+
+        A ``platform_http`` case gets a client of its own whose jar keeps no cookie a response
+        sets; every other case keeps httpx's default jar, as before.
+        """
         credential = str(case.get("credential", "none"))
-        client = self._clients.get(credential)
+        keeps_no_cookies = platform_http.opted_in(case)
+        key = (credential, keeps_no_cookies)
+        client = self._clients.get(key)
         if client is None:
             transport = PolicyTransport(
                 self._inner,
@@ -186,9 +193,9 @@ class ClientPool:
                 trust_env=False,
                 follow_redirects=False,
                 timeout=self._timeout,
-                cookies=CookieJar(policy=_KeepNoCookies()),
+                cookies=CookieJar(policy=_KeepNoCookies()) if keeps_no_cookies else None,
             )
-            self._clients[credential] = client
+            self._clients[key] = client
         transport_of(client).bind(case)
         return client
 

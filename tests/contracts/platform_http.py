@@ -166,7 +166,18 @@ def _check_part(part: Any) -> str | None:
     payload = part.get("text", part.get("base64"))
     if not isinstance(payload, str):
         return "a multipart part's text or base64 is a string"
+    if "base64" in part and not _is_base64(payload):
+        return "a multipart part's base64 is not valid base64"
     return None
+
+
+def _is_base64(text: str) -> bool:
+    """Whether ``text`` decodes as the send path decodes it (strict alphabet and padding)."""
+    try:
+        base64.b64decode(text, validate=True)
+    except ValueError:
+        return False
+    return True
 
 
 def _check_request(request: Any) -> str | None:
@@ -195,6 +206,8 @@ def _check_request(request: Any) -> str | None:
         or not all(isinstance(content[key], str) for key in _CONTENT_KEYS)
     ):
         return "content is an object of a content_type and a base64 string"
+    if not _is_base64(content["base64"]):
+        return "content's base64 is not valid base64"
     return None
 
 

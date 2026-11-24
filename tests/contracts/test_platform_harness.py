@@ -343,7 +343,12 @@ def test_a_rest_tool_answer_other_than_its_expected_status_is_refused() -> None:
     assert body is None
 
 
-def test_a_pool_client_keeps_no_cookie_a_response_sets(tmp_path: Path) -> None:
+def _jar_probe(tmp_path: Path, **extra: Any) -> tuple[int, str | None, str | None]:
+    """Send two requests on one pool client whose answers set a cookie.
+
+    Returns how many cookies the client's jar keeps after the first answer, the cookie header
+    the second request carries when it is sent, and the send policy's refusal when it is not.
+    """
     sent: list[httpx.Request] = []
     cookie = secrets.token_hex(32)
 
@@ -355,19 +360,42 @@ def test_a_pool_client_keeps_no_cookie_a_response_sets(tmp_path: Path) -> None:
 
     case = {
         "name": "platform_probe_jar",
+        "kind": "http",
         "credential": "none",
         "request": _request("GET", "/api/auth/status"),
+        **extra,
     }
     pool = pilot_send.ClientPool(ORIGIN, run_root=tmp_path, transport=httpx.MockTransport(answer))
+    refusal: str | None = None
     try:
         client = pool.client(case)
         client.get("/api/auth/status")
         kept = len(client.cookies.jar)
-        assert kept == 0, f"the client's jar keeps {kept} cookie(s) a response set"
-        client.get("/api/auth/status")
+        try:
+            client.get("/api/auth/status")
+        except pilot_policy.SendRefusedError as error:
+            refusal = str(error)
     finally:
         pool.close()
-    assert sent[-1].headers.get("cookie") is None, "a later request carries a jar cookie"
+    sent_cookie = sent[-1].headers.get("cookie") if refusal is None else None
+    return kept, sent_cookie, refusal
+
+
+def test_a_platform_case_client_keeps_no_cookie_a_response_sets(tmp_path: Path) -> None:
+    kept, sent_cookie, refusal = _jar_probe(tmp_path, platform_http=True)
+    assert kept == 0, f"the platform client's jar keeps {kept} cookie(s) a response set"
+    assert refusal is None, f"a later platform request is refused: {refusal}"
+    assert sent_cookie is None, "a later platform request carries a jar cookie"
+
+
+def test_a_default_case_client_keeps_the_cookie_and_the_policy_refuses_it(
+    tmp_path: Path,
+) -> None:
+    kept, sent_cookie, refusal = _jar_probe(tmp_path)
+    assert kept == 1, f"a default client's jar keeps {kept} cookie(s), not the one set"
+    assert sent_cookie is None, "a default client sent an undeclared jar cookie"
+    assert refusal is not None, "the send policy let an undeclared jar cookie through"
+    assert "cookie" in refusal, f"the refusal names something else: {refusal}"
 
 
 def _corpus_case(name: str, **extra: Any) -> dict[str, Any]:
@@ -458,6 +486,14 @@ MALFORMED = {
     "content_without_base64": _corpus_case(
         "platform_probe_bad",
         request=_request("POST", PROBE_ROUTE, content={"content_type": "text/plain"}),
+    ),
+    "content_base64_malformed": _corpus_case(
+        "platform_probe_bad",
+        request=_request("POST", PROBE_ROUTE, content={**RAW_CONTENT, "base64": "not base64!!"}),
+    ),
+    "part_base64_malformed": _corpus_case(
+        "platform_probe_bad",
+        request=_request("POST", PROBE_ROUTE, multipart=[{"name": "f", "base64": "not base64!!"}]),
     ),
     "expected_status_off_rest": _rest_case(
         "platform_probe_bad", {**REST_INVOCATION, "transport": "http", "expected_status": 404}
