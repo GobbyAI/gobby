@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_memory_dream_agent_token",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP POST /memory/dream",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "@session_id:other@"
+    },
+    "body": {
+      "dry_run": "maybe"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "other"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "mask": []
+}

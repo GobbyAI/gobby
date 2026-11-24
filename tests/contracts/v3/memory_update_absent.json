@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_update_absent",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP PUT /api/memories/{memory_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/memories/00000000-0000-4000-8000-0000000000aa",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "corpus absent update"
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Memory 00000000-0000-4000-8000-0000000000aa not found"
+    }
+  },
+  "mask": []
+}

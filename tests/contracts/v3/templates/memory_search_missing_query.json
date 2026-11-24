@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_search_missing_query",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/search",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

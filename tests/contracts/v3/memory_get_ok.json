@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "memory_get_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "seeded",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /api/memories/{memory_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/a1c532a9-91d3-55d0-8bd2-534f4e767e42",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "memory_get_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "a1c532a9-91d3-55d0-8bd2-534f4e767e42",
+      "memory_type": "fact",
+      "content": "Corpus memory for the get ok case.",
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "2026-01-01T00:00:00+00:00",
+      "project_id": "00000000-0000-0000-0000-000000000e2e",
+      "is_global": false,
+      "source_type": "user",
+      "source_session_id": null,
+      "rationale": "Recorded by the memory corpus.",
+      "source_task_id": null,
+      "created_by_agent": null,
+      "access_count": 0,
+      "last_accessed_at": null,
+      "surfaced_count": 0,
+      "last_surfaced_at": null,
+      "graph_processed": true,
+      "graph_attempts": 0,
+      "graph_status": "completed",
+      "vector_needs_reindex": false,
+      "tags": [],
+      "deleted_at": null,
+      "dream_action": null,
+      "last_dreamed_at": null,
+      "dream_due_version": 0
+    }
+  },
+  "mask": []
+}

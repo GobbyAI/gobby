@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_memory_dream_run_id_revert_api_key",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP POST /memory/dream/{run_id}/revert",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream/00000000-0000-4000-8000-0000000000aa/revert",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

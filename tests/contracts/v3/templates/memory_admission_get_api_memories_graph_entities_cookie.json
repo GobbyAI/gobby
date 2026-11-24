@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_graph_entities_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "cookie:caller",
+  "ledger_key": "HTTP GET /api/memories/graph/entities",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/entities",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_api_memories_invalidate_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "cookie:caller",
+  "ledger_key": "HTTP POST /api/memories/invalidate",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/invalidate",
+    "query": {
+      "project_id": "00000000-0000-4000-8000-0000000000aa"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

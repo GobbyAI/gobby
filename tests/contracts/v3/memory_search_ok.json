@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "memory_search_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /api/memories/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/search",
+    "query": {
+      "q": "corpus search probe"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "query": "corpus search probe",
+      "results": [],
+      "count": 0
+    }
+  },
+  "mask": []
+}

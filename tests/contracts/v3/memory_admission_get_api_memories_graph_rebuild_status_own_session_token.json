@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_graph_rebuild_status_own_session_token",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/rebuild/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/rebuild/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "job_id": null,
+      "status": "idle",
+      "project_id": null,
+      "started_at": null,
+      "updated_at": null,
+      "completed_at": null,
+      "memories_total": 0,
+      "memories_completed": 0,
+      "memories_marked_processed": 0,
+      "status_counts": {},
+      "errors": 0,
+      "failed_memories": [],
+      "result": null,
+      "error": null
+    }
+  },
+  "mask": []
+}

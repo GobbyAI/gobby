@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_api_memories_graph_rebuild_managed_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP POST /api/memories/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/rebuild",
+    "query": {
+      "background": "maybe"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "mask": []
+}

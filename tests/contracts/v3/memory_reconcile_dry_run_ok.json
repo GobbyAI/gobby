@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "memory_reconcile_dry_run_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP POST /api/memories/reconcile",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/reconcile",
+    "query": {
+      "dry_run": "true"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "dry_run": true,
+      "storage_count": 0,
+      "qdrant": {
+        "orphans_found": 0,
+        "orphans_deleted": 0,
+        "missing_found": 0,
+        "missing_embedded": 0,
+        "stale_found": 0,
+        "stale_reindexed": 0,
+        "errors": 0,
+        "total": 0
+      },
+      "falkordb": {
+        "orphan_memories_found": 0,
+        "orphan_memories_deleted": 0,
+        "orphan_entities_deleted": 0,
+        "errors": 0,
+        "total": 0
+      },
+      "projection_intents": {
+        "found": 0,
+        "attempted": 0,
+        "converged": 0,
+        "remaining": 0,
+        "errors": 0
+      }
+    }
+  },
+  "mask": []
+}

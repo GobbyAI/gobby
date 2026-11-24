@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_memory_id_none",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /api/memories/{memory_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/00000000-0000-4000-8000-0000000000aa",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

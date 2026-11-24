@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_memory_dream_run_id_managed_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /memory/dream/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/memory/dream/00000000-0000-4000-8000-0000000000aa",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Dream run not found: 00000000-0000-4000-8000-0000000000aa"
+    }
+  },
+  "mask": []
+}

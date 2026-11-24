@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "memory_restore_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "seeded",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP POST /api/memories/{memory_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/83e82340-0013-5efb-86aa-afbbb38a5ffc/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "memory_restore_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "83e82340-0013-5efb-86aa-afbbb38a5ffc",
+      "memory_type": "fact",
+      "content": "Corpus memory for the restore ok case.",
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "2026-01-01T00:00:00+00:00",
+      "project_id": "00000000-0000-0000-0000-000000000e2e",
+      "is_global": false,
+      "source_type": "user",
+      "source_session_id": null,
+      "rationale": "Recorded by the memory corpus.",
+      "source_task_id": null,
+      "created_by_agent": null,
+      "access_count": 0,
+      "last_accessed_at": null,
+      "surfaced_count": 0,
+      "last_surfaced_at": null,
+      "graph_processed": false,
+      "graph_attempts": 0,
+      "graph_status": "pending",
+      "vector_needs_reindex": false,
+      "tags": [],
+      "deleted_at": null,
+      "dream_action": null,
+      "last_dreamed_at": "@ts@",
+      "dream_due_version": 0
+    }
+  },
+  "normalizers": {
+    "/response/body/last_dreamed_at": "timestamp"
+  },
+  "mask": []
+}

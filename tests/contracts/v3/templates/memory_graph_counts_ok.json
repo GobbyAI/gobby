@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_counts_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories/graph/counts",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/counts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/graph"
+  ]
+}

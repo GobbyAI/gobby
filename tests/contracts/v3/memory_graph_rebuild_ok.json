@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "jobs",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP POST /api/memories/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/rebuild",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "memories_processed": 0,
+      "memories_marked_pending": 0,
+      "memories_marked_processed": 0,
+      "status_counts": {
+        "success": 0,
+        "noop_no_entities": 0,
+        "partial_failure": 0,
+        "retryable_failure": 0,
+        "deterministic_failure": 0
+      },
+      "memories_extracted": 0,
+      "noop_no_entities": 0,
+      "errors": 0,
+      "failed_memories": []
+    }
+  },
+  "mask": []
+}

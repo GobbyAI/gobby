@@ -4,7 +4,8 @@ The family modules are written by the recorder's ``--pins``; ``ALL`` is the mani
 """
 
 from tests.contracts.v3_pins.landed import LANDED as LANDED
+from tests.contracts.v3_pins.memory import MEMORY as MEMORY
 from tests.contracts.v3_pins.tasks_http import TASKS_HTTP as TASKS_HTTP
 from tests.contracts.v3_pins.tasks_mcp import TASKS_MCP as TASKS_MCP
 
-ALL: tuple[str, ...] = (*LANDED, *TASKS_HTTP, *TASKS_MCP)
+ALL: tuple[str, ...] = (*LANDED, *TASKS_HTTP, *TASKS_MCP, *MEMORY)

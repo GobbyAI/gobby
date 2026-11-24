@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_neighbors_no_graph",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "no_graph",
+  "ledger_key": "HTTP GET /api/memories/graph/entities/{entity_key}/neighbors",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/entities/absent/neighbors",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

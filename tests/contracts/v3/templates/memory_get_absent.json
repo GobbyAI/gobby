@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_get_absent",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories/{memory_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/00000000-0000-4000-8000-0000000000aa",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

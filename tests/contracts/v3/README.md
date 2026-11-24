@@ -101,3 +101,36 @@ The voice WebSocket rows `tts_stop`, `voice_audio`, `voice_mode_toggle`, `voice_
 `voice_status_request` are not in any HTTP or MCP case. No case in this directory covers them. The
 VOICE chunk's oracle in `docs/port/map-v2.md` records their frame sequences in its own first
 checkpoint, under `tests/contracts/voice/`.
+
+## Memory HTTP cases
+
+The `memory` family covers the 25 memory HTTP rows of the ledger (`/api/memories` and
+`/memory/dream`). Its startup entry turns on the memory, graph and dream engines
+(`tests/contracts/recorder_v3_engines.py`): each daemon gets its own FalkorDB graph and Qdrant
+collection prefix on the docker test stack, named from a run token, and embeddings come from the
+loopback fake edge (`tests/contracts/llm_edge.py`). The recording process deletes every store it issued when it exits.
+The graph counts answer names the run graph, so `/response/body/graph` is masked.
+
+The family is shared: the cases without a group run on one daemon. Three named groups run on their
+own daemons: `seeded` (cases that change seeded memories and dream runs, each seeded by SQL with
+fixed ids and timestamps), `jobs` (graph rebuild, invalidate and a dry-run dream, which start
+in-process jobs that a later rebuild status read would observe) and `no_graph` (memory and dream on,
+graph off, for the "FalkorDB not configured" and "KnowledgeGraphService not initialized" answers).
+
+Each row has a success case and a failure case, except two rows whose Python answer has one side
+only (`ONE_SIDED_ROWS` in `tests/contracts/test_memory_corpus.py`). `POST /api/memories/graph/clear`
+passes its project id where the storage call reads a memory scope, so with the graph on it answers
+500 and with it off 400. `POST /api/memories/invalidate` takes no typed input and reports vector
+and crossref errors inside a 200 body; its one unguarded step, the FalkorDB clear, fails only on a
+store fault, and the corpus injects no faults.
+
+The admission matrix (`tests/contracts/memory_admission.py`) records each row once per caller
+class: no credential, a minted second API key (`api_key:minted`, which the pilot policy's
+`POST /api/auth/keys` recipe mints), the local operator, a CLI cookie, a managed browser cookie, a
+session token presenting another session's id (`agent_token`) and a session token for its own
+session. Every cell of a row sends the same request: an absent id (404), an invalid typed
+parameter or body (422), an absent project id, or a read. An admitted invalidate cell still clears
+the absent project's (empty) indices and starts a background index rebuild; no other case on the
+shared daemon observes it, and the two recording schedules agree. Agent tokens are admitted only on the agent capability
+matrix rows (graph counts and graph rebuild status), and a managed cookie gets 403 on every
+mutation.

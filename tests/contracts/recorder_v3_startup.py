@@ -17,7 +17,7 @@ from typing import Any
 from gobby.storage.hub.postgres import PostgresHubDatabase
 
 PILOT_STARTUP_KEYS = frozenset(
-    {"definitions", "mcp_servers", "break_glass", "git_histories", "sql"}
+    {"definitions", "mcp_servers", "break_glass", "git_histories", "sql", "engines"}
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 SYNTHETIC_TAG = "synthetic"
@@ -185,6 +185,16 @@ def apply_pilot_startup(
     pipelines = PipelineDefinitionManager(database)
     for pipeline in definitions.get("pipelines", []) or []:
         pipelines.create(**_create_arguments(pipeline))
+    if "engines" in entry:
+        from tests.contracts.recorder_v3_engines import apply_engines
+
+        apply_engines(
+            entry["engines"],
+            database=database,
+            home=home,
+            project_root=project_root,
+            machine_id=machine_id,
+        )
 
 
 def apply_family_startup(

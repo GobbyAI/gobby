@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_api_memories_graph_rebuild_api_key",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP POST /api/memories/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/rebuild",
+    "query": {
+      "background": "maybe"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "bool_parsing",
+          "loc": [
+            "query",
+            "background"
+          ],
+          "msg": "Input should be a valid boolean, unable to interpret input",
+          "input": "maybe"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

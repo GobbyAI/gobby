@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_api_memories_agent_token",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP POST /api/memories",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "@session_id:other@"
+    },
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "other"
+      }
+    }
+  ],
+  "mask": []
+}

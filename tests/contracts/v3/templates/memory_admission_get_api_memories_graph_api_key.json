@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_graph_api_key",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /api/memories/graph",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

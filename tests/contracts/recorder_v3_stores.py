@@ -135,7 +135,7 @@ def _switches(value: Any) -> dict[str, bool]:
     return {str(name): bool(flag) for name, flag in value.items()}
 
 
-def _falkor_test_password() -> str:
+def falkor_test_password() -> str:
     for variable in FALKOR_PASSWORD_VARIABLES:
         value = os.environ.get(variable)
         if value:
@@ -186,7 +186,7 @@ def engine_startup_entry(
         config["databases.falkordb.host"] = stores.falkor_host
         config["databases.falkordb.port"] = stores.falkor_port
         config["databases.falkordb.graph_name"] = stores.graph_name
-        run["falkordb_password"] = _falkor_test_password()
+        run["falkordb_password"] = falkor_test_password()
     entry["config"] = config
     if run:
         entry[ENGINE_RUN_KEY] = run

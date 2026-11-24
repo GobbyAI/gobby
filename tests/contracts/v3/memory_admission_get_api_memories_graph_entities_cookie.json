@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_graph_entities_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "cookie:caller",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/entities",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/entities",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "entities": [],
+      "relationships": []
+    }
+  },
+  "mask": []
+}

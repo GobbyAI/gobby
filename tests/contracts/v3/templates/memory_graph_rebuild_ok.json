@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "jobs",
+  "ledger_key": "HTTP POST /api/memories/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/rebuild",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

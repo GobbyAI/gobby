@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_graph_counts_own_session_token",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/counts",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/counts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "graph": "@mask@",
+      "project_id": null,
+      "total_nodes": 0,
+      "memory_nodes": 0,
+      "entity_nodes": 0,
+      "code_symbol_nodes": 0,
+      "relationships": 0,
+      "entity_relationships": 0,
+      "mentioned_in_relationships": 0,
+      "relates_to_code_relationships": 0
+    }
+  },
+  "mask": [
+    "/response/body/graph"
+  ]
+}

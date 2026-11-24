@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "memory_invalidate_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "jobs",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP POST /api/memories/invalidate",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/invalidate",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "graph_cleared": {
+        "memories_deleted": 0,
+        "entities_deleted": 0
+      },
+      "vectors_cleared": true,
+      "crossrefs_cleared": 0,
+      "rebuild_status": "started"
+    }
+  },
+  "mask": []
+}

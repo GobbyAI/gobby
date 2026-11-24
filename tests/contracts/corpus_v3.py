@@ -50,6 +50,7 @@ _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 STARTUP_KEYS = frozenset(
     {
         "config",
+        "engines",  # a pilot key too: recorder_v3_engines applies it after the e2e seed
         "channels",
         "secrets",
         "definitions",

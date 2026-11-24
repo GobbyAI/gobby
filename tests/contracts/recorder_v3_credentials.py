@@ -82,6 +82,7 @@ ALLOWED_ORIGIN = "http://localhost:5173"
 SIGN_IN_LINK_PATH = "/api/auth/sign-in-link"
 SIGN_IN_PATH = "/api/auth/sign-in"
 LOGOUT_PATH = "/api/auth/logout"
+API_KEYS_PATH = "/api/auth/keys"
 COOKIE_KINDS = frozenset({"cookie", "cookie_revoked", "browser"})
 
 
@@ -308,6 +309,27 @@ def _cookie_headers(context: RecipeContext, credential: Credential) -> dict[str,
     return {"Cookie": f"{COOKIE_NAME}={cookie}", ORIGIN_HEADER: ALLOWED_ORIGIN}
 
 
+def _minted_api_key(context: RecipeContext, credential: Credential) -> str:
+    """A second API key of the operator's user and machine, minted once per label and run.
+
+    The operator key mints it through the key route, so it is a live ``api_keys`` row the front
+    door resolves like any user key, distinct from the bootstrap key the operator presents.
+    """
+    name = f"api_key:{credential.label}"
+    minted = context.owned.get(name)
+    if minted is not None:
+        return minted
+    client = context.client
+    with _declared(client, "POST", API_KEYS_PATH, "operator"):
+        answer = client.post(API_KEYS_PATH, headers=_bearer(context.operator), json={"label": name})
+    key = answer.json().get("key") if answer.status_code == 200 else None
+    if not isinstance(key, str) or not key.startswith("gobby_"):
+        raise CredentialError(f"the API key mint answered HTTP {answer.status_code}")
+    context.registry.register(key, "api_key")
+    context.owned[name] = key
+    return key
+
+
 def _invalid(context: RecipeContext, form: str) -> dict[str, str]:
     name = f"invalid:{form}"
     if form == "bearer_empty":
@@ -354,6 +376,8 @@ def credential_headers(credential: str, *, context: RecipeContext) -> dict[str, 
         return _invalid(context, parsed.form or "")
     if kind in COOKIE_KINDS:
         return _cookie_headers(context, parsed)
+    if kind == "api_key":
+        return _bearer(_minted_api_key(context, parsed))
     principal = _principal(context, parsed)
     # A bound credential names its caller project, as the hook and CLI clients send it: an
     # identity-binding route refuses a token whose caller project or session is not named.

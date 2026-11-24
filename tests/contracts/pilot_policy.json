@@ -356,6 +356,11 @@
       {
         "method": "POST",
         "route": "/api/auth/logout"
+      },
+      {
+        "method": "POST",
+        "route": "/api/auth/keys",
+        "reason": "the api_key recipe mints a second key of the operator's user and machine"
       }
     ],
     "a1_runtime": [
@@ -471,6 +476,100 @@
       {
         "method": "POST",
         "route": "/api/config/validation-detection/preview"
+      }
+    ],
+    "memory": [
+      {
+        "method": "DELETE",
+        "route": "/api/memories/{memory_id}"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories/graph"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories/graph/entities"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories/graph/entities/{entity_key}/neighbors"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories/search"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories/stats"
+      },
+      {
+        "method": "GET",
+        "route": "/api/memories/{memory_id}"
+      },
+      {
+        "method": "GET",
+        "route": "/memory/dream/{run_id}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/crossrefs/rebuild"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/embeddings/reindex"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/graph/clear"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/graph/rebuild"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/invalidate"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/reconcile"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/{memory_id}/demote"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/{memory_id}/move"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/{memory_id}/promote"
+      },
+      {
+        "method": "POST",
+        "route": "/api/memories/{memory_id}/restore"
+      },
+      {
+        "method": "POST",
+        "route": "/memory/dream"
+      },
+      {
+        "method": "POST",
+        "route": "/memory/dream/{run_id}/revert"
+      },
+      {
+        "method": "PUT",
+        "route": "/api/memories/{memory_id}"
       }
     ]
   },

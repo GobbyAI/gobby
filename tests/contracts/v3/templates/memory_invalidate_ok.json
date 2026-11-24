@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "memory_invalidate_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "jobs",
+  "ledger_key": "HTTP POST /api/memories/invalidate",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/invalidate",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

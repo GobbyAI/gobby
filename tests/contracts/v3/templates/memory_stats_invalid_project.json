@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_stats_invalid_project",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/stats",
+    "query": {
+      "project_id": "not-a-uuid"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

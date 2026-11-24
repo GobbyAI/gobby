@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_neighbors_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/entities/{entity_key}/neighbors",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/entities/absent/neighbors",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "entities": [],
+      "relationships": []
+    }
+  },
+  "mask": []
+}

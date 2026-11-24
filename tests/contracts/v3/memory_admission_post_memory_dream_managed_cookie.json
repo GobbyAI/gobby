@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_memory_dream_managed_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP POST /memory/dream",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream",
+    "query": {},
+    "headers": {},
+    "body": {
+      "dry_run": "maybe"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "mask": []
+}

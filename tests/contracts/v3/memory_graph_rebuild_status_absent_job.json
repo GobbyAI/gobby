@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_status_absent_job",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/rebuild/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/rebuild/status",
+    "query": {
+      "job_id": "00000000-0000-4000-8000-0000000000aa"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Rebuild job not found: 00000000-0000-4000-8000-0000000000aa"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_background_invalid",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/memories/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/rebuild",
+    "query": {
+      "background": "maybe"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_crossrefs_rebuild_invalid_project",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/memories/crossrefs/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/crossrefs/rebuild",
+    "query": {
+      "project_id": "not-a-uuid"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

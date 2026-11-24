@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_api_memories_memory_id_restore_own_session_token",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP POST /api/memories/{memory_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/00000000-0000-4000-8000-0000000000aa/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "mask": []
+}

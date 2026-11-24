@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_api_memories_graph_clear_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "cookie:caller",
+  "tags": [
+    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+  ],
+  "ledger_key": "HTTP POST /api/memories/graph/clear",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/clear",
+    "query": {
+      "project_id": "00000000-0000-4000-8000-0000000000aa"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "'str' object has no attribute 'kind'"
+    }
+  },
+  "mask": []
+}

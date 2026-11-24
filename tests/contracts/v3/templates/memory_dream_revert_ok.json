@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "memory_dream_revert_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "seeded",
+  "ledger_key": "HTTP POST /memory/dream/{run_id}/revert",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream/942cd846-f1e5-5006-bce9-7006f487e3e5/revert",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "memory_dream_revert_ok.sql"
+    }
+  ],
+  "mask": []
+}

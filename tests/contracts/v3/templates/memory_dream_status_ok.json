@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "memory_dream_status_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "seeded",
+  "ledger_key": "HTTP GET /memory/dream/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/memory/dream/560c673a-bb21-550c-9ac3-04e9d36cd715",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "memory_dream_status_ok.sql"
+    }
+  ],
+  "mask": []
+}

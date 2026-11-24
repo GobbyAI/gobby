@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_search_managed_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/memories/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/search",
+    "query": {
+      "q": "corpus admission probe"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "mask": []
+}

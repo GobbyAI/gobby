@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_put_api_memories_memory_id_own_session_token",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP PUT /api/memories/{memory_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/memories/00000000-0000-4000-8000-0000000000aa",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "corpus admission update"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "mask": []
+}

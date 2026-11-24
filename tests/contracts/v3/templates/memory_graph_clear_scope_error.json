@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_clear_scope_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/memories/graph/clear",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/clear",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

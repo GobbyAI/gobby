@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_embeddings_reindex_absent_project",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/memories/embeddings/reindex",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/embeddings/reindex",
+    "query": {
+      "project_id": "not-a-uuid"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "memory_restore_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "seeded",
+  "ledger_key": "HTTP POST /api/memories/{memory_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/83e82340-0013-5efb-86aa-afbbb38a5ffc/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "memory_restore_ok.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/last_dreamed_at": "timestamp"
+  },
+  "mask": []
+}

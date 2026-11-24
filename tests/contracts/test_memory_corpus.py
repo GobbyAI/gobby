@@ -55,6 +55,16 @@ CALLER_KINDS: dict[str, frozenset[str]] = {
 SESSION_SELECTOR = "x-gobby-session-id"
 REFUSED = frozenset({401, 403})
 MUTATIONS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# Rows whose Python answer has one side only, recorded as observed (rulings R5, R11):
+# - graph clear passes its project id where the storage call reads a scope, so with the graph
+#   configured it always answers 500, and with it off 400; it has no success form;
+# - invalidate takes no typed input and reports vector and crossref errors inside a 200 body (an
+#   invalid project id yields a 200 carrying crossrefs_error); its one unguarded step, the FalkorDB
+#   clear, fails only on a store fault, which R5 does not inject, so no request answers a failure.
+ONE_SIDED_ROWS: dict[str, set[bool]] = {
+    "HTTP POST /api/memories/graph/clear": {False},
+    "HTTP POST /api/memories/invalidate": {True},
+}
 _MEMORY_KEY = re.compile(r"^HTTP (GET|POST|PUT|PATCH|DELETE) (/\S+)$")
 
 
@@ -173,9 +183,22 @@ def test_every_memory_http_row_has_a_success_and_a_failure_case() -> None:
     for method, route in _rows():
         key = f"HTTP {method} {route}"
         outcomes = {pilot_family.succeeded(c) for c in behaviour if c.get("ledger_key") == key}
-        if outcomes != {True, False}:
+        expected = ONE_SIDED_ROWS.get(key, {True, False})
+        if outcomes != expected:
             missing.append(key)
     assert not missing, f"memory HTTP rows without a success and a failure case: {missing}"
+
+
+def test_one_sided_rows_record_their_observed_answer() -> None:
+    by_key: dict[str, list[dict[str, Any]]] = {}
+    for case in _cases():
+        if "_admission_" not in str(case["name"]):
+            by_key.setdefault(str(case.get("ledger_key")), []).append(case)
+    assert set(ONE_SIDED_ROWS) <= set(by_key), "a one-sided row has no behaviour case"
+    clear = [_status(case) for case in by_key["HTTP POST /api/memories/graph/clear"]]
+    assert 500 in clear, f"the graph clear scope error is not recorded: {clear}"
+    invalidate = [_status(case) for case in by_key["HTTP POST /api/memories/invalidate"]]
+    assert invalidate == [200], f"the invalidate answers are {invalidate}"
 
 
 def test_memory_admission_matrix_has_a_case_per_cell() -> None:
