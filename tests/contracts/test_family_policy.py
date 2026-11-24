@@ -1,0 +1,374 @@
+"""Per-family policy files: their cannot-record rows join the index, and their admits entries
+admit a success on a restricted route for a case of that family alone.
+
+Every family file here is synthetic and written to a temporary directory; a counting transport
+stands in for the socket, so a refused request never reaches it.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import secrets
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from tests.contracts import pilot_policy
+from tests.contracts.pilot_policy import FamilyPolicyError, SendRefusedError
+from tests.contracts.pilot_send import PolicyTransport
+
+pytestmark = pytest.mark.unit
+
+ORIGIN = "http://127.0.0.1:47302"
+FAMILY = "synthetic_alpha"
+OTHER = "synthetic_beta"
+REFUSAL_ONLY = ("POST", "/api/code-index/invalidate")
+NEVER_SENT = ("POST", "/api/code-index/prune")
+GRANT_REFUSAL_ONLY = ("GET", "/api/llm/status")
+TOOL_CALL_ROUTE = ("POST", "/api/mcp/tools/call")
+FAMILY_ROUTE = {"method": "POST", "route": "/api/synthetic-alpha/echo"}
+FAMILY_TOOL = {"server": "corpus-stdio", "tool": "synthetic_alpha_ping"}
+ROWS = [
+    {"item": "A synthetic unrecordable answer", "reason": "No request reaches it", "owner": "x"},
+    {"item": "A second synthetic gap", "reason": "Host state only", "owner": "y"},
+]
+
+
+class _Counting(httpx.BaseTransport):
+    """Answers every request it receives and counts it."""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return httpx.Response(200, json={})
+
+
+def _write_family(
+    directory: Path,
+    family: str,
+    *,
+    admits: list[Any] | None = None,
+    rows: list[dict[str, Any]] | None = None,
+    stem: str | None = None,
+    **extra: Any,
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    document: dict[str, Any] = {
+        "family": family,
+        "cannot_record": rows if rows is not None else [],
+        "admits": admits if admits is not None else [],
+        **extra,
+    }
+    path = directory / f"{stem if stem is not None else family}.json"
+    path.write_text(json.dumps(document))
+    return path
+
+
+def _run_root(tmp_path: Path) -> tuple[Path, str]:
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    operator = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    return home.parent, operator
+
+
+def _case(name: str, method: str, path: str, family: str | None) -> dict[str, Any]:
+    case: dict[str, Any] = {
+        "name": name,
+        "kind": "http",
+        "credential": "operator",
+        "request": {"method": method, "path": path, "query": {}, "headers": {}},
+    }
+    if family is not None:
+        case["family"] = family
+    return case
+
+
+def _send(
+    tmp_path: Path,
+    case: Mapping[str, Any],
+    families: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    body: Mapping[str, Any] | None = None,
+    policy: Mapping[str, Any] | None = None,
+) -> tuple[int, str | None]:
+    """Send ``case`` with the operator bearer; return what reached the transport and the refusal."""
+    run_root, operator = _run_root(tmp_path)
+    counting = _Counting()
+    transport = PolicyTransport(
+        counting, case=case, run_root=run_root, origin=ORIGIN, policy=policy, families=families
+    )
+    request = case["request"]
+    headers = {"Authorization": f"Bearer {operator}"}
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        try:
+            client.request(
+                request["method"], f"{ORIGIN}{request['path']}", headers=headers, json=body
+            )
+        except SendRefusedError as error:
+            return len(counting.requests), str(error)
+    return len(counting.requests), None
+
+
+def _families(tmp_path: Path, *routes: tuple[str, str]) -> dict[str, dict[str, Any]]:
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, admits=[f"{method} {route}" for method, route in routes])
+    _write_family(directory, OTHER, admits=[f"{GRANT_REFUSAL_ONLY[0]} {GRANT_REFUSAL_ONLY[1]}"])
+    return pilot_policy.load_family_policies(directory)
+
+
+def test_family_rows_join_the_cannot_record_index_tagged_with_their_family(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, rows=ROWS)
+    policy = pilot_policy.load_policy()
+    families = pilot_policy.load_family_policies(directory, policy=policy)
+    index = pilot_policy.cannot_record_index(policy, families)
+    pilot_rows = policy["cannot_record"]
+    assert index[: len(pilot_rows)] == pilot_rows, "the pilot rows are not the head of the index"
+    assert index[len(pilot_rows) :] == [{**row, "family": FAMILY} for row in ROWS], (
+        "the family rows are missing from the index or not tagged with their family"
+    )
+    assert len(policy["cannot_record"]) == 36, "loading a family file changed the pilot rows"
+
+
+@pytest.mark.parametrize(
+    "route",
+    [REFUSAL_ONLY, NEVER_SENT],
+    ids=["refusal_only_pair", "never_sent_route"],
+)
+def test_family_admits_a_success_for_its_own_family_only(
+    tmp_path: Path, route: tuple[str, str]
+) -> None:
+    families = _families(tmp_path, route)
+    method, path = route
+    own = _case(f"{FAMILY}_admitted", method, path, FAMILY)
+    reached, refusal = _send(tmp_path / "own", own, families)
+    assert (reached, refusal) == (1, None), f"the family's own case was not admitted: {refusal}"
+    other = _case(f"{OTHER}_refused", method, path, OTHER)
+    reached, refusal = _send(tmp_path / "other", other, families)
+    assert reached == 0 and refusal is not None, "another family's case was admitted"
+    pilot = _case("synthetic_pilot_refused", method, path, None)
+    reached, refusal = _send(tmp_path / "pilot", pilot, families)
+    assert reached == 0 and refusal is not None, "a pilot case was admitted"
+
+
+def test_family_admits_a_success_on_a_refusal_only_grant_status_row(tmp_path: Path) -> None:
+    families = _families(tmp_path, REFUSAL_ONLY)
+    method, path = GRANT_REFUSAL_ONLY
+    reached, refusal = _send(tmp_path / "own", _case("other_ok", method, path, OTHER), families)
+    assert (reached, refusal) == (1, None), f"the admitting family's case was refused: {refusal}"
+    reached, refusal = _send(tmp_path / "alpha", _case("alpha", method, path, FAMILY), families)
+    assert reached == 0 and refusal is not None, "a family without the entry was admitted"
+
+
+def test_declared_seed_step_keeps_the_case_family(tmp_path: Path) -> None:
+    families = _families(tmp_path, NEVER_SENT)
+    run_root, operator = _run_root(tmp_path)
+    counting = _Counting()
+    owner = _case(f"{FAMILY}_owner", "GET", "/api/tasks", FAMILY)
+    transport = PolicyTransport(
+        counting, case=owner, run_root=run_root, origin=ORIGIN, families=families
+    )
+    method, path = NEVER_SENT
+    refusal: str | None = None
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        with transport.declaring({"method": method, "path": path}, credential="operator"):
+            try:
+                client.request(
+                    method, f"{ORIGIN}{path}", headers={"Authorization": f"Bearer {operator}"}
+                )
+            except SendRefusedError as error:
+                refusal = str(error)
+    assert refusal is None and len(counting.requests) == 1, (
+        f"a declared seed step lost its case's family: {refusal}"
+    )
+
+
+def test_default_send_reads_the_family_policy_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, admits=[f"{NEVER_SENT[0]} {NEVER_SENT[1]}"])
+    monkeypatch.setattr(pilot_policy, "FAMILY_POLICY_DIR", directory)
+    case = _case(f"{FAMILY}_default", NEVER_SENT[0], NEVER_SENT[1], FAMILY)
+    reached, refusal = _send(tmp_path, case, None)
+    assert (reached, refusal) == (1, None), f"the default send ignored the family file: {refusal}"
+
+
+@pytest.mark.parametrize(
+    ("write", "message"),
+    [
+        (lambda d: _write_family(d, FAMILY, notes="x"), "unknown key"),
+        (lambda d: (d / f"{FAMILY}.json").write_text('{"family": "synthetic_alpha"}'), "missing"),
+        (lambda d: _write_family(d, FAMILY, stem=OTHER), "file stem"),
+        (lambda d: _write_family(d, FAMILY, admits=["post /api/code-index/prune"]), "malformed"),
+        (lambda d: _write_family(d, FAMILY, admits=["POST"]), "malformed"),
+        (lambda d: _write_family(d, FAMILY, admits=["POST api/code-index/prune"]), "malformed"),
+        (lambda d: _write_family(d, FAMILY, admits=[7]), "malformed"),
+        (lambda d: _write_family(d, FAMILY, admits=["GET /api/tasks"]), "does not restrict"),
+        (lambda d: _write_family(d, FAMILY, admits=["POST /api/admin/restart"]), "activation"),
+    ],
+    ids=[
+        "unknown_key",
+        "missing_key",
+        "family_differs_from_stem",
+        "lowercase_method",
+        "no_route",
+        "relative_route",
+        "not_a_string",
+        "unrestricted_route",
+        "activation_route",
+    ],
+)
+def test_malformed_family_file_is_refused(
+    tmp_path: Path, write: Callable[[Path], object], message: str
+) -> None:
+    directory = tmp_path / "family_policy"
+    directory.mkdir()
+    write(directory)
+    with pytest.raises(FamilyPolicyError, match=message):
+        pilot_policy.load_family_policies(directory)
+
+
+def _tool_call(name: str, family: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A tool-route case for the family tool, and the body that names it."""
+    body = {"server_name": FAMILY_TOOL["server"], "tool_name": FAMILY_TOOL["tool"], "arguments": {}}
+    return _case(name, *TOOL_CALL_ROUTE, family), body
+
+
+def test_family_route_is_refused_without_its_file_and_admitted_with_it(tmp_path: Path) -> None:
+    case = _case(f"{FAMILY}_route", FAMILY_ROUTE["method"], FAMILY_ROUTE["route"], FAMILY)
+    reached, refusal = _send(tmp_path / "without", case, {})
+    assert reached == 0 and refusal is not None and "not in the inventory" in refusal, (
+        f"a route no file declares was not refused as outside the inventory: {refusal}"
+    )
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, routes={"core": [FAMILY_ROUTE]})
+    families = pilot_policy.load_family_policies(directory)
+    reached, refusal = _send(tmp_path / "with", case, families)
+    assert (reached, refusal) == (1, None), f"the family's own route was not admitted: {refusal}"
+
+
+def test_family_tool_is_refused_without_its_file_and_admitted_with_it(tmp_path: Path) -> None:
+    case, body = _tool_call(f"{FAMILY}_tool", FAMILY)
+    reached, refusal = _send(tmp_path / "without", case, {}, body=body)
+    named = f"{FAMILY_TOOL['server']}:{FAMILY_TOOL['tool']}"
+    assert reached == 0 and refusal is not None and named in refusal, (
+        f"a tool no file declares was not refused as outside the inventory: {refusal}"
+    )
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, tools={"core": [FAMILY_TOOL]})
+    families = pilot_policy.load_family_policies(directory)
+    reached, refusal = _send(tmp_path / "with", case, families, body=body)
+    assert (reached, refusal) == (1, None), f"the family's own tool was not admitted: {refusal}"
+
+
+def _pilot_with_block(section: str, name: str) -> dict[str, Any]:
+    """The pilot policy with one more synthetic block named ``name`` in ``section``."""
+    policy = copy.deepcopy(pilot_policy.load_policy())
+    entry = {"method": "GET", "route": "/api/synthetic-pilot/only"}
+    if section == "tools":
+        entry = {"server": "corpus-stdio", "tool": "synthetic_pilot_only"}
+    policy[section][name] = [entry]
+    return policy
+
+
+@pytest.mark.parametrize(
+    ("files", "pilot_block", "message"),
+    [
+        (
+            [(FAMILY, {"routes": {"core": [FAMILY_ROUTE]}})],
+            ("routes", f"{FAMILY}.core"),
+            f"{FAMILY}.core",
+        ),
+        (
+            [(FAMILY, {"tools": {"core": [FAMILY_TOOL]}})],
+            ("tools", f"{FAMILY}.core"),
+            f"{FAMILY}.core",
+        ),
+        (
+            [(FAMILY, {"routes": {"core": [{"method": "GET", "route": "/api/tasks"}]}})],
+            None,
+            "GET /api/tasks",
+        ),
+        (
+            [
+                (FAMILY, {"routes": {"core": [FAMILY_ROUTE]}}),
+                (OTHER, {"routes": {"echo": [FAMILY_ROUTE]}}),
+            ],
+            None,
+            f"{FAMILY_ROUTE['method']} {FAMILY_ROUTE['route']}",
+        ),
+        (
+            [(FAMILY, {"tools": {"core": [{"server": "gobby-tasks", "tool": "create_task"}]}})],
+            None,
+            "gobby-tasks:create_task",
+        ),
+        (
+            [
+                (FAMILY, {"tools": {"core": [FAMILY_TOOL]}}),
+                (OTHER, {"tools": {"ping": [FAMILY_TOOL]}}),
+            ],
+            None,
+            f"{FAMILY_TOOL['server']}:{FAMILY_TOOL['tool']}",
+        ),
+    ],
+    ids=[
+        "route_block_name",
+        "tool_block_name",
+        "route_in_the_pilot",
+        "route_in_another_family",
+        "tool_in_the_pilot",
+        "tool_in_another_family",
+    ],
+)
+def test_family_inventory_collision_is_a_load_error(
+    tmp_path: Path,
+    files: list[tuple[str, dict[str, Any]]],
+    pilot_block: tuple[str, str] | None,
+    message: str,
+) -> None:
+    directory = tmp_path / "family_policy"
+    for family, keys in files:
+        _write_family(directory, family, **keys)
+    policy = pilot_policy.load_policy() if pilot_block is None else _pilot_with_block(*pilot_block)
+    with pytest.raises(FamilyPolicyError, match=re.escape(message)):
+        pilot_policy.load_family_policies(directory, policy=policy)
+
+
+def test_family_inventory_leaves_the_pilot_inventory_and_its_counts_unchanged(
+    tmp_path: Path,
+) -> None:
+    policy = pilot_policy.load_policy()
+    snapshot = copy.deepcopy(policy)
+    directory = tmp_path / "family_policy"
+    _write_family(
+        directory,
+        FAMILY,
+        rows=ROWS,
+        admits=[f"{REFUSAL_ONLY[0]} {REFUSAL_ONLY[1]}"],
+        routes={"core": [FAMILY_ROUTE]},
+        tools={"core": [FAMILY_TOOL]},
+    )
+    families = pilot_policy.load_family_policies(directory, policy=policy)
+    route = _case(f"{FAMILY}_route", FAMILY_ROUTE["method"], FAMILY_ROUTE["route"], FAMILY)
+    reached, refusal = _send(tmp_path / "route", route, families, policy=policy)
+    assert (reached, refusal) == (1, None), f"the family route was not admitted: {refusal}"
+    tool, body = _tool_call(f"{FAMILY}_tool", FAMILY)
+    reached, refusal = _send(tmp_path / "tool", tool, families, body=body, policy=policy)
+    assert (reached, refusal) == (1, None), f"the family tool was not admitted: {refusal}"
+    pilot = _case("synthetic_pilot_refused", *REFUSAL_ONLY, None)
+    reached, refusal = _send(tmp_path / "pilot", pilot, families, policy=policy)
+    assert reached == 0 and refusal is not None, "a pilot case was admitted on a refusal-only pair"
+    assert policy == snapshot, "loading or applying a family file changed the pilot policy"
+    assert len(policy["routes"]["matrix_post_refusal_only"]) == 8, "the refusal-only count moved"
+    assert len(policy["cannot_record"]) == 36, "the pilot cannot-record count moved"
