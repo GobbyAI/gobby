@@ -15,7 +15,8 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,6 +43,10 @@ OPERATOR_PORTS = frozenset({60887, 60888, 60889})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Each family's sandbox root is <scratch>/cli/<family>.
 CLI_ROOT_NAME = "cli"
+# The external tools a CLI case may reach. Each resolves into the sandbox's stub directory, whose
+# stub writes its argv to the sandbox's capture file and touches nothing else.
+CLI_STUB_TOOLS: tuple[str, ...] = ()
+STUB_DIR_NAME = "stub-bin"
 
 
 class CliSandboxError(RecorderError):
@@ -66,6 +71,29 @@ class CliRun:
 
     response: dict[str, Any]
     timed_out: bool = False
+
+
+@dataclass
+class ExternalArgvCapture:
+    """One case's view of the stubs' argv captures, for the tools its side effect names."""
+
+    root: Path
+    tools: tuple[str, ...]
+
+    def drain(self) -> list[dict[str, Any]]:
+        """Each named tool's ``{"tool", "argv"}`` call since the view opened, in call order."""
+        return []
+
+
+@contextmanager
+def external_argv_capture(root: Path, tools: Sequence[str]) -> Iterator[ExternalArgvCapture]:
+    """Open a capture view of the stubs under the family sandbox ``root`` for ``tools``."""
+    yield ExternalArgvCapture(root=root, tools=tuple(tools))
+
+
+def stub_dir(sandbox: CliSandbox) -> Path:
+    """The sandbox's stub directory, first on the CLI child's PATH."""
+    return sandbox.root / STUB_DIR_NAME
 
 
 def _daemon_port(daemon_url: str) -> int:

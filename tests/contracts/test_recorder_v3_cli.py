@@ -7,6 +7,7 @@ what the child saw (stdin, cwd, home and daemon URL) and never dial the URL they
 from __future__ import annotations
 
 import os
+import shutil
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,10 +19,11 @@ import pytest
 from gobby.config.bootstrap import load_bootstrap
 from gobby.utils.daemon_url import resolve_daemon_url
 from gobby.utils.local_token import read_local_api_token
-from tests.contracts import recorder_v3, recorder_v3_cli
+from tests.contracts import corpus_v3, recorder_v3, recorder_v3_cli
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3 import RunDatabase
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
+from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.fixtures.hub_guard import harness_database_name
 
 pytestmark = pytest.mark.unit
@@ -51,6 +53,45 @@ exit 3
 """
 SLEEPER = """#!/bin/sh
 exec /bin/sleep 30
+"""
+# Every external tool a CLI verb shells out to (R4, plus the local-model services of R16).
+REQUIRED_STUB_TOOLS = (
+    "launchctl",
+    "docker",
+    "brew",
+    "systemctl",
+    "tailscale",
+    "pg_ctl",
+    "initdb",
+    "psql",
+    "cargo",
+    "npm",
+    "security",
+    "lms",
+    "ollama",
+)
+# Calls each tool through PATH, but only once every one of them resolves under @ROOT@ (the
+# sandbox root), so a tool that would reach the host is never executed.
+TOOL_CALLER = """#!/bin/sh
+for tool in launchctl docker brew; do
+  case "$(command -v "$tool")" in
+    "@ROOT@"/*) ;;
+    *) printf 'unstubbed %s\\n' "$tool" >&2; exit 9 ;;
+  esac
+done
+launchctl bootstrap gui/501 com.example.probe.plist
+docker run --name 'two words' probe
+brew --version
+launchctl print gui/501
+exit 0
+"""
+LAUNCHCTL_CALLS = [
+    {"tool": "launchctl", "argv": ["bootstrap", "gui/501", "com.example.probe.plist"]},
+    {"tool": "launchctl", "argv": ["print", "gui/501"]},
+]
+REAL_TOOL = """#!/bin/sh
+: > "@MARKER@"
+exit 0
 """
 
 
@@ -265,3 +306,107 @@ def test_the_recorder_refuses_a_cli_case_without_its_run_database(tmp_path: Path
     ):
         recorder_v3._send("cli", case, client, daemon, operator={}, scratch=tmp_path)
     assert not (tmp_path / "cli").exists()
+
+
+def _venv_entry_point(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> Path:
+    """Put the CLI entry point (and so the PATH's venv entry) in a test-owned directory."""
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    entry = _script(venv_bin, "gobby", text)
+    monkeypatch.setattr(recorder_v3_cli, "CLI_ENTRY_POINT", entry)
+    return entry
+
+
+def test_the_cli_path_is_the_stub_directory_then_the_venv_then_the_isolated_system_dirs(
+    tmp_path: Path,
+) -> None:
+    sandbox, _credential_value = _sandbox(tmp_path)
+    path = recorder_v3_cli.cli_env(sandbox)["PATH"].split(os.pathsep)
+    assert path == [
+        str(recorder_v3_cli.stub_dir(sandbox)),
+        str(recorder_v3_cli.CLI_ENTRY_POINT.parent),
+        *SYSTEM_PATH_DIRS,
+    ]
+    assert recorder_v3_cli.stub_dir(sandbox).is_relative_to(sandbox.root)
+    assert not recorder_v3_cli.stub_dir(sandbox).is_relative_to(sandbox.home)
+
+
+def test_every_external_tool_resolves_to_an_executable_stub_in_a_fresh_sandbox(
+    tmp_path: Path,
+) -> None:
+    missing = sorted(set(REQUIRED_STUB_TOOLS) - set(recorder_v3_cli.CLI_STUB_TOOLS))
+    assert missing == [], f"the CLI stub set leaves out {missing}"
+    sandbox, _credential_value = _sandbox(tmp_path)
+    path = recorder_v3_cli.cli_env(sandbox)["PATH"]
+    resolved = {tool: shutil.which(tool, path=path) for tool in REQUIRED_STUB_TOOLS}
+    stubs = recorder_v3_cli.stub_dir(sandbox)
+    assert {tool: str(stubs / tool) for tool in REQUIRED_STUB_TOOLS} == resolved
+
+
+def test_a_stub_records_its_argv_in_call_order_for_the_tools_a_case_names(tmp_path: Path) -> None:
+    sandbox, _credential_value = _sandbox(tmp_path)
+    path = recorder_v3_cli.cli_env(sandbox)["PATH"].split(os.pathsep)
+    assert path[0] == str(recorder_v3_cli.stub_dir(sandbox)), f"no stub directory leads {path}"
+    caller = _script(tmp_path, "caller.sh", TOOL_CALLER.replace("@ROOT@", str(sandbox.root)))
+    with recorder_v3_cli.external_argv_capture(sandbox.root, ["launchctl", "docker"]) as capture:
+        result = recorder_v3_cli.run_cli(
+            ["service", "install"], sandbox=sandbox, stdin=None, timeout_s=10.0, binary=caller
+        )
+        captured = capture.drain()
+    assert result.response["exit"] == 0, result.response
+    assert captured == [
+        LAUNCHCTL_CALLS[0],
+        {"tool": "docker", "argv": ["run", "--name", "two words", "probe"]},
+        LAUNCHCTL_CALLS[1],
+    ]
+    with recorder_v3_cli.external_argv_capture(sandbox.root, ["launchctl"]) as later:
+        assert later.drain() == [], "a new capture view replayed an earlier case's calls"
+
+
+@pytest.mark.parametrize(
+    ("tool", "planted"),
+    [("docker", True), ("ollama", False)],
+    ids=["real-tool-shadows-its-stub", "stub-missing"],
+)
+def test_a_run_is_refused_when_an_external_tool_resolves_outside_the_stub_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, planted: bool
+) -> None:
+    entry = _venv_entry_point(tmp_path, monkeypatch, PROBE)
+    marker = tmp_path / "real-tool-ran"
+    if planted:
+        _script(entry.parent, tool, REAL_TOOL.replace("@MARKER@", str(marker)))
+    sandbox, _credential_value = _sandbox(tmp_path)
+    (recorder_v3_cli.stub_dir(sandbox) / tool).unlink(missing_ok=True)
+    with pytest.raises(CliSandboxError, match=tool):
+        recorder_v3_cli.run_cli(["status"], sandbox=sandbox, stdin=None, timeout_s=10.0)
+    assert not (sandbox.home / "probe-wrote").exists(), "the refused run still started its child"
+    assert not marker.exists()
+
+
+def test_the_recorder_records_a_cli_cases_external_argv_as_its_side_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "external_argv" in corpus_v3.CHANNELS, "the corpus has no external_argv channel"
+    root = tmp_path.resolve() / recorder_v3_cli.CLI_ROOT_NAME / "cli_probe"
+    _venv_entry_point(tmp_path, monkeypatch, TOOL_CALLER.replace("@ROOT@", str(root)))
+    daemon = SimpleNamespace(
+        http_url=FAMILY_DAEMON_URL,
+        ws_port=61235,
+        operator_token=_credential,
+        home=tmp_path / "daemon-home",
+    )
+    case = {
+        "name": "cli_probe_external_argv",
+        "kind": "cli",
+        "family": "cli_probe",
+        "credential": "none",
+        "invocation": {"argv": ["service", "install"], "stdin": None},
+        "response": {"exit": 0, "stdout": "", "stderr": ""},
+        "side_effects": [{"channel": "external_argv", "match": {"tools": ["launchctl"]}}],
+        "mask": [],
+    }
+    observation, _window = recorder_v3._run_case(
+        _run_database(), daemon, case, operator={}, scratch=tmp_path
+    )
+    assert observation.response["exit"] == 0, observation.response
+    assert observation.side_effects == [LAUNCHCTL_CALLS]

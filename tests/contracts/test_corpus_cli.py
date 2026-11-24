@@ -8,6 +8,10 @@ A case that cites a waiver carries a ``native_response`` with its kind's respons
 case that cites none carries no ``native_response``. A re-record keeps the template's waiver and
 native answer. The Rust loader pins the native-answer rule in
 ``http_replay/native_answer_tests.rs``.
+
+A cli case may declare an ``external_argv`` side effect, the argv its run gave the stubbed
+external tools its ``match.tools`` list names. No other kind may declare one. The Rust loader
+pins the same rule in ``http_replay/external_argv_tests.rs``.
 """
 
 from __future__ import annotations
@@ -248,4 +252,50 @@ def test_a_re_record_keeps_the_templates_waiver_and_native_response(
     refusal = _load_or_refusal(tmp_path / "unanswered", re_record(unanswered))
     assert _refused_for_native(refusal), (
         f"a re-record of a template citing {waiver!r} with no native answer loads: {refusal}"
+    )
+
+
+def _with_side_effect(case: dict[str, Any], effect: Any) -> dict[str, Any]:
+    """``case`` with one side effect, placed before ``mask`` in the loader's key order."""
+    shaped = {key: value for key, value in case.items() if key != "mask"}
+    return {**shaped, "side_effects": [effect], "mask": case["mask"]}
+
+
+def _external_argv(match: Any) -> dict[str, Any]:
+    return {"channel": "external_argv", "match": match}
+
+
+@pytest.mark.unit
+def test_a_cli_case_loads_with_an_external_argv_side_effect(tmp_path: Path) -> None:
+    case = _with_side_effect(
+        _cli("CLI gobby service install", ["service", "install"]),
+        _external_argv({"tools": ["launchctl", "docker"]}),
+    )
+    assert _load_or_refusal(tmp_path / "case", case) == [case]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "match",
+    [{}, {"tools": []}, {"tools": [""]}, {"tools": "launchctl"}, {"tools": [1]}],
+    ids=["no-tools", "empty-tools", "empty-name", "a-string", "a-number"],
+)
+def test_an_external_argv_side_effect_needs_a_list_of_tool_names(
+    tmp_path: Path, match: dict[str, Any]
+) -> None:
+    case = _with_side_effect(
+        _cli("CLI gobby service install", ["service", "install"]), _external_argv(match)
+    )
+    refusal = _load_or_refusal(tmp_path / "case", case)
+    assert isinstance(refusal, str) and "external_argv" in refusal and "tools" in refusal, (
+        f"an external_argv side effect matching {match!r} is not refused for its tools: {refusal}"
+    )
+
+
+@pytest.mark.unit
+def test_only_a_cli_case_may_declare_an_external_argv_side_effect(tmp_path: Path) -> None:
+    case = _with_side_effect(_http(), _external_argv({"tools": ["launchctl"]}))
+    refusal = _load_or_refusal(tmp_path / "case", case)
+    assert isinstance(refusal, str) and "external_argv" in refusal and "cli" in refusal, (
+        f"an http case with an external_argv side effect is not refused as non-cli: {refusal}"
     )

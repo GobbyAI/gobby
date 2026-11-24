@@ -26,6 +26,8 @@ mod differential;
 #[cfg(test)]
 mod driver_tests;
 #[cfg(test)]
+mod external_argv_tests;
+#[cfg(test)]
 mod native_answer_tests;
 mod normalize;
 #[cfg(test)]
