@@ -183,6 +183,7 @@ def test_isolated_daemon_is_stopped_by_the_harness_teardown(
     monkeypatch.setattr(e2e, "native_daemon_command", lambda _env, _backend: command)
     monkeypatch.setattr(e2e, "wait_for_daemon_health", lambda *_a, **_k: None)
     monkeypatch.setattr(e2e, "probe_daemon_websocket", lambda *_a, **_k: None)
+    monkeypatch.setattr(recorder_v3_isolation, "await_startup_notice", lambda *_a, **_k: None)
     monkeypatch.setattr(pilot_teardown, "stop_daemon_tree", spy("harness"))
     monkeypatch.setattr(e2e, "terminate_process_tree", spy("shared"))
     project = tmp_path / "project"

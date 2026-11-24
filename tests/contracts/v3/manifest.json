@@ -556,7 +556,17 @@
     "tasks_mcp_authority_coordinate_non_holder_coordinate.json",
     "tasks_mcp_land_commit_ok.json",
     "tasks_mcp_land_commit_session_required.json",
-    "tasks_mcp_close_task_remote_session_ownership.json"
+    "tasks_mcp_close_task_remote_session_ownership.json",
+    "hooks_fence_operator_unpinned.json",
+    "hooks_fence_operator_mismatch.json",
+    "hooks_fence_agent_run_unfenced.json",
+    "hooks_inject_context_applied.json",
+    "hooks_set_variable_applied.json",
+    "hooks_pre_tool_close_task_blocked.json",
+    "hooks_stop_claimed_blocked.json",
+    "hooks_session_end_lock_label.json",
+    "hooks_after_agent_applied.json",
+    "hooks_v2_notification_ok.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -566,9 +576,10 @@
     "communications": {"parity": "proxy", "origin": "python"},
     "voice": {"parity": "proxy", "origin": "python"},
     "tasks_http": {"parity": "proxy", "origin": "python"},
-    "tasks_mcp": {"parity": "proxy", "origin": "python"}
+    "tasks_mcp": {"parity": "proxy", "origin": "python"},
+    "hooks": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -655,6 +666,34 @@
         "unlinked": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-unlinked", "message": "synthetic-unlinked", "files": {"synthetic/unlinked.txt": "Synthetic unlinked change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "9b398ac7fd45019839046ff86c062de1c22f188b"]},
         "diverged": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/change.txt": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "527d658c5b45519cd202a99f9a9fdce5ba5a8ca0"]},
         "conflict": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/conflict/inner.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/conflict": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "260befe4a6d593e8469544b51b78f3a147277ab7", "7276a1070947523eb1b33d9c4392453df0afdbf6"]}
+      }
+    },
+    "hooks": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-hook-*"], "exclude": []}}}},
+          {"name": "synthetic-hook-seat", "definition": {"name": "synthetic-hook-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-hook-*"], "exclude": []}}}}
+        ],
+        "rules": [
+          {"name": "synthetic-hook-block", "definition": {"event": "before_tool", "when": "variables.get('synthetic_vector') == 'block_close'", "effects": [{"type": "block", "mcp_tools": ["gobby-tasks:close_task"], "reason": "synthetic-refused"}]}},
+          {"name": "synthetic-hook-block-stop", "definition": {"event": "stop", "when": "variables.get('task_claimed')", "effects": [{"type": "block", "reason": "synthetic-stop-refused"}]}},
+          {"name": "synthetic-hook-stop-seen", "definition": {"event": "stop", "effects": [{"type": "set_variable", "variable": "synthetic_stop_seen", "value": true}]}},
+          {"name": "synthetic-hook-after-agent", "definition": {"event": "after_agent", "when": "variables.get('synthetic_vector') == 'after_agent'", "effects": [{"type": "set_variable", "variable": "synthetic_after_agent_seen", "value": true}]}},
+          {"name": "synthetic-hook-set_variable", "definition": {"event": "after_tool", "when": "variables.get('synthetic_vector') == 'set_variable'", "effects": [{"type": "set_variable", "variable": "synthetic_seen", "value": true}]}},
+          {"name": "synthetic-hook-inject_context", "definition": {"event": "session_start", "when": "variables.get('synthetic_vector') == 'inject_context'", "effects": [{"type": "inject_context", "template": "synthetic-claim-marker"}]}},
+          {"name": "synthetic-hook-set_display_content", "definition": {"event": "message_display", "when": "variables.get('synthetic_vector') == 'set_display_content'", "effects": [{"type": "set_display_content", "template": "synthetic-display"}]}},
+          {"name": "synthetic-hook-mcp_call", "definition": {"event": "after_tool", "when": "variables.get('synthetic_vector') == 'mcp_call'", "effects": [{"type": "mcp_call", "server": "gobby-tasks", "tool": "get_task", "arguments": {"task_id": "#1"}, "inject_result": true}]}},
+          {"name": "synthetic-hook-observe", "definition": {"event": "after_tool", "when": "variables.get('synthetic_vector') == 'observe'", "effects": [{"type": "observe", "category": "synthetic", "message": "synthetic-observed"}]}},
+          {"name": "synthetic-hook-rewrite_input", "definition": {"event": "before_tool", "when": "variables.get('synthetic_vector') == 'rewrite_input'", "effects": [{"type": "rewrite_input", "input_updates": {"synthetic": true}}]}},
+          {"name": "synthetic-hook-set_permission_response", "definition": {"event": "permission_request", "when": "variables.get('synthetic_vector') == 'set_permission_response'", "effects": [{"type": "set_permission_response", "permission_decision": "deny"}]}},
+          {"name": "synthetic-hook-set_retry", "definition": {"event": "permission_denied", "when": "variables.get('synthetic_vector') == 'set_retry'", "effects": [{"type": "set_retry", "retry": true}]}},
+          {"name": "synthetic-hook-set_watch_paths", "definition": {"event": "file_changed", "when": "variables.get('synthetic_vector') == 'set_watch_paths'", "effects": [{"type": "set_watch_paths", "watch_paths": ["synthetic/"]}]}},
+          {"name": "synthetic-hook-set_worktree_path", "definition": {"event": "worktree_create", "when": "variables.get('synthetic_vector') == 'set_worktree_path'", "effects": [{"type": "set_worktree_path", "worktree_path": "@run@/synthetic-wt"}]}},
+          {"name": "synthetic-hook-set_elicitation", "definition": {"event": "elicitation", "when": "variables.get('synthetic_vector') == 'set_elicitation'", "effects": [{"type": "set_elicitation", "elicitation_action": "decline"}]}},
+          {"name": "synthetic-hook-load_skill", "definition": {"event": "session_start", "when": "variables.get('synthetic_vector') == 'load_skill'", "effects": [{"type": "load_skill", "skill": "synthetic-skill"}]}},
+          {"name": "synthetic-hook-run_command", "definition": {"event": "after_tool", "when": "variables.get('synthetic_vector') == 'run_command'", "effects": [{"type": "run_command", "command": ["printf", "{}"], "timeout_seconds": 5.0}]}},
+          {"name": "synthetic-hook-proxy_hook", "definition": {"event": "before_tool", "when": "variables.get('synthetic_vector') == 'proxy_hook'", "effects": [{"type": "proxy_hook", "handler": "rtk"}]}}
+        ]
       }
     }
   },

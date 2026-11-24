@@ -1126,7 +1126,8 @@
     "X-Gobby-Managed-Execution-Id",
     "X-Gobby-Terminal-Context",
     "X-Gobby-Project-Id",
-    "X-Forwarded-For"
+    "X-Forwarded-For",
+    "X-Gobby-Envelope-Id"
   ],
   "mcp_credentials": {
     "paths": [

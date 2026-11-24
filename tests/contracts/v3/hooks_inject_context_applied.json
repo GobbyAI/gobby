@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "hooks_inject_context_applied",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:e0c620cc8160eb36d0f5b51e9b77005ed00cc35b"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_inject_context_applied"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_inject_context_applied/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {
+          "gobby_agent_run_id": "@run_id:seat@"
+        },
+        "source": "startup"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true,
+        "variables": {
+          "synthetic_vector": "inject_context"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "continue": true,
+      "hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": "\nGobby Session ID: hooks_inject_context_applied#1 (b8602e16-d37a-5dd6-b3a4-3e87078fbef2)\n\nsynthetic-claim-marker\n\nCLI-Specific Session ID (external_id): hooks_inject_context_applied/seat\nmachine_id: 21000000-0000-4000-8000-000000000002\nproject_id: 16770987-b2df-5065-97a2-d5956cb75949"
+      },
+      "_gobby_delivery_receipt": {
+        "receipt_id": "@uuid:1@",
+        "original_envelope_id": "hooks_inject_context_applied",
+        "delivery_generation": 1
+      }
+    }
+  },
+  "db_delta": [],
+  "normalizers": {
+    "/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"
+  },
+  "mask": []
+}

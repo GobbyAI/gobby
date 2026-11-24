@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "hooks_fence_operator_unpinned",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:e0c620cc8160eb36d0f5b51e9b77005ed00cc35b",
+    "scope:peer-resolvable"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_fence_operator_unpinned"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "pre-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_fence_operator_unpinned/ghost",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "tool_name": "Read",
+        "tool_input": {
+          "file_path": "README.md"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "code": "session_startup_unpinned"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "external_id"
+      ],
+      "columns": [
+        "external_id",
+        "source",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}
