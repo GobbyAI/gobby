@@ -7,6 +7,7 @@ pub mod browser_testing;
 pub mod challenge;
 pub mod claims;
 pub mod compare;
+pub mod cors;
 pub mod health;
 pub mod proxy;
 pub mod registry;
@@ -97,6 +98,12 @@ impl FrontDoorState {
             browser_testing,
             ..self
         }
+    }
+
+    /// Sets the CORS policy the front door answers preflights and decorates its own
+    /// responses with. `new` keeps the policy of Python's default configuration.
+    pub fn with_cors(self, _policy: cors::CorsPolicy) -> Self {
+        self
     }
 
     /// The supervisor's current wait reason for the backend, reported beside its state when

@@ -17,6 +17,9 @@ mod node_support;
 #[path = "admission_cookie.rs"]
 mod admission_cookie;
 
+#[path = "admission_cors.rs"]
+mod admission_cors;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
