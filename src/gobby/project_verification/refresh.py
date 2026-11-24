@@ -23,6 +23,7 @@ from gobby.project_verification.candidates import (
 )
 from gobby.project_verification.evidence import MAX_FILE_BYTES, collect_evidence
 from gobby.project_verification.synthesis import RejectedCommand, synthesize_verification_commands
+from gobby.utils.project_metadata import ProjectMetadataUnavailableError, project_metadata_lock
 
 AIMode = Literal["auto", "on", "off"]
 logger = logging.getLogger(__name__)
@@ -197,6 +198,17 @@ def _build_result(
 
 def _write_verification(project_json_path: Path, verification: dict[str, Any]) -> None:
     project_json_path.parent.mkdir(parents=True, exist_ok=True)
+    # The locked body reads through its own path, so only the lock raises this class.
+    try:
+        with project_metadata_lock(project_json_path):
+            _write_verification_locked(project_json_path, verification)
+    except ProjectMetadataUnavailableError as exc:
+        raise ProjectVerificationReadError(
+            f"Refusing to update {project_json_path}: {exc}"
+        ) from exc
+
+
+def _write_verification_locked(project_json_path: Path, verification: dict[str, Any]) -> None:
     data: dict[str, Any] = {}
     existing_mode: int | None = None
     if project_json_path.exists():

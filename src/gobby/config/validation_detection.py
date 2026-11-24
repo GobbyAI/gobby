@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gobby.config.shell_lexing import parse_shell_command, safe_split
 from gobby.config.validation_matchers import ValidationCommandMatcher, builtin_validation_matchers
+from gobby.utils.project_metadata import sorted_json_lines
+from gobby.utils.project_metadata import update as update_project_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -297,19 +299,25 @@ def save_project_validation_detection(
     project_path: str,
     config_data: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Write project validation detection override to `.gobby/project.json`."""
-    project_root = Path(project_path)
-    project_file = project_root / ".gobby" / "project.json"
-    project_file.parent.mkdir(parents=True, exist_ok=True)
-    payload = _load_project_payload(project_path)
-    if config_data is None:
-        payload.pop(PROJECT_VALIDATION_DETECTION_KEY, None)
-        saved = None
-    else:
-        validated = ValidationDetectionConfig.model_validate(config_data).model_dump()
-        payload[PROJECT_VALIDATION_DETECTION_KEY] = validated
-        saved = validated
-    project_file.write_text(f"{json.dumps(payload, indent=2, sort_keys=True)}\n", encoding="utf-8")
+    """Write project validation detection override to `.gobby/project.json`.
+
+    Malformed, non-object or unreadable metadata refuses instead of being replaced.
+    """
+    saved = (
+        None
+        if config_data is None
+        else ValidationDetectionConfig.model_validate(config_data).model_dump()
+    )
+
+    def _apply(payload: dict[str, Any]) -> dict[str, Any]:
+        if saved is None:
+            payload.pop(PROJECT_VALIDATION_DETECTION_KEY, None)
+        else:
+            payload[PROJECT_VALIDATION_DETECTION_KEY] = saved
+        return payload
+
+    project_file = Path(project_path) / ".gobby" / "project.json"
+    update_project_metadata(project_file, _apply, serialize=sorted_json_lines, create=True)
     return saved
 
 
@@ -944,14 +952,3 @@ def _unique_strings(values: Iterable[Any]) -> list[str]:
         if value and value not in result:
             result.append(value)
     return result
-
-
-def _load_project_payload(project_path: str) -> dict[str, Any]:
-    project_file = Path(project_path) / ".gobby" / "project.json"
-    if not project_file.exists():
-        return {}
-    try:
-        data = json.loads(project_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}

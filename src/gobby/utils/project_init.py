@@ -23,6 +23,7 @@ from psycopg.errors import UniqueViolation
 from gobby.agents.isolation_git_hygiene import is_generated_isolation_project_json
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.utils.datetime import datetime_to_required_iso, utc_now
+from gobby.utils.project_metadata import project_metadata_lock
 
 logger = logging.getLogger(__name__)
 
@@ -604,11 +605,20 @@ def _update_project_json_verification(
 
 
 def update_project_json_fields(cwd: Path, **fields: Any) -> None:
-    """Update portable project fields while removing machine-local metadata."""
+    """Update portable project fields while removing machine-local metadata.
+
+    The read, merge and replace run under the project.json sidecar lock; a lock
+    not taken within its deadline raises ``ProjectMetadataUnavailableError``.
+    """
     project_file = cwd / ".gobby" / "project.json"
     if not project_file.exists():
         return
 
+    with project_metadata_lock(project_file):
+        _update_project_json_fields_locked(project_file, fields)
+
+
+def _update_project_json_fields_locked(project_file: Path, fields: dict[str, Any]) -> None:
     try:
         with open(project_file, encoding="utf-8") as f:
             project_data = json.load(f)

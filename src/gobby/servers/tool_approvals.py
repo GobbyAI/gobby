@@ -16,6 +16,8 @@ from gobby.config.runtime_models import ConfigSnapshot
 from gobby.hooks.normalization import canonicalize_shell_tool_name
 from gobby.providers.path_policy import is_plan_scratch_path, is_project_plan_artifact_path
 from gobby.servers.chat_session_helpers import _BASH_WRITE_PATTERNS
+from gobby.utils.project_metadata import project_metadata_lock, read_strict, sorted_json_lines
+from gobby.utils.project_metadata import update as update_project_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -297,8 +299,8 @@ async def load_project_approval_rules_async(project_path: str | None) -> list[st
     return await asyncio.to_thread(load_project_approval_rules, project_path)
 
 
-def _load_project_payload(project_path: str | None) -> dict[str, Any]:
-    """Load a project's ``project.json`` payload when it exists and is readable."""
+def _read_project_payload(project_path: str | None) -> dict[str, Any]:
+    """Strictly read a project's ``project.json`` under its lock; a missing file is ``{}``."""
     if not project_path:
         return {}
 
@@ -306,13 +308,9 @@ def _load_project_payload(project_path: str | None) -> dict[str, Any]:
     if not project_file.exists():
         return {}
 
-    try:
-        payload = json.loads(project_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.debug("Failed to read project approval rules from %s: %s", project_file, exc)
-        return {}
-
-    return payload if isinstance(payload, dict) else {}
+    with project_metadata_lock(project_file):
+        payload, _mode = read_strict(project_file)
+    return payload
 
 
 def _set_project_approval_rules(payload: dict[str, Any], normalized: list[str]) -> dict[str, Any]:
@@ -335,15 +333,19 @@ def _set_project_approval_rules(payload: dict[str, Any], normalized: list[str]) 
 
 
 def save_project_approval_rules(project_path: str, rules: Iterable[str]) -> list[str]:
-    """Write project-scoped approval rules to .gobby/project.json."""
+    """Write project-scoped approval rules to .gobby/project.json.
+
+    Raises ``ProjectMetadataInvalidError`` or ``ProjectMetadataUnavailableError``
+    instead of overwriting metadata it cannot read as a JSON object.
+    """
     normalized = sanitize_approval_rules(rules)
-    project_root = Path(project_path)
-    project_file = project_root / ".gobby" / "project.json"
-    project_file.parent.mkdir(parents=True, exist_ok=True)
-
-    payload = _set_project_approval_rules(_load_project_payload(project_path), normalized)
-
-    project_file.write_text(f"{json.dumps(payload, indent=2, sort_keys=True)}\n", encoding="utf-8")
+    project_file = Path(project_path) / ".gobby" / "project.json"
+    update_project_metadata(
+        project_file,
+        lambda payload: _set_project_approval_rules(payload, normalized),
+        serialize=sorted_json_lines,
+        create=True,
+    )
     return normalized
 
 
@@ -353,24 +355,21 @@ def migrate_project_approval_rules(
     rules: Iterable[str] | None = None,
 ) -> list[str]:
     """Copy project metadata to a new repo path while updating approval rules there."""
-    source_payload = _load_project_payload(source_project_path)
-    dest_payload = _load_project_payload(dest_project_path)
+    source_payload = _read_project_payload(source_project_path)
     normalized = (
         sanitize_approval_rules(rules)
         if rules is not None
         else load_project_approval_rules(source_project_path)
     )
-    merged_payload = _set_project_approval_rules(
-        dest_payload if dest_payload else dict(source_payload),
-        normalized,
-    )
+
+    def _merge(dest_payload: dict[str, Any]) -> dict[str, Any]:
+        return _set_project_approval_rules(
+            dest_payload if dest_payload else dict(source_payload),
+            normalized,
+        )
 
     project_file = Path(dest_project_path) / ".gobby" / "project.json"
-    project_file.parent.mkdir(parents=True, exist_ok=True)
-    project_file.write_text(
-        f"{json.dumps(merged_payload, indent=2, sort_keys=True)}\n",
-        encoding="utf-8",
-    )
+    update_project_metadata(project_file, _merge, serialize=sorted_json_lines, create=True)
     return normalized
 
 
@@ -379,26 +378,13 @@ def clear_project_approval_rules(project_path: str | None) -> None:
     if not project_path:
         return
 
+    def _clear(payload: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(payload.get(PROJECT_APPROVALS_KEY), dict):
+            return None
+        return _set_project_approval_rules(payload, [])
+
     project_file = Path(project_path) / ".gobby" / "project.json"
-    if not project_file.exists():
-        return
-
-    payload = _load_project_payload(project_path)
-    tool_approvals = payload.get(PROJECT_APPROVALS_KEY)
-    if not isinstance(tool_approvals, dict):
-        return
-
-    payload = _set_project_approval_rules(payload, [])
-
-    try:
-        project_file.write_text(
-            f"{json.dumps(payload, indent=2, sort_keys=True)}\n",
-            encoding="utf-8",
-        )
-    except OSError as exc:
-        logger.debug(
-            "Failed to persist cleared project approval rules to %s: %s", project_file, exc
-        )
+    update_project_metadata(project_file, _clear, serialize=sorted_json_lines, create=False)
 
 
 def is_tool_auto_allowed(
