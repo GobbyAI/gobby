@@ -17,7 +17,10 @@
 //! observation. The observation reads to the peer's close, so neither late-frame test depends on
 //! how quickly the hop's late write follows the reply. The slow surplus-client-frame test holds
 //! the client's surplus frame for the same long silence after the reply; the backend's client leg
-//! must still hold it, so the replay is refused.
+//! must still hold it, so the replay is refused. Each refusal test asserts the exact refusal
+//! detail. The never-ending-leg test holds the hop's write half to the stub open after the
+//! client closes, so the stub's capture never ends: the observation fails with a shape error
+//! that names its bound and can never read as the refusal.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -45,10 +48,14 @@ use super::{
     Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
     frame, no_waivers, observe, open_window, v3_case,
 };
+use crate::common::TIMEOUT;
 
 /// The silence the slow late-frame tests leave before the late frame: after the stub's end of
 /// stream for the hop's frame, after the reply for the client's surplus frame.
 const LATE_GAP: Duration = Duration::from_secs(1);
+
+/// The shape error of a WS replay whose client leg differs from the invocation frames.
+const CLIENT_LEG_REFUSAL: &str = "client leg changed the invocation frames";
 
 /// Flips the first byte of each client chunk: a rewrite that keeps the length of the bytes.
 fn flip_first_byte(bytes: &mut [u8]) {
@@ -116,10 +123,36 @@ async fn a_ws_client_leg_rewritten_on_its_way_to_the_backend_is_refused() {
         ..WsHop::default()
     });
     match observe(&case, home.path(), &open_window(), &transports).await {
-        Err(DriverError::Shape(detail)) => {
-            assert!(detail.contains("client leg"), "{detail}");
-        }
+        Err(DriverError::Shape(detail)) => assert_eq!(detail, CLIENT_LEG_REFUSAL),
         other => panic!("a rewritten client leg must be refused, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_client_leg_that_never_ends_is_a_bounded_shape_error_not_the_refusal() {
+    // The hop never forwards the client's end of stream, so the stub's capture of the client
+    // leg cannot end. The observation must fail within its bound with an error of its own.
+    let (_, case) = v3_case("ws_terminal_list.json");
+    let home = tempfile::tempdir().expect("home");
+    let mut transports = Transports::recorded();
+    transports.ws_hop = Some(WsHop {
+        hold_client_leg: true,
+        ..WsHop::default()
+    });
+    let bound = format!("{TIMEOUT:?}");
+    match observe(&case, home.path(), &open_window(), &transports).await {
+        Err(DriverError::Shape(detail)) => assert!(
+            detail != CLIENT_LEG_REFUSAL
+                && !detail.contains("client leg")
+                && detail.contains(&bound),
+            "a capture that never ends must name its {bound} bound and never read as the \
+             refusal, got {detail:?}"
+        ),
+        Err(other) => panic!("a capture that never ends must be a shape error, got {other:?}"),
+        Ok(observed) => panic!(
+            "a capture that never ends must fail the observation, but it classifies as {:?}",
+            classify(&case, &no_waivers(), &observed, &open_window())
+        ),
     }
 }
 
@@ -261,7 +294,7 @@ async fn a_client_frame_sent_after_the_reply_is_refused() {
     let mut transports = Transports::recorded();
     transports.ws_after_reply = frame(TEXT_FIN, br#"{"type":"terminal_list"}"#, true);
     match observe(&case, home.path(), &open_window(), &transports).await {
-        Err(DriverError::Shape(detail)) => assert!(detail.contains("client leg"), "{detail}"),
+        Err(DriverError::Shape(detail)) => assert_eq!(detail, CLIENT_LEG_REFUSAL),
         Err(other) => panic!("a surplus client frame must be a shape error, got {other:?}"),
         Ok(observed) => panic!(
             "a surplus client frame must be refused, but the observation classifies as {:?}",
@@ -280,7 +313,7 @@ async fn a_client_frame_sent_long_after_the_reply_is_refused() {
     transports.ws_after_reply = frame(TEXT_FIN, br#"{"type":"terminal_list"}"#, true);
     transports.ws_after_reply_delay = LATE_GAP;
     match observe(&case, home.path(), &open_window(), &transports).await {
-        Err(DriverError::Shape(detail)) => assert!(detail.contains("client leg"), "{detail}"),
+        Err(DriverError::Shape(detail)) => assert_eq!(detail, CLIENT_LEG_REFUSAL),
         Err(other) => panic!("a late surplus client frame must be a shape error, got {other:?}"),
         Ok(observed) => panic!(
             "a client frame sent {LATE_GAP:?} after the reply must be refused, but the \

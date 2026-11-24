@@ -205,6 +205,9 @@ pub struct WsHop {
     pub late_reply: Vec<u8>,
     /// The wait between the stub's end of stream and the late write. `None` waits [`LATE_DELAY`].
     pub late_delay: Option<Duration>,
+    /// Keeps the hop's write half to the stub open after the client's end of stream, so the
+    /// stub's client leg never ends. `false` forwards the client's end of stream.
+    pub hold_client_leg: bool,
 }
 
 /// The delay between the stub's end of stream and the hop's late write.
@@ -229,6 +232,7 @@ pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
         let (mut front_read, mut front_write) = inbound.into_split();
         let (mut back_read, mut back_write) = outbound.into_split();
         let rewrite = hop.rewrite_client;
+        let hold = hop.hold_client_leg;
         tokio::spawn(async move {
             let (head, rest) = crate::common::read_head(&mut front_read).await;
             if back_write.write_all(head.as_bytes()).await.is_err() {
@@ -249,6 +253,10 @@ pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
                     Ok(0) | Err(_) => break,
                     Ok(read) => pending = chunk[..read].to_vec(),
                 }
+            }
+            if hold {
+                // The write half stays open until the test's runtime drops this task.
+                std::future::pending::<()>().await;
             }
             let _ = back_write.shutdown().await;
         });

@@ -334,3 +334,44 @@ def test_the_host_stop_waits_while_a_process_of_the_run_lives(
         "the host stop returned while a process of the run could still start a host"
     )
     assert clock.now >= gone_at, "the host stop returned before the run's process was gone"
+
+
+HOST_STOP_TIMEOUT = 5.0
+DRAIN_SECONDS = 1.0
+RESPAWN_CAP = 100  # the fake run stops starting hosts here, so an unbounded stop still returns
+
+
+def test_the_host_stop_is_bounded_while_the_run_keeps_starting_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A process of the run starts a new host after every drain, so a host serves the directory
+    # each time the stop looks. Each drain costs clock time; the one deadline must still end the
+    # stop with an error instead of draining on.
+    run_root, socket_dir = tmp_path / "run", tmp_path / "sockets"
+    run_root.mkdir()
+    socket_dir.mkdir()
+    clock = _FakeClock()
+    _install_clock(monkeypatch, clock)
+    drained: list[Path] = []
+
+    def serving(_dir: Path) -> list[int]:
+        return [UNREAL_PID + len(drained)] if len(drained) < RESPAWN_CAP else []
+
+    def drain(directory: Path) -> None:
+        drained.append(directory)
+        clock.now += DRAIN_SECONDS
+
+    monkeypatch.setattr(e2e, "_hosts_serving", serving)
+    monkeypatch.setattr(e2e, "_drain_terminal_host", drain)
+    raised: RuntimeError | None = None
+    try:
+        pilot_teardown.stop_run_hosts(socket_dir, run_root, timeout=HOST_STOP_TIMEOUT)
+    except RuntimeError as error:
+        raised = error
+    assert raised is not None, (
+        f"the host stop drained {len(drained)} respawned hosts over {clock.now:.1f} s without "
+        f"raising at its {HOST_STOP_TIMEOUT:.1f} s deadline"
+    )
+    assert clock.now <= HOST_STOP_TIMEOUT + DRAIN_SECONDS, (
+        f"the host stop ran {clock.now:.1f} s past its {HOST_STOP_TIMEOUT:.1f} s deadline"
+    )
