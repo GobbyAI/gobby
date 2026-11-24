@@ -22,7 +22,9 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BufferedIOBase
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -79,6 +81,25 @@ def _run_docker(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _read_body(headers: Message, stream: BufferedIOBase) -> bytes:
+    """A request body framed by ``content-length`` or by chunked transfer encoding."""
+    if "chunked" not in (headers.get("transfer-encoding") or "").lower():
+        length = int(headers.get("content-length") or 0)
+        return stream.read(length) if length else b""
+    chunks: list[bytes] = []
+    while True:
+        size_line = stream.readline()
+        if not size_line:
+            raise OSError("the chunked request body ended before its last chunk")
+        size = int(size_line.split(b";", 1)[0].strip(), 16)
+        if size == 0:
+            while stream.readline() not in (b"\r\n", b"\n", b""):
+                pass
+            return b"".join(chunks)
+        chunks.append(stream.read(size))
+        stream.readline()
+
+
 def _attempt(run: Runner, argv: Sequence[str]) -> tuple[int, str]:
     """One docker call's exit status and stderr; a timeout or an exec failure is a failure."""
     try:
@@ -132,7 +153,11 @@ class QdrantContainer:
         return _run_docker([str(self.docker), *args])
 
     def _remove(self) -> None:
-        self._docker("rm", "-f", self.name)
+        """Remove the container; a failed removal raises, naming the container left behind."""
+        removed = self._docker("rm", "-f", self.name)
+        detail = (removed.stderr or "").strip()
+        if removed.returncode != 0 and "no such container" not in detail.lower():
+            raise RuntimeError(f"the Qdrant container {self.name} was not removed: {detail}")
         self.port = 0
 
     def _start_once(self) -> int:
@@ -184,8 +209,11 @@ class QdrantContainer:
             else:
                 raise RuntimeError("docker kept publishing Qdrant on a forbidden port")
             self._wait_ready()
-        except BaseException:
-            self._remove()
+        except BaseException as failure:
+            try:
+                self._remove()
+            except RuntimeError as removal:
+                failure.add_note(str(removal))
             raise
         return self
 
@@ -307,8 +335,7 @@ class HoldableProxy:
 
         class Handler(BaseHTTPRequestHandler):
             def _serve(self) -> None:
-                length = int(self.headers.get("content-length") or 0)
-                body = self.rfile.read(length) if length else b""
+                body = _read_body(self.headers, self.rfile)
                 hold = proxy._pinning(self.command, urlsplit(self.path).path)
                 if hold is not None and not hold.pin():
                     self.close_connection = True

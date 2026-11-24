@@ -100,7 +100,7 @@ def test_seeds_outside_the_checkout_or_without_an_aware_mtime_are_refused(tmp_pa
 
 def _left_files(root: Path) -> list[str]:
     """The names of the files and symlinks a seed left under ``root``."""
-    return sorted(path.name for path in root.rglob("*") if path.is_file())
+    return sorted(path.name for path in root.rglob("*") if path.is_symlink() or path.is_file())
 
 
 def _leaky_seed(checkout: Path) -> None:
