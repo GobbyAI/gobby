@@ -19,6 +19,7 @@ from gobby.memory.services.knowledge_graph import (
 )
 from gobby.memory.write_result import MemoryWriteResult
 from gobby.storage.memories import LocalMemoryManager, Memory, MemoryType
+from gobby.storage.memories_scope import ALL_MEMORIES, MemoryScope
 from tests._timing import wait_for_async_condition
 
 pytestmark = pytest.mark.unit
@@ -256,15 +257,33 @@ class TestGraphDelegation:
         manager._kg_service.clear_graph.assert_awaited_once_with(project_id="proj-1")
         assert manager._kg_service.clear_graph.await_count == 1
         assert manager._kg_service.clear_graph.await_args is not None
-        manager.storage.mark_pending_graphs.assert_called_once_with("proj-1")
-        assert manager.storage.mark_pending_graphs.call_count == 1
-        assert manager.storage.mark_pending_graphs.call_args is not None
+        manager.storage.mark_pending_graphs.assert_called_once_with(MemoryScope.owner("proj-1"))
         assert result == {
             "success": True,
             "memories_marked_pending": 3,
             "memories_deleted": 2,
             "entities_deleted": 4,
         }
+
+    async def test_clear_knowledge_graph_without_project_requeues_every_memory(self) -> None:
+        """An unscoped clear requeues every memory, matching the graph it cleared."""
+        manager = _make_manager(
+            falkordb_host="127.0.0.1",
+            llm_service=_mock_llm_service(),
+            vector_store=AsyncMock(),
+            embed_fn=AsyncMock(return_value=[0.1]),
+        )
+
+        manager._kg_service.clear_graph = AsyncMock(
+            return_value={"memories_deleted": 0, "entities_deleted": 0}
+        )
+        manager.storage.mark_pending_graphs = MagicMock(return_value=0)
+
+        result = await manager.clear_knowledge_graph()
+
+        manager._kg_service.clear_graph.assert_awaited_once_with(project_id=None)
+        manager.storage.mark_pending_graphs.assert_called_once_with(ALL_MEMORIES)
+        assert result["success"] is True
 
     async def test_rebuild_knowledge_graph_marks_successful_memories_processed(self) -> None:
         """Explicit rebuild should reconcile graph_processed for successful rows."""
