@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from gobby.config.persistence import DEFAULT_EMBEDDING_DIM
 from gobby.mcp_proxy.client_manager import server_registry as server_registry_mod
 from gobby.mcp_proxy.manager import MCPClientManager
-from gobby.mcp_proxy.models import MCPServerConfig
+from gobby.mcp_proxy.models import ConnectionState, MCPConnectionHealth, MCPServerConfig
 from gobby.mcp_proxy.schema_hash import SchemaHashManager, compute_schema_hash
 from gobby.mcp_proxy.semantic_search import SemanticToolSearch
 from gobby.mcp_proxy.services.server_mgmt import ServerManagementService
@@ -162,6 +162,7 @@ class TestMCPRegistryRoutes:
     ) -> None:
         config = MagicMock()
         config.name = "github"
+        config.id = "github-id"
         health = MagicMock()
         health.state.value = "connected"
         health.health.value = "healthy"
@@ -169,8 +170,8 @@ class TestMCPRegistryRoutes:
 
         mock_server.mcp_manager = MagicMock()
         mock_server.mcp_manager.server_configs = [config]
-        mock_server.mcp_manager.health = {"github": health}
-        mock_server.mcp_manager.connections = {"github": MagicMock()}
+        mock_server.mcp_manager.health = {"github-id": health}
+        mock_server.mcp_manager.connections = {"github-id": MagicMock()}
 
         response = client.get("/api/mcp/status")
         assert response.status_code == 200
@@ -182,6 +183,7 @@ class TestMCPRegistryRoutes:
     def test_status_disconnected_external(self, client: TestClient, mock_server: MagicMock) -> None:
         config = MagicMock()
         config.name = "github"
+        config.id = "github-id"
         health = MagicMock()
         health.state.value = "disconnected"
         health.health.value = "unhealthy"
@@ -189,7 +191,7 @@ class TestMCPRegistryRoutes:
 
         mock_server.mcp_manager = MagicMock()
         mock_server.mcp_manager.server_configs = [config]
-        mock_server.mcp_manager.health = {"github": health}
+        mock_server.mcp_manager.health = {"github-id": health}
         mock_server.mcp_manager.connections = {}  # Not connected
 
         response = client.get("/api/mcp/status")
@@ -211,7 +213,7 @@ class TestMCPRegistryRoutes:
         manager = MCPClientManager(server_configs=[config])
         failed_connection = MagicMock()
         failed_connection.is_connected = False
-        manager._connections[config.name] = failed_connection
+        manager._connections[config.id] = failed_connection
         mock_server.mcp_manager = manager
 
         response = client.get("/api/mcp/status")
@@ -220,6 +222,38 @@ class TestMCPRegistryRoutes:
         data = response.json()
         assert data["total_servers"] == 1
         assert data["connected_servers"] == 0
+
+    def test_status_reads_health_and_connection_by_server_id(
+        self, client: TestClient, mock_server: MagicMock
+    ) -> None:
+        """The manager keys health and connections by config.id; status reports them by name."""
+        config = MCPServerConfig(
+            name="id-keyed-server",
+            project_id="test-project",
+            transport="http",
+            url="http://localhost:8001",
+        )
+        manager = MCPClientManager(server_configs=[config])
+        live_connection = MagicMock()
+        live_connection.is_connected = True
+        manager._connections[config.id] = live_connection
+        manager.health[config.id] = MCPConnectionHealth(
+            name=config.name,
+            state=ConnectionState.CONNECTED,
+            consecutive_failures=2,
+        )
+        mock_server.mcp_manager = manager
+
+        response = client.get("/api/mcp/status")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["connected_servers"] == 1
+        assert data["server_health"]["id-keyed-server"] == {
+            "state": "connected",
+            "health": "healthy",
+            "failures": 2,
+        }
 
     def test_status_external_no_health(self, client: TestClient, mock_server: MagicMock) -> None:
         """External server with no health data."""
@@ -250,14 +284,15 @@ class TestMCPRegistryRoutes:
         # External
         ext_config = MagicMock()
         ext_config.name = "github"
+        ext_config.id = "github-id"
         health = MagicMock()
         health.state.value = "connected"
         health.health.value = "healthy"
         health.consecutive_failures = 0
         mock_server.mcp_manager = MagicMock()
         mock_server.mcp_manager.server_configs = [ext_config]
-        mock_server.mcp_manager.health = {"github": health}
-        mock_server.mcp_manager.connections = {"github": MagicMock()}
+        mock_server.mcp_manager.health = {"github-id": health}
+        mock_server.mcp_manager.connections = {"github-id": MagicMock()}
 
         response = client.get("/api/mcp/status")
         assert response.status_code == 200
