@@ -1,0 +1,454 @@
+"""The mux corpus: the external MCP pool over scripted stdio and streamable HTTP fixture servers.
+
+Two parts. The fixture servers under ``tests/contracts/fixtures/mcp/`` are checked as programs:
+each runs by path under ``python -I`` and is driven through the pool's own transport
+connections, so what the daemon will launch is what is tested. The corpus checks read the
+committed mux family and first require its cases to exist, so none passes on an absent corpus.
+They cover the MUX-1 and MUX-2 ledger rows (the registry routes and tools, status, refresh, the
+bridge routes and the WS tool call), the pool over both transports, the lazy first connect and
+the open circuit breaker. Output repair has its own checks. The pilot's proxied gateway rows on
+its own fixture server stay the pilot's; this family names none of its servers.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import anyio
+import pytest
+
+from gobby.mcp_proxy.models import MCPServerConfig
+from gobby.mcp_proxy.transports.http import HTTPTransportConnection
+from gobby.mcp_proxy.transports.stdio import StdioTransportConnection
+from tests.contracts import pilot_family
+from tests.contracts.comms.credential_scan import find_credential_shapes
+from tests.contracts.rules_corpus import find_bundled_name_mentions_in_texts
+
+FAMILY = "mux"
+PIN = ("mux", "MUX")
+FIXTURE_DIR = pilot_family.CONTRACTS_DIR / "fixtures" / "mcp"
+STDIO_SERVER = FIXTURE_DIR / "stdio_server.py"
+HTTP_SERVER = FIXTURE_DIR / "http_server.py"
+SCRIPTS_DIR = FIXTURE_DIR / "scripts"
+FAMILY_POLICY = pilot_family.CONTRACTS_DIR / "family_policy" / "mux.json"
+FAMILY_POLICY_KEYS = frozenset({"family", "cannot_record", "admits", "routes", "tools"})
+# The fixture servers the family's cases add to the pool, by their scripted names.
+STDIO_FIXTURE = "mux-stdio"
+HTTP_FIXTURE = "mux-http"
+REFUSING_FIXTURE = "mux-stdio-refusing"
+FIXTURES = (STDIO_FIXTURE, HTTP_FIXTURE, REFUSING_FIXTURE)
+# The pilot's own fixture server, whose proxied rows this family never records again.
+PILOT_FIXTURE = "corpus-stdio"
+# The ledger selectors of MUX-1 and MUX-2 (docs/port/map-v2.md, the two entries).
+MUX_SELECTORS = (
+    r"^HTTP GET /api/mcp/status$",
+    r"^HTTP POST /api/mcp/refresh$",
+    r"^HTTP \S+ /api/mcp/bridge/",
+    r"^WS message tool_call$",
+    r"^HTTP \S+ /api/mcp/(servers|templates)",
+    r"^MCP (HTTP|stdio) gobby:(add_mcp_server|import_mcp_server|list_mcp_servers|remove_mcp_server)$",
+)
+# The rows with a refusal branch a request reaches; each needs a failure case beside its success.
+FAILURE_ROWS = frozenset(
+    {
+        "HTTP POST /api/mcp/servers",
+        "HTTP POST /api/mcp/servers/import",
+        "HTTP PUT /api/mcp/servers/{name}",
+        "HTTP PATCH /api/mcp/servers/{name}",
+        "HTTP DELETE /api/mcp/servers/{name}",
+        "HTTP POST /api/mcp/refresh",
+        "HTTP POST /api/mcp/bridge/ready",
+        "WS message tool_call",
+        "MCP HTTP gobby:add_mcp_server",
+        "MCP HTTP gobby:import_mcp_server",
+        "MCP HTTP gobby:remove_mcp_server",
+    }
+)
+ADD_ROWS = frozenset({"HTTP POST /api/mcp/servers", "MCP HTTP gobby:add_mcp_server"})
+CALL_ROWS = frozenset(
+    {
+        "MCP HTTP gobby:call_tool",
+        "HTTP POST /api/mcp/tools/call",
+        "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+        "WS message tool_call",
+    }
+)
+STATUS_ROW = "HTTP GET /api/mcp/status"
+SCRIPT = {
+    "server": {"name": "probe-fixture", "version": "1.0.0"},
+    "tools": [
+        {
+            "name": "echo",
+            "description": "Echo the text argument.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+            "reply": {"echo": "text"},
+        },
+        {"name": "fixed", "description": "Fixed text.", "reply": {"text": "fixed-reply"}},
+        {"name": "shaped", "description": "Structured.", "reply": {"structured": {"n": 1}}},
+        {"name": "broken", "description": "An error result.", "reply": {"error": "scripted"}},
+    ],
+}
+CALL_TIMEOUT_SECONDS = 30.0
+READY_CAP_SECONDS = 20.0
+
+
+def _load(path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(f"mux_fixture_{path.stem}", path)
+    assert spec is not None and spec.loader is not None, f"{path} does not load as a module"
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_script(tmp_path: Path, script: Mapping[str, Any]) -> Path:
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(script), encoding="utf-8")
+    return path
+
+
+async def _drive(connection: Any) -> dict[str, Any]:
+    """List the tools and call each scripted reply kind through one pool connection."""
+    with anyio.fail_after(CALL_TIMEOUT_SECONDS):
+        session = await connection.connect()
+        try:
+            listed = await session.list_tools()
+            echo = await session.call_tool("echo", {"text": "hello"})
+            fixed = await session.call_tool("fixed", {})
+            shaped = await session.call_tool("shaped", {})
+            broken = await session.call_tool("broken", {})
+        finally:
+            await connection.disconnect()
+    return {
+        "tools": [tool.name for tool in listed.tools],
+        "echo": [item.text for item in echo.content],
+        "fixed": [item.text for item in fixed.content],
+        "shaped": shaped.structured_content,
+        "broken": (broken.is_error, [item.text for item in broken.content]),
+    }
+
+
+async def _outcome(connection: Any) -> dict[str, Any] | str:
+    try:
+        return await _drive(connection)
+    except Exception as error:  # the observed failure is what the assertion reports
+        return f"{type(error).__name__}: {error}"
+
+
+def _assert_scripted(observed: dict[str, Any] | str, transport: str) -> None:
+    assert isinstance(observed, dict), f"the {transport} fixture server did not serve: {observed}"
+    assert observed["tools"] == ["echo", "fixed", "shaped", "broken"], observed["tools"]
+    assert observed["echo"] == ["hello"], f"echo answered {observed['echo']}"
+    assert observed["fixed"] == ["fixed-reply"], f"fixed answered {observed['fixed']}"
+    assert observed["shaped"] == {"n": 1}, f"shaped answered {observed['shaped']}"
+    assert observed["broken"] == (True, ["scripted"]), f"broken answered {observed['broken']}"
+
+
+def test_script_problems_name_each_malformed_field(tmp_path: Path) -> None:
+    module = _load(STDIO_SERVER)
+    assert module.script_problems(SCRIPT) == [], "a well-formed script reports problems"
+    malformed = {
+        "server": {"version": "1.0.0"},
+        "tools": [
+            {"name": "echo", "reply": {"echo": "text", "text": "both"}},
+            {"name": "echo", "reply": {"shout": "x"}},
+            {"reply": {"text": "nameless"}},
+        ],
+        "extra": True,
+    }
+    problems = " ".join(module.script_problems(malformed))
+    for named in ("extra", "server.name", "duplicate", "shout", "exactly one", "tools[2].name"):
+        assert named in problems, f"{named!r} not named in {problems!r}"
+    with pytest.raises(module.ScriptError, match="server.name"):
+        module.load_script(_write_script(tmp_path, malformed))
+
+
+async def test_stdio_fixture_serves_its_script_through_the_pool_connection(tmp_path: Path) -> None:
+    config = MCPServerConfig(
+        name="probe-fixture",
+        project_id="p",
+        transport="stdio",
+        command=sys.executable,
+        args=["-I", str(STDIO_SERVER), str(_write_script(tmp_path, SCRIPT))],
+        connect_timeout=CALL_TIMEOUT_SECONDS,
+    )
+    connection = StdioTransportConnection(config, stdio_errlog_path=str(tmp_path / "err.log"))
+    _assert_scripted(await _outcome(connection), "stdio")
+
+
+def test_stdio_fixture_refuses_to_start_when_scripted_to(tmp_path: Path) -> None:
+    module = _load(STDIO_SERVER)
+    script = _write_script(tmp_path, {**SCRIPT, "refuse_start": True})
+    done = subprocess.run(
+        [sys.executable, "-I", str(STDIO_SERVER), str(script)],
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=CALL_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert done.returncode == module.REFUSED_EXIT, (
+        f"a refusing script exited {done.returncode}, not {module.REFUSED_EXIT}"
+    )
+    assert done.stdout == "", f"a refusing server wrote to stdout: {done.stdout!r}"
+
+
+def _await_ready(process: subprocess.Popen[str], ready: Path) -> str:
+    deadline = time.monotonic() + READY_CAP_SECONDS
+    while time.monotonic() < deadline and process.poll() is None:
+        if ready.is_file() and ready.read_text(encoding="utf-8").strip():
+            break
+        time.sleep(0.05)
+    return ready.read_text(encoding="utf-8").strip() if ready.is_file() else ""
+
+
+async def test_http_fixture_serves_its_script_over_streamable_http(tmp_path: Path) -> None:
+    ready = tmp_path / "ready.txt"
+    command = [sys.executable, "-I", str(HTTP_SERVER), "--script"]
+    command += [str(_write_script(tmp_path, SCRIPT)), "--port", "0", "--ready-file", str(ready)]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        url = _await_ready(process, ready)
+        assert re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]*/mcp", url), (
+            f"the HTTP fixture wrote no loopback URL to its ready file (got {url!r}, "
+            f"exit {process.poll()})"
+        )
+        config = MCPServerConfig(name="probe-fixture", project_id="p", transport="http", url=url)
+        _assert_scripted(await _outcome(HTTPTransportConnection(config)), "http")
+    finally:
+        process.kill()
+        process.communicate(timeout=CALL_TIMEOUT_SECONDS)
+
+
+def _committed_scripts() -> dict[str, dict[str, Any]]:
+    scripts = {
+        path.name: json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(SCRIPTS_DIR.glob("*.json"))
+    }
+    assert scripts, f"no fixture server script is committed under {SCRIPTS_DIR}"
+    return scripts
+
+
+def test_committed_scripts_name_each_fixture_and_are_well_formed() -> None:
+    scripts = _committed_scripts()
+    module = _load(STDIO_SERVER)
+    problems = {name: found for name, s in scripts.items() if (found := module.script_problems(s))}
+    assert not problems, f"committed scripts with problems: {problems}"
+    names = sorted(str((s.get("server") or {}).get("name")) for s in scripts.values())
+    assert names == sorted(FIXTURES), f"the committed scripts serve {names}"
+
+
+def test_committed_scripts_hold_no_credential_shape_or_bundled_name() -> None:
+    scripts = _committed_scripts()
+    texts = [(name, json.dumps(script, sort_keys=True)) for name, script in scripts.items()]
+    shapes = {label: found for label, text in texts if (found := find_credential_shapes(text))}
+    assert not shapes, f"fixture scripts hold credential shapes: {shapes}"
+    names = pilot_family.bundled_definition_names()
+    assert names, "no bundled definition name was found"
+    assert not find_bundled_name_mentions_in_texts(texts, names), "a fixture script names one"
+
+
+def _cases() -> list[dict[str, Any]]:
+    cases = pilot_family.family_cases(FAMILY)
+    assert cases, f"the {FAMILY} corpus has no recorded case"
+    return cases
+
+
+def _family_policy() -> dict[str, Any]:
+    assert FAMILY_POLICY.is_file(), f"the {FAMILY} family file {FAMILY_POLICY.name} is absent"
+    document: dict[str, Any] = json.loads(FAMILY_POLICY.read_text(encoding="utf-8"))
+    return document
+
+
+def _frames(case: Mapping[str, Any]) -> list[dict[str, Any]]:
+    response = case.get("response")
+    texts = response if isinstance(response, list) else []
+    return [frame for text in texts if isinstance(frame := json.loads(text), dict)]
+
+
+def _body(case: Mapping[str, Any]) -> Any:
+    response = case.get("response")
+    return response.get("body") if isinstance(response, Mapping) else None
+
+
+def _succeeded(case: Mapping[str, Any]) -> bool:
+    """A recorded success: no refusal status, frame or ``success: false`` answer."""
+    if case.get("kind") == "ws":
+        frames = _frames(case)
+        results = [frame for frame in frames if frame.get("type") == "tool_result"]
+        return bool(results) and not any(frame.get("type") == "error" for frame in frames)
+    body = _body(case)
+    if isinstance(body, Mapping) and body.get("success") is False:
+        return False
+    return pilot_family.succeeded(case)
+
+
+def _sent_text(case: Mapping[str, Any]) -> str:
+    return json.dumps([case.get("request"), case.get("invocation")], sort_keys=True)
+
+
+def _sent_field(case: Mapping[str, Any], field: str) -> Any:
+    body = pilot_family.request_body(case)
+    if isinstance(body, Mapping) and field in body:
+        return body[field]
+    arguments = (case.get("invocation") or {}).get("arguments")
+    return arguments.get(field) if isinstance(arguments, Mapping) else None
+
+
+def _mux_rows() -> list[str]:
+    patterns = [re.compile(selector) for selector in MUX_SELECTORS]
+    return [key for key in pilot_family.ledger_keys() if any(p.search(key) for p in patterns)]
+
+
+def test_mux_family_declared_and_prefixed() -> None:
+    declared = pilot_family.manifest().get("families", {}).get(FAMILY)
+    assert declared == {"parity": "proxy", "origin": "python"}, (
+        f"the manifest does not declare the {FAMILY} family as a python proxy family"
+    )
+    wrong = [c["name"] for c in _cases() if not str(c["name"]).startswith(f"{FAMILY}_")]
+    assert not wrong, f"{FAMILY} cases outside the family prefix: {wrong}"
+
+
+def test_family_file_declares_its_rows_and_cannot_record_index() -> None:
+    policy = _family_policy()
+    assert set(policy) <= FAMILY_POLICY_KEYS, f"unknown family file keys {sorted(policy)}"
+    assert policy.get("family") == FAMILY, f"the family file names {policy.get('family')!r}"
+    rows = policy.get("cannot_record") or []
+    shaped = [r for r in rows if isinstance(r, dict) and set(r) >= {"item", "reason", "owner"}]
+    assert rows and shaped == rows, (
+        f"cannot_record rows need an item, a reason and an owner: {rows}"
+    )
+    imports = [r for r in rows if str(r["owner"]).startswith("MUX-2")]
+    for source in ("github", "query"):
+        assert any(source in str(r["item"]).lower() for r in imports), (
+            f"the network-bound {source} import has no MUX-2 cannot_record row"
+        )
+    servers = {
+        str(entry.get("server"))
+        for block in (policy.get("tools") or {}).values()
+        for entry in block
+    }
+    assert {STDIO_FIXTURE, HTTP_FIXTURE} <= servers, f"the family file lists tools of {servers}"
+    assert PILOT_FIXTURE not in servers, "the family file lists the pilot fixture server's tools"
+
+
+def test_every_mux_row_has_its_cases_or_a_cannot_record_row() -> None:
+    rows = _mux_rows()
+    assert len(rows) == 20, f"the MUX selectors match {len(rows)} ledger rows: {rows}"
+    cases = _cases()
+    indexed = {str(row["item"]) for row in _family_policy().get("cannot_record") or []}
+    missing: list[str] = []
+    for key in rows:
+        mine = [case for case in cases if case.get("ledger_key") == key]
+        if key in indexed:
+            continue
+        if not any(_succeeded(case) for case in mine):
+            missing.append(f"{key}: success")
+        if key in FAILURE_ROWS and all(_succeeded(case) for case in mine):
+            missing.append(f"{key}: failure")
+    assert not missing, f"MUX rows without their cases: {missing}"
+
+
+@pytest.mark.parametrize(
+    ("transport", "fixture"), [("stdio", STDIO_FIXTURE), ("http", HTTP_FIXTURE)]
+)
+def test_pool_adds_and_calls_each_fixture_transport(transport: str, fixture: str) -> None:
+    cases = _cases()
+    added = [
+        str(case["name"])
+        for case in cases
+        if case.get("ledger_key") in ADD_ROWS
+        and _succeeded(case)
+        and _sent_field(case, "transport") == transport
+        and fixture in _sent_text(case)
+    ]
+    assert added, f"no {FAMILY} case adds the {transport} fixture server {fixture}"
+    called = [
+        str(case["name"])
+        for case in cases
+        if case.get("ledger_key") in CALL_ROWS and _succeeded(case) and fixture in _sent_text(case)
+    ]
+    assert called, f"no {FAMILY} case calls a tool of the {transport} fixture server {fixture}"
+
+
+def _health_states(fixture: str) -> list[str]:
+    states: list[str] = []
+    for case in _cases():
+        body = _body(case)
+        health = body.get("server_health") if isinstance(body, Mapping) else None
+        if case.get("ledger_key") == STATUS_ROW and isinstance(health, Mapping):
+            entry = health.get(fixture)
+            if isinstance(entry, Mapping):
+                states.append(str(entry.get("state")))
+    return states
+
+
+@pytest.mark.parametrize("fixture", [STDIO_FIXTURE, HTTP_FIXTURE])
+def test_status_records_the_lazy_first_connect(fixture: str) -> None:
+    states = _health_states(fixture)
+    connected = [index for index, state in enumerate(states) if state == "connected"]
+    assert connected and any(state != "connected" for state in states[: connected[0]]), (
+        f"no status case shows {fixture} unconnected before its first connect: {states}"
+    )
+
+
+def test_refusing_fixture_records_failed_connects_then_the_open_breaker() -> None:
+    texts = [json.dumps(case.get("response"), sort_keys=True) for case in _cases()]
+    failed = [
+        i for i, text in enumerate(texts) if f"Failed to connect to '{REFUSING_FIXTURE}'" in text
+    ]
+    opened = [
+        i
+        for i, text in enumerate(texts)
+        if f"Circuit breaker open for '{REFUSING_FIXTURE}'" in text
+    ]
+    assert failed, f"no {FAMILY} case records a failed connect of {REFUSING_FIXTURE}"
+    assert opened and opened[-1] > failed[0], (
+        f"no {FAMILY} case after a failed connect records the open breaker of {REFUSING_FIXTURE}"
+    )
+
+
+def test_mux_cases_leave_the_pilot_fixture_and_the_network_alone() -> None:
+    cases = _cases()
+    pilot = [str(c["name"]) for c in cases if PILOT_FIXTURE in json.dumps(c)]
+    assert not pilot, f"{FAMILY} cases reach the pilot fixture server: {pilot}"
+    launched = [str(c["name"]) for c in cases if re.search(r"\buvx\b", json.dumps(c))]
+    assert not launched, f"{FAMILY} cases launch a server through uvx: {launched}"
+
+
+def test_mux_cases_hold_no_credential_shape() -> None:
+    cases = _cases()
+    findings = {
+        str(case["name"]): shapes
+        for case in cases
+        if (shapes := find_credential_shapes(json.dumps(case, sort_keys=True)))
+    }
+    assert not findings, f"{FAMILY} cases hold credential shapes: {findings}"
+
+
+def test_mux_cases_pinned() -> None:
+    files = pilot_family.case_file_names(_cases())
+    pinned = pilot_family.pin(*PIN)
+    assert pinned is not None, f"the {FAMILY} pin module is absent"
+    assert sorted(pinned) == sorted(files), f"the {FAMILY} pin differs from its case files"
+    every = pilot_family.pin(None, "ALL")
+    assert every is not None and set(files) <= set(every), f"{FAMILY} is not in the full pin"
+
+
+def test_mux_bundled_name_scan() -> None:
+    cases = _cases()
+    assert pilot_family.bundled_definition_names(), "no bundled definition name was found"
+    findings = pilot_family.bundled_name_findings(cases, (FAMILY,))
+    assert not findings, f"{FAMILY} files name bundled definitions: {findings}"
