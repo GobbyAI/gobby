@@ -1,4 +1,4 @@
-//! The `unlocked_tools` lease write shared with the Python daemon (D19, R14).
+//! The `unlocked_tools` lease write shared with the Python daemon.
 //!
 //! Python's schema gate reads `session_variables.variables["unlocked_tools"]`
 //! on every call, so the native write takes the same transaction-scoped

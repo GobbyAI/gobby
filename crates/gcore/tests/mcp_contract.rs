@@ -1,4 +1,4 @@
-//! Internal MCP family contract (plan `rust-internal-mcp-servers` section 1.1).
+//! Internal MCP family contract.
 //!
 //! Tests sit under the `mcp_contract` suite module so `cargo nextest run -p gobby-core
 //! -E 'test(mcp_contract)'` selects them by name.

@@ -1,7 +1,7 @@
 //! The pre-dispatch policy seam. The gateway awaits `PreDispatch::before`
 //! exactly once per intercepted Native call, under `deadline()`, after the
-//! caller context is seeded and before the tool is dispatched. GW-1 binds no
-//! production implementation; GW-2 binds its preflight client.
+//! caller context is seeded and before the tool is dispatched. No production
+//! implementation is bound yet; the preflight client is the intended one.
 
 use std::time::Duration;
 

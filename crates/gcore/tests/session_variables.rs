@@ -1,9 +1,9 @@
-//! The native `unlocked_tools` append against Python's lock key and row delta (R14, D19).
+//! The native `unlocked_tools` append against Python's lock key and row delta.
 //!
 //! The lock-key vectors and every expected row are hard-coded from a one-off run
 //! of the Python daemon's own `advisory_lock_keys` and
 //! `SessionVariableManager.append_to_set_variable(preserve_order=True)` over the
-//! same seed (GW-1 plan commit 7 evidence), so no Python runs at test time. Each
+//! same seed, so no Python runs at test time. Each
 //! database case runs on its own run database of the isolated test hub, with the
 //! schema applied; it skips when `DATABASE_URL` is unset. Fixture names are synthetic.
 

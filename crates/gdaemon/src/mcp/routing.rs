@@ -1,8 +1,8 @@
 //! The per-tool backend table. Every registered server:tool has a compiled
 //! backend; the compiled default puts every tool on Proxy with no policy bound.
 //! A tool with no entry resolves to Proxy, and a Compare entry dispatches as
-//! Proxy until GW-2 binds Compare. No Native entry can exist without a bound
-//! `PreDispatch`.
+//! Proxy while Compare has no binding. No Native entry can exist without a
+//! bound `PreDispatch`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,7 +17,7 @@ use super::dispatch::PreDispatch;
 pub enum Backend {
     /// Dispatched in-process through the composed registry, behind the policy pass.
     Native,
-    /// Both legs; dispatched as Proxy until GW-2 binds Compare.
+    /// Both legs; dispatched as Proxy while Compare has no binding.
     Compare,
     /// Relayed to Python's `/mcp`.
     Proxy,
@@ -129,7 +129,7 @@ impl BackendTable {
         match (self.backend(server, tool), &self.policy) {
             (Backend::Native, Some(policy)) => Dispatch::Native(Arc::clone(policy)),
             // `new` refuses a Native entry without a policy, and Compare
-            // dispatches as Proxy until GW-2 binds it (R24).
+            // dispatches as Proxy while it has no binding.
             _ => Dispatch::Proxy,
         }
     }
