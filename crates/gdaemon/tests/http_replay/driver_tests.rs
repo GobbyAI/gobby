@@ -213,18 +213,27 @@ async fn a_client_frame_sent_after_the_reply_is_refused() {
 #[test]
 fn a_waiver_surface_of_another_kind_is_a_waiver_error() {
     // A WS case cited by an HTTP-shaped surface, and a CLI case cited by an HTTP-shaped surface.
-    for (file, key) in [
-        ("ws_terminal_list.json", "WS message terminal_list"),
-        ("cli_schema_help.json", "CLI gobby schema"),
+    // Each carries a native answer of its own kind's shape, which the loader requires.
+    for (file, key, native) in [
+        (
+            "ws_terminal_list.json",
+            "WS message terminal_list",
+            json!([]),
+        ),
+        (
+            "cli_schema_help.json",
+            "CLI gobby schema",
+            json!({"exit": 0, "stdout": "", "stderr": ""}),
+        ),
     ] {
         let (case, waivers) = cited(
             file,
             "probe.foreign.waived",
             "HTTP GET /api/terminals",
-            json!([]),
+            native.clone(),
             false,
         );
-        let observed = observation(json!([]));
+        let observed = observation(native);
         let error =
             classify(&case, &waivers, &observed, &open_window()).expect_err("foreign surface");
         assert!(

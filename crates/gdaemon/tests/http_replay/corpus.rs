@@ -227,9 +227,10 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
     if let Some(response) = &response
         && !is_rest_call(kind, invocation.as_ref())
     {
-        check_response(&name, kind, response)?;
+        check_response(&name, kind, response, "response")?;
     }
     if schema_version == 3 {
+        check_native_response(&name, kind, value, invocation.as_ref())?;
         check_pilot_keys(value)?;
         check_v3_optional(value, &name)?;
         check_mask_resolves(value, &name)?;
@@ -869,7 +870,12 @@ fn check_argv_prefix(
 /// The response shape of one kind (Python `_check_response`): WS frames are text, CLI results carry
 /// an exit and two streams, MCP results are JSON-RPC 2.0 messages with exactly one of `result` and
 /// `error`, and HTTP answers carry an integer status.
-fn check_response(case: &str, kind: Kind, response: &Value) -> Result<(), CorpusError> {
+fn check_response(
+    case: &str,
+    kind: Kind,
+    response: &Value,
+    subject: &str,
+) -> Result<(), CorpusError> {
     let valid = match kind {
         Kind::Ws => response
             .as_array()
@@ -891,8 +897,34 @@ fn check_response(case: &str, kind: Kind, response: &Value) -> Result<(), Corpus
     } else {
         Err(shape(
             case,
-            format!("response has the wrong shape for kind {}", kind_label(kind)),
+            format!(
+                "{subject} has the wrong shape for kind {}",
+                kind_label(kind)
+            ),
         ))
+    }
+}
+
+/// The native-answer rule (Python `_check_native_response`): a case carries a `native_response`
+/// exactly when it cites a waiver, and that answer has its kind's response shape.
+fn check_native_response(
+    case: &str,
+    kind: Kind,
+    value: &Value,
+    invocation: Option<&Value>,
+) -> Result<(), CorpusError> {
+    match (value.get("waiver").is_some(), value.get("native_response")) {
+        (false, None) => Ok(()),
+        (false, Some(_)) => Err(shape(
+            case,
+            "native_response is only for a case that cites a waiver",
+        )),
+        (true, None) => Err(shape(
+            case,
+            "a case that cites a waiver requires a native_response",
+        )),
+        (true, Some(_)) if is_rest_call(kind, invocation) => Ok(()),
+        (true, Some(native)) => check_response(case, kind, native, "native_response"),
     }
 }
 

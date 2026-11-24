@@ -281,6 +281,7 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
         _check_invocation(case, kind, key_match, file_name)
     if "response" in case and not _is_rest_call(case):
         _check_response(case["response"], kind, file_name)
+    _check_native_response(case, kind, file_name)
     _check_mask_shape(case, file_name)
     for name in ("seed", "db_delta", "side_effects", "normalizers", "waiver"):
         if name in case:
@@ -317,6 +318,20 @@ def _check_response_presence(case: Mapping[str, Any], file_name: str) -> None:
         raise CorpusError(
             f"{file_name}: missing required key 'response' (only a native-extension omits it)"
         )
+
+
+def _check_native_response(case: Mapping[str, Any], kind: str, file_name: str) -> None:
+    """A case carries a ``native_response`` exactly when it cites a waiver, in its kind's shape."""
+    if "waiver" not in case:
+        if "native_response" in case:
+            raise CorpusError(
+                f"{file_name}: native_response is only for a case that cites a waiver"
+            )
+        return
+    if "native_response" not in case:
+        raise CorpusError(f"{file_name}: a case that cites a waiver requires a native_response")
+    if not _is_rest_call(case):
+        _check_response(case["native_response"], kind, file_name, subject="native_response")
 
 
 def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
@@ -401,7 +416,8 @@ def _check_request(case: Mapping[str, Any], file_name: str) -> None:
         raise CorpusError(f"{file_name}: request needs a method and a path")
 
 
-def _check_response(response: Any, kind: str, file_name: str) -> None:
+def _check_response(response: Any, kind: str, file_name: str, *, subject: str = "response") -> None:
+    """``response`` (or the ``subject`` that carries a response) has ``kind``'s response shape."""
     if kind == "ws":
         valid = isinstance(response, list) and all(isinstance(frame, str) for frame in response)
     elif kind == "cli":
@@ -422,7 +438,7 @@ def _check_response(response: Any, kind: str, file_name: str) -> None:
     else:
         valid = isinstance(response, dict) and isinstance(response.get("status"), int)
     if not valid:
-        raise CorpusError(f"{file_name}: response has the wrong shape for kind {kind}")
+        raise CorpusError(f"{file_name}: {subject} has the wrong shape for kind {kind}")
 
 
 def _check_mask_shape(case: Mapping[str, Any], file_name: str) -> None:
