@@ -288,6 +288,45 @@ def test_family_admit_never_overrides_the_activation_rule(tmp_path: Path) -> Non
     assert reached_by == [], f"a family admit let an operator send reach {reached_by}"
 
 
+@pytest.mark.parametrize(
+    "pair",
+    [
+        {"method": "OPTIONS", "route": "/api/admin/{action}"},
+        {"method": "POST", "route": "/api/admin/{action}"},
+        {"method": "GET", "route": "/api/admin/restart"},
+        {"method": "POST", "route": "/api/admin/shutdown"},
+    ],
+    ids=["options_template", "post_template", "other_method_literal", "activation_pair"],
+)
+def test_family_route_covering_an_activation_route_is_a_load_error(
+    tmp_path: Path, pair: dict[str, str]
+) -> None:
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, routes={"echo": [pair]})
+    with pytest.raises(FamilyPolicyError, match="activation"):
+        pilot_policy.load_family_policies(directory)
+
+
+def test_family_route_never_overrides_the_activation_rule(tmp_path: Path) -> None:
+    families: dict[str, dict[str, Any]] = {
+        FAMILY: {
+            "family": FAMILY,
+            "cannot_record": [],
+            "admits": [],
+            "routes": {"echo": [{"method": "OPTIONS", "route": "/api/admin/{action}"}]},
+        }
+    }
+    reached_by: list[str] = []
+    for family in (FAMILY, None):
+        for path in ACTIVATION_PATHS:
+            case = _case(f"{FAMILY}_activation", "OPTIONS", path, family)
+            directory = tmp_path / str(family) / path.rsplit("/", 1)[1]
+            reached, refusal = _send(directory, case, families)
+            if reached != 0 or refusal is None:
+                reached_by.append(f"{family} OPTIONS {path}")
+    assert reached_by == [], f"a family route let an operator send reach {reached_by}"
+
+
 def _tool_call(name: str, family: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
     """A tool-route case for the family tool, and the body that names it."""
     body = {"server_name": FAMILY_TOOL["server"], "tool_name": FAMILY_TOOL["tool"], "arguments": {}}

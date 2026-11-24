@@ -26,8 +26,11 @@ loader in `tests/contracts/pilot_policy.py` beside `pilot_policy.json`. The reco
 - An `admits` entry can never name or cover an activation route, under any method. A
   literal route of the pilot's activation block, or a template such as
   `/api/admin/{action}` that matches one, is a load error. The send check also ignores
-  a family admit on an activation route, so the session-credential rule always holds.
+  a family admit on an activation route.
 - `routes` and `tools` blocks have the shapes of the pilot's blocks. The loader merges
   them into the effective inventory as `<family>.<block>`. A block name already in use is
   a load error. So is a route pair or tool entry that the pilot or another family already
-  lists.
+  lists, and a route pair that names or covers an activation route under any method.
+- On a path the pilot's activation block covers, the send check counts only that block's
+  pairs and ignores every family admit and every other block, so only a session
+  credential reaches an activation route, and only with the method the block lists.

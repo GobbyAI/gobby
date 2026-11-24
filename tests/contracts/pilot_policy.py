@@ -198,6 +198,11 @@ def _check_inventory(
             for entry in entries:
                 key = (str(entry[first]), str(entry[second]))
                 label = f"{key[0]} {key[1]}" if section == "routes" else f"{key[0]}:{key[1]}"
+                if section == "routes" and _covers_activation(policy, key[1]):
+                    raise FamilyPolicyError(
+                        f"{name}: {label} names or covers an activation route; only the pilot's"
+                        " activation block can list one"
+                    )
                 if key in seen[section]:
                     raise FamilyPolicyError(f"{name}: {label} is already in the inventory")
                 seen[section].add(key)
@@ -582,8 +587,9 @@ def check_send(
 
     ``families`` are the loaded family policy files (read from the family policy directory when
     None). Their routes and tools join the inventory; a family's admits entry lets a success
-    through a route the pilot restricts, for a case of that family only, and never on a route
-    the activation block covers.
+    through a route the pilot restricts, for a case of that family only. On a path the
+    activation block covers, only that block's pairs count: no family admit or other block
+    reaches it.
     """
     policy = policy if policy is not None else load_policy()
     families = families if families is not None else load_family_policies(policy=policy)
@@ -606,8 +612,11 @@ def check_send(
             if (server, tool) not in tools:
                 raise _refuse(case, f"the landed tool {server}:{tool} is not in the landed block")
         return
-    admitted = _family_admits(families, case, method, path) and not _covers_activation(policy, path)
+    on_activation = _covers_activation(policy, path)
+    admitted = _family_admits(families, case, method, path) and not on_activation
     matches = _matching_pairs(policy, method, path)
+    if on_activation:
+        matches = [(block, pair) for block, pair in matches if block == "activation"]
     if not matches and not admitted:
         raise _refuse(case, f"{method} {path} is not in the inventory")
     blocks = {block for block, _pair in matches}
