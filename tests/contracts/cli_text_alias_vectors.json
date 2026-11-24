@@ -1,0 +1,216 @@
+{
+  "schema_version": 1,
+  "description": "Vectors for the order-preserving text aliases of CLI stdout and stderr. Python replays them in tests/contracts/test_cli_text_aliases.py through tests/contracts/cli_text_aliases.py; Rust replays them in crates/gdaemon/tests/http_replay/text_alias_tests.rs through text_alias.rs. Each vector declares a run's roots and ports and one unit of texts (stdout, then stderr). A pass vector pins the aliased texts exactly; a fail vector pins a substring of the error the run's declarations raise.",
+  "vectors": [
+    {
+      "id": "T01",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "created 11111111-1111-4111-8111-111111111111 under 22222222-2222-4222-8222-222222222222\nagain 11111111-1111-4111-8111-111111111111\n",
+        "stderr: 22222222-2222-4222-8222-222222222222 then 33333333-3333-4333-8333-333333333333\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "created @uuid:1@ under @uuid:2@\nagain @uuid:1@\n",
+        "stderr: @uuid:2@ then @uuid:3@\n"
+      ]
+    },
+    {
+      "id": "T02",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "canonical 11111111-1111-4111-8111-111111111111 upper AABBCCDD-EEFF-4011-8122-334455667788 short 1111111-1111-4111-8111-111111111111 glued x11111111-1111-4111-8111-111111111111 tail 11111111-1111-4111-8111-1111111111112\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "canonical @uuid:1@ upper AABBCCDD-EEFF-4011-8122-334455667788 short 1111111-1111-4111-8111-111111111111 glued x11111111-1111-4111-8111-111111111111 tail 11111111-1111-4111-8111-1111111111112\n"
+      ]
+    },
+    {
+      "id": "T03",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "started 2026-03-01T12:00:03+00:00\nfinished 2026-03-01T12:00:04.250000+00:00\ncreated 2026-03-01T12:00:01Z\nsame 2026-03-01T13:00:03+01:00\nnaive 2026-03-01 12:00:02\n",
+        "at 2026-03-01T12:00:01.000+00:00\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "started @ts:3@\nfinished @ts:4@\ncreated @ts:1@\nsame @ts:3@\nnaive @ts:2@\n",
+        "at @ts:1@\n"
+      ]
+    },
+    {
+      "id": "T04",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "valid 2026-03-01T12:00:01Z date 2026-03-01 only time 12:00:03 only minutes 2026-03-01T12:00 bad 2026-13-45T25:61:61Z\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "valid @ts:1@ date 2026-03-01 only time 12:00:03 only minutes 2026-03-01T12:00 bad 2026-13-45T25:61:61Z\n"
+      ]
+    },
+    {
+      "id": "T05",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "commit 0123456789abcdef0123456789abcdef01234567 parent fedcba9876543210fedcba9876543210fedcba98\nhead 0123456789abcdef0123456789abcdef01234567\ndigest 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "commit @sha:1@ parent @sha:2@\nhead @sha:1@\ndigest @sha:3@\n"
+      ]
+    },
+    {
+      "id": "T06",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "full fedcba9876543210fedcba9876543210fedcba98 short 0123456 upper 0123456789ABCDEF0123456789ABCDEF01234567 long 0123456789abcdef0123456789abcdef012345678\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "full @sha:1@ short 0123456 upper 0123456789ABCDEF0123456789ABCDEF01234567 long 0123456789abcdef0123456789abcdef012345678\n"
+      ]
+    },
+    {
+      "id": "T07",
+      "roots": {
+        "sandbox": "/tmp/gobby-cli-7f3a",
+        "home": "/tmp/gobby-cli-7f3a/home",
+        "cwd": "/tmp/gobby-cli-7f3a/cwd"
+      },
+      "ports": {},
+      "texts": [
+        "config /tmp/gobby-cli-7f3a/home/bootstrap.yaml\nproject /tmp/gobby-cli-7f3a/cwd\nstub /tmp/gobby-cli-7f3a/stub-bin/docker\nsibling /tmp/gobby-cli-7f3a/homework\nother /tmp/gobby-cli-7f3ab/home\nnested /var/tmp/gobby-cli-7f3a/home\n",
+        "quoted \"/tmp/gobby-cli-7f3a/home\"\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "config @root:home@/bootstrap.yaml\nproject @root:cwd@\nstub @root:sandbox@/stub-bin/docker\nsibling @root:sandbox@/homework\nother /tmp/gobby-cli-7f3ab/home\nnested /var/tmp/gobby-cli-7f3a/home\n",
+        "quoted \"@root:home@\"\n"
+      ]
+    },
+    {
+      "id": "T08",
+      "roots": {},
+      "ports": {"daemon": 61234, "websocket": 61235},
+      "texts": [
+        "daemon http://127.0.0.1:61234/ ws ws://127.0.0.1:61235\nport 61234.\nnot 612345 v61234 61234x 161234\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "daemon http://127.0.0.1:@port:daemon@/ ws ws://127.0.0.1:@port:websocket@\nport @port:daemon@.\nnot 612345 v61234 61234x 161234\n"
+      ]
+    },
+    {
+      "id": "T09",
+      "roots": {"home": "/tmp/run-11111111-1111-4111-8111-111111111111/home"},
+      "ports": {"daemon": 4111, "ui": 2026},
+      "texts": [
+        "home /tmp/run-11111111-1111-4111-8111-111111111111/home/files id 11111111-1111-4111-8111-111111111111\nat 2026-03-01T12:00:01Z on :4111 and :2026\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "home @root:home@/files id @uuid:1@\nat @ts:1@ on :@port:daemon@ and :@port:ui@\n"
+      ]
+    },
+    {
+      "id": "T10",
+      "roots": {},
+      "ports": {"one": 1},
+      "texts": [
+        "id 11111111-1111-4111-8111-111111111111 port :1\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "id @uuid:1@ port :@port:one@\n"
+      ]
+    },
+    {
+      "id": "E01",
+      "roots": {"Home Dir": "/tmp/gobby-cli-7f3a"},
+      "ports": {},
+      "texts": [],
+      "expect": "fail",
+      "error": "is not a token name"
+    },
+    {
+      "id": "E02",
+      "roots": {"home": "relative/home"},
+      "ports": {},
+      "texts": [],
+      "expect": "fail",
+      "error": "must be an absolute path"
+    },
+    {
+      "id": "E03",
+      "roots": {"home": "/"},
+      "ports": {},
+      "texts": [],
+      "expect": "fail",
+      "error": "names the filesystem root"
+    },
+    {
+      "id": "E04",
+      "roots": {"home": "/tmp/gobby-cli-7f3a/"},
+      "ports": {},
+      "texts": [],
+      "expect": "fail",
+      "error": "ends with a slash"
+    },
+    {
+      "id": "E05",
+      "roots": {"home": "/tmp/gobby-cli-7f3a", "cwd": "/tmp/gobby-cli-7f3a"},
+      "ports": {},
+      "texts": [],
+      "expect": "fail",
+      "error": "share the root"
+    },
+    {
+      "id": "E06",
+      "roots": {},
+      "ports": {"daemon": 70000},
+      "texts": [],
+      "expect": "fail",
+      "error": "is not a port"
+    },
+    {
+      "id": "E07",
+      "roots": {},
+      "ports": {"daemon": 0},
+      "texts": [],
+      "expect": "fail",
+      "error": "is not a port"
+    },
+    {
+      "id": "E08",
+      "roots": {},
+      "ports": {"daemon": "61234"},
+      "texts": [],
+      "expect": "fail",
+      "error": "is not a port"
+    },
+    {
+      "id": "E09",
+      "roots": {},
+      "ports": {"daemon": true},
+      "texts": [],
+      "expect": "fail",
+      "error": "is not a port"
+    },
+    {
+      "id": "E10",
+      "roots": {},
+      "ports": {"daemon": 61234, "ui": 61234},
+      "texts": [],
+      "expect": "fail",
+      "error": "share the port"
+    }
+  ]
+}

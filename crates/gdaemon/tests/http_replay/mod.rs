@@ -35,6 +35,9 @@ mod pilot_format_tests;
 mod side_effects;
 mod soak;
 mod summary;
+mod text_alias;
+#[cfg(test)]
+mod text_alias_tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

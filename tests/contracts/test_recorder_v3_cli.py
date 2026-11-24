@@ -93,6 +93,17 @@ REAL_TOOL = """#!/bin/sh
 : > "@MARKER@"
 exit 0
 """
+# Prints what differs per run (its home, cwd, daemon URL and clock) beside a fixed id and SHA,
+# and names the id again on stderr.
+RUN_TEXT_PROBE = """#!/bin/sh
+printf 'home=%s\\n' "$HOME"
+printf 'cwd=%s\\n' "$(pwd)"
+printf 'url=%s\\n' "$GOBBY_DAEMON_URL"
+printf 'at=%s\\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
+printf 'id=11111111-1111-4111-8111-111111111111 sha=0123456789abcdef0123456789abcdef01234567\\n'
+printf 'again=11111111-1111-4111-8111-111111111111\\n' >&2
+exit 0
+"""
 
 
 def _run_database() -> RunDatabase:
@@ -410,3 +421,38 @@ def test_the_recorder_records_a_cli_cases_external_argv_as_its_side_effect(
     )
     assert observation.response["exit"] == 0, observation.response
     assert observation.side_effects == [LAUNCHCTL_CALLS]
+
+
+def test_a_recorded_cli_cases_output_aliases_its_run_roots_daemon_port_ids_and_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _venv_entry_point(tmp_path, monkeypatch, RUN_TEXT_PROBE)
+    daemon = SimpleNamespace(
+        http_url=FAMILY_DAEMON_URL,
+        ws_port=61235,
+        operator_token=_credential,
+        home=tmp_path / "daemon-home",
+    )
+    case = {
+        "name": "cli_probe_run_text",
+        "kind": "cli",
+        "family": "cli_probe",
+        "credential": "none",
+        "invocation": {"argv": ["status"], "stdin": None},
+        "response": {"exit": 0, "stdout": "", "stderr": ""},
+        "mask": [],
+    }
+    observation, _window = recorder_v3._run_case(
+        _run_database(), daemon, case, operator={}, scratch=tmp_path
+    )
+    assert observation.response == {
+        "exit": 0,
+        "stdout": (
+            "home=@root:home@\n"
+            "cwd=@root:cwd@\n"
+            "url=http://127.0.0.1:@port:daemon@\n"
+            "at=@ts:1@\n"
+            "id=@uuid:1@ sha=@sha:1@\n"
+        ),
+        "stderr": "again=@uuid:1@\n",
+    }

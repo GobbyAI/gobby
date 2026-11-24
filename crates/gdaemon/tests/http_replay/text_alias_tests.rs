@@ -1,0 +1,130 @@
+//! Order-preserving text aliases of CLI output, pinned against the Python normalizer
+//! (`tests/contracts/test_cli_text_aliases.py`) through the shared vector file, and through a
+//! replayed CLI case whose run prints its own home, daemon port and ids.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::corpus::parse_case;
+use super::text_alias::{alias_response, alias_texts, run_text};
+use super::{Replay, Transports, classify, contracts_dir, no_waivers, observe, open_window};
+use super::{read_value, v3_case};
+
+/// The number of vectors in `cli_text_alias_vectors.json`.
+const VECTOR_COUNT: usize = 20;
+
+/// A loopback daemon URL away from the operator's ports. The probe never dials it.
+const TARGET_URL: &str = "http://127.0.0.1:39118";
+
+fn texts(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|text| text.as_str().expect("a vector text is a string").to_owned())
+        .collect()
+}
+
+#[test]
+fn text_alias_vectors_replay_through_text_alias_rs() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["vectors"].as_array().expect("vectors");
+    assert_eq!(
+        vectors.len(),
+        VECTOR_COUNT,
+        "the vector file has 20 vectors"
+    );
+    for vector in vectors {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let run = run_text(&vector["roots"], &vector["ports"]);
+        match vector["expect"].as_str() {
+            Some("pass") => {
+                let run = run.unwrap_or_else(|error| panic!("{id}: {error}"));
+                let aliased = alias_texts(&texts(&vector["texts"]), &run);
+                assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
+            }
+            Some("fail") => {
+                let error = run.expect_err(&format!("{id} must be refused"));
+                let expected = vector["error"]
+                    .as_str()
+                    .expect("fail vectors name an error");
+                assert!(
+                    error.to_string().contains(expected),
+                    "{id}: {error} lacks {expected:?}"
+                );
+            }
+            other => panic!("{id}: unknown expect {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_cli_response_aliases_stdout_then_stderr_as_one_unit_and_keeps_its_exit() {
+    let run = run_text(
+        &json!({"home": "/tmp/gobby-cli-7f3a/home"}),
+        &json!({"daemon": 61234}),
+    )
+    .expect("the declarations are valid");
+    let response = json!({
+        "exit": 2,
+        "stdout": "created 11111111-1111-4111-8111-111111111111 in /tmp/gobby-cli-7f3a/home/files\n",
+        "stderr": "warning: 22222222-2222-4222-8222-222222222222 and \
+                   11111111-1111-4111-8111-111111111111 on 127.0.0.1:61234\n",
+    });
+    assert_eq!(
+        alias_response(&response, &run),
+        json!({
+            "exit": 2,
+            "stdout": "created @uuid:1@ in @root:home@/files\n",
+            "stderr": "warning: @uuid:2@ and @uuid:1@ on 127.0.0.1:@port:daemon@\n",
+        })
+    );
+}
+
+/// Writes an executable `gobby` stand-in under `dir` that prints its home, its daemon URL and a
+/// fixed id on stdout, and the id again on stderr, using shell builtins only.
+fn run_text_probe(dir: &Path) -> PathBuf {
+    let path = dir.join("gobby-run-text-probe");
+    std::fs::write(
+        &path,
+        concat!(
+            "#!/bin/sh\n",
+            "printf 'home=%s\\n' \"$HOME\"\n",
+            "printf 'url=%s\\n' \"$GOBBY_DAEMON_URL\"\n",
+            "printf 'id=11111111-1111-4111-8111-111111111111\\n'\n",
+            "printf 'again=11111111-1111-4111-8111-111111111111\\n' >&2\n",
+        ),
+    )
+    .expect("write probe");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod probe");
+    path
+}
+
+#[tokio::test]
+async fn a_replayed_cli_case_matches_a_recording_whose_home_daemon_port_and_ids_are_aliased() {
+    let (mut value, _) = v3_case("cli_schema_help.json");
+    value["response"] = json!({
+        "exit": 0,
+        "stdout": "home=@root:home@\nurl=http://127.0.0.1:@port:daemon@\nid=@uuid:1@\n",
+        "stderr": "again=@uuid:1@\n",
+    });
+    let case = parse_case(&value).expect("the aliased cli case loads");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let mut transports = Transports::recorded();
+    transports.gobby = run_text_probe(dir.path());
+    transports.cli_daemon_url = Some(TARGET_URL.to_owned());
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let observed = observe(&case, home.path(), &window, &transports)
+        .await
+        .expect("observe");
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "the replayed run's home, daemon port and ids are not aliased before the comparison: \
+         {replay:?}\nobserved: {}",
+        observed.response
+    );
+}
