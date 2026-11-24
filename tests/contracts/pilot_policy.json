@@ -1298,7 +1298,8 @@
       "a1_runtime_handshake_renewal_ok"
     ],
     "gobby_ix_": [
-      "a1_runtime_handshake_operator_ok"
+      "a1_runtime_handshake_operator_ok",
+      "tasks_mcp_land_commit_ok"
     ],
     "gobby_mnt_": [
       "a1_runtime_handshake_maintenance_ok"
@@ -1589,7 +1590,8 @@
         "a1_runtime_handshake_renewal_ok",
         "a1_runtime_handshake_tool_ok",
         "a1_runtime_principal_issuance_ok",
-        "a1_runtime_principal_rotation_ok"
+        "a1_runtime_principal_rotation_ok",
+        "tasks_mcp_land_commit_ok"
       ],
       "handling": "scope",
       "scope": "run"
@@ -1620,7 +1622,8 @@
         "tasks_*_foreign_project*",
         "tasks_*_cross_project*",
         "tasks_mcp_list_cross_project_tasks_ok",
-        "tasks_ops_reindex_tasks_all_projects"
+        "tasks_ops_reindex_tasks_all_projects",
+        "tasks_mcp_land_commit_session_required"
       ],
       "handling": "case_project_exempt"
     }
