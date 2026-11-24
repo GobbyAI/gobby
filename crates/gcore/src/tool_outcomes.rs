@@ -10,13 +10,57 @@
 //! event it was given, [`normalize_tool_outcome`] returns those fields as
 //! [`OutcomeWrites`] for the caller to apply.
 //!
-//! This revision is the signature-level shape only. Every function answers
-//! [`UNPORTED_PROVENANCE`] until the port lands.
+//! Native answers where Python's differ:
+//! - JSON text that `serde_json` cannot parse, including nesting past its recursion
+//!   limit, is "not a container" (Python raises `RecursionError` on very deep text);
+//! - a null `isError` falls through to `is_error`, and the signal names the field that
+//!   supplied the bool;
+//! - `NaN`, `Infinity` and `-Infinity` are not JSON numbers, so text holding them is
+//!   "not a container";
+//! - an integer exit code outside `i64` still decides the outcome, but the outcome
+//!   carries no exit code;
+//! - a canonical status whose `provenance` is truthy but not a string takes the path,
+//!   not Python's `str()` of the value.
 
 use serde_json::{Map, Value};
 
-/// Provenance every function of this revision answers, which no real outcome carries.
-pub const UNPORTED_PROVENANCE: &str = "tool_outcomes.unported";
+const EXIT_CODE_FIELDS: [&str; 3] = ["exitCode", "exit_code", "returncode"];
+const FAILURE_STATUSES: [&str; 3] = ["error", "failed", "failure"];
+const SUCCESS_STATUSES: [&str; 3] = ["ok", "succeeded", "success"];
+const TERMINAL_ONLY_STATUSES: [&str; 6] = [
+    "complete",
+    "completed",
+    "inprogress",
+    "in_progress",
+    "pending",
+    "running",
+];
+const OUTPUT_WRAPPER_FIELDS: [&str; 8] = [
+    "structuredContent",
+    "structured_content",
+    "result",
+    "content",
+    "contentItems",
+    "content_items",
+    "output",
+    "value",
+];
+const CONTENT_TEXT_FIELDS: [&str; 2] = ["text", "content"];
+const TEXT_BLOCK_TYPES: [&str; 3] = ["text", "inputtext", "input_text"];
+const WRAPPER_TOOL_NAMES: [&str; 4] = ["exec", "functions.exec", "wait", "functions.wait"];
+const OUTPUT_FIELDS: [&str; 4] = [
+    "tool_output",
+    "tool_result",
+    "tool_response",
+    "contentItems",
+];
+const TOOL_NAME_FIELDS: [&str; 3] = ["_original_tool_name", "original_tool_name", "tool_name"];
+const MAX_OUTCOME_DEPTH: usize = 10;
+const PROVIDER_CONTRACT: &str = "provider_contract";
+const DEFAULT_EXPLICIT_PROVENANCE: &str = "adapter.explicit_tool_outcome";
+const HOOK_EVENT_PROVENANCE: &str = "hook_event.metadata.is_failure";
+/// 2^63: the smallest magnitude an `f64` integer outside `i64` can have.
+const I64_MAGNITUDE: f64 = 9_223_372_036_854_775_808.0;
 
 /// Canonical tool execution state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +71,27 @@ pub enum ToolOutcomeStatus {
     Failed,
     /// `"unknown"`.
     Unknown,
+}
+
+impl ToolOutcomeStatus {
+    /// The wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The status a wire value names exactly, case included.
+    fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
 }
 
 /// Machine-derived tool outcome plus its strongest source signal.
@@ -41,20 +106,44 @@ pub struct ToolOutcome {
 }
 
 impl ToolOutcome {
+    fn new(status: ToolOutcomeStatus, provenance: Option<String>) -> Self {
+        Self {
+            status,
+            exit_code: None,
+            provenance,
+        }
+    }
+
     /// `Some(true)` for succeeded, `Some(false)` for failed, `None` for unknown.
     pub fn succeeded(&self) -> Option<bool> {
-        None
+        match self.status {
+            ToolOutcomeStatus::Succeeded => Some(true),
+            ToolOutcomeStatus::Failed => Some(false),
+            ToolOutcomeStatus::Unknown => None,
+        }
     }
 
     /// The stored form, Python's `ToolOutcome.to_dict`: `status`, then `exit_code` and
     /// `provenance` only when present.
     pub fn to_value(&self) -> Value {
-        Value::Null
+        let mut stored = Map::new();
+        stored.insert("status".into(), self.status.as_str().into());
+        if let Some(code) = self.exit_code {
+            stored.insert("exit_code".into(), code.into());
+        }
+        if let Some(provenance) = &self.provenance {
+            stored.insert("provenance".into(), provenance.as_str().into());
+        }
+        Value::Object(stored)
     }
 
     /// The replay form, Python's `dataclasses.asdict`: all three keys, absent ones null.
     pub fn to_replay_value(&self) -> Value {
-        Value::Null
+        serde_json::json!({
+            "status": self.status.as_str(),
+            "exit_code": self.exit_code,
+            "provenance": self.provenance,
+        })
     }
 }
 
@@ -69,7 +158,14 @@ pub struct OutcomeWrites {
 
 impl OutcomeWrites {
     /// Write these fields into `data`, as Python's mutating call does.
-    pub fn apply(&self, _data: &mut Map<String, Value>) {}
+    pub fn apply(&self, data: &mut Map<String, Value>) {
+        if self.provider_contract_trust {
+            data.insert("_tool_outcome_trust".into(), PROVIDER_CONTRACT.into());
+        }
+        if let Some(outcome) = &self.tool_outcome {
+            data.insert("tool_outcome".into(), outcome.clone());
+        }
+    }
 }
 
 /// The outcome of [`normalize_tool_outcome`] and the fields it writes.
@@ -81,38 +177,518 @@ pub struct NormalizedOutcome {
     pub writes: OutcomeWrites,
 }
 
-fn unported() -> ToolOutcome {
+/// Signal strength, strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Trust {
+    ProviderContract,
+    DirectResult,
+    NestedResult,
+}
+
+/// A JSON integer that is not a bool: within `i64`, or beyond it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitCode {
+    Code(i64),
+    OutOfRange,
+}
+
+impl ExitCode {
+    fn code(self) -> Option<i64> {
+        match self {
+            Self::Code(code) => Some(code),
+            Self::OutOfRange => None,
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self == Self::Code(0)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Signal {
+    succeeded: bool,
+    provenance: String,
+    trust: Trust,
+    exit_code: Option<ExitCode>,
+}
+
+impl Signal {
+    fn new(succeeded: bool, provenance: String, trust: Trust) -> Self {
+        Self {
+            succeeded,
+            provenance,
+            trust,
+            exit_code: None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Signals {
+    found: Vec<Signal>,
+    /// The first terminal-only status seen, used when no signal decides.
+    unknown_provenance: Option<String>,
+}
+
+fn is_python_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// Python's `str.strip()`: Unicode whitespace plus U+001C to U+001F.
+fn python_strip(value: &str) -> &str {
+    value.trim_matches(is_python_space)
+}
+
+/// A JSON integer as Python reads one. `serde_json` reads integer text beyond u64 or
+/// below i64 as an `f64`, so an integral `f64` of at least 2^63 in magnitude is such
+/// an integer; any other `f64` is a Python float.
+fn integer(value: &Value) -> Option<ExitCode> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+    if let Some(code) = number.as_i64() {
+        return Some(ExitCode::Code(code));
+    }
+    if number.is_u64() {
+        return Some(ExitCode::OutOfRange);
+    }
+    number
+        .as_f64()
+        .filter(|float| float.fract() == 0.0 && float.abs() >= I64_MAGNITUDE)
+        .map(|_| ExitCode::OutOfRange)
+}
+
+/// `isError`, or `is_error` when `isError` is absent or null, with the field's name.
+fn is_error_alias(value: &Map<String, Value>) -> Option<(&'static str, &Value)> {
+    match value.get("isError") {
+        Some(camel) if !camel.is_null() => Some(("isError", camel)),
+        _ => value.get("is_error").map(|snake| ("is_error", snake)),
+    }
+}
+
+fn normalized_tool_name(data: &Map<String, Value>) -> String {
+    TOOL_NAME_FIELDS
+        .iter()
+        .find_map(|field| {
+            data.get(*field)
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+        })
+        .map(|name| python_strip(name).to_lowercase())
+        .unwrap_or_default()
+}
+
+/// A JSON object or array held in a string. Any parse failure is "not a container".
+fn parse_json_container(value: &Value) -> Option<Value> {
+    let stripped = python_strip(value.as_str()?);
+    if !stripped.starts_with(['[', '{']) {
+        return None;
+    }
+    serde_json::from_str::<Value>(stripped)
+        .ok()
+        .filter(|parsed| parsed.is_object() || parsed.is_array())
+}
+
+fn canonical_signal(value: &Map<String, Value>, path: &str, trust: Trust) -> Option<Signal> {
+    let status = python_strip(value.get("status")?.as_str()?).to_lowercase();
+    let succeeded = match status.as_str() {
+        "succeeded" => true,
+        "failed" => false,
+        _ => return None,
+    };
+    let provenance = value
+        .get("provenance")
+        .and_then(Value::as_str)
+        .filter(|provenance| !provenance.is_empty())
+        .map_or_else(|| format!("{path}.status"), str::to_string);
+    Some(Signal::new(succeeded, provenance, trust))
+}
+
+fn collect_mapping_signals(
+    value: &Map<String, Value>,
+    path: &str,
+    signals: &mut Signals,
+    trust: Trust,
+) {
+    if let Some(mut canonical) = canonical_signal(value, path, trust) {
+        canonical.exit_code = value.get("exit_code").and_then(integer);
+        signals.found.push(canonical);
+    }
+
+    for field in EXIT_CODE_FIELDS {
+        if let Some(code) = value.get(field).and_then(integer) {
+            let mut signal = Signal::new(code.is_zero(), format!("{path}.{field}"), trust);
+            signal.exit_code = Some(code);
+            signals.found.push(signal);
+            break;
+        }
+    }
+
+    if let Some((field, Value::Bool(is_error))) = is_error_alias(value) {
+        signals
+            .found
+            .push(Signal::new(!is_error, format!("{path}.{field}"), trust));
+    }
+
+    if let Some(Value::Bool(success)) = value.get("success") {
+        signals
+            .found
+            .push(Signal::new(*success, format!("{path}.success"), trust));
+    }
+
+    if let Some(Value::String(status)) = value.get("status") {
+        let normalized = python_strip(status).to_lowercase();
+        let status = normalized.as_str();
+        if FAILURE_STATUSES.contains(&status) {
+            signals
+                .found
+                .push(Signal::new(false, format!("{path}.status"), trust));
+        } else if SUCCESS_STATUSES.contains(&status) {
+            signals
+                .found
+                .push(Signal::new(true, format!("{path}.status"), trust));
+        } else if TERMINAL_ONLY_STATUSES.contains(&status) && signals.unknown_provenance.is_none() {
+            signals.unknown_provenance = Some(format!("{path}.status:{status}"));
+        }
+    }
+}
+
+fn collect_output_signals(
+    value: &Value,
+    path: &str,
+    signals: &mut Signals,
+    trust: Trust,
+    depth: usize,
+) {
+    if depth >= MAX_OUTCOME_DEPTH {
+        return;
+    }
+
+    if let Some(parsed) = parse_json_container(value) {
+        collect_output_signals(&parsed, &format!("{path}.json"), signals, trust, depth + 1);
+        return;
+    }
+
+    match value {
+        Value::Object(map) => {
+            collect_mapping_signals(map, path, signals, trust);
+            for field in OUTPUT_WRAPPER_FIELDS {
+                if let Some(nested) = map.get(field).filter(|nested| !nested.is_null()) {
+                    collect_output_signals(
+                        nested,
+                        &format!("{path}.{field}"),
+                        signals,
+                        Trust::NestedResult,
+                        depth + 1,
+                    );
+                }
+            }
+            let is_text_block = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|block_type| {
+                    TEXT_BLOCK_TYPES.contains(&block_type.to_lowercase().as_str())
+                });
+            if is_text_block
+                && let Some((field, text)) = CONTENT_TEXT_FIELDS
+                    .iter()
+                    .find_map(|field| map.get(*field).map(|text| (*field, text)))
+            {
+                collect_output_signals(
+                    text,
+                    &format!("{path}.{field}"),
+                    signals,
+                    Trust::NestedResult,
+                    depth + 1,
+                );
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_output_signals(
+                    item,
+                    &format!("{path}[{index}]"),
+                    signals,
+                    Trust::NestedResult,
+                    depth + 1,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The signal of the strongest trust with this direction, preferring one with an exit
+/// code.
+fn deciding(signals: &[Signal], trust: Trust, succeeded: bool) -> Option<&Signal> {
+    let mut matching = signals
+        .iter()
+        .filter(|signal| signal.trust == trust && signal.succeeded == succeeded);
+    let first = matching.clone().next();
+    matching.find(|signal| signal.exit_code.is_some()).or(first)
+}
+
+fn resolve_outcome(signals: &Signals) -> ToolOutcome {
+    let Some(strongest) = signals.found.iter().map(|signal| signal.trust).min() else {
+        return ToolOutcome::new(
+            ToolOutcomeStatus::Unknown,
+            signals.unknown_provenance.clone(),
+        );
+    };
+    let failed = deciding(&signals.found, strongest, false);
+    let succeeded = deciding(&signals.found, strongest, true);
+    let (status, signal) = match (failed, succeeded) {
+        (Some(failed), Some(succeeded)) => {
+            return ToolOutcome::new(
+                ToolOutcomeStatus::Unknown,
+                Some(format!(
+                    "conflicting_outcomes:{}|{}",
+                    failed.provenance, succeeded.provenance
+                )),
+            );
+        }
+        (Some(failed), None) => (ToolOutcomeStatus::Failed, failed),
+        (None, Some(succeeded)) => (ToolOutcomeStatus::Succeeded, succeeded),
+        (None, None) => unreachable!("the strongest trust comes from a signal"),
+    };
     ToolOutcome {
-        status: ToolOutcomeStatus::Unknown,
-        exit_code: None,
-        provenance: Some(UNPORTED_PROVENANCE.to_string()),
+        status,
+        exit_code: signal.exit_code.and_then(ExitCode::code),
+        provenance: Some(signal.provenance.clone()),
     }
 }
 
 /// Derive a canonical outcome from an event's structured result fields.
+///
+/// An empty `provenance` counts as none, as Python's `provenance or ...` does.
 pub fn normalize_tool_outcome(
-    _data: &Map<String, Value>,
-    _explicit_success: Option<bool>,
-    _provenance: Option<&str>,
+    data: &Map<String, Value>,
+    explicit_success: Option<bool>,
+    provenance: Option<&str>,
 ) -> NormalizedOutcome {
-    NormalizedOutcome {
-        outcome: unported(),
-        writes: OutcomeWrites::default(),
+    let mut signals = Signals::default();
+    let mut writes = OutcomeWrites::default();
+
+    if let Some(Value::Object(existing)) = data.get("tool_outcome") {
+        if data.get("_tool_outcome_locked") == Some(&Value::Bool(true)) {
+            return NormalizedOutcome {
+                outcome: outcome_from_map(data),
+                writes,
+            };
+        }
+        let trust =
+            if data.get("_tool_outcome_trust").and_then(Value::as_str) == Some(PROVIDER_CONTRACT) {
+                Trust::ProviderContract
+            } else {
+                Trust::DirectResult
+            };
+        collect_mapping_signals(existing, "tool_outcome", &mut signals, trust);
+    }
+
+    let tool_name = normalized_tool_name(data);
+    let wrapper_tool = WRAPPER_TOOL_NAMES.contains(&tool_name.as_str());
+    let event_start = signals.found.len();
+    collect_mapping_signals(data, "event", &mut signals, Trust::DirectResult);
+    if wrapper_tool {
+        // A wrapper's own success says nothing about the wrapped call; keep failures.
+        let event_signals = signals.found.split_off(event_start);
+        signals
+            .found
+            .extend(event_signals.into_iter().filter(|signal| !signal.succeeded));
+    }
+
+    let output = OUTPUT_FIELDS.iter().find_map(|field| {
+        data.get(*field)
+            .filter(|value| !value.is_null())
+            .map(|value| (*field, value))
+    });
+    if let Some((field, value)) = output {
+        let trust = if wrapper_tool {
+            Trust::NestedResult
+        } else {
+            Trust::DirectResult
+        };
+        collect_output_signals(value, field, &mut signals, trust, 0);
+    }
+
+    let base_provenance = provenance
+        .filter(|provenance| !provenance.is_empty())
+        .unwrap_or(DEFAULT_EXPLICIT_PROVENANCE);
+    let mut explicit_success = explicit_success;
+    let mut explicit_provenance = base_provenance.to_string();
+    // A successful provider hook proves transport completion. Gobby MCP tools can still
+    // return a failed semantic payload. Third-party domain data does not follow Gobby's
+    // result contract (a query can return failed jobs).
+    if explicit_success == Some(true)
+        && let Some((_, value)) = output
+        && (tool_name == "call_tool" || tool_name.starts_with("mcp__gobby__"))
+        && classify_raw_tool_result(value).succeeded() == Some(false)
+    {
+        explicit_success = Some(false);
+        explicit_provenance = format!("{base_provenance}.mcp_payload_failure");
+    }
+
+    if let Some(explicit) = explicit_success {
+        let matching_exit = signals
+            .found
+            .iter()
+            .find(|signal| signal.succeeded == explicit && signal.exit_code.is_some())
+            .and_then(|signal| signal.exit_code);
+        let mut signal = Signal::new(explicit, explicit_provenance, Trust::ProviderContract);
+        signal.exit_code = matching_exit;
+        signals.found.push(signal);
+        writes.provider_contract_trust = true;
+    }
+
+    let outcome = resolve_outcome(&signals);
+    writes.tool_outcome = Some(outcome.to_value());
+    NormalizedOutcome { outcome, writes }
+}
+
+/// An error field is present; absent, null, `""` and `{}` are a plain field.
+fn reports_error(payload: &Map<String, Value>) -> bool {
+    match payload.get("error") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Success false, `isError` true or a present error, unless success is explicitly true.
+fn reports_failure(payload: &Value) -> bool {
+    let Value::Object(payload) = payload else {
+        return false;
+    };
+    let success = payload.get("success");
+    success != Some(&Value::Bool(true))
+        && (success == Some(&Value::Bool(false))
+            || is_error_alias(payload).is_some_and(|(_, value)| value == &Value::Bool(true))
+            || reports_error(payload))
+}
+
+/// Whether the structuredContent, or the single JSON text block, of an MCP wrapper
+/// reports a failure.
+fn wrapped_body_fails(output: &Map<String, Value>) -> bool {
+    let body = output
+        .get("structuredContent")
+        .or_else(|| output.get("structured_content"));
+    if let Some(body @ Value::Object(_)) = body {
+        return reports_failure(body);
+    }
+    let is_wrapper = output.contains_key("isError") || output.contains_key("is_error");
+    match output.get("content") {
+        Some(Value::Array(blocks)) if is_wrapper && blocks.len() == 1 => blocks[0]
+            .as_object()
+            .and_then(|block| block.get("text"))
+            .and_then(parse_json_container)
+            .is_some_and(|body| reports_failure(&body)),
+        _ => false,
     }
 }
 
 /// Classify a proxy result through the canonical structured authority. JSON null is a
 /// missing result.
-pub fn classify_raw_tool_result(_result: &Value) -> ToolOutcome {
-    unported()
+pub fn classify_raw_tool_result(result: &Value) -> ToolOutcome {
+    if result.is_null() {
+        return ToolOutcome::new(ToolOutcomeStatus::Failed, Some("raw_result.missing".into()));
+    }
+
+    // An explicit success flag is authoritative either way. Without one, any explicit
+    // failure, at the top level or in a wrapper's body, wins over success signals beside
+    // it (for example exit_code 0 or isError false).
+    let object = result.as_object();
+    let explicit_success =
+        object.is_some_and(|output| output.get("success") == Some(&Value::Bool(true)));
+    if let Some(output) = object
+        && !explicit_success
+    {
+        let failure = if output.get("success") == Some(&Value::Bool(false)) {
+            Some("raw_result.success")
+        } else if reports_error(output) {
+            Some("raw_result.error")
+        } else if wrapped_body_fails(output) {
+            Some("raw_result.wrapped_failure")
+        } else {
+            None
+        };
+        if let Some(provenance) = failure {
+            return ToolOutcome::new(ToolOutcomeStatus::Failed, Some(provenance.into()));
+        }
+    }
+
+    let mut data = Map::new();
+    data.insert("tool_output".into(), result.clone());
+    let outcome = normalize_tool_outcome(&data, None, None).outcome;
+    if outcome.status != ToolOutcomeStatus::Unknown {
+        return outcome;
+    }
+    // Conflicting signals carry an explicit failure, which wins over any success except
+    // an explicit success flag.
+    if !explicit_success
+        && outcome
+            .provenance
+            .as_deref()
+            .is_some_and(|provenance| provenance.starts_with("conflicting_outcomes:"))
+    {
+        return ToolOutcome::new(ToolOutcomeStatus::Failed, outcome.provenance);
+    }
+
+    // Internal tools routinely return payload mappings without a success flag, while
+    // external SDKs may return plain strings. Reaching a non-null result with no
+    // structural failure signal is the established success contract.
+    ToolOutcome::new(
+        ToolOutcomeStatus::Succeeded,
+        Some("raw_result.default_success".into()),
+    )
+}
+
+fn outcome_from_map(data: &Map<String, Value>) -> ToolOutcome {
+    let unknown = ToolOutcome::new(ToolOutcomeStatus::Unknown, None);
+    let Some(Value::Object(stored)) = data.get("tool_outcome") else {
+        return unknown;
+    };
+    let Some(status) = stored
+        .get("status")
+        .and_then(Value::as_str)
+        .and_then(ToolOutcomeStatus::from_wire)
+    else {
+        return unknown;
+    };
+    ToolOutcome {
+        status,
+        exit_code: stored
+            .get("exit_code")
+            .and_then(integer)
+            .and_then(ExitCode::code),
+        provenance: stored
+            .get("provenance")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
 }
 
 /// Read a normalized outcome from an event, failing closed to unknown.
-pub fn tool_outcome_from_data(_data: &Value) -> ToolOutcome {
-    unported()
+pub fn tool_outcome_from_data(data: &Value) -> ToolOutcome {
+    match data {
+        Value::Object(map) => outcome_from_map(map),
+        _ => ToolOutcome::new(ToolOutcomeStatus::Unknown, None),
+    }
 }
 
 /// The canonical outcome of an after-tool event, read without writing the event.
-pub fn hook_event_tool_outcome(_data: &Value, _metadata: &Value) -> ToolOutcome {
-    unported()
+///
+/// A provider failure is authoritative. Provider success proves transport completion;
+/// Gobby MCP payload failure can still make the semantic call fail. Other result-body
+/// signals, including a stale `is_error`, stay subordinate.
+pub fn hook_event_tool_outcome(data: &Value, metadata: &Value) -> ToolOutcome {
+    let explicit_success = metadata
+        .get("is_failure")
+        .and_then(Value::as_bool)
+        .map(|is_failure| !is_failure);
+    let empty = Map::new();
+    let data = data.as_object().unwrap_or(&empty);
+    let provenance = explicit_success.map(|_| HOOK_EVENT_PROVENANCE);
+    normalize_tool_outcome(data, explicit_success, provenance).outcome
 }
