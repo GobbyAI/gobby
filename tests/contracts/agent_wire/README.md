@@ -33,7 +33,10 @@ Every credential on the wire and in argv is masked before a capture is written:
 - in every other string, an argv element and an unparsed line included, `loader.mask_text`
   turns a credential shape (the shapes of `tests/contracts/comms/credential_scan.py` and an
   `sk-` key) and a named credential value (`"apiKey": "..."`, `api_key=...`, `--api-key=...`)
-  into `@CREDENTIAL@`;
+  into `@CREDENTIAL@`. A quoted assignment value (`api_key="..."` or `api_key='...'`, as a
+  TOML `-c` override carries it, or `api_key=\"...\"` inside JSON text) keeps its quotes and
+  only the value between them is masked, as in `api_key="@CREDENTIAL@"`; an unterminated
+  opening quote is masked with the rest of its token;
 - an argv element after a credential flag (`--api-key <value>`) becomes `@CREDENTIAL@`.
 
 A stdin line that is not a JSON object is recorded as `{"@unparsed@": "<the line, masked>"}`.

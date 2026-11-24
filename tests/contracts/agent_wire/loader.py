@@ -101,7 +101,20 @@ _CREDENTIAL_NAME = r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?s
 # ``"<name>": "<value>"`` inside text that did not parse as JSON (or a JSON argv element).
 _CREDENTIAL_MEMBER = re.compile(rf'(?i)("{_CREDENTIAL_NAME}"\s*:\s*")(?:[^"\\]|\\.)*(")')
 # ``<name>=<value>``, ``--<name>=<value>`` and dotted config keys such as ``a.b.api_key=<value>``.
-_CREDENTIAL_ASSIGNMENT = re.compile(rf"(?i)(\b[\w.-]*{_CREDENTIAL_NAME}=)[^\s\"'&;,]+")
+# The value may be quoted as a TOML ``-c`` override is (``api_key="<value>"``, ``'<value>'``, or
+# ``\"<value>\"`` inside JSON text); the quotes stay and only the value between them is masked.
+# An unterminated opening quote is masked with the rest of its token.
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    rf"(?i)(\b[\w.-]*{_CREDENTIAL_NAME}=)"
+    r"(?:(\\\")(?:(?!\\\").)+\\\"|(\")(?:[^\"\\]|\\.)+\"|(')[^']+'|(?:\\?[\"'])?[^\s\"'&;,]+)"
+)
+
+
+def _mask_assignment(match: re.Match[str]) -> str:
+    quote = match.group(2) or match.group(3) or match.group(4) or ""
+    return f"{match.group(1)}{quote}{CREDENTIAL_MASK}{quote}"
+
+
 # A flag whose next argv element is a credential, such as ``--api-key <value>``.
 _CREDENTIAL_FLAG = re.compile(rf"(?i)^--?[\w.-]*{_CREDENTIAL_NAME}$")
 # The Claude SDK's control request id: ``req_<counter>_<4 random bytes as hex>``.
@@ -335,7 +348,7 @@ def mask_text(text: str) -> str:
     for shape in _SHAPE_MASKS:
         text = shape.sub(CREDENTIAL_MASK, text)
     text = _CREDENTIAL_MEMBER.sub(rf"\g<1>{CREDENTIAL_MASK}\g<2>", text)
-    return _CREDENTIAL_ASSIGNMENT.sub(rf"\g<1>{CREDENTIAL_MASK}", text)
+    return _CREDENTIAL_ASSIGNMENT.sub(_mask_assignment, text)
 
 
 def mask_argv(argv: Sequence[str]) -> list[str]:

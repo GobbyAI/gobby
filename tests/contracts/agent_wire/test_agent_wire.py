@@ -263,6 +263,8 @@ CREDENTIAL_ARGVS = (
     (["codex", "--api-key", "argv-flag-secret", "app-server"], 2),
     (["codex", "--api-key=argv-inline-secret", "app-server"], 1),
     (["codex", "-c", "model_providers.wire.api_key=argv-config-secret", "app-server"], 2),
+    (["codex", "-c", 'model_providers.wire.api_key="argv-double-secret"', "app-server"], 2),
+    (["codex", "-c", "model_providers.wire.api_key='argv-single-secret'", "app-server"], 2),
     (["codex", "--profile", "sk-argvShapedSecret0001", "app-server"], 2),
     (["claude", "--mcp-config", '{"apiKey": "argv-json-secret"}'], 2),
 )
@@ -293,6 +295,40 @@ def test_mask_credentials_masks_an_unparsed_line() -> None:
     fixture["lines"][0] = {"dir": "stdin", "json": {loader.UNPARSED_KEY: raw}}
     problems = loader.fixture_problems(fixture)
     assert any("lines[0]" in line for line in problems), f"not refused: {problems}"
+
+
+# A quoted assignment keeps its quotes, and only the quoted value is masked.
+QUOTED_ASSIGNMENTS = (
+    ('api_key="wire-double secret"', f'api_key="{loader.CREDENTIAL_MASK}"'),
+    ("api_key='wire-single secret'", f"api_key='{loader.CREDENTIAL_MASK}'"),
+    (r'password="wire \"escaped\" secret"', f'password="{loader.CREDENTIAL_MASK}"'),
+    (r"api_key=\"wire-json-secret\"", rf"api_key=\"{loader.CREDENTIAL_MASK}\""),
+    ('api_key="wire-unterminated-secret', f"api_key={loader.CREDENTIAL_MASK}"),
+)
+
+
+@pytest.mark.parametrize(("raw", "expected"), QUOTED_ASSIGNMENTS)
+def test_mask_text_masks_a_quoted_credential_assignment(raw: str, expected: str) -> None:
+    text = f"config {raw} done"
+    assert loader.mask_text(text) == f"config {expected} done"
+    assert loader.mask_text(loader.mask_text(text)) == loader.mask_text(text)
+    fixture = _synthetic_fixture()
+    fixture["lines"][0] = {"dir": "stdin", "json": {loader.UNPARSED_KEY: text}}
+    problems = loader.fixture_problems(fixture)
+    assert any("lines[0]" in line for line in problems), f"not refused: {problems}"
+    assert not any("secret" in line for line in problems), "a problem repeats the credential"
+    fixture["lines"][0]["json"] = loader.mask_credentials(fixture["lines"][0]["json"])
+    assert loader.fixture_problems(fixture) == []
+
+
+def test_mask_argv_keeps_the_quotes_of_a_quoted_config_override() -> None:
+    argv = ["codex", "-c", 'model_providers.wire.api_key="quoted-secret"', "app-server"]
+    assert loader.mask_argv(argv) == [
+        "codex",
+        "-c",
+        f'model_providers.wire.api_key="{loader.CREDENTIAL_MASK}"',
+        "app-server",
+    ]
 
 
 def test_mask_credentials_replaces_the_codex_login_api_key() -> None:
