@@ -115,6 +115,8 @@ async fn replay_terminal_fixture(payload: &[u8]) -> Result<TerminalReplay, Strin
     super::read_until_close(&mut stream, &mut received)
         .await
         .map_err(|error| error.to_string())?;
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(stream);
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
         .map_err(|_| "the backend capture timed out".to_owned())?

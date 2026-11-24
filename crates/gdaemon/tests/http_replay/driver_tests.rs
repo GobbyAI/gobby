@@ -216,6 +216,11 @@ async fn a_late_ws_frame_after_the_reply_is_observed_and_is_a_diff() {
         Some(3),
         "the recording's two frames and the late frame"
     );
+    assert_eq!(
+        observed.response[2],
+        json!(r#"{"type":"late"}"#),
+        "the late frame comes last"
+    );
     let replay = classify(&case, &no_waivers(), &observed, &open_window()).expect("classify");
     assert!(matches!(replay, Replay::Diff { .. }), "{replay:?}");
 }
@@ -239,6 +244,11 @@ async fn a_frame_the_peer_sends_before_its_close_is_observed_after_a_quiet_gap()
         observed.response.as_array().map(Vec::len),
         Some(3),
         "a frame sent before the peer's close is missed after {LATE_GAP:?} of quiet"
+    );
+    assert_eq!(
+        observed.response[2],
+        json!(r#"{"type":"late"}"#),
+        "the late frame comes last"
     );
 }
 

@@ -221,19 +221,18 @@ pub async fn assert_never_dialed(count: &AtomicUsize, window: Duration) {
     }
 }
 
-/// The quiet window a WS backend waits for, after its reply, before it reports the client leg.
-const CLIENT_QUIET: Duration = Duration::from_millis(200);
-
 /// What a raw WS backend saw: its upgrade request head, then every client byte after the head
-/// through the end of the client leg or its quiet window.
+/// through the end of the client leg.
 pub struct WsCapture {
     pub request_head: String,
     pub received: Vec<u8>,
 }
 
 /// A raw WebSocket backend for one connection. It answers the upgrade with 101 and
-/// `permessage-deflate`, reads `expect_len` bytes, writes `reply`, then reads on until the client
-/// leg ends, goes quiet for [`CLIENT_QUIET`], or [`TIMEOUT`] passes, and reports every byte it read.
+/// `permessage-deflate`, reads `expect_len` bytes, writes `reply` and its end of stream, then reads
+/// on until the client leg ends and reports every byte it read. The client ends its leg by closing
+/// its side, so a caller closes its client before it awaits the capture. A leg still open after
+/// [`TIMEOUT`] is reported as nothing: the capture's sender is dropped, never sent a partial leg.
 pub async fn ws_backend(
     expect_len: usize,
     reply: Vec<u8>,
@@ -259,20 +258,20 @@ pub async fn ws_backend(
         }
         stream.write_all(&reply).await.expect("write reply");
         // The stub's end of stream goes out with its reply. Client bytes that still arrive after
-        // it are part of the client leg. A timeout, an end of stream or a read error ends the leg;
-        // the bytes read so far are still reported.
+        // it are part of the client leg, however late they come. The client's end of stream or a
+        // read error ends the leg; a leg still open at the deadline sends no capture.
         let _ = stream.shutdown().await;
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
+        let read_leg = async {
             let mut chunk = [0_u8; 4096];
-            match tokio::time::timeout(CLIENT_QUIET.min(remaining), stream.read(&mut chunk)).await {
-                Ok(Ok(read)) if read > 0 => received.extend_from_slice(&chunk[..read]),
-                _ => break,
+            while let Ok(read) = stream.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                received.extend_from_slice(&chunk[..read]);
             }
+        };
+        if tokio::time::timeout(TIMEOUT, read_leg).await.is_err() {
+            return;
         }
         let _ = done.send(WsCapture {
             request_head,

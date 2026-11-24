@@ -389,13 +389,15 @@ async fn observe_ws(
         .map_err(DriverError::Io)?;
     }
     read_until_close(&mut stream, &mut received).await?;
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(stream);
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
         .map_err(|_| shape("the WS backend did not report its client leg"))?
-        .map_err(|_| shape("the WS backend's capture was dropped"))?;
-    // The backend's capture holds the client bytes it read up to the end of the client leg or its
-    // quiet window. A rewritten invocation, or a frame the client sent after the reply that arrived
-    // inside that window, is a failed replay.
+        .map_err(|_| shape("the WS backend's client leg did not end, or its capture failed"))?;
+    // The backend's capture holds every client byte it read up to the end of the client leg. A
+    // rewritten invocation, or a frame the client sent after the reply however late, is a failed
+    // replay.
     if capture.received != client {
         return Err(shape("client leg changed the invocation frames"));
     }

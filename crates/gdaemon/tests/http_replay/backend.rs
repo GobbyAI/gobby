@@ -195,7 +195,7 @@ pub async fn stub_target_task() -> (SocketAddr, Seen, JoinHandle<()>) {
 
 /// A relay between the front door and a WS stub. It forwards the upgrade head unchanged, passes
 /// each later client chunk through `rewrite_client`, and after the stub's end of stream waits
-/// briefly and writes `late_reply` to the client.
+/// `late_delay` and writes `late_reply` to the client.
 #[derive(Debug, Clone, Default)]
 pub struct WsHop {
     /// Rewrites each client chunk after the upgrade head. `None` forwards the client bytes as sent.
@@ -213,7 +213,8 @@ const LATE_DELAY: Duration = Duration::from_millis(50);
 /// Starts a hop to `backend` for one connection and returns the address the front door should
 /// dial instead. The upgrade head crosses unchanged; the client bytes after it pass through
 /// `rewrite_client` chunk by chunk; the backend's bytes cross unchanged, and `late_reply` follows
-/// them after the backend's end of stream and [`LATE_DELAY`], before the client leg closes.
+/// them after the backend's end of stream and the hop's `late_delay` ([`LATE_DELAY`] when it is
+/// `None`), before the client leg closes.
 pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hop");
     let addr = listener.local_addr().expect("hop addr");

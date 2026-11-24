@@ -16,6 +16,8 @@ from pathlib import Path
 
 import psutil
 
+from gobby.terminals.host_protocol import read_pidfile, write_pidfile
+
 DEFAULT_TIMEOUT_SECONDS = 20.0
 POLL_SECONDS = 0.05
 REAP_SECONDS = 1.0
@@ -92,12 +94,55 @@ def _stop_group(root: psutil.Process, *, timeout: float) -> None:
         pass
 
 
-def stop_run_hosts(socket_dir: Path, run_root: Path) -> None:
+def stop_run_hosts(
+    socket_dir: Path, run_root: Path, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+) -> None:
     """Stop every gterm host serving ``socket_dir`` for the stopped daemon run in ``run_root``.
 
     ``run_root`` is the working directory the daemon was started in, which its runner and
-    every process the runner forks inherit.
+    every process the runner forks inherit. A host can only be started by such a process, so
+    the stop drains each host serving the directory and returns as soon as no host serves it
+    and no process has its working directory under the run root, instead of waiting out a
+    fixed settle. A process of the run still alive after ``timeout`` raises.
     """
     from tests.e2e import conftest as e2e
 
-    e2e.stop_terminal_host(socket_dir)
+    served = socket_dir.resolve()
+    root = run_root.resolve()
+    deadline = time.monotonic() + timeout
+    while True:
+        hosts = e2e._hosts_serving(served)
+        if hosts:
+            # The spawner can die between starting the host and recording its pid.
+            if read_pidfile(served) not in hosts:
+                write_pidfile(served, hosts[0])
+            e2e._drain_terminal_host(served)
+            if survivors := set(e2e._hosts_serving(served)) & set(hosts):
+                raise RuntimeError(f"gterm host {sorted(survivors)} survived drain of {served}")
+            continue
+        living = _run_processes(root)
+        if not living:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"processes {living} still run in {root} after {timeout:.1f} s and could start "
+                f"a host for {served}"
+            )
+        time.sleep(POLL_SECONDS)
+
+
+def _run_processes(root: Path) -> list[int]:
+    """Pids of the live processes whose working directory is ``root`` or below it.
+
+    A process whose working directory cannot be read (another user's, or one that exited or
+    turned zombie during the scan) cannot start a host for this run, so it is not counted.
+    """
+    own = os.getpid()
+    living: list[int] = []
+    for process in psutil.process_iter(["cwd"]):
+        cwd = process.info.get("cwd")
+        if not cwd or process.pid == own:
+            continue
+        if Path(cwd).resolve().is_relative_to(root):
+            living.append(process.pid)
+    return living
