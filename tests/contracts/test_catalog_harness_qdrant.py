@@ -247,3 +247,28 @@ def test_a_failed_container_removal_is_reported(
     assert ["rm", "-f", container.name] in [call[1:] for call in runner.calls], runner.calls
     assert refusal is not None, "a failed container removal was not reported"
     assert container.name in refusal, f"the report does not name the container: {refusal}"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [subprocess.TimeoutExpired(["docker", "rm"], 1.0), OSError("synthetic exec failure")],
+    ids=["timeout", "exec_failure"],
+)
+def test_a_removal_that_cannot_run_is_reported_as_the_named_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def failing(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        raise error
+
+    monkeypatch.setattr(qdrant, "_run_docker", failing)
+    container = QdrantContainer(run_token="synthetic", docker=_executable(tmp_path))
+    refusal: str | None = None
+    try:
+        container.__exit__(None, None, None)
+    except RuntimeError as raised:
+        refusal = str(raised)
+    except (OSError, subprocess.TimeoutExpired) as raw:
+        refusal = None
+        assert False, f"the removal escaped as a raw {type(raw).__name__}"
+    assert refusal is not None, "a removal that could not run was not reported"
+    assert container.name in refusal, f"the report does not name the container: {refusal}"
