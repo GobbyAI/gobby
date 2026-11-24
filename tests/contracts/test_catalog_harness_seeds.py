@@ -94,8 +94,35 @@ def test_seeds_outside_the_checkout_or_without_an_aware_mtime_are_refused(tmp_pa
     for what, (kind, body, word) in refused.items():
         refusal = _seed_refusal(partial(apply_file_seed, kind, body, checkout=checkout))
         assert refusal is not None and word in refusal, f"{what}: {refusal}"
-    left = sorted(path.name for path in tmp_path.rglob("*") if path.is_file())
+    left = _left_files(tmp_path)
     assert left == ["kept.md"], f"a refused seed left files: {left}"
+
+
+def _left_files(root: Path) -> list[str]:
+    """The names of the files and symlinks a seed left under ``root``."""
+    return sorted(path.name for path in root.rglob("*") if path.is_file())
+
+
+def _leaky_seed(checkout: Path) -> None:
+    """A seed double that leaves a dangling symlink behind before it refuses."""
+    checkout.mkdir(parents=True, exist_ok=True)
+    (checkout / "dangling.md").symlink_to("missing.md")
+    raise SeedError("a synthetic seed refusal")
+
+
+def test_the_leftover_check_sees_a_dangling_symlink_a_refused_seed_left(tmp_path: Path) -> None:
+    refusal = _seed_refusal(partial(_leaky_seed, tmp_path / "checkout"))
+    assert refusal is not None, "the leaky seed double did not refuse"
+    left = _left_files(tmp_path)
+    assert left == ["dangling.md"], f"the leftover check missed a dangling symlink: {left}"
+
+
+def test_a_pre_1970_fractional_mtime_is_set_to_the_exact_nanosecond(tmp_path: Path) -> None:
+    checkout = tmp_path / "checkout"
+    body = {"path": "old.md", "text": "synthetic\n", "mtime": "1969-12-31T23:59:59.250000+00:00"}
+    written = apply_file_seed("file", body, checkout=checkout)
+    found = os.lstat(written).st_mtime_ns
+    assert found == -750_000_000, f"the pre-1970 mtime is {found} ns, not -750000000"
 
 
 def _corpus(root: Path, *, seed: list[Any] | None = None, effects: list[Any] | None = None) -> Path:
