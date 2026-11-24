@@ -26,6 +26,7 @@ from gobby.sessions.machine_scope import (
 )
 from gobby.storage.project_checkouts import CheckoutNotFoundError
 from gobby.storage.tasks import TaskNotFoundError
+from gobby.storage.workspace_machine_scope import MachineOwnershipMismatchError
 from gobby.tasks.close_receipts import list_close_receipts
 from gobby.tasks.closure_snapshot import prepare_closure
 from gobby.tasks.land_commit import LandingGitError, candidate_scope_paths, task_landing_target
@@ -121,6 +122,13 @@ async def _evaluate_close(
                 commit_shas=[*(task.commits or []), *([commit_sha] if commit_sha else [])],
             )
             repo = root.repo_path or repo
+    except MachineOwnershipMismatchError:
+        # A foreign session's machine owns no checkout here; answer the session refusal.
+        try:
+            require_local_session_ownership(session)
+        except RemoteSessionOwnershipError as exc:
+            return evaluation.refuse("remote_session_ownership", str(exc))
+        raise
     except (CheckoutNotFoundError, RepoPathValidationError, ValueError) as exc:
         if project_path is not None or commit_sha is not None:
             return evaluation.refuse("invalid_project_path", str(exc))
