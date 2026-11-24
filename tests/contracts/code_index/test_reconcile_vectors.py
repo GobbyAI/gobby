@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from tests.contracts import pilot_writer
 from tests.contracts.code_index import reconcile_vectors
 from tests.contracts.code_index.reconcile_vectors import (
     SOURCE_TESTS,
@@ -328,3 +329,29 @@ async def test_recording_twice_reproduces_the_committed_file(tmp_path: Path) -> 
 
     assert first == second, "two recordings of the reconcile vectors differ"
     assert first == committed, "a fresh recording differs from the committed vector file"
+
+
+def test_committed_vector_path_is_a_writer_target() -> None:
+    assert pilot_writer.target_refusal(VECTORS_PATH) is None, (
+        "the one writer refuses the committed reconcile vector path"
+    )
+
+
+def test_write_vectors_writes_the_committed_bytes_through_the_writer(tmp_path: Path) -> None:
+    _vectors()
+    out = tmp_path / "recording" / VECTORS_PATH.name
+
+    reconcile_vectors.write_vectors(out, scratch_root=tmp_path)
+
+    assert out.read_bytes() == VECTORS_PATH.read_bytes(), "the written file differs from the corpus"
+    leftovers = sorted(path.name for path in out.parent.iterdir() if path != out)
+    assert leftovers == [], f"the writer left staging files behind: {leftovers}"
+
+
+def test_write_vectors_refuses_a_checkout_path_outside_the_targets(tmp_path: Path) -> None:
+    misplaced = VECTORS_PATH.parent / "unlisted_reconcile_vectors.json"
+
+    with pytest.raises(pilot_writer.WriteRefusedError, match="outside the writer's targets"):
+        reconcile_vectors.write_vectors(misplaced, scratch_root=tmp_path)
+
+    assert not misplaced.exists(), "a refused write left a file in the checkout"

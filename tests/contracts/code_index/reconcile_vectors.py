@@ -29,7 +29,9 @@ Receipt paths are names relative to the receipt dir, so no run directory enters 
 
 Record the committed file with
 ``uv run python -m tests.contracts.code_index.reconcile_vectors [OUT]`` (``OUT`` defaults to the
-committed path).
+committed path). Every write goes through ``pilot_writer.write_committed``: the committed path is
+one of the writer's targets, and an ``OUT`` elsewhere must lie outside the checkout, where its
+own directory is the scratch root of a recording made only to be compared.
 """
 
 from __future__ import annotations
@@ -245,19 +247,20 @@ async def record_vectors(workdir: Path) -> dict[str, Any]:
     return {"vectors": vectors}
 
 
-def write_vectors(path: Path = VECTORS_PATH) -> None:
-    """Record the vectors and write them at ``path`` in the one writer's committed format.
+def write_vectors(path: Path = VECTORS_PATH, *, scratch_root: Path | None = None) -> None:
+    """Record the vectors and write them at ``path`` through the one writer.
 
-    The writer's secret and shape refusals run first, so a refused payload writes nothing.
+    ``path`` must be the committed path, or lie under ``scratch_root`` outside the checkout. The
+    writer's target, secret and shape refusals raise WriteRefusedError and write nothing.
     """
     with tempfile.TemporaryDirectory(prefix="gobby_reconcile_vectors_") as scratch:
         body = asyncio.run(record_vectors(Path(scratch)))
-    found = pilot_writer.refusals(path, body, registry=SecretRegistry())
-    if found:
-        raise pilot_writer.WriteRefusedError("; ".join(found))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(pilot_writer.serialize(body), encoding="utf-8")
+    pilot_writer.write_committed(path, body, registry=SecretRegistry(), scratch_root=scratch_root)
 
 
 if __name__ == "__main__":
-    write_vectors(Path(sys.argv[1]) if len(sys.argv) > 1 else VECTORS_PATH)
+    if len(sys.argv) > 1:
+        out = Path(sys.argv[1])
+        write_vectors(out, scratch_root=out.parent)
+    else:
+        write_vectors()
