@@ -220,4 +220,12 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_authority_claim_scope_out_claim_foreign.json",
     "tasks_mcp_authority_releaser_release_own.json",
     "tasks_mcp_authority_releaser_release_foreign.json",
+    "tasks_mcp_authority_close_scope_in_close.json",
+    "tasks_mcp_authority_close_scope_out_close.json",
+    "tasks_mcp_authority_label_remover_label_remove.json",
+    "tasks_mcp_authority_label_non_holder_label_remove.json",
+    "tasks_mcp_authority_operator_session_close.json",
+    "tasks_mcp_authority_no_session_context_claim.json",
+    "tasks_mcp_authority_no_session_context_close.json",
+    "tasks_mcp_authority_force_claim.json",
 )
