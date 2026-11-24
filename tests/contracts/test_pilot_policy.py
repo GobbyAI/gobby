@@ -358,7 +358,7 @@ def test_inventory_pair_counts_pinned_and_every_pair_known() -> None:
     assert {server: len(tools.get(server, [])) for server in TOOL_COUNTS} == TOOL_COUNTS
     assert policy["pipelines"] == ["synthetic-big-step"], "the pipeline list differs from its pin"
     assert len(policy["daemon_side"]) == 4, "the daemon-side list differs from its pin"
-    assert len(policy["header_overrides"]) == 14, "the header override list differs from its pin"
+    assert len(policy["header_overrides"]) == 15, "the header override list differs from its pin"
     assert policy["mcp_credentials"] == MCP_CREDENTIALS, "the /mcp credential block differs"
     assert len(policy["CONFINED_FIELDS"]) == 1, "the confined-value list differs from its pin"
     entries = pilot_scan.load_proof_shape_allowed(policy)
