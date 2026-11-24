@@ -13,6 +13,7 @@ from gobby.memory.services.knowledge_graph.models import (
     KnowledgeGraphStatus,
 )
 from gobby.storage.memories import Memory
+from gobby.storage.memories_scope import ALL_MEMORIES, MemoryScope
 
 if TYPE_CHECKING:
     from gobby.memory.falkor_client import FalkorClient
@@ -68,7 +69,10 @@ class KnowledgeGraphRebuildService:
         if not kg_service:
             return {"success": False, "error": "KnowledgeGraphService not initialized"}
         cleared = await kg_service.clear_graph(project_id=project_id)
-        pending = await self._run_db(self.storage.mark_pending_graphs, project_id)
+        # The project clear deletes Memory nodes by their owning project_id, so the
+        # requeue uses the owner scope rather than the project's visible memories.
+        scope = ALL_MEMORIES if project_id is None else MemoryScope.owner(project_id)
+        pending = await self._run_db(self.storage.mark_pending_graphs, scope)
         return {"success": True, "memories_marked_pending": pending, **cleared}
 
     async def get_knowledge_graph_counts(
