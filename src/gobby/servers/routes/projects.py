@@ -55,6 +55,10 @@ from gobby.utils.checkout_root import (
 )
 from gobby.utils.machine_id import get_machine_id
 from gobby.utils.project_init import initialize_project
+from gobby.utils.project_metadata import (
+    ProjectMetadataInvalidError,
+    ProjectMetadataUnavailableError,
+)
 
 if TYPE_CHECKING:
     from gobby.servers.http import HTTPServer
@@ -505,13 +509,20 @@ def create_projects_router(server: HTTPServer) -> APIRouter:
                 else:
                     updated = project
 
-                if approval_rules is not None:
-                    assert checkout_root is not None
-                    save_project_approval_rules(checkout_root, approval_rules)
+                # A refusal raised here leaves the transaction, so the row update
+                # rolls back; an OSError from the publish itself stays raw.
+                try:
+                    if approval_rules is not None:
+                        assert checkout_root is not None
+                        save_project_approval_rules(checkout_root, approval_rules)
 
-                if validation_detection is not None:
-                    assert checkout_root is not None
-                    save_project_validation_detection(checkout_root, validation_detection)
+                    if validation_detection is not None:
+                        assert checkout_root is not None
+                        save_project_validation_detection(checkout_root, validation_detection)
+                except ProjectMetadataInvalidError as exc:
+                    raise HTTPException(422, "Project metadata is invalid") from exc
+                except ProjectMetadataUnavailableError as exc:
+                    raise HTTPException(503, "Project metadata is unavailable") from exc
 
                 return updated
 
