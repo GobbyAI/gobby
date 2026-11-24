@@ -1,4 +1,4 @@
-"""Census crosswalk for the periodic loop list (R4 oracle item 1; R4 rulings R4-9, R4-10, R4-26).
+"""Census crosswalk for the periodic loop list.
 
 ``tests/contracts/periodic/loop_list.json`` is the single list of recurring Python work that the
 Rust runner drives. These tests diff it against the runtime census
@@ -11,20 +11,21 @@ List shape the tests read:
   has ``step``, ``owner``, ``cut``, ``kind`` (``op`` or ``native``), ``cite``, ``census`` and
   ``reason``.
 - ``rows[]``: the non-op rows, each with ``id``, ``owner``, ``cut``, ``kind`` (``service``,
-  ``cron``, ``retired`` or ``one-shot``), ``cite``, ``census``, ``reason``, ``start_owner`` and
-  ``stop_owner``.
+  ``cron`` or ``retired``), ``cite``, ``census``, ``reason``, ``start_owner`` and ``stop_owner``.
 - ``accepted_handoffs[]``: ``message`` (8 hex digits) and ``cite``, one per handoff an owner names.
 
 ``census`` is exactly one census key, or null with ``reason`` = ``{"code", "cite"}``, where the code
-is one of ``config-gated``, ``cron-fired``, ``gone``, ``service`` or ``not-censused`` (R4-9).
-A census key is ``kind|creator|target``: built from ``key`` for ``tasks`` and ``threads``, taken as
-is from ``outside_runner_lifecycle``, and ``unobserved|<id>`` for ``unobserved`` rows, which carry
-no key. A cite is ``path:line`` or ``path:start-end`` relative to the repository root.
+is one of ``config-gated``, ``cron-fired``, ``gone``, ``service`` or ``not-censused``.
+A census key is ``kind|creator|target``: built from ``key`` for ``tasks`` and ``threads``, and taken
+as is from a keyed ``outside_runner_lifecycle`` row. ``unobserved`` rows carry no key and are
+``unobserved|<id>``; a keyless outside row is ``unobserved|<id>`` when it carries the ``id`` of an
+unobserved row and ``outside|creator|target`` otherwise. A cite is ``path:line`` or
+``path:start-end`` relative to the repository root.
 
-A ``start_owner`` or ``stop_owner`` is one of (R4-26): ``R2:construction`` or ``R2:<phase id>``
-from ``runner_lifecycle.json``; ``R3:<slot>`` from ``RecoverySlot::name``; ``R4:<group>`` for a
-row an R4 group fires; ``R5:<start entry>``; ``R6:<stop>``; ``no-successor``; ``retired``; or
-``handoff:<message>`` naming an entry of ``accepted_handoffs``.
+A ``start_owner`` or ``stop_owner`` is one of: ``R2:construction`` or ``R2:<phase id>`` from
+``runner_lifecycle.json``; ``R3:<slot>`` from ``RecoverySlot::name``; ``R5:<start entry>``;
+``R6:<stop>``; ``no-successor``; ``retired``; or ``handoff:<message>`` naming an entry of
+``accepted_handoffs``.
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ INVENTORY_PATH = REPO / "tests" / "contracts" / "runner_lifecycle.json"
 RECOVERY_STEP_RS = REPO / "crates" / "gcore" / "src" / "recovery_step.rs"
 
 STEP_KINDS = frozenset({"op", "native"})
-ROW_KINDS = frozenset({"service", "cron", "retired", "one-shot"})
+ROW_KINDS = frozenset({"service", "cron", "retired"})
 REASON_CODES = frozenset({"config-gated", "cron-fired", "gone", "service", "not-censused"})
 CITE_RE = re.compile(
     r"^(?P<path>[A-Za-z0-9_./-]+):(?P<start>[1-9][0-9]*)(?:-(?P<end>[1-9][0-9]*))?$"
@@ -96,6 +97,15 @@ def _dict_key(row: Mapping[str, Any]) -> str:
     return f"{key['kind']}|{key['creator']}|{key['target']}"
 
 
+def _outside_key(row: Mapping[str, Any]) -> str:
+    """An outside row's census key: its ``key``, else its unobserved id, else creator and target."""
+    if row.get("key"):
+        return str(row["key"])
+    if row.get("id"):
+        return f"unobserved|{row['id']}"
+    return f"outside|{row['creator']}|{row['target']}"
+
+
 def _recurring_census_keys(census: Mapping[str, Any]) -> set[str]:
     """Census tasks that carry a cadence, plus the unobserved recurring rows."""
     keys = {_dict_key(task) for task in census["tasks"] if task["cadence"] is not None}
@@ -104,15 +114,15 @@ def _recurring_census_keys(census: Mapping[str, Any]) -> set[str]:
 
 
 def _owner_bound_census_keys(census: Mapping[str, Any]) -> set[str]:
-    """Rows R4-26 requires a marked-worker start and stop owner for: cadence-null tasks,
-    unobserved rows, threads, and keyed outside rows the census does not mark request-driven."""
+    """Rows that need a marked-worker start and stop owner: cadence-null tasks, unobserved rows,
+    threads, and outside rows, keyed or not, that the census does not mark request-driven."""
     keys = {_dict_key(task) for task in census["tasks"] if task["cadence"] is None}
     keys |= {f"unobserved|{row['id']}" for row in census["unobserved"]}
     keys |= {_dict_key(thread) for thread in census["threads"]}
     keys |= {
-        str(row["key"])
+        _outside_key(row)
         for row in census["outside_runner_lifecycle"]
-        if row.get("key") and row.get("request_driven") is not True
+        if row.get("request_driven") is not True
     }
     return keys
 
@@ -121,7 +131,7 @@ def _all_census_keys(census: Mapping[str, Any]) -> set[str]:
     keys = {_dict_key(task) for task in census["tasks"]}
     keys |= {_dict_key(thread) for thread in census["threads"]}
     keys |= {f"unobserved|{row['id']}" for row in census["unobserved"]}
-    keys |= {str(row["key"]) for row in census["outside_runner_lifecycle"] if row.get("key")}
+    keys |= {_outside_key(row) for row in census["outside_runner_lifecycle"]}
     return keys
 
 
@@ -158,7 +168,7 @@ def _cite_problem(cite: object) -> str | None:
     return None
 
 
-def _owner_problem(owner: object, handoffs: set[str], groups: set[str]) -> str | None:
+def _owner_problem(owner: object, handoffs: set[str]) -> str | None:
     if not isinstance(owner, str) or not owner:
         return f"owner {owner!r} is missing"
     if owner in {"no-successor", "retired"}:
@@ -167,14 +177,13 @@ def _owner_problem(owner: object, handoffs: set[str], groups: set[str]) -> str |
     valid = {
         "R2": lambda: ref == "construction" or ref in _r2_phases(),
         "R3": lambda: ref in _recovery_slots(),
-        "R4": lambda: ref in groups,
         "R5": lambda: bool(SNAKE_RE.match(ref)),
         "R6": lambda: bool(SNAKE_RE.match(ref)),
         "handoff": lambda: ref in handoffs,
     }
     check = valid.get(prefix)
     if check is None:
-        return f"owner {owner!r} is not an R4-26 owner form"
+        return f"owner {owner!r} is not a start or stop owner form"
     if not check():
         return f"owner {owner!r} names no known {prefix} owner"
     return None
@@ -198,10 +207,6 @@ def _handoffs(loop_list: Mapping[str, Any]) -> set[str]:
     }
 
 
-def _groups(loop_list: Mapping[str, Any]) -> set[str]:
-    return {str(group.get("group")) for group in loop_list.get("groups", [])}
-
-
 def test_every_recurring_census_row_maps_to_loop_list_entries() -> None:
     census = _load_json(CENSUS_PATH)
     recurring = _recurring_census_keys(census)
@@ -219,7 +224,6 @@ def test_owner_bound_census_rows_name_marked_worker_start_and_stop_owners() -> N
     loop_list = _loop_list()
     claims = _claims(list(_entries(loop_list)))
     handoffs = _handoffs(loop_list)
-    groups = _groups(loop_list)
     problems: list[str] = []
     for census_key in sorted(bound):
         claimants = claims.get(census_key, [])
@@ -230,7 +234,7 @@ def test_owner_bound_census_rows_name_marked_worker_start_and_stop_owners() -> N
             if entry.is_step:
                 continue
             for field in ("start_owner", "stop_owner"):
-                problem = _owner_problem(entry.data.get(field), handoffs, groups)
+                problem = _owner_problem(entry.data.get(field), handoffs)
                 if problem is not None:
                     problems.append(f"{census_key}: {entry.where} {field}: {problem}")
     assert not problems, (
@@ -245,7 +249,6 @@ def test_every_list_entry_maps_to_one_census_row_or_a_recorded_reason() -> None:
     entries = list(_entries(loop_list))
     assert entries, "Loop list names no steps or rows."
     handoffs = _handoffs(loop_list)
-    groups = _groups(loop_list)
     problems: list[str] = []
     for entry in entries:
         kinds = STEP_KINDS if entry.is_step else ROW_KINDS
@@ -269,7 +272,7 @@ def test_every_list_entry_maps_to_one_census_row_or_a_recorded_reason() -> None:
             problems.append(f"{entry.where}: carries both a census key and a reason")
         if not entry.is_step:
             for field in ("start_owner", "stop_owner"):
-                problem = _owner_problem(entry.data.get(field), handoffs, groups)
+                problem = _owner_problem(entry.data.get(field), handoffs)
                 if problem is not None:
                     problems.append(f"{entry.where} {field}: {problem}")
     for census_key, claimants in sorted(_claims(entries).items()):
@@ -279,17 +282,17 @@ def test_every_list_entry_maps_to_one_census_row_or_a_recorded_reason() -> None:
     assert not problems, f"Loop-list entries that break the crosswalk ({len(problems)}): {problems}"
 
 
-def test_generation_endpoint_health_is_the_accepted_r5_start_entry() -> None:
+def test_generation_endpoint_health_has_its_accepted_start_entry() -> None:
     census_key = _census_key_named(_load_json(CENSUS_PATH), "generation-endpoint-health")
     claimants = _claims(list(_entries(_loop_list()))).get(census_key, [])
     assert [entry.where for entry in claimants if entry.is_step] == [], (
-        "Generation endpoint health must have no R4 group (cross-chunk g)."
+        "Generation endpoint health must have no loop-list group step."
     )
     starts = sorted(
         str(entry.data.get("start_owner")) for entry in claimants if entry.kind == "service"
     )
     assert starts == ["R5:generation_endpoint_health"], (
-        f"Generation endpoint health is not started by R5's accepted start entry: {starts}"
+        f"Generation endpoint health is not started by its accepted start entry: {starts}"
     )
 
 
@@ -297,4 +300,4 @@ def test_bin_freshness_is_retired_with_no_step() -> None:
     census_key = _census_key_named(_load_json(CENSUS_PATH), "bin-freshness")
     claimants = _claims(list(_entries(_loop_list()))).get(census_key, [])
     kinds = sorted(entry.kind for entry in claimants)
-    assert kinds == ["retired"], f"Bin freshness must be one retired row and no step (D96): {kinds}"
+    assert kinds == ["retired"], f"Bin freshness must be one retired row and no step: {kinds}"
