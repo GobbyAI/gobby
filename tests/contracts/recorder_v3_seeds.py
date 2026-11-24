@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,7 @@ RUN_COMPLETED = "completed"
 # The stored status of a run that completed.
 RUN_COMPLETED_STATUS = "success"
 HOME_NAME = ".gobby-home"
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _machine() -> str:
@@ -418,7 +419,9 @@ def apply_file_seed(kind: str, body: Mapping[str, Any], *, checkout: Path) -> Pa
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(str(body.get("text", "")), encoding="utf-8")
-    nanos = int(instant.timestamp()) * 1_000_000_000 + instant.microsecond * 1_000
+    # Exact integer nanoseconds from the epoch; float timestamp() truncation is wrong before 1970.
+    since = instant - _EPOCH
+    nanos = (since.days * 86_400 + since.seconds) * 1_000_000_000 + since.microseconds * 1_000
     os.utime(target, ns=(nanos, nanos), follow_symlinks=False)
     return target
 

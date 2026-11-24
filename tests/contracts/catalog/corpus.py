@@ -19,7 +19,9 @@ A family's cases live in ``catalog/<family>/*.json``. Each file is
 ``replay_case`` returns ``{"result": <JSON>}`` or ``{"raises": {"type": <name>, "message":
 <text>}}``, plus ``"calls"`` for a ``call_log`` case. Each call is ``{"target", "args",
 "kwargs", "outcome"}`` with ``outcome`` one of ``"ok"``, ``"scripted"`` and ``"failed"``
-(an injected failure, or a passed-through call that raised).
+(an injected failure, or a passed-through call that raised). A harness error, such as a
+doubled capture target or a coroutine target replayed inside a running event loop, raises
+``CorpusError`` and is never recorded as the case's answer.
 ``jsonable`` turns a datetime into its ISO text, a dataclass into its fields, a tuple into a
 list and a mapping's keys into text.
 """
@@ -135,10 +137,14 @@ def capture_calls(specs: Sequence[Mapping[str, Any]]) -> Iterator[CallLog]:
     """Wrap each ``specs`` target for the block and log every call it receives, in order."""
     log = CallLog()
     resolved: list[tuple[ModuleType, str, Mapping[str, Any]]] = []
+    seen: set[str] = set()
     for spec in specs:
         target = spec.get("target")
         if not isinstance(target, str):
             raise CorpusError(f"a capture entry names no target: {dict(spec)}")
+        if target in seen:
+            raise CorpusError(f"capture {target!r} has more than one entry")
+        seen.add(target)
         if "result" in spec and "error" in spec:
             raise CorpusError(f"capture {target!r} has both a result and an error")
         module, attribute = _attribute(target)
@@ -248,6 +254,18 @@ async def _awaited(awaitable: Awaitable[Any]) -> Any:
     return await awaitable
 
 
+def _run_awaitable(awaitable: Awaitable[Any]) -> Any:
+    """Run ``awaitable`` to completion; inside a running event loop that is a harness error."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_awaited(awaitable))
+    close = getattr(awaitable, "close", None)
+    if callable(close):
+        close()
+    raise CorpusError("replay_case cannot run a coroutine target inside a running event loop")
+
+
 def replay_case(
     case: Mapping[str, Any], *, targets: Mapping[str, Callable[..., Any]] | None = None
 ) -> dict[str, Any]:
@@ -265,8 +283,10 @@ def replay_case(
         try:
             answer = function(*args, **kwargs)
             if inspect.isawaitable(answer):
-                answer = asyncio.run(_awaited(answer))
+                answer = _run_awaitable(answer)
             observed = {"result": jsonable(answer)}
+        except CorpusError:
+            raise
         except Exception as raised:
             observed = {"raises": {"type": type(raised).__name__, "message": str(raised)}}
     if case.get("kind") == "call_log":
