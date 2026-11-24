@@ -30,7 +30,6 @@ mod summary;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use backend::{Backends, WsHop, start_listener, start_ws_hop};
 use compare::{comparison_document, first_difference, normalized_document};
@@ -49,9 +48,6 @@ use crate::common::{TIMEOUT, frame, read_exact_into, start_front_door, ws_backen
 
 /// A final, unmasked text frame: the frame header of one text payload.
 const TEXT_FIN: u8 = 0x81;
-
-/// How long a WS observation waits for more bytes after the expected reply before it stops.
-const QUIET: Duration = Duration::from_millis(200);
 
 /// The classification of one replay: the Rust names of `passed`, `diff`, `waived`
 /// and `native-extension`.
@@ -274,18 +270,21 @@ fn masked_recording(
 }
 
 /// An HTTP-shaped observation: the request goes through a listener whose family is proxied to a
-/// stub that answers the recording (or to a refused address for a `down` case).
+/// stub that answers the recording (or to a refused address for a `down` case), or to `backend`
+/// when one is given.
 async fn observe_request(
     case: &Case,
     request: &Value,
     recording: Value,
     home: &Path,
     window: &Window,
-    _backend: Option<std::net::SocketAddr>,
+    backend: Option<std::net::SocketAddr>,
 ) -> Result<Observation, DriverError> {
     let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
     let request = &request;
-    let target = if case.backend == "up" {
+    let target = if let Some(backend) = backend {
+        backend
+    } else if case.backend == "up" {
         differential::recorded_target(&expanded(recording, window)).await
     } else {
         crate::common::refused_addr().await
@@ -383,7 +382,7 @@ async fn observe_ws(
         .map_err(|_| shape("the client frame after the reply timed out"))?
         .map_err(DriverError::Io)?;
     }
-    read_until_quiet(&mut stream, &mut received).await?;
+    read_until_close(&mut stream, &mut received).await?;
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
         .map_err(|_| shape("the WS backend did not report its client leg"))?
@@ -401,28 +400,26 @@ async fn observe_ws(
     })
 }
 
-/// Reads what else arrives on `stream` after the expected bytes: until the peer closes, or until it
-/// stays quiet for [`QUIET`], bounded by [`TIMEOUT`]. A surplus frame is then observed,
-/// not dropped.
-async fn read_until_quiet<S: tokio::io::AsyncRead + Unpin>(
+/// Reads what else arrives on `stream` after the expected bytes, until the peer closes. A surplus
+/// frame the peer sends before its close is observed however late it comes, never dropped for a
+/// silence before it. A peer that has not closed within [`TIMEOUT`] fails the observation.
+async fn read_until_close<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut Vec<u8>,
 ) -> Result<(), DriverError> {
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let read_all = async {
         let mut chunk = [0_u8; 4096];
-        let read = tokio::time::timeout(
-            QUIET.min(remaining),
-            tokio::io::AsyncReadExt::read(stream, &mut chunk),
-        )
-        .await;
-        match read {
-            Err(_) | Ok(Ok(0)) => return Ok(()),
-            Ok(Ok(read)) => buffer.extend_from_slice(&chunk[..read]),
-            Ok(Err(error)) => return Err(DriverError::Io(error)),
+        loop {
+            match tokio::io::AsyncReadExt::read(stream, &mut chunk).await {
+                Ok(0) => return Ok(()),
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(error) => return Err(DriverError::Io(error)),
+            }
         }
-    }
+    };
+    tokio::time::timeout(TIMEOUT, read_all)
+        .await
+        .map_err(|_| shape(format!("the peer did not close within {TIMEOUT:?}")))?
 }
 
 fn text_list(value: &Value, case: &str) -> Result<Vec<String>, DriverError> {

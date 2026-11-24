@@ -305,17 +305,55 @@ def _probe_corpus(root: Path, names: tuple[str, ...], **manifest: Any) -> Path:
 SHARED = ("pilot_probe_a", "pilot_probe_b", "pilot_probe_c")
 
 
-@pytest.mark.integration
-def test_shared_family_order_independence(tmp_path: Path) -> None:
-    corpus = _probe_corpus(tmp_path / "corpus", SHARED)
-    forward = pilot_replay.record_family(FAMILY, corpus_dir=corpus, scratch=tmp_path / "a")
-    assert [case.name for case in forward.cases] == list(SHARED), "no shared-mode recording"
-    reverse = pilot_replay.record_family(
-        FAMILY, corpus_dir=corpus, scratch=tmp_path / "b", reverse=True
+@pytest.fixture(scope="module")
+def shared_corpus(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The probe corpus of the shared family, written once for both recording orders."""
+    return _probe_corpus(tmp_path_factory.mktemp("shared") / "corpus", SHARED)
+
+
+@pytest.fixture(scope="module")
+def forward_recording(
+    shared_corpus: Path, tmp_path_factory: pytest.TempPathFactory
+) -> pilot_replay.FamilyRecording:
+    """The shared family recorded in manifest order, on a daemon of its own."""
+    scratch = tmp_path_factory.mktemp("forward")
+    return pilot_replay.record_family(FAMILY, corpus_dir=shared_corpus, scratch=scratch)
+
+
+@pytest.fixture(scope="module")
+def reverse_recording(
+    shared_corpus: Path, tmp_path_factory: pytest.TempPathFactory
+) -> pilot_replay.FamilyRecording:
+    """The shared family recorded in reverse order, on a daemon of its own."""
+    scratch = tmp_path_factory.mktemp("reverse")
+    return pilot_replay.record_family(
+        FAMILY, corpus_dir=shared_corpus, scratch=scratch, reverse=True
     )
-    by_name = {case.name: case.case for case in reverse.cases}
-    assert {case.name: case.case for case in forward.cases} == by_name, "order changes a case"
-    assert len({case.daemon_pid for case in forward.cases}) == 1, "the family is not shared"
+
+
+@pytest.mark.integration
+def test_shared_family_records_every_case_on_one_daemon(
+    forward_recording: pilot_replay.FamilyRecording,
+) -> None:
+    names = [case.name for case in forward_recording.cases]
+    pids = {case.daemon_pid for case in forward_recording.cases}
+
+    assert names == list(SHARED), f"no shared-mode recording: {names}"
+    assert len(pids) == 1, f"the family is not shared: daemons {sorted(pids)}"
+
+
+@pytest.mark.integration
+def test_shared_family_order_independence(
+    forward_recording: pilot_replay.FamilyRecording,
+    reverse_recording: pilot_replay.FamilyRecording,
+) -> None:
+    forward = {case.name: case.case for case in forward_recording.cases}
+    reverse = {case.name: case.case for case in reverse_recording.cases}
+    reverse_pids = {case.daemon_pid for case in reverse_recording.cases}
+
+    assert sorted(reverse) == sorted(SHARED), f"the reverse order recorded {sorted(reverse)}"
+    assert len(reverse_pids) == 1, f"the reverse order is not shared: {sorted(reverse_pids)}"
+    assert forward == reverse, "order changes a case"
 
 
 def test_family_flags_drive_the_shared_family_recorder(

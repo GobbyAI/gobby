@@ -111,8 +111,8 @@ async fn replay_terminal_fixture(payload: &[u8]) -> Result<TerminalReplay, Strin
     )
     .await
     .map_err(|_| "the reply timed out".to_owned())?;
-    // Surplus bytes after the reply are read to the quiet window and compared, not dropped.
-    super::read_until_quiet(&mut stream, &mut received)
+    // Surplus bytes after the reply are read to the peer's close and compared, not dropped.
+    super::read_until_close(&mut stream, &mut received)
         .await
         .map_err(|error| error.to_string())?;
     let capture = tokio::time::timeout(TIMEOUT, captured)

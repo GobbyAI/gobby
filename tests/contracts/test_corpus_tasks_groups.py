@@ -60,7 +60,7 @@ def _group_cases(group: str | None) -> list[dict[str, Any]]:
 
 def _group_preflights(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The preflight (OPTIONS) cases among a group's cases, in their order."""
-    return list(cases)
+    return [case for case in cases if (case.get("request") or {}).get("method") == "OPTIONS"]
 
 
 def _only(names: list[str]) -> str | None:
@@ -141,7 +141,7 @@ def test_exactly_one_tasks_group_keeps_the_configured_origins() -> None:
 
 
 def test_keep_origins_group_records_two_preflights() -> None:
-    cases = _group_cases(_only(_kept_origin_groups()))
+    cases = _group_preflights(_group_cases(_only(_kept_origin_groups())))
     names = sorted(str(case.get("name")) for case in cases)
     shapes = [
         (
@@ -175,7 +175,7 @@ def test_disallowed_origin_preflight_echoes_no_origin() -> None:
 def test_allowed_localhost_preflight_echoes_its_origin() -> None:
     others = [
         case
-        for case in _group_cases(_only(_kept_origin_groups()))
+        for case in _group_preflights(_group_cases(_only(_kept_origin_groups())))
         if case.get("name") != DISALLOWED_PREFLIGHT
     ]
     case = others[0] if len(others) == 1 else {}
@@ -213,14 +213,15 @@ def test_children_closed_rule_is_one_synthetic_close_rule_in_one_group() -> None
     group = _only(_children_rule_groups())
     rules = _added_rules(pilot_family.groups(FAMILY).get(group or "", {}))
     rule = rules[0] if len(rules) == 1 else {"name": "", "definition": {}}
-    body = RuleDefinitionBody.model_validate(rule["definition"]) if rule["definition"] else None
-    effects = [effect.get("type") for effect in rule["definition"].get("effects") or []]
+    definition = rule.get("definition")
     shared = pilot_family.definition_names(pilot_family.startup(FAMILY), "rules")
 
     assert group is not None, f"tasks groups adding a children rule: {_children_rule_groups()}"
     assert len(rules) == 1, f"the group adds {len(rules)} rules"
-    assert body is not None, "the children rule has no definition"
+    assert isinstance(definition, Mapping) and definition, "the children rule has no definition"
     assert str(rule["name"]).startswith(CLOSE_PREFIX), f"the rule is named {rule['name']!r}"
+    body = RuleDefinitionBody.model_validate(definition)
+    effects = [effect.get("type") for effect in definition.get("effects") or []]
     assert body.event == "task_close", f"the rule runs on {body.event!r}"
     assert CHILDREN_FACT in str(body.when), "the rule does not read the children-closed fact"
     assert effects == ["block"], f"the rule's effects are {effects}"

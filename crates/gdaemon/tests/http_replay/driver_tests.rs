@@ -12,14 +12,16 @@
 //! document-level `seq_rank` pointer replays as recorded. The large-body test sends a case through
 //! `observe` to a backend that keeps what it read: the backend must read the generated text, and the
 //! observed answer must hold the placeholder again. The slow late-frame test holds the hop's late
-//! write well past the driver's quiet window; the frame still precedes the peer's close, so it is
-//! part of the observation.
+//! write for a long silence; the frame still precedes the peer's close, so it is part of the
+//! observation. The observation reads to the peer's close, so neither late-frame test depends on
+//! how quickly the hop's late write follows the reply.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use gobby_daemon::front_door::waivers::WaiverManifest;
@@ -37,9 +39,12 @@ use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
 use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
-    Case, DriverError, Observation, QUIET, Replay, TEXT_FIN, Transports, classify, expand_token,
-    expanded, frame, no_waivers, observe, open_window, v3_case,
+    Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
+    frame, no_waivers, observe, open_window, v3_case,
 };
+
+/// The silence the slow late-frame test leaves between the stub's end of stream and the late frame.
+const LATE_GAP: Duration = Duration::from_secs(1);
 
 /// Flips the first byte of each client chunk: a rewrite that keeps the length of the bytes.
 fn flip_first_byte(bytes: &mut [u8]) {
@@ -213,14 +218,14 @@ async fn a_late_ws_frame_after_the_reply_is_observed_and_is_a_diff() {
 
 #[tokio::test]
 async fn a_frame_the_peer_sends_before_its_close_is_observed_after_a_quiet_gap() {
-    // The hop holds its late write for five quiet windows after the stub's end of stream, and
-    // closes the client leg only after that write, so the frame is still part of the exchange.
+    // The hop holds its late write for a long silence after the stub's end of stream, and closes
+    // the client leg only after that write, so the frame is still part of the exchange.
     let (_, case) = v3_case("ws_terminal_list.json");
     let home = tempfile::tempdir().expect("home");
     let mut transports = Transports::recorded();
     transports.ws_hop = Some(WsHop {
         late_reply: frame(TEXT_FIN, br#"{"type":"late"}"#, false),
-        late_delay: Some(QUIET * 5),
+        late_delay: Some(LATE_GAP),
         ..WsHop::default()
     });
     let observed = observe(&case, home.path(), &open_window(), &transports)
@@ -229,7 +234,7 @@ async fn a_frame_the_peer_sends_before_its_close_is_observed_after_a_quiet_gap()
     assert_eq!(
         observed.response.as_array().map(Vec::len),
         Some(3),
-        "a frame sent before the peer's close is missed after {QUIET:?} of quiet"
+        "a frame sent before the peer's close is missed after {LATE_GAP:?} of quiet"
     );
 }
 
