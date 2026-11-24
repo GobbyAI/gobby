@@ -231,4 +231,5 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_close_task_closure_snapshot_unavailable.json",
     "tasks_mcp_authority_coordinate_holder_coordinate.json",
     "tasks_mcp_authority_coordinate_non_holder_coordinate.json",
+    "tasks_mcp_close_task_remote_session_ownership.json",
 )
