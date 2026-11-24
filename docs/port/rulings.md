@@ -480,3 +480,117 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     plan, its checkpoints and its final SHA, and no chunk lands before its Codex verdict on the
     final SHA. Implementers record an exact-SHA test attestation and an evidence file for each
     commit they make. This amends ruling 27's Haiku-only fan-out; its text is not rewritten.
+36. Fix forward at cutovers (Josh, 2026-11-23 ~11:32 CT, over Telegram to the port session
+    gobby#22918). Asked whether to fix forward at cutovers instead of guaranteeing a rollback,
+    which drops the schema window and most Compare staging: "I think we fix forward. My biggest
+    concern with the database is losing our tasks and memories. Everything else is recoverable
+    or replaceable."
+    The port session's reading, which Josh corrects where it is wrong.
+    - No cutover guarantees, prepares or rehearses a rollback. A cutover that goes wrong is
+      fixed forward. Retained generations still exist, because GEN-ROLLBACK landed and keeps
+      them at no cost, and V1A still ports gobby rollback as a product verb (ruling 32). A
+      restore of a retained generation or of a backup is an unrehearsed recovery that runs
+      only on Josh's word. These are dropped from every cutover: the pinned pre-cutover
+      generation; the prepared deactivation commit; the rollback rehearsal's restore and
+      deactivation legs; outcome 3 as a prepared path; and the rollback recipe of step (9).
+    - Kept because they serve more than rollback: GEN-ROLLBACK's hold and the owner-bound
+      landing freeze. They serialize promotion and landing during a cut, so no other session
+      can promote an activation commit early or land under it (D37). Also kept: the
+      activation's forward rehearsal in an isolated home on a fresh database. It promotes the
+      reviewed activated build, applies the cut's schema inputs, starts, serves, and reads back
+      Python-written and Rust-written rows. Every parity proof, the corpus replay, D13's live
+      Compare day and the dormancy proof all stay too.
+    - The hard requirement that replaces the guarantee: tasks and memories are never lost.
+      Josh, same day, on how: "A full Postgres hub dump is sufficient to back up tasks and
+      memories."
+      - Before every cutover and before every schema step, the port session takes one full
+        pg_dump of the hub.
+      - Before the cutover's first restart, it restore-tests that dump into a scratch database
+        on the isolated test server 127.0.0.1:60892, and checks that the restored task and
+        memory row counts match the live hub's counts at dump time.
+      - The scratch database is never the gobby_test database that workers' pytest runs use,
+        and no restore test runs against the daemon's hub.
+      - That server keeps its data on a 3 GB tmpfs (docker-compose.test.yml:26-27). So the
+        restore test keeps every schema object but restores only the task and memory tables'
+        data whenever the full data set does not fit.
+      - A cutover with a failed restore test does not start.
+      - This dump is ruling 17's verified backup for tasks and memories. gobby hub-backup
+        still covers the other stores.
+      - docs/port/backup.md gives the commands.
+    - SCHEMA-WINDOW is not built. Its task #25956 can be withdrawn. CP-RUNNER-REVIEW loses its
+      edge to it.
+    - Expand-only had two legs. The leg that served rollback goes: a pinned or retained
+      generation no longer has to start on the hub. The leg that serves coexistence stays:
+      while Python exists, a schema step must not break the live Python daemon, and rows Rust
+      writes stay readable by Python (D19). So a destructive step is allowed at a cut, under
+      that cut's backup, when nothing live reads the object it changes. Live means Python while
+      it exists and the generation being promoted. Ruling 17's "dead" reading loses its
+      pinned-generation clause. A destructive step on a table that holds tasks or memories
+      still needs Josh's go in the review packet. Schema inputs still land only in a cut's
+      step 6, because the installed-identity preflight refuses a checkout pin that differs
+      from the installed generation (D22).
+    - Compare staging shrinks to what parity needs. D13's live Compare day at CP-TEMPLATE-CUT
+      stays. The three native stages after it, reads, writes and close, were staged only to
+      keep each rollback small, so they become one cutover.
+    - This overrides the following, and their text is not rewritten except where the map
+      sweep of task #26118 edits it:
+      - ruling 14's "rehearsed rollback", "named rollback triggers" and "generation kept" as a
+        rollback target;
+      - ruling 16's outcome 3 as a prepared path, and its pinned pre-cutover target;
+      - ruling 17's statement that the rehearsal proves the restore, and the pinned
+        generation in its "dead" reading, plus the matching clause in its CONFIRMED note;
+      - ruling 19 whole: no expand window, no marker pairing and no hub-ahead tolerance;
+      - ruling 30's "rollback recipe", which a cutover keeps no longer;
+      - D22's expand-only-until-CP-FINAL-CUT, its deactivation commit, and its rollback across
+        an expand step;
+      - D36 and D38's restore paths as the plan for a broken checkpoint, and D38's statement
+        that every retained generation accepts a hub ahead;
+      - D37's "rollback restores the pinned generation". Its hold and freeze stay as
+        serialization;
+      - D19's reason "keeps every retained generation's Python able to start", and its
+        deactivation ordering;
+      - D129's statement that schema steps after the purge stay expand-only, as AGENTS.md rule
+        10 states it;
+      - the hold extensions and pins tied to a pinned window in docs/port/protocol.md and in
+        every cutover's step (3), (5), (6), (8) and (9).
+37. Parallel port sessions (Josh, 2026-11-23 ~11:30 CT, over Telegram to the port session).
+    Asked whether to run four or five port sessions, one chunk each: "this one should have
+    already been the default. when I started this request, I stated that I wasn't concerned
+    about usage." On pace, the same morning: "Better than january. we need to work fast
+    efficient correct without corner cutting". On models: "I closed all your fable workers.
+    Don't use Fable or Astra. Use opus 5.5 medium for implementers and sol 6.2 med for
+    reviewers". Then: "We should be able to parallelize the route family ports once we have
+    the first done as a template right?"
+    The port session's reading, which Josh corrects where it is wrong.
+    - Every unblocked chunk runs at once. Each runs in its own default Claude Code session on
+      Opus 5.5 at medium effort, which claims that chunk's task and runs the chunk's per-commit
+      Workflow lanes in the chunk's worktree.
+    - The port session gobby#22918 coordinates. It assigns chunks, rules on lane stops and
+      reports to Josh. It alone restarts the daemon, promotes, cuts over and pushes. A worker
+      session lands and closes its own chunk with land_commit after its Codex verdict.
+    - Usage is not a constraint, and a lane is never parked to free a session-wide claim.
+    - Reviewers are Codex sessions on GPT-6.2-Sol at medium effort. No Fable or Astra session
+      or subagent runs.
+    - After the template checkpoint (CP-TEMPLATE), a chunk is built as soon as the chunks whose
+      code or corpus it needs have landed. A depends_on edge that only orders cutovers, batches
+      a review or staged a rollback gates the cut that activates the chunk, never its build.
+      Where a needed dependency is only a branch away, the chunk may build on a stacked branch
+      and lands after it. Each wave's review and cutover order stays, and so does every
+      review.
+    - This overrides ruling 27's single port session on Fable 5.2 and ruling 28's last two
+      sentences (no further port session unless the port session asks; D23 not limiting the
+      fan-out). It also overrides D23's cap, which no longer applies, and D116's dispatcher,
+      which ruling 27 had already replaced. Their text is not rewritten.
+38. Per-commit verification stays, and all families are recorded (Josh, 2026-11-23 ~11:34 and
+    ~11:38 CT, over Telegram to the port session). Asked whether to replace per-commit
+    verification and red/green pairs with one implementer and one review per chunk: "No to
+    this one". Asked whether to cut parity recording to fewer families: "Record all families".
+    The port session's reading, which Josh corrects where it is wrong.
+    - Every chunk keeps red-then-green commit pairs, and every commit gets an implementer, an
+      independent verifier and one fix round. Each chunk also gets its Codex review on the
+      final SHA (ruling 35). This cut is not proposed again.
+    - All six remaining recording chunks are built in full: REC-PLATFORM, REC-CATALOG,
+      REC-SESSIONS-AGENTS, REC-MEMORY-COMMS, REC-WORKFLOWS and REC-CLI. No parity recording is
+      cut.
+    - This overrides nothing. It confirms chunk protocol step 5, ruling 35 and the map's
+      recording chunks.
