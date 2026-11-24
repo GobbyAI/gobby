@@ -55,7 +55,7 @@ def read_strict(path: Path) -> tuple[dict[str, Any], int]:
         ) from exc
     try:
         payload = json.loads(content.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ProjectMetadataInvalidError(
             f"Project metadata at {path} is not valid UTF-8 JSON: {exc}"
         ) from exc

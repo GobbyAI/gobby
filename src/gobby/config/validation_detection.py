@@ -288,7 +288,7 @@ def load_project_validation_detection(project_path: str | None) -> dict[str, Any
         return None
     try:
         data = json.loads(project_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         logger.debug("Failed to read validation detection config from %s: %s", project_file, exc)
         return None
     raw = data.get(PROJECT_VALIDATION_DETECTION_KEY)

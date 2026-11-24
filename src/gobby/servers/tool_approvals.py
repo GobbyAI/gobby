@@ -281,7 +281,7 @@ def load_project_approval_rules(project_path: str | None) -> list[str]:
 
     try:
         data = json.loads(project_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         logger.debug("Failed to read project approval rules from %s: %s", project_file, exc)
         return []
 
