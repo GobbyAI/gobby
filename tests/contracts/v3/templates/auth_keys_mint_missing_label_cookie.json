@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_mint_missing_label_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/auth/keys",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/keys",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "platform_http": true,
+  "mask": []
+}

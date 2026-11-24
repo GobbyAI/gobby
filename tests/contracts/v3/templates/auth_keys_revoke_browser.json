@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_revoke_browser",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "browser:holder",
+  "ledger_key": "HTTP DELETE /api/auth/keys/{key_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/auth/keys/00000000-0000-4000-8000-000000000000",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "platform_http": true,
+  "mask": []
+}
