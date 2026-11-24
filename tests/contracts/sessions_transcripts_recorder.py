@@ -177,7 +177,10 @@ def replay_case(case: Mapping[str, Any]) -> dict[str, Any]:
     with case_home() as home, frozen_parser_clock():
         replacements[str(home)] = HOME_PLACEHOLDER
         answer = to_json(replay(case, home))
-    return normalize_paths(answer, replacements)
+    normalized = normalize_paths(answer, replacements)
+    if not isinstance(normalized, dict):
+        raise TypeError(f"{case.get('id')}: a replay answer must be a JSON object")
+    return normalized
 
 
 def record_corpus(corpus_dir: Path, load: Loader, writer: Writer) -> None:
