@@ -64,6 +64,8 @@ class PolicyTransport(httpx.BaseTransport):
                 "headers": dict(step.get("headers") or {}),
             },
         }
+        if owner.get("family") is not None:
+            declared["family"] = owner.get("family")
         self._case = declared
         try:
             yield
