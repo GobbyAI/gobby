@@ -15,7 +15,7 @@ from gobby.worker.ops import OPS
 
 CONTRACT_PATH = Path(__file__).resolve().parent / "recovery_order.json"
 RECOVERY_PREFIX = "recovery."
-# The one registered recovery op that serves no slot of its own.
+# The recovery op that serves no slot of its own; registered by a later commit.
 SLOTLESS_RECOVERY_OPS = frozenset({"recovery.fenced_run_ids"})
 
 
