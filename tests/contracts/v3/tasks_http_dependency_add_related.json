@@ -1,0 +1,124 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_add_related",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:900b343124b86b1d5d9e5d79b05072cf54506cb3"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1001/dependencies",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "35392614-ba36-5b17-8adc-0ab429703110"
+    },
+    "body": {
+      "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1002",
+      "dep_type": "related"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependency_add_related.sql"
+    }
+  ],
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "@seq:1@",
+      "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1001",
+      "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1002",
+      "dep_type": "related",
+      "created_at": "@ts:1@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1001"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    },
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1001",
+            "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1002",
+            "dep_type": "related"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "seq_rank",
+    "/response/body/created_at": "ts_rank"
+  },
+  "mask": []
+}

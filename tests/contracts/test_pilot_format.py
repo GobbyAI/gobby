@@ -545,7 +545,11 @@ BAD_PILOT_SHAPES: dict[str, Any] = {
 
 def test_loader_and_applier_agree_on_the_startup_key_set() -> None:
     landed = {"config", "channels", "secrets"}
-    expected = landed | recorder_v3_startup.PILOT_STARTUP_KEYS
+    expected = (
+        landed
+        | recorder_v3_startup.PILOT_STARTUP_KEYS
+        | set(recorder_v3_startup.DAEMON_VARIABLE_KEYS)
+    )
     assert corpus_v3.STARTUP_KEYS == expected, (
         f"the loader keys {sorted(corpus_v3.STARTUP_KEYS)} differ from {sorted(expected)}"
     )
