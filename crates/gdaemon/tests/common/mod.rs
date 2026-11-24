@@ -23,6 +23,108 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
+// Loopback socket hygiene. The side of a TCP connection that closes first holds its TIME_WAIT,
+// and on macOS that keeps the port out of the ephemeral range for twice the MSL (30 s). Every
+// listener a test binds to port 0 and every client connection takes a port from that range, so
+// the tests that open connections in bulk close each one with a reset once its peer has closed:
+// the peer has nothing left to send, so the reset loses no data, and it also ends the peer's
+// half-closed socket, which leaves neither end in TIME_WAIT. macOS refuses `SO_LINGER` with
+// EINVAL once a socket is shut down in both directions, so the linger is set before the local
+// write side is shut down, and a failure to set it is returned, never dropped.
+
+/// Closes a client connection whose answer was read to the peer's end of stream.
+pub fn close_read_client(stream: &TcpStream) -> std::io::Result<()> {
+    match stream.set_zero_linger() {
+        // The peer reset the connection after its end of stream, so the socket is already
+        // disconnected (macOS then refuses the option with EINVAL) and holds no TIME_WAIT.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::InvalidInput && stream.peer_addr().is_err() =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Serves one accepted connection with hyper's HTTP/1 server, then closes it. When the peer
+/// closed first (a keep-alive client such as the front door's proxy pool hung up), the close is
+/// a reset. When the server closes first (it answered `Connection: close`), the close is a
+/// normal FIN, so the answer is delivered whole; a client that then resets
+/// ([`close_read_client`]) leaves no TIME_WAIT either.
+pub async fn serve_http1<S, B>(mut stream: TcpStream, service: S) -> std::io::Result<()>
+where
+    S: hyper::service::Service<
+            hyper::Request<hyper::body::Incoming>,
+            Response = hyper::Response<B>,
+        >,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    // The connection's own error is the peer's business; only the close is checked here.
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(
+            hyper_util::rt::TokioIo::new(KeepWriteOpen(&mut stream)),
+            service,
+        )
+        .await;
+    let mut probe = [0_u8; 1];
+    match stream.try_read(&mut probe) {
+        // The peer closed first, exactly the case `close_read_client` handles for a client.
+        Ok(0) => close_read_client(&stream),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            match stream.shutdown().await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
+                result => result,
+            }
+        }
+        // Unread bytes: the kernel resets the close itself.
+        Ok(_) => Ok(()),
+        // The peer reset the connection, so nothing of it is left to close.
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// A stream whose write-side shutdown is left to [`serve_http1`], which needs the write side
+/// open to set the linger it closes with.
+struct KeepWriteOpen<'a>(&'a mut TcpStream);
+
+impl AsyncRead for KeepWriteOpen<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for KeepWriteOpen<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Flush what is written; the shutdown itself happens in `serve_http1`.
+        std::pin::Pin::new(&mut *self.0).poll_flush(cx)
+    }
+}
+
 /// Start a front door on an ephemeral port that proxies to `backend`.
 pub async fn start_front_door(backend: SocketAddr) -> SocketAddr {
     let listener = bind_loopback(0).await.expect("bind front door");

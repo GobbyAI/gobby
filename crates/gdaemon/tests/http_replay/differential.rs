@@ -26,17 +26,17 @@ use gobby_test_support::corpus_v2::{RESPONSE_HEADER_ALLOWLIST, is_json, request_
 use gobby_test_support::listeners::{bind_loopback, local_addr};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
+use crate::common::{close_read_client, serve_http1};
+
 use super::backend::{
-    Backends, NO_NATIVE_BACKEND, native_family, start_listener, stub_target_task,
+    Backends, Leg, NO_NATIVE_BACKEND, native_family, start_listener_task, stub_target_task,
 };
 use super::compare::{first_difference, normalized_document};
 use super::corpus::{Case, Kind};
@@ -176,7 +176,8 @@ pub async fn run_leg(
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
     let backends = Backends::new([(case.family.as_str(), backend)]);
-    let addr = start_listener(families, &backends, target, home).await;
+    let (addr, listener) = start_listener_task(families, &backends, target, home).await;
+    let _listener = Leg(vec![listener]);
     let (status, headers, body) = send_request(addr, request, case.cors_headers).await?;
     Ok(Observation {
         response: json!({"status": status, "headers": headers, "body": body}),
@@ -293,9 +294,9 @@ pub async fn recorded_target_task(recorded: &Value) -> (SocketAddr, JoinHandle<(
                         )
                     }
                 });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
+                serve_http1(stream, service)
+                    .await
+                    .expect("close the recorded target's connection");
             });
         }
     });
@@ -353,6 +354,7 @@ pub(super) async fn send_request(
         stream.write_all(&body).await?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await?;
+        close_read_client(&stream)?;
         Ok::<Vec<u8>, std::io::Error>(raw)
     };
     let raw = tokio::time::timeout(TIMEOUT, exchange)

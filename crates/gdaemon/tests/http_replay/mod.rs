@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use backend::{Backends, WsHop, start_listener, start_ws_hop};
+use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
 use compare::{comparison_document, first_difference, normalized_document};
 use corpus::{Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects};
 use db_delta::{DeltaError, Row, table_delta};
@@ -287,10 +287,13 @@ async fn observe_request(
 ) -> Result<Observation, DriverError> {
     let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
     let request = &request;
+    let mut leg = Leg(Vec::new()); // Stops the case's stub and listener when it drops.
     let target = if let Some(backend) = backend {
         backend
     } else if case.backend == "up" {
-        differential::recorded_target(&expanded(recording, window)).await
+        let (addr, task) = differential::recorded_target_task(&expanded(recording, window)).await;
+        leg.0.push(task);
+        addr
     } else {
         crate::common::refused_addr().await
     };
@@ -300,7 +303,9 @@ async fn observe_request(
         target
     } else {
         let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
-        start_listener(FAMILIES, &backends, target, home).await
+        let (addr, task) = start_listener_task(FAMILIES, &backends, target, home).await;
+        leg.0.push(task);
+        addr
     };
     let (status, headers, body) = send_request(addr, request, case.cors_headers)
         .await

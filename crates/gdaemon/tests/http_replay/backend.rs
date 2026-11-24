@@ -149,6 +149,20 @@ pub async fn start_listener_task(
     (addr, task)
 }
 
+/// The tasks of one leg. Dropping the leg stops them, so no listener outlives its request, and
+/// the listener's proxy pool hangs up its backend connections while the test still runs (a
+/// connection still open when the process exits is closed from both ends at once, which leaves
+/// its ports in TIME_WAIT).
+pub struct Leg(pub Vec<JoinHandle<()>>);
+
+impl Drop for Leg {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// A stub Python backend: answers every request with `stub-answer` and records its method and
 /// path before answering.
 pub async fn stub_target() -> (SocketAddr, Seen) {
