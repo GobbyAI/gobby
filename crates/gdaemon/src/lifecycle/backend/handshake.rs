@@ -4,12 +4,13 @@
 use tokio::sync::watch;
 
 use super::{BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal};
+use crate::family_start::{Disposition, disposition};
 use crate::lifecycle::{
     worker_channel::WorkerAttachment,
     worker_handshake::{
         CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerHandshake, handshake_outcome,
     },
-    worker_phases::{WorkerStartError, initialize_phases, public_refusal_reason},
+    worker_phases::{RecoveryFailure, WorkerStartError, initialize_phases, public_refusal_reason},
 };
 use crate::startup::progress::shared;
 
@@ -100,6 +101,23 @@ impl BackendSupervisor {
             }
             // The phase sequence logged it and recorded the fixed error.
             WorkerStartError::PhaseFailed { .. } => return None,
+            // A recovery call's crash: the next spawn reruns the order from the top.
+            WorkerStartError::Recovery {
+                cause: RecoveryFailure::Call(_),
+                ..
+            } => return None,
+            // The order logged it.
+            WorkerStartError::Recovery {
+                cause: RecoveryFailure::BarrierIncomplete,
+                ..
+            } => return None,
+            WorkerStartError::Recovery {
+                cause: RecoveryFailure::Fatal(failure),
+                ..
+            } => match disposition(failure) {
+                Disposition::Exit => return None,
+                Disposition::Refuse { reason } => reason,
+            },
         };
         self.state.send_replace(BackendStatus::Refused { reason });
         Some(SupervisorExit::Refused)

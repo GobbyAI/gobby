@@ -1,0 +1,25 @@
+{
+  "census": ["task:restart-recovery"],
+  "order": [
+    {"slot": "pending_interaction_expire", "phase": "pre_spawn", "op": null, "filled": false, "owner": "R3", "census": [], "hub_only": false, "node_only": false},
+    {"slot": "feedback_orphan_mark", "phase": "worker", "op": "recovery.feedback_orphan_mark", "filled": false, "owner": "R3", "census": [], "hub_only": false, "node_only": false},
+    {"slot": "memory_dream_reconcile", "phase": "worker", "op": "recovery.memory_dream_reconcile", "filled": false, "owner": "R3", "census": [], "hub_only": false, "node_only": false},
+    {"slot": "worktree_delete_recovery", "phase": "worker", "op": "recovery.worktree_delete_recovery", "filled": false, "owner": "R3", "census": ["task:worktree-delete-recovery"], "hub_only": false, "node_only": false},
+    {"slot": "communications_start", "phase": "worker", "op": null, "filled": false, "owner": "R5", "census": ["phase:communications_start"], "hub_only": true, "node_only": false},
+    {"slot": "hook_inbox_drain", "phase": "worker", "op": "recovery.hook_inbox_drain", "filled": true, "owner": "R3", "census": ["phase:hook_replay_barrier"], "hub_only": false, "node_only": false},
+    {"slot": "hook_barrier_classification", "phase": "worker", "op": "recovery.hook_barrier_classification", "filled": true, "owner": "R3", "census": ["phase:hook_replay_barrier"], "hub_only": false, "node_only": false},
+    {"slot": "restart_session_reconciliation", "phase": "worker", "op": "recovery.restart_session_reconciliation", "filled": false, "owner": "R3", "census": ["phase:restart_session_reconciliation"], "hub_only": false, "node_only": false},
+    {"slot": "dead_handoff_resume", "phase": "worker", "op": "recovery.dead_handoff_resume", "filled": false, "owner": "R3", "census": [], "hub_only": false, "node_only": false},
+    {"slot": "wake_replay_open", "phase": "worker", "op": "recovery.wake_replay_open", "filled": false, "owner": "R3", "census": ["phase:wake_replay_open", "service:wake_replay_coordinator"], "hub_only": false, "node_only": false},
+    {"slot": "agent_run_reconciliation", "phase": "worker", "op": "recovery.agent_run_reconciliation", "filled": false, "owner": "R3", "census": ["phase:agent_run_reconciliation"], "hub_only": false, "node_only": false},
+    {"slot": "sandbox_reaping", "phase": "worker", "op": "recovery.sandbox_reaping", "filled": false, "owner": "R3", "census": ["phase:sandbox_reaping", "task:sandbox-run-root-sweep"], "hub_only": false, "node_only": false},
+    {"slot": "completion_subscriber_recovery", "phase": "worker", "op": "recovery.completion_subscriber_recovery", "filled": false, "owner": "R3", "census": ["phase:completion_subscriber_recovery"], "hub_only": false, "node_only": false},
+    {"slot": "core_services", "phase": "worker", "op": null, "filled": false, "owner": "R4", "census": ["phase:core_services"], "hub_only": true, "node_only": false},
+    {"slot": "node_machine_local_lifecycle", "phase": "worker", "op": null, "filled": false, "owner": "R4", "census": ["phase:node_machine_local_lifecycle"], "hub_only": false, "node_only": true},
+    {"slot": "agent_lifecycle_monitor", "phase": "worker", "op": "recovery.agent_lifecycle_monitor", "filled": false, "owner": "R3", "census": ["phase:agent_lifecycle_monitor", "service:agent_lifecycle_monitor"], "hub_only": false, "node_only": false},
+    {"slot": "cron_scheduler", "phase": "worker", "op": null, "filled": false, "owner": "R4", "census": ["phase:cron_scheduler"], "hub_only": true, "node_only": false},
+    {"slot": "pipeline_recovery", "phase": "worker", "op": "recovery.pipeline_recovery", "filled": false, "owner": "R3", "census": ["phase:pipeline_recovery"], "hub_only": true, "node_only": false},
+    {"slot": "system_automation_start", "phase": "worker", "op": null, "filled": false, "owner": "R4", "census": ["phase:system_automation_start"], "hub_only": true, "node_only": false},
+    {"slot": "recovery_ready", "phase": "worker", "op": "recovery.restart_recovery_ready", "filled": true, "owner": "R3", "census": [], "hub_only": false, "node_only": false}
+  ]
+}

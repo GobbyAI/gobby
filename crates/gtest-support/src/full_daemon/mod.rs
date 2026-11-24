@@ -1,17 +1,17 @@
 //! Full-daemon harness: gdaemon and its Python worker on temporary ports,
 //! against an isolated per-run database. Process control lives in `process`; the detached gterm
-//! host lives in `terminal_host`.
+//! host lives in `terminal_host`; the launch spec lives in `launch`; the hard kill and relaunch
+//! live in `restart`.
 
+use std::ffi::OsString;
 use std::fmt;
+use std::fs;
 #[cfg(unix)]
 use std::fs::Permissions;
-use std::fs::{self, File};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -25,11 +25,14 @@ use crate::loopback::{self, LoopbackError, LoopbackGuard};
 use crate::ports::{DaemonPorts, daemon_ports};
 
 mod diagnostics;
+mod launch;
 mod process;
+mod restart;
 #[cfg(all(test, unix))]
 mod teardown_tests;
 mod terminal_host;
 
+use launch::{DEFAULT_BACKEND_SCRIPT, LaunchSpec, backend_command};
 pub use process::{GroupWatch, pid_alive};
 use process::{Identity, stop_daemon, stop_worker};
 pub use terminal_host::processes_in_run;
@@ -208,6 +211,9 @@ pub struct FullDaemonBuilder<'a> {
     loopback: bool,
     ready_ceiling: Duration,
     readiness_path: String,
+    serve_binary: Option<PathBuf>,
+    backend_script: Option<PathBuf>,
+    ready_file: Option<String>,
 }
 
 impl FullDaemonBuilder<'_> {
@@ -230,6 +236,29 @@ impl FullDaemonBuilder<'_> {
     /// answers with 200 makes a start fail after the ceiling, which the failed-start test needs.
     pub fn readiness_path(mut self, path: &str) -> Self {
         self.readiness_path = path.to_owned();
+        self
+    }
+
+    /// Run this binary for the `serve` launch, loopback wrap included, in place of gdaemon.
+    /// Everything else keeps gdaemon: the gterm install, the schema apply and
+    /// `GOBBY_NATIVE_BIN_DIR`. The binary is passed gdaemon's `serve` argument.
+    pub fn serve_binary(mut self, path: &Path) -> Self {
+        self.serve_binary = Some(path.to_path_buf());
+        self
+    }
+
+    /// Run this bootstrap script in the backend argv in place of
+    /// `tests/e2e/readiness_bootstrap.py`. A relative path is taken from the repository root.
+    /// The rest of the argv, `gobby.runner --config <home>/config.yaml`, is unchanged.
+    pub fn backend_script(mut self, path: &str) -> Self {
+        self.backend_script = Some(PathBuf::from(path));
+        self
+    }
+
+    /// Readiness becomes "`<home>/<name>` exists" in place of the readiness-path poll. The check
+    /// that a worker process group leader is a child of gdaemon still runs after it.
+    pub fn ready_on_file(mut self, name: &str) -> Self {
+        self.ready_file = Some(name.to_owned());
         self
     }
 
@@ -269,6 +298,9 @@ impl FullDaemonBuilder<'_> {
             loopback,
             ready_ceiling,
             readiness_path,
+            serve_binary,
+            backend_script,
+            ready_file,
         } = self;
         let base = lookup("DATABASE_URL");
         let guard = check_test_hub(base.as_deref(), &*lookup, profile.as_deref())?;
@@ -278,6 +310,14 @@ impl FullDaemonBuilder<'_> {
         let python = checkout_python(repo_root);
         require_file(gdaemon, "the gdaemon binary")?;
         require_file(&python, "the checkout's interpreter")?;
+        let serve = serve_binary.as_deref().unwrap_or(gdaemon);
+        require_file(serve, "the serve binary")?;
+        let script = repo_root.join(
+            backend_script
+                .as_deref()
+                .unwrap_or(Path::new(DEFAULT_BACKEND_SCRIPT)),
+        );
+        require_file(&script, "the backend script")?;
         let seed = seed.ok_or_else(|| FullDaemonError::Seed("no seed step was given".into()))?;
 
         let keep = std::env::var_os("GOBBY_E2E_KEEP_ARTIFACTS").is_some();
@@ -326,6 +366,8 @@ impl FullDaemonBuilder<'_> {
             operator_key: String::new(),
             ready_ceiling,
             readiness_path,
+            ready_file,
+            launch: None,
             watch: None,
             relays: None,
             root_canonical,
@@ -349,55 +391,43 @@ impl FullDaemonBuilder<'_> {
         .map_err(FullDaemonError::Seed)?;
 
         let owner = process_create_time(&python, repo_root)?;
-        let backend = json!([
-            python.display().to_string(),
-            repo_root
-                .join("tests/e2e/readiness_bootstrap.py")
-                .display()
-                .to_string(),
-            "gobby.runner",
-            "--config",
-            home.join("config.yaml").display().to_string(),
-        ])
-        .to_string();
+        let backend = backend_command(&python, &script, &home.join("config.yaml"));
         // Loopback-only: the harness ports and the database port cross the namespace, and the
         // daemon's own outbound network is limited to loopback.
-        let (mut command, relays) = if loopback {
+        let (command, relays) = if loopback {
             let inbound = [ports.http, ports.websocket];
             let outbound = [database_port(&database_url)?];
             let (command, relays) =
-                loopback::wrap_command(gdaemon, &["serve"], &inbound, &outbound, &host_dir)
+                loopback::wrap_command(serve, &["serve"], &inbound, &outbound, &host_dir)
                     .map_err(loopback_error)?;
             (command, Some(relays))
         } else {
-            let mut command = Command::new(gdaemon);
+            let mut command = Command::new(serve);
             command.arg("serve");
             (command, None)
         };
         daemon.relays = relays;
-        command
-            .env_clear()
-            .envs(daemon_environment(repo_root, &python, &home))
-            .env("DATABASE_URL", &database_url)
-            .env("GOBBY_NATIVE_BIN_DIR", gdaemon.parent().unwrap_or(gdaemon))
-            .env("GOBBY_BACKEND_COMMAND", backend)
-            .env("GOBBY_E2E_OWNER_PID", std::process::id().to_string())
-            .env("GOBBY_E2E_OWNER_CREATE_TIME", owner)
+        let mut environment = daemon_environment(repo_root, &python, &home);
+        environment.extend([
+            ("DATABASE_URL".into(), database_url.clone().into()),
+            (
+                "GOBBY_NATIVE_BIN_DIR".into(),
+                gdaemon.parent().unwrap_or(gdaemon).into(),
+            ),
+            ("GOBBY_BACKEND_COMMAND".into(), backend.into()),
+            (
+                "GOBBY_E2E_OWNER_PID".into(),
+                std::process::id().to_string().into(),
+            ),
+            ("GOBBY_E2E_OWNER_CREATE_TIME".into(), owner.into()),
             // Set only here, in the child, after the guard accepted the base URL above.
-            .env("GOBBY_ALLOW_WORKTREE_DAEMON", "1")
-            .current_dir(&project)
-            .stdin(Stdio::null())
-            // Routed logging writes logs/daemon.log itself, so the stdout capture has its own file.
-            .stdout(open_log(&home.join("logs/daemon_stdout.log"))?)
-            .stderr(open_log(&home.join("logs/daemon_error.log"))?);
-        // gdaemon leads its own process group, so teardown can signal the whole group (Unix).
-        #[cfg(unix)]
-        command.process_group(0);
-        let child = command
-            .spawn()
-            .map_err(|error| FullDaemonError::Io(format!("spawn gdaemon: {error}")))?;
+            ("GOBBY_ALLOW_WORKTREE_DAEMON".into(), "1".into()),
+        ]);
+        let launch = LaunchSpec::new(&command, environment, &project, &home.join("logs"));
+        let child = launch.spawn()?;
         daemon.daemon_pid = child.id();
         daemon.child = Some(child);
+        daemon.launch = Some(launch);
         // The watchdog starts before readiness, so a test that dies at any later point still
         // stops gdaemon's groups and the gterm host.
         daemon.watch = Some(GroupWatch::start(
@@ -405,14 +435,7 @@ impl FullDaemonBuilder<'_> {
             &host_dir.join("gterm.pid"),
         )?);
 
-        if let Err(reason) = wait_ready(&mut daemon, &home) {
-            return Err(daemon.abort_start(reason));
-        }
-        daemon.worker = worker_of(daemon.daemon_pid).and_then(Identity::observe);
-        if daemon.worker.is_none() {
-            let reason = FullDaemonError::Ready(
-                "readiness passed but no worker process group leader is a child of gdaemon".into(),
-            );
+        if let Err(reason) = wait_ready(&mut daemon, &home).and_then(|()| daemon.record_worker()) {
             return Err(daemon.abort_start(reason));
         }
         Ok(daemon)
@@ -466,6 +489,10 @@ pub struct FullDaemon {
     operator_key: String,
     ready_ceiling: Duration,
     readiness_path: String,
+    /// The file under the home whose existence is readiness, in place of the readiness path.
+    ready_file: Option<String>,
+    /// The launch `start` spawned, which `relaunch` spawns again.
+    launch: Option<LaunchSpec>,
     /// The teardown watchdog for gdaemon's group, started with the daemon.
     watch: Option<GroupWatch>,
     /// The socat relays of a loopback-only run, stopped when the daemon is torn down.
@@ -486,6 +513,9 @@ impl FullDaemon {
             loopback: false,
             ready_ceiling: READY_CEILING,
             readiness_path: READY_PATH.to_owned(),
+            serve_binary: None,
+            backend_script: None,
+            ready_file: None,
         }
     }
 
@@ -527,6 +557,17 @@ impl FullDaemon {
         hosts.sort_unstable();
         hosts.dedup();
         live_terminal_hosts(&hosts)
+    }
+
+    /// Records the worker after readiness: a worker process group leader that is gdaemon's child.
+    fn record_worker(&mut self) -> Result<(), FullDaemonError> {
+        self.worker = worker_of(self.daemon_pid).and_then(Identity::observe);
+        if self.worker.is_none() {
+            return Err(FullDaemonError::Ready(
+                "readiness passed but no worker process group leader is a child of gdaemon".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The gdaemon process id.
@@ -724,14 +765,10 @@ fn io_error(context: &'static str) -> impl Fn(std::io::Error) -> FullDaemonError
     move |error| FullDaemonError::Io(format!("{context}: {error}"))
 }
 
-fn open_log(path: &Path) -> Result<File, FullDaemonError> {
-    File::create(path).map_err(io_error("create a log file"))
-}
-
 /// The child environment: a fixed PATH, the checkout's source root, and no inherited variables
 /// beyond LANG, LC_ALL and TMPDIR. Provider keys are blanked as the e2e fixture
 /// blanks them.
-fn daemon_environment(repo_root: &Path, python: &Path, home: &Path) -> Vec<(String, String)> {
+fn daemon_environment(repo_root: &Path, python: &Path, home: &Path) -> Vec<(OsString, OsString)> {
     let mut env = vec![
         (
             "PATH".to_owned(),
@@ -761,7 +798,9 @@ fn daemon_environment(repo_root: &Path, python: &Path, home: &Path) -> Vec<(Stri
             env.push((name.to_owned(), value));
         }
     }
-    env
+    env.into_iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect()
 }
 
 fn write_home(home: &Path, ports: DaemonPorts, database_url: &str) -> Result<(), FullDaemonError> {
@@ -856,6 +895,7 @@ fn process_create_time(python: &Path, repo_root: &Path) -> Result<String, FullDa
 
 fn wait_ready(daemon: &mut FullDaemon, home: &Path) -> Result<(), FullDaemonError> {
     let url = format!("{}{}", daemon.front_door, daemon.readiness_path);
+    let ready_file = daemon.ready_file.as_ref().map(|name| home.join(name));
     let ceiling = daemon.ready_ceiling;
     let deadline = Instant::now() + ceiling;
     loop {
@@ -874,12 +914,20 @@ fn wait_ready(daemon: &mut FullDaemon, home: &Path) -> Result<(), FullDaemonErro
         if daemon.worker.is_none() {
             daemon.worker = worker_of(daemon.daemon_pid).and_then(Identity::observe);
         }
-        if get_status(&url).ok() == Some(200) {
+        let ready = match &ready_file {
+            Some(file) => file.exists(),
+            None => get_status(&url).ok() == Some(200),
+        };
+        if ready {
             return Ok(());
         }
         if Instant::now() >= deadline {
+            let awaited = ready_file.as_ref().map_or_else(
+                || format!("no 200 from {url}"),
+                |file| format!("no {}", file.display()),
+            );
             return Err(FullDaemonError::Ready(format!(
-                "no 200 from {url} within {ceiling:?}:\n{}",
+                "{awaited} within {ceiling:?}:\n{}",
                 diagnostics::ready_diagnostics(home)
             )));
         }
