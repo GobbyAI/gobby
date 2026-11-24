@@ -200,6 +200,14 @@ def test_fixed_instant_refuses_a_naive_instant_and_a_target_it_cannot_fix(
     assert _bound(cron_schedule, "datetime") is datetime, "a refused clock patched a target"
 
 
+def test_parse_instant_answers_an_aware_instant_and_refuses_a_naive_text() -> None:
+    assert clock.parse_instant(INSTANT_TEXT) == INSTANT, "the aware text parsed to another instant"
+    naive = "2026-01-01T00:07:30"
+    refusal = _refusal(lambda: clock.parse_instant(naive), clock.ClockError)
+    assert refusal is not None, f"parse_instant accepted the naive text {naive}"
+    assert "naive" in refusal, f"the refusal does not say naive: {refusal}"
+
+
 def test_vector_cases_replay_with_their_clock(tmp_path: Path) -> None:
     root = tmp_path / "corpus"
     _write_family(
@@ -314,7 +322,10 @@ def test_the_reverse_check_reports_an_order_dependent_case(tmp_path: Path) -> No
     ]
     _write_family(root, "catalog_tpl", "tickets.json", cases)
     _write_family(
-        root, "catalog_tpl", "joins.json", [{**cases[0], "target": "join", "args": ["a"]}]
+        root,
+        "catalog_tpl",
+        "joins.json",
+        [{"id": "synthetic_join_a", "kind": "vector", "target": "join", "args": ["a"]}],
     )
     check = recorder.forward_reverse_check(
         "catalog_tpl",

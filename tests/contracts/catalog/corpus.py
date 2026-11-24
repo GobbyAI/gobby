@@ -1,4 +1,4 @@
-"""Loader and replay for the in-process catalog cases (K2 forms b and c).
+"""Loader and replay for the in-process catalog cases: vector and call-log cases.
 
 A family's cases live in ``catalog/<family>/*.json``. Each file is
 ``{"schema_version": 1, "family": <family>, "cases": [...]}`` and each case is:

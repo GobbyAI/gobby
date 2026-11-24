@@ -1,4 +1,4 @@
-"""A fixed instant for the in-process catalog cases (K5: no daemon clock seam).
+"""A fixed instant for the in-process catalog cases, patched in-process with no daemon clock seam.
 
 ``fixed_instant`` patches named module attributes for the length of a ``with`` block. A target
 is ``"<module>:<attribute>"``, named where the code under test reads it (a module that imported
