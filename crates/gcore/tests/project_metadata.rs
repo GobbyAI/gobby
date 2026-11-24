@@ -195,6 +195,11 @@ fn lock_now(root: &Path) -> Result<MetadataGuard, MetadataRefusal> {
     bounded("lock", move || lock(&root, MAX_LOCK_WAIT))
 }
 
+/// `guard.read()` on a worker thread under the watchdog.
+fn read_held(guard: MetadataGuard) -> Outcome {
+    bounded("guard read", move || guard.read())
+}
+
 /// The outcome of `lock` with the guard itself dropped.
 fn lock_outcome(root: &Path) -> Result<(), MetadataRefusal> {
     lock_now(root).map(drop)
@@ -260,7 +265,7 @@ impl ChildProcess {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
                 Ok(line) => {
-                    let found = line.trim() == marker;
+                    let found = child_output(&line).trim() == marker;
                     self.seen.push(line);
                     if found {
                         return;
@@ -328,9 +333,18 @@ fn probe(root: &Path) -> Vec<String> {
     let (status, lines) = rust_child(PROBE_ENV, root).finish();
     assert!(status.success(), "the probe exits cleanly: {lines:?}");
     lines
-        .into_iter()
+        .iter()
+        .map(|line| child_output(line))
         .filter(|line| line.starts_with("probe "))
+        .map(str::to_owned)
         .collect()
+}
+
+/// A child's stdout line without the `test <name> ... ` header libtest prints before the
+/// holder test's own output when the child runs its tests on one thread.
+fn child_output(line: &str) -> &str {
+    let header = format!("test {HOLDER_TEST} ... ");
+    line.strip_prefix(header.as_str()).unwrap_or(line)
 }
 
 fn probe_line(outcome: &Outcome) -> String {
@@ -462,7 +476,7 @@ fn missing_metadata_is_absent() {
         "no project.json reads as absent"
     );
     let guard = lock_now(&empty.root).expect("the guard on an empty .gobby");
-    assert_eq!(guard.read(), Ok(None));
+    assert_eq!(read_held(guard), Ok(None));
 }
 
 #[test]
@@ -474,7 +488,7 @@ fn committed_object_is_returned() {
     let guard = lock_now(&project.root).expect("the guard");
     assert_eq!(guard.metadata_path(), project.metadata());
     assert_eq!(guard.gobby_dir(), project.gobby());
-    assert_eq!(guard.read(), Ok(Some(expected)));
+    assert_eq!(read_held(guard), Ok(Some(expected)));
 }
 
 #[test]

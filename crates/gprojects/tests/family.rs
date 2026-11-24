@@ -17,7 +17,7 @@ use gobby_core::route_family::RouteFamily;
 use gobby_projects::inventory::{Principal, ROUTES};
 use gobby_projects::{PROJECTS, ProjectServices};
 
-/// The three prefixes the family owns (rulings R3).
+/// The three prefixes the family owns.
 const OWNED_PREFIXES: [&str; 3] = ["/api/projects", "/api/files", "/api/chat/attachments"];
 
 /// Prefixes the other registered families own. Literal: gdaemon's table is out of reach

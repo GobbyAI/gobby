@@ -1,4 +1,4 @@
-//! The guard's Windows opens, LockFileEx attempt and recovery scan (unproven; ruling 31).
+//! The guard's Windows opens, LockFileEx attempt and recovery scan (never run on Windows).
 //!
 //! Every open passes `FILE_FLAG_OPEN_REPARSE_POINT`, so a final symlink or junction is opened
 //! as itself and refused by its attributes. `.gobby` is held without `FILE_SHARE_DELETE`, and a

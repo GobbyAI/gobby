@@ -1323,6 +1323,14 @@ async fn composition_preserves_startup() {
         .filter(|entry| entry.family.name() == "projects")
         .collect();
     assert_eq!(
+        proxied
+            .iter()
+            .map(|entry| entry.backend)
+            .collect::<Vec<_>>(),
+        [RouteBackend::Proxy],
+        "the default plan holds one Proxy projects entry"
+    );
+    assert_eq!(
         start_families(
             &proxied,
             &FamilyContext::unconfigured(),
@@ -1331,6 +1339,10 @@ async fn composition_preserves_startup() {
         .await,
         Ok(StartReport::default()),
         "a Proxy projects entry runs no start hook"
+    );
+    assert!(
+        gobby_projects::PROJECTS.services().is_none(),
+        "the projects start hook did not run, so its services stay unset"
     );
 }
 
