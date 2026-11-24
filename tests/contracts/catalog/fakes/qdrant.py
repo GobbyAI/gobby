@@ -154,7 +154,12 @@ class QdrantContainer:
 
     def _remove(self) -> None:
         """Remove the container; a failed removal raises, naming the container left behind."""
-        removed = self._docker("rm", "-f", self.name)
+        try:
+            removed = self._docker("rm", "-f", self.name)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(
+                f"the Qdrant container {self.name} was not removed: {error}"
+            ) from error
         detail = (removed.stderr or "").strip()
         if removed.returncode != 0 and "no such container" not in detail.lower():
             raise RuntimeError(f"the Qdrant container {self.name} was not removed: {detail}")
