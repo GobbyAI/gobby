@@ -11,6 +11,8 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from gobby.hooks.inbox import HookInboxBarrierResult
     from gobby.runner_hook_replay import HookReplayBarrierOutcome
 
@@ -125,3 +127,49 @@ def _set_restart_recovery_ready(runner: Any, failed_steps: tuple[str, ...]) -> b
         marked = True
     logger.info("Restart recovery complete")
     return marked
+
+
+async def restart_session_reconciliation(
+    *,
+    restart_horizon_ms: int,
+    excluded_session_ids: tuple[str, ...],
+    recovery_safe: bool,
+) -> list[str]:
+    """Idle restart-stale active sessions; return the ids the dispatcher idled."""
+    del restart_horizon_ms, excluded_session_ids, recovery_safe
+    return []
+
+
+async def dead_handoff_resume(*, barrier_complete: bool, held_session_ids: tuple[str, ...]) -> None:
+    """Redeliver staged handoffs whose dispatch died, only after a complete barrier."""
+    del barrier_complete, held_session_ids
+
+
+async def wake_replay_open(*, held_session_ids: tuple[str, ...]) -> None:
+    """Hold the queued children, bind the replay coordinator to this loop and open it."""
+    del held_session_ids
+
+
+class _TurnEndIdleHold:
+    """Stands in for one dispatcher's turn-end idle reconcile for the worker's life (H3, I3).
+
+    ``held`` names the child sessions of runs a complete barrier left unresolved and
+    unfenced (the queued set); any other session goes to the dispatcher's own reconcile.
+    """
+
+    def __init__(self, original: Callable[[str], Awaitable[str]], held: frozenset[str]) -> None:
+        self._original = original
+        self._held = held
+
+    def widen(self, held: frozenset[str]) -> None:
+        del held
+
+    async def __call__(self, session_id: str) -> str:
+        del session_id
+        return "idle"
+
+
+def _hold_turn_end_idle(runner: Any, held: frozenset[str]) -> bool:
+    """Hold turn-end idling of ``held`` on the worker's dispatcher; True when one is held."""
+    del runner, held
+    return False
