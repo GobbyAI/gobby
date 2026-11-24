@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -20,6 +23,8 @@ from gobby.servers.routes import projects as projects_routes
 from gobby.storage.project_checkouts import LocalProjectCheckoutManager
 from gobby.storage.projects import PERSONAL_PROJECT_ID, LocalProjectManager
 from gobby.storage.tasks import LocalTaskManager
+from gobby.utils import project_metadata
+from gobby.utils.durable_file import exclusive_file_lock
 from tests.fixtures.isolated_checkout import (
     IsolatedCheckoutProject,
     insert_isolated_machine,
@@ -1294,3 +1299,109 @@ class TestProjectCheckoutHttp:
         after_rebind = project_manager.get(isolated.project.id)
         assert after_rebind is not None
         assert after_rebind.deleted_at == original_deleted_at
+
+
+_METADATA_INVALID = (422, {"detail": "Project metadata is invalid"})
+_METADATA_UNAVAILABLE = (503, {"detail": "Project metadata is unavailable"})
+_SHORT_LOCK_DEADLINE = 0.05
+_LOCK_SIDECAR_NAME = ".project.json.lock"
+_POLICY_FIELDS: dict[str, dict[str, Any]] = {
+    "approval_rules": {"approval_rules": ["tool:Write"]},
+    "validation_detection": {"validation_detection": {"builtin_matchers_enabled": False}},
+}
+
+
+def _write_bytes_fault(content: bytes) -> Callable[[Path], AbstractContextManager[object]]:
+    def arrange(project_file: Path) -> AbstractContextManager[object]:
+        project_file.write_bytes(content)
+        project_file.chmod(0o755)
+        return nullcontext()
+
+    return arrange
+
+
+def _directory_fault(project_file: Path) -> AbstractContextManager[object]:
+    project_file.unlink()
+    project_file.mkdir()
+    return nullcontext()
+
+
+def _held_lock_fault(project_file: Path) -> AbstractContextManager[object]:
+    project_file.chmod(0o755)
+    return exclusive_file_lock(project_file)
+
+
+_FaultArranger = Callable[[Path], AbstractContextManager[object]]
+_METADATA_FAULTS: dict[str, tuple[_FaultArranger, tuple[int, dict[str, str]]]] = {
+    "malformed_json": (_write_bytes_fault(b"{not json"), _METADATA_INVALID),
+    "list_root": (_write_bytes_fault(b"[]"), _METADATA_INVALID),
+    "string_root": (_write_bytes_fault(b'"x"'), _METADATA_INVALID),
+    "null_root": (_write_bytes_fault(b"null"), _METADATA_INVALID),
+    "invalid_utf8": (_write_bytes_fault(b"\xff\xfe"), _METADATA_INVALID),
+    "directory_at_path": (_directory_fault, _METADATA_UNAVAILABLE),
+    "lock_held_past_deadline": (_held_lock_fault, _METADATA_UNAVAILABLE),
+}
+
+
+def _metadata_snapshot(project_file: Path) -> tuple[object, ...]:
+    gobby_dir = project_file.parent
+    entries = sorted(
+        entry.name for entry in gobby_dir.iterdir() if entry.name != _LOCK_SIDECAR_NAME
+    )
+    if project_file.is_dir():
+        return ("directory", tuple(entries))
+    mode = stat.S_IMODE(os.stat(project_file).st_mode)
+    return ("file", project_file.read_bytes(), mode, tuple(entries))
+
+
+class TestProjectMetadataRefusals:
+    """PUT and PATCH answer a metadata refusal with its body and roll back the row."""
+
+    @pytest.fixture
+    def refusal_client(
+        self, session_manager: SessionManager, project_manager: LocalProjectManager
+    ) -> TestClient:
+        server = create_http_server(
+            session_manager=session_manager,
+            database=session_manager.db,
+        )
+        return TestClient(server.app, raise_server_exceptions=False)
+
+    @pytest.mark.parametrize("method", ["put", "patch"])
+    @pytest.mark.parametrize("field", sorted(_POLICY_FIELDS))
+    @pytest.mark.parametrize("fault", sorted(_METADATA_FAULTS))
+    def test_metadata_refusal_answers_its_body_and_rolls_back_the_row(
+        self,
+        refusal_client: TestClient,
+        project_manager: LocalProjectManager,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        field: str,
+        fault: str,
+    ) -> None:
+        monkeypatch.setattr(project_metadata, "LOCK_TIMEOUT_SECONDS", _SHORT_LOCK_DEADLINE)
+        original_name = _unique_name("metadata-refusal")
+        isolated = _install_local_checkout(
+            project_manager.db,
+            tmp_path / "metadata-refusal-repo",
+            name=original_name,
+        )
+        project_file = Path(isolated.root_path) / ".gobby" / "project.json"
+        arrange, expected_answer = _METADATA_FAULTS[fault]
+        body = {"name": _unique_name("renamed"), **_POLICY_FIELDS[field]}
+
+        with arrange(project_file):
+            before = _metadata_snapshot(project_file)
+            response = getattr(refusal_client, method)(
+                f"/api/projects/{isolated.project.id}", json=body
+            )
+            after = _metadata_snapshot(project_file)
+
+        expected_status, expected_body = expected_answer
+        assert response.status_code == expected_status, response.text
+        assert response.json() == expected_body
+        assert after == before
+        persisted = project_manager.get(isolated.project.id)
+        assert persisted is not None
+        assert persisted.name == original_name
