@@ -300,6 +300,15 @@ def test_build_cells_refuses_repeats_and_unknown_extras(
         build_cells("synthetic_http", rows, extra=extra)
 
 
+def test_build_cells_refuses_distinct_rows_whose_case_names_collide() -> None:
+    rows = [("GET", "/api/synthetic/a-b"), ("GET", "/api/synthetic/a_b")]
+    with pytest.raises(ValueError, match="admission") as refusal:
+        build_cells("synthetic_http", rows)
+    message = str(refusal.value)
+    assert "GET /api/synthetic/a-b" in message, "the refusal does not name the first row"
+    assert "GET /api/synthetic/a_b" in message, "the refusal does not name the second row"
+
+
 def test_policy_rows_reads_by_segment_prefix_skips_preflight_and_merges_spellings() -> None:
     policy = {
         "routes": {
