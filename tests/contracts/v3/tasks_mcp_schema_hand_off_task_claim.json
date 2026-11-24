@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_hand_off_task_claim",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "hand_off_task_claim",
+      "project_id": "e01831dc-48ee-5e6d-bb41-471dfd878eba"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"hand_off_task_claim\",\n    \"description\": \"With manage_task_claims and declared task scope, move the claim to a session on the same project and local machine. The holder must still own the task and have no uncommitted task-attributed files; the transfer is atomic and recorded with the reason.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\"\n        },\n        \"holder_session_ref\": {\n          \"type\": \"string\"\n        },\n        \"recipient_session_ref\": {\n          \"type\": \"string\"\n        },\n        \"reason\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"holder_session_ref\",\n        \"recipient_session_ref\",\n        \"reason\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "hand_off_task_claim",
+          "description": "With manage_task_claims and declared task scope, move the claim to a session on the same project and local machine. The holder must still own the task and have no uncommitted task-attributed files; the transfer is atomic and recorded with the reason.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "holder_session_ref": {
+                "type": "string"
+              },
+              "recipient_session_ref": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "task_id",
+              "holder_session_ref",
+              "recipient_session_ref",
+              "reason"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

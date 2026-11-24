@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_get_dependency_tree_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "ledger_key": "MCP gobby-tasks:get_dependency_tree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_dependency_tree",
+    "arguments": {"task_id": "#2"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_get_dependency_tree_ok.sql"}
+  ],
+  "mask": []
+}

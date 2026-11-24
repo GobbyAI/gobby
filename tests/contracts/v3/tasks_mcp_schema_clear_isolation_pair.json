@@ -1,0 +1,162 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_clear_isolation_pair",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "clear_isolation_pair",
+      "project_id": "eaad9056-78be-5f13-a1f2-c17513e93896"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"clear_isolation_pair\",\n    \"description\": \"Clear the worktree or clone artifact pair for callers admitted by policy.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"x-artifact-fields\": {\n        \"base_commit_sha\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"clone_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"clone_path\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"expansion_attempts\": {\n          \"type\": [\n            \"integer\",\n            \"null\"\n          ]\n        },\n        \"expansion_run_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"integration_branch\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"integration_clone_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"integration_workspace_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_enhancement_converged\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_enhancement_rounds\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_enhancement_rounds_completed\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_file_hash\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"plan_file_path\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"target_branch\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"worktree_id\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        },\n        \"worktree_path\": {\n          \"type\": [\n            \"string\",\n            \"null\"\n          ]\n        }\n      },\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N, path, or UUID\"\n        },\n        \"family\": {\n          \"type\": \"string\",\n          \"description\": \"Isolation artifact family to clear\",\n          \"enum\": [\n            \"worktree\",\n            \"clone\"\n          ]\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"family\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "clear_isolation_pair",
+          "description": "Clear the worktree or clone artifact pair for callers admitted by policy.",
+          "inputSchema": {
+            "type": "object",
+            "x-artifact-fields": {
+              "base_commit_sha": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "clone_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "clone_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expansion_attempts": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "expansion_run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "integration_branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "integration_clone_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "integration_workspace_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_enhancement_converged": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_enhancement_rounds": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_enhancement_rounds_completed": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_file_hash": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_file_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N, path, or UUID"
+              },
+              "family": {
+                "type": "string",
+                "description": "Isolation artifact family to clear",
+                "enum": [
+                  "worktree",
+                  "clone"
+                ]
+              }
+            },
+            "required": [
+              "task_id",
+              "family"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

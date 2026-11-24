@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_list_blocked_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "list_blocked_tasks",
+      "project_id": "94caad56-8ef2-55d8-86cb-b595d9c445da"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"list_blocked_tasks\",\n    \"description\": \"List tasks that are currently blocked by external dependencies (excludes parent tasks blocked by their own children).\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"parent_task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by parent task (find blocked subtasks): #N, N (seq_num), path (1.2.3), or UUID\",\n          \"default\": null\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"description\": \"Max results\",\n          \"default\": 20\n        },\n        \"offset\": {\n          \"type\": \"integer\",\n          \"minimum\": 0,\n          \"default\": 0\n        },\n        \"view\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"default\",\n            \"compact\"\n          ],\n          \"default\": \"default\"\n        },\n        \"all_projects\": {\n          \"type\": \"boolean\",\n          \"description\": \"If true, list tasks from all projects instead of just the current project\",\n          \"default\": false\n        },\n        \"project\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by project name or UUID (e.g., '_personal')\",\n          \"default\": null\n        }\n      }\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "list_blocked_tasks",
+          "description": "List tasks that are currently blocked by external dependencies (excludes parent tasks blocked by their own children).",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "parent_task_id": {
+                "type": "string",
+                "description": "Filter by parent task (find blocked subtasks): #N, N (seq_num), path (1.2.3), or UUID",
+                "default": null
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max results",
+                "default": 20
+              },
+              "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0
+              },
+              "view": {
+                "type": "string",
+                "enum": [
+                  "default",
+                  "compact"
+                ],
+                "default": "default"
+              },
+              "all_projects": {
+                "type": "boolean",
+                "description": "If true, list tasks from all projects instead of just the current project",
+                "default": false
+              },
+              "project": {
+                "type": "string",
+                "description": "Filter by project name or UUID (e.g., '_personal')",
+                "default": null
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}
