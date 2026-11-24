@@ -124,9 +124,7 @@ impl AuthState {
     }
 
     pub async fn authenticate(&self, headers: &mut HeaderMap) -> Result<(), Box<Response<Body>>> {
-        for name in authenticated_headers() {
-            headers.remove(name);
-        }
+        strip_authenticated(headers);
         let Some(authorization) = headers.get("authorization") else {
             return Ok(());
         };
@@ -168,6 +166,13 @@ impl AuthState {
 /// passed the front door. Checks that run before authentication read it; authentication
 /// removes a client's value and writes its own only for a resolved API key.
 pub const FRONT_DOOR_PROOF_HEADER: &str = "x-gobby-front-door";
+
+/// Removes every header authentication writes, so only authentication can supply them.
+pub fn strip_authenticated(headers: &mut HeaderMap) {
+    for name in authenticated_headers() {
+        headers.remove(name);
+    }
+}
 
 /// The headers authentication writes, in order: the caller identity, then the proof.
 pub fn authenticated_headers() -> impl Iterator<Item = &'static str> {

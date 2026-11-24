@@ -17,11 +17,13 @@ use axum::http::StatusCode;
 use axum::http::{Request, Response};
 use gobby_core::route_family::{Credential, Gate, PeerRule};
 
-use super::FrontDoorState;
+use super::admission::browser::class_b_candidate;
+use super::browser_testing::{self, Step};
 #[cfg(unix)]
 use super::health::{self, BackendState};
 use super::routes::RouteTable;
 use super::ws;
+use super::{FrontDoorState, auth};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendStatus;
 use crate::nodes::internal_api;
@@ -130,6 +132,11 @@ async fn serve_phase(
     if !peer_admitted(claim.peer, peer.ip()) {
         return Err(internal_api::not_found());
     }
+    let request = match browser_testing::step(state, request).await {
+        Step::Proceed(request) => request,
+        Step::Decline(request) => return Ok(request),
+        Step::Answer(response) => return Err(response),
+    };
     let request = if credential == Credential::AfterAuthenticate {
         authenticate_once(state, request, authenticated).await?
     } else {
@@ -148,17 +155,25 @@ fn peer_admitted(rule: PeerRule, peer: IpAddr) -> bool {
 }
 
 /// Authenticates the request the first time it is called and returns it unchanged after.
+///
+/// A class B candidate skips bearer resolution: Python reads the class B cookie before it
+/// looks at Authorization, so only the identity headers are stripped, and Authorization
+/// reaches Python, or the native class B decision, unchanged.
 async fn authenticate_once(
     state: &FrontDoorState,
     mut request: Request<Body>,
     authenticated: &mut bool,
 ) -> Result<Request<Body>, Response<Body>> {
     if !*authenticated {
-        state
-            .auth
-            .authenticate(request.headers_mut())
-            .await
-            .map_err(|response| *response)?;
+        if class_b_candidate(request.headers(), request.uri().path()) {
+            auth::strip_authenticated(request.headers_mut());
+        } else {
+            state
+                .auth
+                .authenticate(request.headers_mut())
+                .await
+                .map_err(|response| *response)?;
+        }
         *authenticated = true;
     }
     Ok(request)

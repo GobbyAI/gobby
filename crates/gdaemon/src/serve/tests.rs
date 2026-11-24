@@ -104,6 +104,78 @@ async fn accept_loop_serves_after_transient_emfile() -> Result<()> {
     Ok(())
 }
 
+/// A liveness check that reports every capability live.
+struct AlwaysLive;
+
+impl crate::front_door::admission::browser::CapabilityLiveness for AlwaysLive {
+    fn is_live<'a>(
+        &'a self,
+        _claims: &'a gobby_core::admission::AgentClaims,
+    ) -> gobby_core::route_family::BoxFut<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
+/// Without a usable Host header, a native class B decision reads the host from the
+/// accepted connection's local address, as Starlette reads the ASGI `server` address. A
+/// loopback connection is admitted, while a remote Host on the same connection is refused.
+#[tokio::test]
+async fn class_b_host_falls_back_to_the_connection_local_address() -> Result<()> {
+    use crate::front_door::admission::browser::{BrowserTestingOwner, BrowserTestingRegistry};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let auth = Arc::new(AuthState::new(
+        "test-secret".into(),
+        None,
+        Default::default(),
+    )?);
+    let registry = Arc::new(BrowserTestingRegistry::new());
+    let claims = gobby_core::admission::AgentClaims {
+        kind: "agent_run".into(),
+        session_id: "sess-1".into(),
+        project_id: "proj-a".into(),
+        machine_id: "machine-1".into(),
+        agent_run_id: Some("run-1".into()),
+        managed_execution_id: None,
+        iat: 0,
+        exp: 0,
+    };
+    let cookie = format!("gobby_session={}", registry.mint("user-1", &claims));
+    let state = FrontDoorState::new("127.0.0.1:1".parse()?, BackendState::Down, auth)
+        .with_browser_testing(BrowserTestingOwner::Native, registry, Arc::new(AlwaysLive));
+    let routes = BTreeMap::from([("health".to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    let accept_loop = tokio::spawn(accept(listener, FrontDoor::new(state, table), None));
+
+    let status_line = |host: &'static str| {
+        let request = format!("GET /api/health HTTP/1.0\r\n{host}Cookie: {cookie}\r\n\r\n");
+        async move {
+            let mut client = TcpStream::connect(addr).await?;
+            client.write_all(request.as_bytes()).await?;
+            let mut response = String::new();
+            client.read_to_string(&mut response).await?;
+            anyhow::Ok(response.lines().next().unwrap_or_default().to_owned())
+        }
+    };
+    let lines = tokio::time::timeout(Duration::from_secs(10), async {
+        anyhow::Ok([
+            status_line("").await?,
+            status_line("Host: gobby.example\r\n").await?,
+        ])
+    })
+    .await??;
+    accept_loop.abort();
+
+    // Admitted, the native health route answers the unreachable backend's typed 503.
+    assert_eq!(
+        lines,
+        ["HTTP/1.0 503 Service Unavailable", "HTTP/1.0 403 Forbidden"]
+    );
+    Ok(())
+}
+
 /// Set only in the child process of a routed activation test, to the parent's temporary
 /// directory: its `logs` subdirectory for the unreadable-start test, and the directory
 /// itself (also the child's Gobby home) for the tests that use [`run_child`].

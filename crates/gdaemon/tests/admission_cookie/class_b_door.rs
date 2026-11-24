@@ -37,6 +37,7 @@ use gobby_daemon::front_door::admission::browser::{
 use gobby_daemon::front_door::auth::{
     AuthState, KeyIdentity, KeyResolver, ResolveFuture, authenticated_headers,
 };
+use gobby_daemon::front_door::browser_testing::LocalAddress;
 use gobby_daemon::front_door::health::{BackendState, HealthFamily, SERVED_BY_HEADER};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::surfaces::WsNativeFamily;
@@ -780,6 +781,34 @@ async fn a_class_b_candidate_is_decided_natively_under_the_native_owner() {
     assert_eq!((table.hits(), claims_family.runs()), (3, 3));
     // Liveness is read for each valid cookie, before the route is checked.
     assert_eq!(liveness.calls.load(Ordering::SeqCst), 12);
+    assert_eq!(forwarded(&seen), []);
+}
+
+/// Without a Host header, the native class B decision reads the host from the request's
+/// `LocalAddress` extension, the accepted connection's local address that the accept loop
+/// records. A loopback local address is admitted; with no local address the host is
+/// unknown and the request is refused.
+#[tokio::test]
+async fn a_class_b_request_without_host_reads_the_connection_local_address() {
+    let (backend, seen) = recording_backend().await;
+    let table = api_table_family();
+    let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [table];
+    let registry = native_registry();
+    let liveness = Arc::new(Liveness::new(true));
+    let cookie = format!("gobby_session={}", registry.mint(USER, &claims()));
+    let door = native_door(backend, None, &families, &registry, &liveness);
+    let path = "/api/class-b-table/item";
+    let mut loopback_listener = request(Method::GET, path, &[("cookie", cookie.as_str())]);
+    loopback_listener
+        .extensions_mut()
+        .insert(LocalAddress(SocketAddr::from(([127, 0, 0, 1], 60887))));
+    let no_listener = request(Method::GET, path, &[("cookie", cookie.as_str())]);
+    let actual = [
+        outcome(&door, loopback_listener).await,
+        outcome(&door, no_listener).await,
+    ];
+    assert_eq!(actual, ["native".to_owned(), AUTHORITY_REFUSED.to_owned()]);
+    assert_eq!(table.hits(), 1);
     assert_eq!(forwarded(&seen), []);
 }
 

@@ -2,4 +2,5 @@
 //! [`gobby_core::admission::Admission`].
 
 pub mod browser;
+pub mod confine;
 pub mod cookie;

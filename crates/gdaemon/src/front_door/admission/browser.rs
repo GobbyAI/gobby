@@ -5,16 +5,27 @@
 //! active sessions in memory. While Python owns class B, the front door declines the
 //! native claim for any request that carries such a cookie, so Python serves it.
 
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::http::{HeaderMap, Method, Response, StatusCode};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::admission::{AgentClaims, Refusal};
 use gobby_core::route_family::BoxFut;
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde_json::Value;
+use sha2::Sha256;
 
+pub use super::confine::confine;
 pub use super::cookie::BROWSER_COOKIE_PREFIX;
+use super::cookie::session_cookie;
 
 /// How long a minted session stays valid, in seconds.
 pub const SESSION_SECONDS: f64 = 3600.0;
@@ -22,8 +33,14 @@ pub const SESSION_SECONDS: f64 = 3600.0;
 /// The most sessions held at once; minting past it evicts the oldest.
 pub const ACTIVE_LIMIT: usize = 1024;
 
-/// The longest token the registry reads.
+/// The longest token the registry reads, in characters.
 pub const TOKEN_LIMIT: usize = 8192;
+
+/// Native-only loopback surfaces that Python never served; class B never applies there.
+const INTERNAL_PREFIX: &str = "/api/internal/";
+
+/// Python's `_PROTECTED_PREFIXES`, matched with a raw `startswith`.
+const PROTECTED_PREFIXES: [&str; 3] = ["/api/", "/mcp", "/memory"];
 
 /// Which side owns class B cookies. While Python owns them, the front door declines the
 /// native claim for a request that carries one.
@@ -34,6 +51,22 @@ pub enum BrowserTestingOwner {
     Python,
     /// The native registry verifies class B cookies.
     Native,
+}
+
+/// The front door's class B configuration: Python's ownership, or the native registry and
+/// the liveness check it decides by.
+#[derive(Clone, Default)]
+pub enum BrowserTesting {
+    /// Python owns class B; the front door declines every class B candidate.
+    #[default]
+    Python,
+    /// The native registry decides class B candidates.
+    Native {
+        /// The sessions the native side minted.
+        registry: Arc<BrowserTestingRegistry>,
+        /// The backing capability's liveness, read on every request.
+        liveness: Arc<dyn CapabilityLiveness>,
+    },
 }
 
 /// The wall clock the registry reads, in Unix seconds.
@@ -50,38 +83,145 @@ pub struct BrowserSession {
     pub expires_at: f64,
 }
 
+/// The active sessions keyed by token body, with their mint order for eviction.
+#[derive(Default)]
+struct Active {
+    sessions: HashMap<String, (u64, BrowserSession)>,
+    order: BTreeMap<u64, String>,
+    next: u64,
+}
+
+impl Active {
+    fn remove(&mut self, body: &str) {
+        if let Some((seq, _)) = self.sessions.remove(body) {
+            self.order.remove(&seq);
+        }
+    }
+}
+
 /// The process's class B sessions and their signing key.
 pub struct BrowserTestingRegistry {
-    _private: (),
+    key: [u8; 32],
+    clock: Clock,
+    active: Mutex<Active>,
 }
 
 impl BrowserTestingRegistry {
     /// A registry with a fresh random key, reading the system clock.
     pub fn new() -> Self {
-        Self { _private: () }
+        Self::with_clock(Arc::new(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+        }))
     }
 
     /// A registry with a fresh random key, reading `clock`.
     pub fn with_clock(clock: Clock) -> Self {
-        let _ = clock;
-        Self { _private: () }
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        Self {
+            key,
+            clock,
+            active: Mutex::new(Active::default()),
+        }
     }
 
-    /// Mints a token for `user_id`, confined by `claims`.
+    /// Mints a token for `user_id`, confined by `claims`: the base64url payload Python
+    /// writes, signed with HMAC-SHA256 in lowercase hex.
     pub fn mint(&self, user_id: &str, claims: &AgentClaims) -> String {
-        let _ = (user_id, claims);
-        String::new()
+        let expires_at = (self.clock)() + SESSION_SECONDS;
+        let mut id = [0u8; 24];
+        OsRng.fill_bytes(&mut id);
+        // Python's `agent_run_id or managed_execution_id`: an empty run id counts as absent.
+        let run_id = match &claims.agent_run_id {
+            Some(run) if !run.is_empty() => Some(run.as_str()),
+            _ => claims.managed_execution_id.as_deref(),
+        };
+        // `json.dumps(payload, sort_keys=True)`: sorted keys and Python's separators. The
+        // expiry is a Unix timestamp, whose `Debug` form is Python's float `repr`.
+        let payload = format!(
+            "{{\"exp\": {expires_at:?}, \"id\": {}, \"kind\": \"browser-testing\", \
+             \"project_id\": {}, \"run_id\": {}, \"session_id\": {}, \"user_id\": {}}}",
+            py_json_str(&URL_SAFE_NO_PAD.encode(id)),
+            py_json_str(&claims.project_id),
+            run_id.map_or_else(|| "null".to_owned(), py_json_str),
+            py_json_str(&claims.session_id),
+            py_json_str(user_id),
+        );
+        let body = URL_SAFE_NO_PAD.encode(payload.as_bytes());
+        let signature = self.sign(&body);
+        let session = BrowserSession {
+            user_id: user_id.to_owned(),
+            claims: claims.clone(),
+            expires_at,
+        };
+        let now = (self.clock)();
+        let mut active = self.lock();
+        let expired: Vec<String> = active
+            .sessions
+            .iter()
+            .filter(|(_, (_, held))| held.expires_at <= now)
+            .map(|(body, _)| body.clone())
+            .collect();
+        for body in expired {
+            active.remove(&body);
+        }
+        if active.sessions.len() >= ACTIVE_LIMIT
+            && let Some(oldest) = active.order.values().next().cloned()
+        {
+            active.remove(&oldest);
+        }
+        let seq = active.next;
+        active.next += 1;
+        active.order.insert(seq, body.clone());
+        active.sessions.insert(body.clone(), (seq, session));
+        format!("{BROWSER_COOKIE_PREFIX}{body}.{signature}")
     }
 
-    /// The live session `token` names, if its signature holds and it has not expired.
+    /// The live session `token` names, if its signature holds and it has not expired. An
+    /// expired entry is dropped on read, as Python drops it.
     pub fn get(&self, token: &str) -> Option<BrowserSession> {
-        let _ = token;
+        let rest = token.strip_prefix(BROWSER_COOKIE_PREFIX)?;
+        if token.chars().count() > TOKEN_LIMIT {
+            return None;
+        }
+        let (body, signature) = rest.split_once('.')?;
+        if !constant_time_eq(signature.as_bytes(), self.sign(body).as_bytes()) {
+            return None;
+        }
+        let now = (self.clock)();
+        let mut active = self.lock();
+        if let Some((_, session)) = active.sessions.get(body)
+            && session.expires_at > now
+        {
+            return Some(session.clone());
+        }
+        active.remove(body);
         None
     }
 
-    /// Ends the session `token` names.
+    /// Ends the session `token` names. The signature is not checked, as in Python.
     pub fn revoke(&self, token: &str) {
-        let _ = token;
+        let rest = token.strip_prefix(BROWSER_COOKIE_PREFIX).unwrap_or(token);
+        let body = rest.split_once('.').map_or(rest, |(body, _)| body);
+        self.lock().remove(body);
+    }
+
+    fn sign(&self, body: &str) -> String {
+        let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(&self.key) else {
+            unreachable!("HMAC accepts a key of any length");
+        };
+        mac.update(body.as_bytes());
+        mac.finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Active> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -91,24 +231,84 @@ impl Default for BrowserTestingRegistry {
     }
 }
 
+/// Byte equality whose time depends only on the lengths, as `hmac.compare_digest`.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// A JSON string as Python's `json.dumps` writes it with `ensure_ascii`.
+fn py_json_str(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Whether the request is a class B candidate: the last `gobby_session` value starts with
 /// the class B prefix, and the path is not under `/api/internal/`.
 pub fn class_b_candidate(headers: &HeaderMap, path: &str) -> bool {
-    let _ = (headers, path);
-    false
+    !path.starts_with(INTERNAL_PREFIX)
+        && session_cookie(headers).is_some_and(|token| token.starts_with(BROWSER_COOKIE_PREFIX))
 }
 
 /// Python's `browser_route_allowed`: the routes a class B session may reach.
 pub fn route_allowed(method: &Method, path: &str) -> bool {
-    let _ = (method, path);
-    false
+    if path.starts_with("/api/auth/") {
+        return (method == Method::GET && path == "/api/auth/status")
+            || (method == Method::POST && path == "/api/auth/logout");
+    }
+    if path == "/api/users" || path.starts_with("/api/users/") {
+        return false;
+    }
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 /// Python's `browser_selectors_match`, with the session keys checked whenever a session
 /// is given: every project and session selector at any depth must equal the claim.
 pub fn selectors_match(body: &Value, project_id: &str, session_id: Option<&str>) -> bool {
-    let _ = (body, project_id, session_id);
-    false
+    let mut pending = vec![body];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map {
+                    let key = key.as_str();
+                    if matches!(key, "project_id" | "projectId")
+                        && item.as_str() != Some(project_id)
+                    {
+                        return false;
+                    }
+                    if let Some(session) = session_id
+                        && matches!(key, "session_id" | "sessionId" | "conversation_id")
+                        && item.as_str() != Some(session)
+                    {
+                        return false;
+                    }
+                    pending.push(item);
+                }
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Whether the capability behind a class B session is still live, read on every request.
@@ -144,21 +344,137 @@ pub async fn decide(
     liveness: &dyn CapabilityLiveness,
     request: &ClassBRequest<'_>,
 ) -> Result<BrowserSession, Refusal> {
-    let _ = (registry, liveness, request);
-    Err(unimplemented())
+    let session_invalid = || Refusal::new(StatusCode::UNAUTHORIZED, Some("session_invalid"));
+    let Some(session) = registry.get(request.token) else {
+        return Err(session_invalid());
+    };
+    if !liveness.is_live(&session.claims).await {
+        return Err(session_invalid());
+    }
+    let peer_loopback = request
+        .peer
+        .is_some_and(|peer| peer.to_canonical().is_loopback());
+    let host_loopback =
+        hostname(request.host, request.local).is_some_and(|host| is_loopback_host(&host));
+    let route = if request.websocket {
+        request.path == "/ws"
+    } else {
+        route_allowed(request.method, request.path)
+    };
+    if !(peer_loopback && host_loopback && route) {
+        return Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            Some("browser_authority_refused"),
+        ));
+    }
+    Ok(session)
 }
 
-/// The confinement checks for an admitted session, in Python's order: session headers,
-/// then the body, then the project selectors.
-pub fn confine(
-    session: &BrowserSession,
-    path: &str,
-    query: Option<&str>,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<(), Refusal> {
-    let _ = (session, path, query, headers, body);
-    Ok(())
+/// `request.url.hostname` as Starlette builds the URL: from the `Host` header when it
+/// parses with a valid port, otherwise from the listener's address, otherwise none.
+fn hostname(host: Option<&str>, local: Option<SocketAddr>) -> Option<String> {
+    if let Some(parsed) = host.and_then(parse_host_header)
+        && parsed.port.is_none_or(valid_port)
+    {
+        // `urlsplit(...).hostname`: brackets dropped, lowercased, empty reads as none.
+        let bare = parsed
+            .host
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(parsed.host);
+        return (!bare.is_empty()).then(|| bare.to_ascii_lowercase());
+    }
+    local.map(|address| address.ip().to_string())
+}
+
+/// A `Host` header split as Starlette's `parse_host_header` splits it.
+struct ParsedHost<'a> {
+    host: &'a str,
+    port: Option<&'a str>,
+}
+
+/// Starlette's `_HOST_RE`, case-insensitive: a registered name, or a bracketed IPv6 or
+/// future literal, then an optional numeric port. The header reaches it decoded as
+/// latin-1, where no character outside ASCII case-folds into the pattern's ranges.
+fn parse_host_header(header: &str) -> Option<ParsedHost<'_>> {
+    let (host, rest) = if let Some(after_open) = header.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let inner = &after_open[..close];
+        if !(ipv6_literal(inner) || future_literal(inner)) {
+            return None;
+        }
+        (&header[..close + 2], &after_open[close + 1..])
+    } else {
+        let end = header.find(':').unwrap_or(header.len());
+        let name = &header[..end];
+        if name.is_empty() || !name.bytes().all(reg_name_byte) {
+            return None;
+        }
+        (name, &header[end..])
+    };
+    let port = if rest.is_empty() {
+        None
+    } else {
+        let digits = rest.strip_prefix(':')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(digits)
+    };
+    Some(ParsedHost { host, port })
+}
+
+/// `[a-z0-9._~%!$&'()*+,;=-]`, case-insensitive.
+fn reg_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"._~%!$&'()*+,;=-".contains(&byte)
+}
+
+/// `[a-f0-9]*:[a-f0-9.:]+`, which `IPv6Address` must then accept.
+fn ipv6_literal(inner: &str) -> bool {
+    let Some((head, tail)) = inner.split_once(':') else {
+        return false;
+    };
+    head.bytes().all(|b| b.is_ascii_hexdigit())
+        && !tail.is_empty()
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b':')
+        && inner.parse::<Ipv6Addr>().is_ok()
+}
+
+/// `v[a-f0-9]+\.[a-z0-9._~!$&'()*+,;=:-]+`, with a lowercase `v`.
+fn future_literal(inner: &str) -> bool {
+    let Some((version, tail)) = inner
+        .strip_prefix('v')
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return false;
+    };
+    !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_hexdigit())
+        && !tail.is_empty()
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._~!$&'()*+,;=:-".contains(&b))
+}
+
+/// `ParsedHost.is_valid_port`: leading zeros dropped, at most five digits, at most 65535.
+fn valid_port(port: &str) -> bool {
+    let digits = port.trim_start_matches('0');
+    digits.len() <= 5 && digits.parse::<u32>().unwrap_or(0) <= 65535
+}
+
+/// Python's `is_loopback_host`: `localhost`, or a loopback IP literal. An IPv4-mapped
+/// loopback address counts, as it does in Python 3.13 and later.
+fn is_loopback_host(host: &str) -> bool {
+    let stripped = host.trim();
+    if stripped.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = stripped.strip_prefix('[').unwrap_or(stripped);
+    let bare = bare.strip_suffix(']').unwrap_or(bare);
+    bare.parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// What the front door does with a class B decision on one route.
@@ -174,19 +490,42 @@ pub enum ClassBGate {
     Refuse(Refusal),
 }
 
-/// The disposition of a class B decision on `method` and `path`.
+/// The disposition of a class B decision on `method` and `path`, as Python's
+/// `AuthMiddleware` disposes of a request that carries a class B cookie: sign-in always
+/// bypasses, a stale logout reaches its handler, a refused status answers
+/// `{"authenticated": false}`, a refusal is answered under the protected prefixes, and
+/// anything else passes through unauthenticated.
 pub fn gate(method: &Method, path: &str, decision: &Result<BrowserSession, Refusal>) -> ClassBGate {
-    let _ = (method, path, decision);
-    ClassBGate::Refuse(unimplemented())
+    if path == "/api/auth/sign-in" {
+        return ClassBGate::PassThrough;
+    }
+    let refusal = match decision {
+        Ok(_) => return ClassBGate::Admit,
+        Err(refusal) => refusal,
+    };
+    if method == Method::POST
+        && path == "/api/auth/logout"
+        && refusal.code == Some("session_invalid")
+    {
+        return ClassBGate::PassThrough;
+    }
+    if path == "/api/auth/status" {
+        return ClassBGate::StatusUnauthenticated;
+    }
+    if PROTECTED_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+    {
+        return ClassBGate::Refuse(refusal.clone());
+    }
+    ClassBGate::PassThrough
 }
 
 /// The `/api/auth/status` answer for a refused class B cookie.
 pub fn unauthenticated_status() -> Response<Body> {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+    let mut response = Response::new(Body::from(r#"{"authenticated":false}"#));
     response
-}
-
-fn unimplemented() -> Refusal {
-    Refusal::new(StatusCode::NOT_IMPLEMENTED, Some("unimplemented"))
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }

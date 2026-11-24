@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod auth;
+pub mod browser_testing;
 pub mod challenge;
 pub mod claims;
 pub mod compare;
@@ -51,6 +52,8 @@ pub struct FrontDoorState {
     pub ws_listener: bool,
     /// The process's family context, which claim handlers read.
     pub context: Arc<FamilyContext>,
+    /// Who decides class B cookies at the native serving points.
+    pub browser_testing: admission::browser::BrowserTesting,
 }
 
 impl FrontDoorState {
@@ -71,6 +74,7 @@ impl FrontDoorState {
             native_ws: NativeWs::new(BroadcastBroker::default(), String::new(), None, target),
             ws_listener: false,
             context: Arc::new(FamilyContext::unconfigured()),
+            browser_testing: admission::browser::BrowserTesting::Python,
         }
     }
 
@@ -84,8 +88,15 @@ impl FrontDoorState {
         registry: Arc<admission::browser::BrowserTestingRegistry>,
         liveness: Arc<dyn admission::browser::CapabilityLiveness>,
     ) -> Self {
-        let _ = (owner, registry, liveness);
-        self
+        use admission::browser::{BrowserTesting, BrowserTestingOwner};
+        let browser_testing = match owner {
+            BrowserTestingOwner::Python => BrowserTesting::Python,
+            BrowserTestingOwner::Native => BrowserTesting::Native { registry, liveness },
+        };
+        Self {
+            browser_testing,
+            ..self
+        }
     }
 
     /// The supervisor's current wait reason for the backend, reported beside its state when
@@ -181,6 +192,9 @@ impl FrontDoor {
                 };
             }
         };
+        request
+            .extensions_mut()
+            .insert(browser_testing::ObservedPeer(peer));
         let mut state = backend_state.clone();
         let request = match claims::run_claims(table, &mut state, peer, request).await {
             claims::Flow::Answer(response) => return response,

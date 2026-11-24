@@ -21,7 +21,7 @@ pub const SESSION_COOKIE: &str = "gobby_session";
 pub const BROWSER_COOKIE_PREFIX: &str = "browser-testing.";
 
 /// The code a refusal carries when the session lookup could not be made. It is the
-/// front door's existing form for an unavailable hub pool (R12).
+/// front door's existing form for an unavailable hub pool.
 const LOOKUP_UNAVAILABLE_CODE: &str = "key_resolver_unavailable";
 const LOOKUP_UNAVAILABLE_MESSAGE: &str = "API key resolver unavailable";
 
@@ -140,7 +140,7 @@ fn session_invalid() -> Admission {
 }
 
 /// The header value decoded as latin-1, as Starlette's `Headers` decodes it.
-fn latin1(value: &HeaderValue) -> String {
+pub(super) fn latin1(value: &HeaderValue) -> String {
     value
         .as_bytes()
         .iter()
@@ -154,7 +154,7 @@ fn is_py_space(c: char) -> bool {
 }
 
 /// Python's no-argument `str.strip`.
-fn py_strip(text: &str) -> &str {
+pub(super) fn py_strip(text: &str) -> &str {
     text.trim_matches(is_py_space)
 }
 

@@ -847,16 +847,20 @@ async fn accept(
         };
         let front_door = front_door.clone();
         let acceptor = acceptor.clone();
+        // The connection's own local address, as uvicorn reports the ASGI `server`: on a
+        // wildcard bind it is the interface the peer reached, not the listener's address.
+        let local = stream.local_addr().ok();
         tokio::spawn(async move {
+            let connection = Connection { peer, local };
             let Some(acceptor) = acceptor else {
-                return serve_connection(stream, peer, false, front_door).await;
+                return serve_connection(stream, connection, false, front_door).await;
             };
             match tokio::time::timeout(PREAUTH_DEADLINE, preauth(stream, peer, &acceptor)).await {
                 Ok(Ok(Preauth::Tls(stream))) => {
-                    serve_connection(stream, peer, true, front_door).await
+                    serve_connection(stream, connection, true, front_door).await
                 }
                 Ok(Ok(Preauth::Plain(stream))) => {
-                    serve_connection(stream, peer, false, front_door).await
+                    serve_connection(stream, connection, false, front_door).await
                 }
                 Ok(Ok(Preauth::Refused) | Err(_)) | Err(_) => {}
             }
@@ -889,13 +893,27 @@ async fn preauth(
     }
 }
 
-async fn serve_connection<S>(stream: S, peer: SocketAddr, https: bool, front_door: FrontDoor)
+/// The two socket addresses of one accepted connection.
+#[derive(Clone, Copy)]
+struct Connection {
+    peer: SocketAddr,
+    local: Option<SocketAddr>,
+}
+
+async fn serve_connection<S>(stream: S, connection: Connection, https: bool, front_door: FrontDoor)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Connection { peer, local } = connection;
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
         let front_door = front_door.clone();
-        async move { Ok::<_, Infallible>(front_door.handle(request.map(Body::new), peer, https).await) }
+        let mut request = request.map(Body::new);
+        if let Some(local) = local {
+            request
+                .extensions_mut()
+                .insert(crate::front_door::browser_testing::LocalAddress(local));
+        }
+        async move { Ok::<_, Infallible>(front_door.handle(request, peer, https).await) }
     });
     let _ = http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)

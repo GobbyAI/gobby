@@ -31,6 +31,7 @@ use serde_json::Value;
 use tower_service::Service;
 
 use super::FrontDoorState;
+use super::browser_testing::{self, Step};
 use super::compare::{Outcome, Record};
 use super::proxy::{self, ForwardError};
 use super::registry::surfaces;
@@ -149,6 +150,11 @@ impl RouteTable {
         if entry.backend == RouteBackend::Proxy {
             return proxy::forward(state, request).await;
         }
+        let request = match browser_testing::step(state, request).await {
+            Step::Proceed(request) => request,
+            Step::Decline(request) => return proxy::forward(state, request).await,
+            Step::Answer(response) => return response,
+        };
         // A request the family does not claim reaches the proxy unchanged.
         let (parts, body) = request.into_parts();
         let claimed = entry.family.claims(&parts);
