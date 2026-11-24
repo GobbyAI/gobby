@@ -56,6 +56,9 @@ mod logging;
 #[path = "loopback_network.rs"]
 mod loopback_network;
 
+#[path = "mcp_routing.rs"]
+mod mcp_routing;
+
 #[path = "native_ws_transport.rs"]
 mod native_ws_transport;
 

@@ -1,0 +1,5 @@
+//! The native `/mcp` gateway: per-tool backend routing and the policy seam
+//! every Native dispatch passes through (docs/contracts/internal-mcp.md).
+
+pub mod dispatch;
+pub mod routing;
