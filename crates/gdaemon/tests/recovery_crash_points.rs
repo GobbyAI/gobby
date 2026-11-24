@@ -1,0 +1,730 @@
+//! The recovery crash-point corpus (`tests/contracts/recovery_crash_points.json`, plan 3.8):
+//! each case seeds a temporary home and run database, starts the full daemon with the park
+//! bootstrap, parks, raises or kills at one recovery slot, relaunches after a kill, waits for the
+//! end of the order, and snapshots the seeded tables, the inbox and the startup-progress row.
+//!
+//! The Python leg is the real gdaemon at its default, whose backend is the full runner; its end
+//! state is recorded by the ignored `record_recovery_crash_points`. The Rust leg serves the
+//! `rust_runner_serve_fixture` example in Rust mode, whose worker runs the recovery order, and
+//! replays the recording. A Rust-only case asserts its authored `expect`. The corpus checks need
+//! no database. Daemon tests print the skip line and return when `DATABASE_URL` is unset.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gobby_test_support::full_daemon::{
+    FullDaemon, SeedContext, checkout_python, test_hub_url_or_skip,
+};
+use gobby_test_support::http_sender::agent;
+use serde_json::{Value, json};
+
+use super::full_daemon::python_seed;
+
+const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const CORPUS: &str = "tests/contracts/recovery_crash_points.json";
+const ORDER: &str = "tests/contracts/recovery_order.json";
+const BOOTSTRAP: &str = "tests/e2e/recovery_park_bootstrap.py";
+const SEED_SCRIPT: &str = "tests/e2e/recovery_seed.py";
+/// The files the park bootstrap writes in the daemon's home.
+const BOOTED: &str = "recovery-booted";
+const BOOTS: &str = "recovery-boots.jsonl";
+const PARK: &str = "recovery-park.json";
+const PARKED: &str = "recovery-parked";
+const RAISED: &str = "recovery-raised";
+const READY: &str = "recovery-ready.json";
+const CASE_FILE: &str = "recovery-case.json";
+/// The harness's readiness ceiling. The park bootstrap marks readiness at process entry, so this
+/// covers the whole boot; a red case whose order never runs waits all of it.
+const RECOVERY_WAIT: Duration = Duration::from_secs(300);
+/// The gap between the two snapshots of the stability check.
+const STABILITY_GAP: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(100);
+/// The slots whose outcome the later slots consume.
+const BARRIER_SLOTS: [&str; 2] = ["hook_inbox_drain", "hook_barrier_classification"];
+const READY_SLOT: &str = "recovery_ready";
+/// Each need's owner (F-7, F-5).
+const NEED_OWNERS: [(&str, &str); 4] = [
+    ("hook_route", "R5"),
+    ("hook_manager", "R5"),
+    ("terminal_host", "R5"),
+    ("periodic", "R4"),
+];
+/// The sweepable stale pending run of "Barrier raise seeds": the monitor's 60-minute pending
+/// timeout has passed for a run created two hours before seeding.
+const SWEEPABLE_AGE_MINUTES: u64 = 120;
+const SYNTHETIC_AGENT: &str = "r3-probe-agent";
+const RESUME_KEYS: [&str; 2] = ["reconciliation_pending", "daemon_stop_resume_phase"];
+/// A residue envelope lies at least an hour before seeding, a live one a day after it.
+const RESIDUE_BEFORE_MS: i64 = 3_600_000;
+const LIVE_AFTER_MS: i64 = 86_400_000;
+const CAPABILITY: &str = "hook-response.v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leg {
+    Python,
+    Rust,
+}
+
+impl Leg {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::Rust => "rust",
+        }
+    }
+}
+
+fn test_hub() -> Option<String> {
+    test_hub_url_or_skip(&|name| std::env::var(name).ok())
+}
+
+fn read_json(relative: &str) -> Value {
+    let path = Path::new(REPO_ROOT).join(relative);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+}
+
+fn cases() -> Vec<Value> {
+    read_json(CORPUS)["cases"]
+        .as_array()
+        .expect("the corpus lists its cases")
+        .clone()
+}
+
+fn name(case: &Value) -> &str {
+    case["name"].as_str().unwrap_or("<unnamed>")
+}
+
+fn legs(case: &Value) -> Vec<&str> {
+    case["legs"]
+        .as_array()
+        .map(|legs| legs.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn has_leg(case: &Value, leg: Leg) -> bool {
+    legs(case).contains(&leg.name())
+}
+
+fn rust_only(case: &Value) -> bool {
+    legs(case) == [Leg::Rust.name()]
+}
+
+fn needs_nothing(case: &Value) -> bool {
+    case["needs"].as_array().is_some_and(Vec::is_empty)
+}
+
+fn point_kind(case: &Value) -> &str {
+    case["point"]["kind"].as_str().unwrap_or("none")
+}
+
+fn point_step(case: &Value) -> &str {
+    case["point"]["step"].as_str().unwrap_or("")
+}
+
+fn is_once(case: &Value) -> bool {
+    case["point"]["once"] == json!(true)
+}
+
+fn kills_before(case: &Value, slot: &str) -> bool {
+    point_kind(case) == "kill" && point_step(case) == slot
+}
+
+fn raises_in_barrier(case: &Value) -> bool {
+    point_kind(case) == "raise" && BARRIER_SLOTS.contains(&point_step(case))
+}
+
+fn fails_run_lookup(case: &Value) -> bool {
+    point_kind(case) == "fail_run_lookup"
+}
+
+fn python_command(script: &Path, home: &Path) -> Command {
+    let repo = Path::new(REPO_ROOT);
+    let mut command = Command::new(checkout_python(repo));
+    command
+        .arg(script)
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home)
+        .env("GOBBY_HOME", home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("PYTHONPATH", repo.join("src"));
+    command
+}
+
+/// Runs the seed script's `command` for the case written in `home` and parses its last line.
+fn run_seed_script(
+    command: &str,
+    database_url: &str,
+    home: &Path,
+    leg: Leg,
+) -> Result<Value, String> {
+    let output = python_command(&Path::new(REPO_ROOT).join(SEED_SCRIPT), home)
+        .arg(command)
+        .arg("--database-url")
+        .arg(database_url)
+        .arg("--home")
+        .arg(home)
+        .arg("--case")
+        .arg(home.join(CASE_FILE))
+        .arg("--leg")
+        .arg(leg.name())
+        .output()
+        .map_err(|error| format!("run the recovery seed: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        return Err(format!(
+            "the recovery seed {command} exited with {}:\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| format!("the recovery seed {command} printed nothing"))?;
+    serde_json::from_str(last).map_err(|error| format!("the recovery seed's output: {error}"))
+}
+
+/// What the seed step leaves for the case flow: the run database's URL and the post-seed
+/// snapshot.
+#[derive(Default)]
+struct Seeded {
+    database_url: String,
+    snapshot: Value,
+}
+
+fn seed_step(
+    case: Value,
+    leg: Leg,
+    seeded: Arc<Mutex<Seeded>>,
+) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
+    move |context| {
+        let key = python_seed(context)?;
+        std::fs::write(context.home.join(CASE_FILE), case.to_string())
+            .map_err(|error| format!("write the case: {error}"))?;
+        let output = run_seed_script("seed", context.database_url, context.home, leg)?;
+        let mut slot = seeded.lock().map_err(|_| "the seed slot is poisoned")?;
+        slot.database_url = context.database_url.to_owned();
+        slot.snapshot = output["seeded"].clone();
+        Ok(key)
+    }
+}
+
+/// The daemon's home: the harness root's `home` subdirectory.
+fn home_of(daemon: &FullDaemon) -> PathBuf {
+    daemon.home().join("home")
+}
+
+/// The startup-progress row's `restart_recovery_pending`, or `None` while the row does not
+/// answer it (the proxied Python route omits the key before the tracker exists).
+fn row_pending(daemon: &FullDaemon) -> Option<bool> {
+    let url = format!("{}/api/admin/startup-progress", daemon.front_door());
+    let response = agent()
+        .get(&url)
+        .set(
+            "Authorization",
+            &format!("Bearer {}", daemon.operator_key()),
+        )
+        .call()
+        .ok()?;
+    let body: Value = serde_json::from_str(&response.into_string().ok()?).ok()?;
+    body["restart_recovery_pending"].as_bool()
+}
+
+fn wait_until(ceiling: Duration, mut probe: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + ceiling;
+    loop {
+        if probe() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn boots(home: &Path) -> usize {
+    std::fs::read_to_string(home.join(BOOTS))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+}
+
+/// One leg's run of a case. `failures` holds the flow's own failed assertions; the snapshot is
+/// compared by the caller.
+struct Run {
+    snapshot: Value,
+    seeded: Value,
+    stable: bool,
+    failures: Vec<String>,
+}
+
+/// The case flow of plan 3.8, steps 1-6. An `Err` is a failure that ends the case before its
+/// snapshot. `replaced` is the Rust-only `expect.replaced`.
+fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, String> {
+    let seeded = Arc::new(Mutex::new(Seeded::default()));
+    let mut builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .backend_script(BOOTSTRAP)
+        .ready_on_file(BOOTED)
+        .seed(seed_step(case.clone(), leg, Arc::clone(&seeded)));
+    if leg == Leg::Rust {
+        builder = builder.serve_binary(&rust_serve());
+    }
+    let mut daemon = builder
+        .start()
+        .map_err(|error| format!("the daemon starts: {error}"))?;
+    let home = home_of(&daemon);
+    let (kind, step) = (point_kind(case), point_step(case));
+    let mut failures = Vec::new();
+    let mut launches = 1;
+
+    // Step 2: the park, the raise or the lookup failure happened, unless the order ran past it.
+    let signal = match kind {
+        "kill" | "park" => Some(PARKED),
+        "raise" => Some(RAISED),
+        _ => None,
+    };
+    if let Some(signal) = signal {
+        let mut ran_past = false;
+        let seen = wait_until(RECOVERY_WAIT, || {
+            if home.join(signal).exists() {
+                return true;
+            }
+            ran_past = row_pending(&daemon) == Some(false);
+            ran_past
+        });
+        if !seen || ran_past {
+            return Err(format!(
+                "the {kind} at {step} happened: no {signal} within {RECOVERY_WAIT:?}{}",
+                if ran_past {
+                    " (the order reached readiness without it)"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
+    // Step 3: kill, clear the directive and the signals, relaunch.
+    if kind == "kill" {
+        daemon
+            .kill_hard()
+            .map_err(|error| format!("kill_hard: {error}"))?;
+        for file in [PARK, PARKED, RAISED, READY] {
+            let _ = std::fs::remove_file(home.join(file));
+        }
+        daemon
+            .relaunch()
+            .map_err(|error| format!("relaunch: {error}"))?;
+        launches += 1;
+    }
+    // Step 4: the end of the order.
+    if kind == "raise" {
+        if !wait_until(RECOVERY_WAIT, || home.join(READY).exists()) {
+            return Err(format!(
+                "the order ended after the raise at {step}: no {READY} within {RECOVERY_WAIT:?}"
+            ));
+        }
+        let ready: Value = std::fs::read_to_string(home.join(READY))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
+        if ready["failed_steps"] != json!([step]) {
+            failures.push(format!(
+                "the readiness op names exactly the raised slot {step}: {}",
+                ready["failed_steps"]
+            ));
+        }
+    } else if !wait_until(RECOVERY_WAIT, || row_pending(&daemon) == Some(false)) {
+        failures.push(format!(
+            "the order ended: the row did not report restart_recovery_pending false within \
+             {RECOVERY_WAIT:?}"
+        ));
+    }
+    // Step 5: settle.
+    let settle = case["settle_seconds"].as_u64().unwrap_or(1);
+    std::thread::sleep(Duration::from_secs(settle));
+    match replaced {
+        Some(true) => {
+            if !wait_until(RECOVERY_WAIT, || boots(&home) > launches) {
+                failures.push(format!(
+                    "the worker was replaced: {BOOTS} gained no line beyond the {launches} \
+                     launch(es) within {RECOVERY_WAIT:?}"
+                ));
+            }
+        }
+        Some(false) if boots(&home) != launches => failures.push(format!(
+            "the worker was not replaced: {BOOTS} holds {} lines for {launches} launch(es)",
+            boots(&home)
+        )),
+        _ => {}
+    }
+    // Step 6: two snapshots, the stability check's gap apart.
+    let (database_url, seed_snapshot) = {
+        let slot = seeded.lock().map_err(|_| "the seed slot is poisoned")?;
+        (slot.database_url.clone(), slot.snapshot.clone())
+    };
+    let take = |daemon: &FullDaemon| -> Result<Value, String> {
+        let mut snapshot = run_seed_script("snapshot", &database_url, &home, leg)?;
+        snapshot["restart_recovery_pending"] = json!(row_pending(daemon));
+        Ok(snapshot)
+    };
+    let first = take(&daemon)?;
+    std::thread::sleep(STABILITY_GAP);
+    let second = take(&daemon)?;
+    match daemon.teardown() {
+        Ok(report) if report.processes_alive_at_drop => {
+            failures.push("teardown left processes alive".to_owned());
+        }
+        Ok(_) => {}
+        Err(error) => failures.push(format!("teardown: {error}")),
+    }
+    Ok(Run {
+        stable: first == second,
+        snapshot: first,
+        seeded: seed_snapshot,
+        failures,
+    })
+}
+
+fn rust_serve() -> PathBuf {
+    let example = Path::new(GDAEMON)
+        .parent()
+        .expect("the target directory")
+        .join("examples/rust_runner_serve_fixture");
+    assert!(
+        example.is_file(),
+        "build the examples first: {} is missing",
+        example.display()
+    );
+    example
+}
+
+/// Replays one case's recorded end state on `leg`; returns the failures, prefixed by the case.
+fn replay_recorded(case: &Value, leg: Leg) -> Vec<String> {
+    let label = format!("{} ({} leg)", name(case), leg.name());
+    if case["expected"].is_null() {
+        return vec![format!("{label}: no recorded end state")];
+    }
+    match run_case(case, leg, None) {
+        Err(failure) => vec![format!("{label}: {failure}")],
+        Ok(run) => {
+            let mut failures: Vec<String> = run
+                .failures
+                .into_iter()
+                .map(|failure| format!("{label}: {failure}"))
+                .collect();
+            if run.snapshot != case["expected"] {
+                failures.push(format!(
+                    "{label}: the end state equals the recording\n  recorded: {}\n  observed: {}",
+                    case["expected"], run.snapshot
+                ));
+            }
+            failures
+        }
+    }
+}
+
+/// Replays one Rust-only case against its authored `expect`.
+fn replay_expect(case: &Value) -> Vec<String> {
+    let label = name(case);
+    let expect = &case["expect"];
+    match run_case(case, Leg::Rust, expect["replaced"].as_bool()) {
+        Err(failure) => vec![format!("{label}: {failure}")],
+        Ok(run) => {
+            let mut failures: Vec<String> = run
+                .failures
+                .into_iter()
+                .map(|failure| format!("{label}: {failure}"))
+                .collect();
+            if let Some(pending) = expect["row_pending"].as_bool()
+                && run.snapshot["restart_recovery_pending"] != json!(pending)
+            {
+                failures.push(format!(
+                    "{label}: the row reports restart_recovery_pending {pending}: {}",
+                    run.snapshot["restart_recovery_pending"]
+                ));
+            }
+            for table in expect["unchanged"].as_array().into_iter().flatten() {
+                let table = table.as_str().unwrap_or_default();
+                let (before, after) =
+                    (&run.seeded["tables"][table], &run.snapshot["tables"][table]);
+                if before != after {
+                    failures.push(format!(
+                        "{label}: {table} is unchanged\n  seeded:   {before}\n  observed: {after}"
+                    ));
+                }
+            }
+            failures
+        }
+    }
+}
+
+/// Every case with a Python leg ends as recorded on the full runner.
+#[test]
+fn python_leg_matches_the_recorded_end_state() {
+    let Some(_url) = test_hub() else { return };
+    let failures: Vec<String> = cases()
+        .iter()
+        .filter(|case| has_leg(case, Leg::Python))
+        .flat_map(|case| replay_recorded(case, Leg::Python))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} case failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Every two-leg case with empty `needs` ends on the Rust leg as the Python leg recorded it.
+#[test]
+fn rust_leg_matches_the_recorded_end_state() {
+    let Some(_url) = test_hub() else { return };
+    let failures: Vec<String> = cases()
+        .iter()
+        .filter(|case| has_leg(case, Leg::Python) && has_leg(case, Leg::Rust))
+        .filter(|case| needs_nothing(case))
+        .flat_map(|case| replay_recorded(case, Leg::Rust))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} case failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Every Rust-only case meets its authored `expect`: the raising slot is isolated and the slots
+/// after it run with the inputs the failure leaves.
+#[test]
+fn rust_leg_isolates_a_raising_step() {
+    let Some(_url) = test_hub() else { return };
+    let failures: Vec<String> = cases()
+        .iter()
+        .filter(|case| rust_only(case))
+        .flat_map(replay_expect)
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} case failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Records `expected` from the Python leg for every case with one. Each case runs twice; a
+/// recording is refused when the two differ, when a snapshot is unstable, when the flow failed,
+/// or when a replayable envelope ended quarantined rather than replayed.
+#[test]
+#[ignore = "records the corpus from the Python leg; run with --run-ignored only"]
+fn record_recovery_crash_points() {
+    // test-quality: allow UNCONDITIONAL_SKIP -- the recorder rewrites the corpus file, so it runs only when asked for
+    let Some(_url) = test_hub() else { return };
+    let mut corpus = read_json(CORPUS);
+    let cases = corpus["cases"]
+        .as_array_mut()
+        .expect("the corpus lists its cases");
+    for case in cases.iter_mut() {
+        if !has_leg(case, Leg::Python) {
+            continue;
+        }
+        let label = name(case).to_owned();
+        let mut recordings = Vec::new();
+        for attempt in 1..=2 {
+            let run = run_case(case, Leg::Python, None)
+                .unwrap_or_else(|failure| panic!("{label} recording {attempt}: {failure}"));
+            assert!(
+                run.failures.is_empty(),
+                "{label} recording {attempt}: {:?}",
+                run.failures
+            );
+            assert!(
+                run.stable,
+                "{label} recording {attempt}: the snapshot changed within {STABILITY_GAP:?}"
+            );
+            recordings.push(run.snapshot);
+        }
+        assert_eq!(
+            recordings[0], recordings[1],
+            "{label}: the two recordings differ"
+        );
+        let snapshot = recordings.swap_remove(0);
+        for envelope in case["seed"]["envelopes"].as_array().into_iter().flatten() {
+            let envelope_label = envelope["label"].as_str().unwrap_or_default();
+            assert!(
+                !envelope["marker"].is_null()
+                    || snapshot["inbox"]["quarantined"]
+                        .get(envelope_label)
+                        .is_none(),
+                "{label}: the replayable envelope {envelope_label} ended quarantined: {}",
+                snapshot["inbox"]["quarantined"]
+            );
+        }
+        case["expected"] = snapshot;
+    }
+    let text = serde_json::to_string_pretty(&corpus).expect("serialize the corpus");
+    std::fs::write(Path::new(REPO_ROOT).join(CORPUS), format!("{text}\n"))
+        .expect("write the corpus");
+}
+
+/// Every filled slot with a worker op has a two-leg, empty-needs case killed before it, and one
+/// with the same seed killed before readiness.
+#[test]
+fn every_filled_slot_has_empty_needs_kill_cases() {
+    let order = read_json(ORDER);
+    let cases = cases();
+    let candidates: Vec<&Value> = cases
+        .iter()
+        .filter(|case| has_leg(case, Leg::Python) && has_leg(case, Leg::Rust))
+        .filter(|case| needs_nothing(case))
+        .collect();
+    let filled: Vec<&str> = order["order"]
+        .as_array()
+        .expect("the order lists its slots")
+        .iter()
+        .filter(|slot| slot["filled"] == json!(true) && slot["op"].is_string())
+        .filter_map(|slot| slot["slot"].as_str())
+        .collect();
+    assert!(!filled.is_empty(), "the order fills a slot");
+    for slot in filled {
+        let before_slot: Vec<&&Value> = candidates
+            .iter()
+            .filter(|case| kills_before(case, slot))
+            .collect();
+        assert!(
+            !before_slot.is_empty(),
+            "a case is killed before the filled slot {slot}"
+        );
+        if slot == READY_SLOT {
+            continue;
+        }
+        assert!(
+            before_slot.iter().any(|killed| {
+                candidates
+                    .iter()
+                    .any(|other| kills_before(other, READY_SLOT) && other["seed"] == killed["seed"])
+            }),
+            "a case with the seed of a kill before {slot} is killed before {READY_SLOT}"
+        );
+    }
+}
+
+/// The drain and the classification each have a Rust-only case that raises there (B1).
+#[test]
+fn every_consuming_slot_has_a_rust_only_raise_case() {
+    let cases = cases();
+    for slot in BARRIER_SLOTS {
+        assert!(
+            cases.iter().any(|case| rust_only(case)
+                && point_kind(case) == "raise"
+                && point_step(case) == slot),
+            "a Rust-only case raises in {slot}"
+        );
+    }
+}
+
+fn sweepable(run: &Value) -> bool {
+    let metadata = &run["resume_metadata"];
+    run["status"] == json!("pending")
+        && run["age_minutes"]
+            .as_u64()
+            .is_some_and(|age| age >= SWEEPABLE_AGE_MINUTES)
+        && run["terminal"].is_null()
+        && run["agent_name"] == json!(SYNTHETIC_AGENT)
+        && RESUME_KEYS.iter().all(|key| metadata.get(key).is_none())
+}
+
+/// Every Rust-only case that raises in the drain or the classification, except a `once` case,
+/// seeds a run the normal monitor's startup cleanup would sweep and asserts its table unchanged
+/// (F1).
+#[test]
+fn every_barrier_raise_case_seeds_a_sweepable_pending_run() {
+    let cases = cases();
+    let raising: Vec<&Value> = cases
+        .iter()
+        .filter(|case| rust_only(case) && raises_in_barrier(case) && !is_once(case))
+        .collect();
+    assert!(!raising.is_empty(), "the corpus has barrier raise cases");
+    for case in raising {
+        let label = name(case);
+        let runs = case["seed"]["runs"].as_array().cloned().unwrap_or_default();
+        assert!(
+            runs.iter().any(sweepable),
+            "{label} seeds a sweepable stale pending run: {runs:?}"
+        );
+        assert!(
+            case["expect"]["unchanged"]
+                .as_array()
+                .is_some_and(|tables| tables.contains(&json!("agent_runs"))),
+            "{label} asserts agent_runs unchanged"
+        );
+    }
+}
+
+/// Every Rust-only case whose barrier is incomplete expects the worker replaced, and every other
+/// Rust-only case expects it kept (K1).
+#[test]
+fn every_barrier_incomplete_case_expects_a_replacement() {
+    for case in cases().iter().filter(|case| rust_only(case)) {
+        let incomplete = raises_in_barrier(case) || fails_run_lookup(case);
+        assert_eq!(
+            case["expect"]["replaced"],
+            json!(incomplete),
+            "{} expects replaced: {incomplete}",
+            name(case)
+        );
+    }
+}
+
+/// Every residue envelope lies at least an hour before seeding, every live one a day after it,
+/// and every envelope the drain could replay carries the response capability.
+#[test]
+fn seeded_envelopes_follow_the_horizon_rule() {
+    for case in cases() {
+        for envelope in case["seed"]["envelopes"].as_array().into_iter().flatten() {
+            let label = format!("{} / {}", name(&case), envelope["label"]);
+            let offset = envelope["offset_ms"].as_i64().expect("an envelope offset");
+            match envelope["kind"].as_str() {
+                Some("residue") => assert!(
+                    offset <= -RESIDUE_BEFORE_MS,
+                    "{label}: a residue envelope lies an hour before seeding: {offset}"
+                ),
+                Some("live") => assert!(
+                    offset >= LIVE_AFTER_MS && envelope["marker"].is_null(),
+                    "{label}: a live envelope lies a day after seeding, with no marker: {offset}"
+                ),
+                other => panic!("{label}: unknown envelope kind {other:?}"),
+            }
+            assert_eq!(
+                envelope["response_capability"],
+                json!(CAPABILITY),
+                "{label}: a replayable envelope carries the response capability"
+            );
+        }
+    }
+}
+
+/// Every need is one whose owner is named: R5's hook route, hook manager and terminal host, and
+/// R4's periodic drain.
+#[test]
+fn every_need_names_its_owner() {
+    for case in cases() {
+        for need in case["needs"].as_array().into_iter().flatten() {
+            let need = need.as_str().unwrap_or_default();
+            assert!(
+                NEED_OWNERS.iter().any(|(known, _owner)| *known == need),
+                "{}: the need {need} names its owner",
+                name(&case)
+            );
+        }
+    }
+}

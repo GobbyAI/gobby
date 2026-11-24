@@ -135,7 +135,7 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 [[profile.default.overrides]]
 # Full-daemon and loopback tests each start gdaemon and a Python worker on their
 # own database. One at a time keeps the shared test hub's tmpfs and ports bounded.
-filter = 'binary(suite) & (test(/^full_daemon::/) | test(/^loopback_network::/) | test(/^recovery_serve::/))'
+filter = 'binary(suite) & (test(/^full_daemon::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/))'
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
