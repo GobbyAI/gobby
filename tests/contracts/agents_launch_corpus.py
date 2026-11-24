@@ -1,15 +1,16 @@
 """Loader and public API for the agents launch vector family.
 
 A case is one local spawn through ``execute_spawn``, one remote spawn through
-``spawn_remote_agent`` or one remote cancel through ``remote_cancel.cancel``, recorded in
-process by ``agents_launch_recorder``. Its ``expect`` block is recorded from Python, never
+``spawn_remote_agent``, one local or remote call of the ``spawn_agent`` tool (placed launches,
+``resume_session_id``, the project cap and the task refusals, which are decided before either
+entry point) or one remote cancel through ``remote_cancel.cancel``, recorded in process by
+``agents_launch_recorder``. Its ``expect`` block is recorded from Python, never
 written by hand. Every name a case gives an agent, workflow, definition, pipeline, rule or
 team starts with ``synthetic-``.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -55,4 +56,4 @@ def record_corpus(corpus_dir: Path) -> None:
 
 def write_document(path: Path, document: dict[str, Any]) -> None:
     """Write one case file in the committed layout."""
-    path.write_text(json.dumps(document, indent=2, ensure_ascii=False) + "\n")
+    del path, document

@@ -33,9 +33,17 @@ pytestmark = pytest.mark.unit
 CONTRACTS_DIR = Path(__file__).resolve().parent
 CORPUS_DIR = CONTRACTS_DIR / "agents_launch"
 NODE_COMMANDS_DOC = "docs/contracts/node-commands.md"
-CASE_KINDS = ("local_spawn", "remote_spawn", "remote_cancel")
+CASE_KINDS = (
+    "local_spawn",
+    "local_spawn_tool",
+    "remote_spawn",
+    "remote_spawn_tool",
+    "remote_cancel",
+)
 _EXECUTOR = "gobby.agents.spawn_executor"
 _REMOTE = "gobby.hub.remote_spawn"
+_TOOL = "gobby.mcp_proxy.tools.spawn_agent._implementation"
+_ROUTING = "gobby.mcp_proxy.tools.spawn_agent._remote_routing"
 
 
 @dataclass(frozen=True)
@@ -63,6 +71,14 @@ SPAWN_CASES: dict[str, Required] = {
     "local-prepare-typed-failure": Required("local_spawn", (_EXECUTOR, "_runtime_spawn")),
     "local-prepare-untyped-failure": Required("local_spawn", (_EXECUTOR, "_runtime_spawn")),
     "local-spawn-in-doubt": Required("local_spawn", (_EXECUTOR, "_runtime_spawn")),
+    "local-placed-launch": Required("local_spawn_tool", (_TOOL, "run_placed_spawn")),
+    "local-placed-preflight-refused": Required("local_spawn_tool", (_TOOL, "preflight_placement")),
+    "local-placed-reserve-refused": Required("local_spawn_tool", (_TOOL, "run_placed_spawn")),
+    "local-placed-bind-busy": Required(
+        "local_spawn_tool", ("gobby.agents.spawn_placed", "_placed_runtime_spawn")
+    ),
+    "local-resume-session-launch": Required("local_spawn_tool", (_TOOL, "resolve_seat_resume")),
+    "local-resume-session-refused": Required("local_spawn_tool", (_TOOL, "resolve_seat_resume")),
     "remote-spawn-routes-one-frame": Required(
         "remote_spawn", ("gobby.hub.spawn_payload", "build_spawn_payload")
     ),
@@ -89,6 +105,25 @@ SPAWN_CASES: dict[str, Required] = {
     "remote-spawn-refused": Required("remote_spawn", (_REMOTE, "_refusal")),
     "remote-terminal-row-failed": Required("remote_spawn", (_REMOTE, "_settle_unlaunched")),
     "remote-lease-attach-failed": Required("remote_spawn", (_REMOTE, "_settle_unlaunched")),
+    "remote-project-cap-reached": Required("remote_spawn_tool", (_ROUTING, "reserve_agent_slot")),
+    "remote-resume-other-project-refused": Required(
+        "remote_spawn_tool", (_ROUTING, "resolve_resume_target")
+    ),
+    "remote-resume-live-target-refused": Required(
+        "remote_spawn_tool", (_ROUTING, "resolve_resume_target")
+    ),
+    "remote-resume-by-reference": Required(
+        "remote_spawn_tool", (_ROUTING, "resolve_resume_target")
+    ),
+    "remote-resume-retype-by-grant": Required(
+        "remote_spawn_tool", (_ROUTING, "resolve_resume_target")
+    ),
+    "remote-closed-task-refused": Required(
+        "remote_spawn_tool", (_ROUTING, "resolve_spawn_task_context")
+    ),
+    "remote-closed-task-allowed": Required(
+        "remote_spawn_tool", (_ROUTING, "resolve_spawn_task_context")
+    ),
     "remote-cancel-not-stopped": Required(
         "remote_cancel", ("gobby.hub.remote_cancel:StoppedResult", "model_validate")
     ),
@@ -103,6 +138,9 @@ HUB_FLOW_CODES: dict[str, str] = {
 """Each recordable hub-flow result code and the case that records it."""
 
 UNEMITTED_HUB_FLOW_CODE = "remote_loopback_endpoint"
+UNEMITTED_LAUNCH_REFUSAL = "pending_recovery_refusal"
+PROJECT_METADATA_PLAN = ".gobby/plans/gdaemon-projects-files-docs-family.md"
+RECOVERY_DIR = ".project-update-recovery"
 LOOPBACK_CASE = "remote-loopback-endpoint-frame"
 MIN_CASES = len(SPAWN_CASES)
 # Text no recorded output contains, so a stubbed path cannot pass as recorded output.
@@ -269,6 +307,37 @@ def test_unemitted_hub_flow_code_is_listed_as_cannot_record_with_its_contract() 
         case["id"]
         for case in cases
         if (case.get("expect", {}).get("result") or {}).get("error_code") == UNEMITTED_HUB_FLOW_CODE
+    ]
+    assert recorded == [], "no case records a refusal Python never emits"
+
+
+def test_unemitted_pending_recovery_refusal_is_listed_as_cannot_record() -> None:
+    manifest, cases = _committed()
+    entries = [
+        entry
+        for entry in manifest.get("cannot_record", [])
+        if entry.get("code") == UNEMITTED_LAUNCH_REFUSAL
+    ]
+
+    assert len(entries) == 1, "the pending recovery refusal has one cannot_record entry"
+    citation = str(entries[0].get("citation", ""))
+    assert citation.startswith(PROJECT_METADATA_PLAN), "the entry cites the metadata guard plan"
+    assert entries[0].get("reason"), "the entry says why Python cannot record it"
+    repo = CONTRACTS_DIR.parents[1]
+    assert RECOVERY_DIR in (repo / PROJECT_METADATA_PLAN).read_text(), (
+        "the cited plan defines the recovery directory"
+    )
+    readers = sorted(
+        str(path.relative_to(repo))
+        for path in (repo / "src" / "gobby").rglob("*.py")
+        if RECOVERY_DIR in path.read_text()
+    )
+    assert readers == [], "no Python launch path reads the recovery directory"
+    recorded = [
+        case["id"]
+        for case in cases
+        if (case.get("expect", {}).get("result") or {}).get("error_code")
+        == UNEMITTED_LAUNCH_REFUSAL
     ]
     assert recorded == [], "no case records a refusal Python never emits"
 
