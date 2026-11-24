@@ -10,6 +10,8 @@ use super::{
     worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode, WorkerSession},
 };
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
+use crate::lifecycle::recovery::driver::RecoveryDriver;
+use crate::startup::progress::shared;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gobby_terminals::write_api::{TokenLease, TokenSlot};
@@ -139,6 +141,9 @@ pub struct BackendSupervisor {
     exit_read_hold: Option<ExitReadHold>,
     /// False when the lifetime holds the lease and runs its services with no backend child.
     spawns: bool,
+    /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
+    /// reaches it, through `recovery_driver`.
+    recovery: Option<Arc<RecoveryDriver>>,
 }
 
 impl BackendSupervisor {
@@ -174,7 +179,14 @@ impl BackendSupervisor {
             generations: GenerationSource::default(),
             exit_read_hold: None,
             spawns: true,
+            recovery: None,
         }
+    }
+
+    /// Installs the recovery driver. A Python-mode supervisor never reaches it.
+    pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
+        self.recovery = Some(driver);
+        self
     }
 
     /// The runner mode the worker handshake runs for.
@@ -189,6 +201,14 @@ impl BackendSupervisor {
             RunnerMode::Python => None,
             RunnerMode::Rust => Some(&self.generations),
         }
+    }
+
+    /// The installed recovery driver, in Rust mode only. Every supervisor use of the driver goes
+    /// through here, so a Python-mode supervisor never reaches it.
+    fn recovery_driver(&self) -> Option<&RecoveryDriver> {
+        self.recovery
+            .as_deref()
+            .filter(|_| self.mode == RunnerMode::Rust)
     }
 
     /// The number of generations this supervisor has drawn for its workers.
@@ -357,7 +377,14 @@ impl BackendSupervisor {
             if shutdown_requested(shutdown) {
                 return Ok(SupervisorExit::Stopped);
             }
+            // The round is captured before the spawn, and the row goes pending with it.
+            if let Some(driver) = self.recovery_driver() {
+                driver.begin_round(&**shared());
+            }
             let mut backend = BackendChild::spawn(&self.config, self.spawn_generations()).await?;
+            if let Some(driver) = self.recovery_driver() {
+                driver.note_spawned();
+            }
             let started_at = Instant::now();
             let pid = backend.child.id().context("spawned backend has no PID")?;
             self.state.send_replace(BackendStatus::Starting { pid });
@@ -445,6 +472,10 @@ impl BackendSupervisor {
             };
             // The child is reaped, so it no longer holds the supervisor's wait.
             self.wait.send_replace(None);
+            // The row never reports a dead worker's readiness, through any backoff.
+            if let Some(driver) = self.recovery_driver() {
+                driver.note_child_exited(&**shared());
+            }
             if !reaped {
                 // The leader may exit while descendants retain sockets or stderr.
                 // Retain process-group ownership through reaping, including exit 78.

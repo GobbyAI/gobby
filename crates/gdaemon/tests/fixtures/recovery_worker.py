@@ -1,0 +1,218 @@
+"""A fixture worker for the recovery spawn and serve tests; never a production entry point.
+
+It serves the real ``WorkerFacade`` with a synthetic create and a synthetic recovery op table,
+and it records what it served under ``GOBBY_HOME``:
+
+- ``fixture-booted`` is written at process entry, so a harness can wait on it.
+- ``boots.jsonl`` gets one line per process: its pid, its spawn index and whether it was marked.
+- ``ops.jsonl`` gets one line per phase that finished and per op call: its name, params, pid,
+  spawn index and wall-clock millisecond.
+
+``<home>/fixture.json`` scripts it. Top-level keys apply to every spawn, and an entry of
+``by_spawn`` (keyed by the spawn index as text) overrides them for that spawn:
+
+- ``"<op name>": {"reply": <value>}`` replies with that value, ``{"op_failed": <text>}`` fails
+  the op with ``op_failed``, and ``{"park": true}`` writes ``op-parked`` and waits until
+  ``op-release`` exists, then gives the default reply. An op not scripted takes its default.
+- ``"exit_after": <op name>`` with ``"exit_status": <int>`` exits once that op's reply frame is
+  flushed, after ``"exit_delay_ms"`` (default 1000).
+- ``"park_create": true`` holds the create inside its last phase: it writes ``create-parked``
+  and waits until ``create-release`` exists.
+
+An unmarked start (no worker channel) records its boot and idles until it is stopped. The
+argv the harness appends (``gobby.runner --config <path>``) is ignored.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from gobby.worker.channel import (
+    MAX_FRAME_BYTES,
+    FrameError,
+    encode_frame,
+    read_frame,
+    take_worker_boot,
+)
+from gobby.worker.gate import phase_scope
+from gobby.worker.ops import OPS, DomainOp
+from gobby.worker.phase_ids import PHASE_ORDER, InitPhase
+
+DRAIN = "recovery.hook_inbox_drain"
+CLASSIFY = "recovery.hook_barrier_classification"
+READY = "recovery.restart_recovery_ready"
+POLL_SECONDS = 0.05
+
+HOME = Path(os.environ.get("GOBBY_HOME") or Path(sys.argv[-1]).parent)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _append(name: str, entry: dict[str, Any]) -> None:
+    with (HOME / name).open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry) + "\n")
+
+
+def _script() -> dict[str, Any]:
+    path = HOME / "fixture.json"
+    loaded: dict[str, Any] = json.loads(path.read_text()) if path.exists() else {}
+    return loaded
+
+
+def _spawn_index() -> int:
+    boots = HOME / "boots.jsonl"
+    if not boots.exists():
+        return 1
+    return 1 + sum(1 for line in boots.read_text().splitlines() if line.strip())
+
+
+class _Worker:
+    """One marked worker process: its spawn index, its script and its pending exit."""
+
+    def __init__(self, spawn: int) -> None:
+        self.spawn = spawn
+        script = _script()
+        per_spawn = script.get("by_spawn", {}).get(str(spawn), {})
+        self.script = {key: value for key, value in script.items() if key != "by_spawn"}
+        self.script.update(per_spawn)
+        self.exit_status: int | None = None
+
+    def record(self, entry: dict[str, Any]) -> None:
+        _append("ops.jsonl", {**entry, "pid": os.getpid(), "spawn": self.spawn, "ms": _now_ms()})
+
+    async def create(self) -> object:
+        owner = object()
+        for phase in PHASE_ORDER:
+            async with phase_scope(phase, owner):
+                if phase is InitPhase.RUNTIME_SERVICES and self.script.get("park_create"):
+                    await _park("create-parked", "create-release")
+            self.record({"kind": "phase", "name": phase.value})
+        return owner
+
+    async def answer(self, op: str, params: dict[str, Any], default: object) -> object:
+        self.record({"kind": "op", "name": op, "params": params})
+        action = self.script.get(op, {})
+        if self.script.get("exit_after") == op:
+            self.exit_status = int(self.script.get("exit_status", 0))
+        if "op_failed" in action:
+            raise RuntimeError(str(action["op_failed"]))
+        if action.get("park"):
+            await _park("op-parked", "op-release")
+        return action["reply"] if "reply" in action else default
+
+
+async def _park(signal: str, release: str) -> None:
+    (HOME / signal).write_text(str(os.getpid()))
+    while not (HOME / release).exists():
+        await asyncio.sleep(POLL_SECONDS)
+
+
+WORKER: _Worker | None = None
+
+
+def _worker() -> _Worker:
+    if WORKER is None:
+        raise RuntimeError("no fixture worker")
+    return WORKER
+
+
+async def hook_inbox_drain(*, restart_horizon_ms: int) -> object:
+    default = {
+        "replayed": 0,
+        "timed_out": False,
+        "unresolved_run_ids": [],
+        "unresolved_session_ids": [],
+        "residue_hook_count": 0,
+        "live_hook_count": 0,
+        "receipt_count": 0,
+    }
+    return await _worker().answer(DRAIN, {"restart_horizon_ms": restart_horizon_ms}, default)
+
+
+async def hook_barrier_classification(
+    *,
+    replayed: int,
+    timed_out: bool,
+    unresolved_run_ids: list[str],
+    unresolved_session_ids: list[str],
+    residue_hook_count: int,
+    live_hook_count: int,
+    receipt_count: int,
+) -> object:
+    params = {
+        "replayed": replayed,
+        "timed_out": timed_out,
+        "unresolved_run_ids": list(unresolved_run_ids),
+        "unresolved_session_ids": list(unresolved_session_ids),
+        "residue_hook_count": residue_hook_count,
+        "live_hook_count": live_hook_count,
+        "receipt_count": receipt_count,
+    }
+    default = {
+        "settled": True,
+        "session_recovery_safe": True,
+        "excluded_session_ids": [],
+        "queued_run_ids": [],
+        "queued_session_ids": [],
+    }
+    return await _worker().answer(CLASSIFY, params, default)
+
+
+async def restart_recovery_ready(*, failed_steps: list[str]) -> object:
+    steps = list(failed_steps)
+    return await _worker().answer(READY, {"failed_steps": steps}, not steps)
+
+
+# The real ops' names and param specs, each served by this module's function of the same name.
+SYNTHETIC_OPS = {
+    name: DomainOp(name=name, func=f"{__name__}:{name.removeprefix('recovery.')}", params=op.params)
+    for name, op in OPS.items()
+    if name in (DRAIN, CLASSIFY, READY)
+}
+
+
+async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
+    from gobby.worker.facade import WorkerFacade
+
+    facade = WorkerFacade(credential=credential, ops=SYNTHETIC_OPS, create=worker.create)
+    reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=channel_fd))
+    try:
+        while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
+            writer.write(encode_frame(await facade.handle(request)))
+            await writer.drain()
+            if worker.exit_status is not None:
+                await asyncio.sleep(int(worker.script.get("exit_delay_ms", 1000)) / 1000)
+                os._exit(worker.exit_status)
+    except (FrameError, ConnectionError):
+        pass
+    finally:
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+
+
+def main() -> None:
+    global WORKER
+    (HOME / "fixture-booted").write_text(str(os.getpid()))
+    spawn = _spawn_index()
+    boot = take_worker_boot()
+    _append("boots.jsonl", {"pid": os.getpid(), "spawn": spawn, "marked": boot is not None})
+    if boot is None:
+        while True:
+            time.sleep(1)
+    WORKER = _Worker(spawn)
+    asyncio.run(serve(WORKER, boot.channel_fd, boot.credential))
+
+
+if __name__ == "__main__":
+    main()

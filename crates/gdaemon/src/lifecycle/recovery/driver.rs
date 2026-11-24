@@ -29,6 +29,7 @@ use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
+use crate::startup::progress::StartupProgress;
 
 /// The degraded-set name an incomplete barrier marks, until a complete barrier clears it.
 const BARRIER_DEGRADED: &str = "hook_replay_barrier";
@@ -99,6 +100,22 @@ pub trait RecoveryRow: Sync {
     fn pending(&self);
     fn ready(&self);
     fn record(&self, name: &'static str, outcome: StepOutcome);
+}
+
+/// The process's startup row. A recovery record is a process record here, not yet its final
+/// spawn-scoped shape.
+impl RecoveryRow for StartupProgress {
+    fn pending(&self) {
+        self.mark_recovery_pending();
+    }
+
+    fn ready(&self) {
+        self.mark_recovery_ready();
+    }
+
+    fn record(&self, name: &'static str, outcome: StepOutcome) {
+        gobby_core::startup_step::record(self, "recovery", name, outcome);
+    }
 }
 
 /// The barrier as the order holds it once the classification slot is processed.

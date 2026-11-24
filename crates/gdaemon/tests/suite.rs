@@ -92,6 +92,9 @@ mod pool_budget;
 #[path = "recovery_order.rs"]
 mod recovery_order;
 
+#[path = "recovery_serve.rs"]
+mod recovery_serve;
+
 #[path = "release_workflow.rs"]
 mod release_workflow;
 

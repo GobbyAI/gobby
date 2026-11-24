@@ -10,6 +10,8 @@ pub mod carry;
 #[cfg(unix)]
 pub mod driver;
 #[cfg(all(test, unix))]
+mod spawn_tests;
+#[cfg(all(test, unix))]
 mod tests;
 
 /// Who owns a slot's step.
