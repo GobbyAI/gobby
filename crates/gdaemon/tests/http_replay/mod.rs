@@ -391,10 +391,16 @@ async fn observe_ws(
     read_until_close(&mut stream, &mut received).await?;
     // Closing the client ends the client leg, which is what the backend's capture waits for.
     drop(stream);
+    // Neither bound's error may read as the refusal below: each names its bound instead.
+    let unfinished = format!("the WS backend's capture did not end within {TIMEOUT:?}");
+    let dropped = format!(
+        "the WS backend dropped its capture: the client's stream stayed open past {TIMEOUT:?} \
+         or the read failed"
+    );
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
-        .map_err(|_| shape("the WS backend did not report its client leg"))?
-        .map_err(|_| shape("the WS backend's client leg did not end, or its capture failed"))?;
+        .map_err(|_| shape(unfinished))?
+        .map_err(|_| shape(dropped))?;
     // The backend's capture holds every client byte it read up to the end of the client leg. A
     // rewritten invocation, or a frame the client sent after the reply however late, is a failed
     // replay.

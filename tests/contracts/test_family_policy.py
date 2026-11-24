@@ -139,7 +139,11 @@ def test_family_rows_join_the_cannot_record_index_tagged_with_their_family(
     )
     tags = [row.get("family") for row in index]
     assert tags == [None] * 36 + [FAMILY, FAMILY], f"the index carries the family tags {tags}"
-    assert all("family" not in row for row in ROWS), "the expected rows were tagged in place"
+    loaded = families[FAMILY]["cannot_record"]
+    assert all("family" not in row for row in loaded), "the index tagged the loaded rows in place"
+    family_index = index[len(pilot_rows) :]
+    shared = [row for row in loaded if any(row is tagged for tagged in family_index)]
+    assert shared == [], f"the index holds the loaded family rows themselves: {shared}"
     assert len(policy["cannot_record"]) == 36, "loading a family file changed the pilot rows"
 
 
@@ -286,6 +290,31 @@ def test_family_admit_never_overrides_the_activation_rule(tmp_path: Path) -> Non
             if reached != 0 or refusal is None:
                 reached_by.append(f"{method} {path}")
     assert reached_by == [], f"a family admit let an operator send reach {reached_by}"
+
+
+def test_a_family_loaded_from_disk_cannot_send_an_activation_route(tmp_path: Path) -> None:
+    # The file itself is legal and loads; what is refused is the family case's send to an
+    # activation route with the operator credential.
+    directory = tmp_path / "family_policy"
+    _write_family(
+        directory,
+        FAMILY,
+        rows=ROWS,
+        admits=[f"{REFUSAL_ONLY[0]} {REFUSAL_ONLY[1]}"],
+        routes={"core": [FAMILY_ROUTE]},
+    )
+    families = pilot_policy.load_family_policies(directory)
+    assert set(families) == {FAMILY}, f"the legal family file did not load: {sorted(families)}"
+    sent: dict[str, tuple[int, str | None]] = {}
+    for path in ACTIVATION_PATHS:
+        case = _case(f"{FAMILY}_activation", "POST", path, FAMILY)
+        sent[path] = _send(tmp_path / path.rsplit("/", 1)[1], case, families)
+    admitted = {
+        path: outcome
+        for path, outcome in sent.items()
+        if outcome[0] != 0 or outcome[1] is None or "session credential" not in outcome[1]
+    }
+    assert admitted == {}, f"an activation send was not refused for its credential: {admitted}"
 
 
 @pytest.mark.parametrize(

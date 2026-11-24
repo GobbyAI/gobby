@@ -103,7 +103,8 @@ def stop_run_hosts(
     every process the runner forks inherit. A host can only be started by such a process, so
     the stop drains each host serving the directory and returns as soon as no host serves it
     and no process has its working directory under the run root, instead of waiting out a
-    fixed settle. A process of the run still alive after ``timeout`` raises.
+    fixed settle. A host that survives its drain raises, and so does a host still serving the
+    directory, or a process of the run still alive, after ``timeout``.
     """
     from tests.e2e import conftest as e2e
 
@@ -113,6 +114,14 @@ def stop_run_hosts(
     while True:
         hosts = e2e._hosts_serving(served)
         if hosts:
+            # A process of the run that keeps starting hosts must not hold the stop past its one
+            # deadline; the check comes before the drain, so a last drain that empties the
+            # directory still returns.
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"gterm hosts {sorted(hosts)} still serve {served} after {timeout:.1f} s; a "
+                    "process of the run keeps starting them"
+                )
             # The spawner can die between starting the host and recording its pid.
             if read_pidfile(served) not in hosts:
                 write_pidfile(served, hosts[0])

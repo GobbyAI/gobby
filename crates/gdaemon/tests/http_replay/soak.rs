@@ -374,6 +374,11 @@ async fn send(addr: SocketAddr, method: &str, target: &str) -> Result<(u16, Stri
             .read_to_end(&mut raw)
             .await
             .map_err(|error| error.to_string())?;
+        // The listener has sent its whole answer and closed, so nothing is left unread: a reset
+        // close leaves neither end in TIME_WAIT. A budget-bound soak opens connections as fast
+        // as the host serves them, and closing each with a FIN would hold a loopback port for
+        // twice the MSL apiece.
+        let _ = stream.set_zero_linger();
         Ok::<_, String>(String::from_utf8_lossy(&raw).into_owned())
     };
     let text = tokio::time::timeout(TIMEOUT, exchange)

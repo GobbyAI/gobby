@@ -375,3 +375,59 @@ def test_the_host_stop_is_bounded_while_the_run_keeps_starting_hosts(
     assert clock.now <= HOST_STOP_TIMEOUT + DRAIN_SECONDS, (
         f"the host stop ran {clock.now:.1f} s past its {HOST_STOP_TIMEOUT:.1f} s deadline"
     )
+    assert "keeps starting them" in str(raised), f"the stop raised another error: {raised}"
+
+
+def _run_dirs(tmp_path: Path) -> tuple[Path, Path]:
+    run_root, socket_dir = tmp_path / "run", tmp_path / "sockets"
+    run_root.mkdir()
+    socket_dir.mkdir()
+    return run_root, socket_dir
+
+
+def test_the_host_stop_raises_when_a_host_survives_its_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root, socket_dir = _run_dirs(tmp_path)
+    _install_clock(monkeypatch, _FakeClock())
+    drained: list[Path] = []
+    monkeypatch.setattr(e2e, "_hosts_serving", lambda _dir: [UNREAL_PID])
+    monkeypatch.setattr(e2e, "_drain_terminal_host", drained.append)
+    with pytest.raises(RuntimeError, match=rf"gterm host \[{UNREAL_PID}\] survived drain"):
+        pilot_teardown.stop_run_hosts(socket_dir, run_root, timeout=HOST_STOP_TIMEOUT)
+    assert drained == [socket_dir.resolve()], f"the stop drained {drained} before raising"
+
+
+def test_the_host_stop_raises_when_a_process_of_the_run_outlives_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root, socket_dir = _run_dirs(tmp_path)
+    clock = _FakeClock()
+    _install_clock(monkeypatch, clock)
+    monkeypatch.setattr(e2e, "_hosts_serving", lambda _dir: [])
+    monkeypatch.setattr(pilot_teardown, "_run_processes", lambda _root: [UNREAL_PID])
+    with pytest.raises(RuntimeError, match=rf"processes \[{UNREAL_PID}\] still run in"):
+        pilot_teardown.stop_run_hosts(socket_dir, run_root, timeout=HOST_STOP_TIMEOUT)
+    assert HOST_STOP_TIMEOUT <= clock.now <= HOST_STOP_TIMEOUT + pilot_teardown.POLL_SECONDS, (
+        f"the stop raised at {clock.now:.2f} s against its {HOST_STOP_TIMEOUT:.1f} s deadline"
+    )
+
+
+def test_a_last_drain_past_the_deadline_that_empties_the_directory_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The only host's drain runs past the deadline, but it leaves nothing that could start
+    # another host, so the stop has nothing left to wait for and returns.
+    run_root, socket_dir = _run_dirs(tmp_path)
+    clock = _FakeClock()
+    _install_clock(monkeypatch, clock)
+    drained: list[Path] = []
+
+    def drain(directory: Path) -> None:
+        drained.append(directory)
+        clock.now += HOST_STOP_TIMEOUT + DRAIN_SECONDS
+
+    monkeypatch.setattr(e2e, "_hosts_serving", lambda _dir: [] if drained else [UNREAL_PID])
+    monkeypatch.setattr(e2e, "_drain_terminal_host", drain)
+    pilot_teardown.stop_run_hosts(socket_dir, run_root, timeout=HOST_STOP_TIMEOUT)
+    assert drained == [socket_dir.resolve()], f"the stop drained {drained}"
