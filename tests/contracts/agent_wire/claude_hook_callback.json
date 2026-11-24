@@ -1,0 +1,133 @@
+{
+  "session": "claude_hook_callback",
+  "client": "claude",
+  "argv": [
+    "claude",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--system-prompt",
+    "You are the agent wire recording.",
+    "--allowedTools",
+    "mcp__wire__*",
+    "--permission-prompt-tool",
+    "stdio",
+    "--permission-mode",
+    "default",
+    "--include-partial-messages",
+    "--setting-sources=",
+    "--input-format",
+    "stream-json"
+  ],
+  "env": {
+    "CLAUDE_AGENT_SDK_VERSION": "@MASKED@",
+    "CLAUDE_CODE_ENTRYPOINT": "@MASKED@",
+    "MCP_TIMEOUT": "@MASKED@",
+    "PWD": "@MASKED@"
+  },
+  "lines": [
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "control_request",
+        "request_id": "req_1_@HEX@",
+        "request": {
+          "subtype": "initialize",
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Bash",
+                "hookCallbackIds": [
+                  "hook_0"
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "req_1_@HEX@",
+          "response": {
+            "commands": [],
+            "output_style": "default"
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": "agent wire prompt"
+        },
+        "parent_tool_use_id": null,
+        "session_id": "default"
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "control_request",
+        "request_id": "cli_req_1",
+        "request": {
+          "subtype": "hook_callback",
+          "callback_id": "hook_0",
+          "input": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "ls"
+            },
+            "tool_use_id": "toolu_1"
+          },
+          "tool_use_id": "toolu_1"
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "cli_req_1",
+          "response": {
+            "hookSpecificOutput": {
+              "hookEventName": "PreToolUse",
+              "permissionDecision": "allow",
+              "permissionDecisionReason": "agent wire hook"
+            }
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "result",
+        "subtype": "success",
+        "duration_ms": 0,
+        "duration_api_ms": 0,
+        "is_error": false,
+        "num_turns": 1,
+        "session_id": "session-1",
+        "result": "hello from the fake agent",
+        "total_cost_usd": 0,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      }
+    }
+  ],
+  "exit": 0
+}

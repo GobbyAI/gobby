@@ -9,9 +9,11 @@ a temporary PATH directory by its binary name, which is where the clients alread
 A session fixture holds:
 
 - ``session``: the fixture name, matching the file stem; ``client``: one of ``CLIENTS``.
-- ``argv``: the argv the fake agent received, with ``argv[0]`` normalized to the binary name.
+- ``argv``: the argv the fake agent received, with ``argv[0]`` normalized to the binary name and
+  each credential masked by ``mask_argv``.
 - ``env``: the environment keys the client added or changed over the recorder's baseline, each
-  value replaced by ``ENV_MASK``.
+  value replaced by ``ENV_MASK``. The baseline file holds key names and value digests only
+  (``write_baseline``), so no inherited value is written to disk.
 - ``lines``: the ordered wire lines, each ``{"dir": "stdin" | "stdout", "json": <object>}``.
 - ``exit``: the fake agent's exit status.
 
@@ -23,20 +25,22 @@ capture (the fixture shape plus ``complete``) when the script ends and when its 
 early, so a partial transcript and its exit status are never lost.
 
 The script and capture paths default to ``<binary>.script.json`` and ``<binary>.capture.json``
-beside the installed launcher, the baseline environment to ``baseline.json`` there, and
-``SCRIPT_ENV``, ``CAPTURE_ENV`` and ``BASELINE_ENV`` override them for one process.
+beside the installed launcher, the baseline environment to ``baseline.json`` there, the run
+placeholders to ``placeholders.json`` there (see ``WirePins``), and ``SCRIPT_ENV``,
+``CAPTURE_ENV``, ``BASELINE_ENV`` and ``PLACEHOLDERS_ENV`` override them for one process.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
 import signal
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
@@ -56,7 +60,13 @@ CLAUDE_REQUEST_HEX = "@HEX@"
 SCRIPT_ENV = "AGENT_WIRE_SCRIPT"
 CAPTURE_ENV = "AGENT_WIRE_CAPTURE"
 BASELINE_ENV = "AGENT_WIRE_BASELINE"
-CONTROL_ENV = frozenset({SCRIPT_ENV, CAPTURE_ENV, BASELINE_ENV})
+PLACEHOLDERS_ENV = "AGENT_WIRE_PLACEHOLDERS"
+CONTROL_ENV = frozenset({SCRIPT_ENV, CAPTURE_ENV, BASELINE_ENV, PLACEHOLDERS_ENV})
+# Keys the platform adds to a process at its own start, not the client: macOS sets this one in
+# every process that loads CoreFoundation, the fake's interpreter included.
+PLATFORM_ENV = frozenset({"__CF_USER_TEXT_ENCODING"})
+# ``[[placeholder, live value], ...]`` beside the launcher: run paths the wire carries.
+PLACEHOLDERS_FILE = "placeholders.json"
 
 # The version the fake ``claude`` prints for the SDK's ``-v`` probe (at least 2.0.0).
 CLAUDE_FAKE_VERSION = "2.1.0"
@@ -71,9 +81,48 @@ VERSION_PROBES = (["-v"], ["--version"])
 
 # Credential keys on the wire and the placeholder each is replaced with, wherever it appears.
 CREDENTIAL_MASKS = {"apiKey": CODEX_API_KEY_MASK}
+# What a credential inside free text (an argv element, an unparsed stdin line) becomes.
+CREDENTIAL_MASK = "@CREDENTIAL@"
+# Value shapes that are credentials wherever they appear. The first three are the shapes of
+# ``tests/contracts/comms/credential_scan.py`` (a test keeps them equal); a fake agent cannot
+# import that module, whose import chain is far slower than a client's start timeout.
+CREDENTIAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("slack_bot_token", re.compile(r"\bxox[abposr]-[0-9A-Za-z-]{10,}")),
+    ("telegram_bot_token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")),
+    ("generated_fake_secret", re.compile(r"corpus-fake-")),
+    ("openai_style_key", re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")),
+)
+# A shape is masked through the rest of its token, so no tail of a secret stays behind.
+_SHAPE_MASKS = tuple(
+    re.compile(pattern.pattern + r"[A-Za-z0-9_-]*") for _, pattern in CREDENTIAL_SHAPES
+)
+# Names that mark the value beside them as a credential in free text.
+_CREDENTIAL_NAME = r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password)"
+# ``"<name>": "<value>"`` inside text that did not parse as JSON (or a JSON argv element).
+_CREDENTIAL_MEMBER = re.compile(rf'(?i)("{_CREDENTIAL_NAME}"\s*:\s*")(?:[^"\\]|\\.)*(")')
+# ``<name>=<value>``, ``--<name>=<value>`` and dotted config keys such as ``a.b.api_key=<value>``.
+# The value may be quoted as a TOML ``-c`` override is (``api_key="<value>"``, ``'<value>'``, or
+# ``\"<value>\"`` inside JSON text); the quotes stay and only the value between them is masked.
+# An unterminated opening quote is masked with the rest of its token.
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    rf"(?i)(\b[\w.-]*{_CREDENTIAL_NAME}=)"
+    r"(?:(\\\")(?:(?!\\\").)+\\\"|(\")(?:[^\"\\]|\\.)+\"|(')[^']+'|(?:\\?[\"'])?[^\s\"'&;,]+)"
+)
+
+
+def _mask_assignment(match: re.Match[str]) -> str:
+    quote = match.group(2) or match.group(3) or match.group(4) or ""
+    return f"{match.group(1)}{quote}{CREDENTIAL_MASK}{quote}"
+
+
+# A flag whose next argv element is a credential, such as ``--api-key <value>``.
+_CREDENTIAL_FLAG = re.compile(rf"(?i)^--?[\w.-]*{_CREDENTIAL_NAME}$")
 # The Claude SDK's control request id: ``req_<counter>_<4 random bytes as hex>``.
 CLAUDE_REQUEST_ID = re.compile(r"^(req_\d+_)[0-9a-f]{8}$")
+# The ACP client's terminal id, ``term_<uuid4 hex>``, pinned to ``term_@<n>@`` by first sight.
+ACP_TERMINAL_ID = re.compile(r"^term_[0-9a-f]{32}$")
 REPLY_REFERENCE = re.compile(r"^@stdin\[(\d+)\]((?:\.[^.@]+)+)@$")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 REPO_ROOT = AGENT_WIRE_DIR.parents[2]
 # The key a received stdin line is recorded under when it is not a JSON object.
 UNPARSED_KEY = "@unparsed@"
@@ -193,7 +242,12 @@ def _argv_problems(argv: object, client: object) -> list[str]:
     binary = client if client in CLIENTS else None
     if argv[0] != binary and (binary is not None or argv[0] not in CLIENTS):
         return [f"argv[0] {argv[0]!r} is not the binary name {binary!r}"]
-    return []
+    # A problem names the index only, so an unmasked credential never reaches a log.
+    return [
+        f"argv[{index}] carries an unmasked credential"
+        for index, (arg, masked) in enumerate(zip(argv, mask_argv(argv), strict=True))
+        if arg != masked
+    ]
 
 
 def _env_problems(env: object) -> list[str]:
@@ -260,17 +314,49 @@ def normalize_argv(argv: list[str], binary: str) -> list[str]:
     return [binary, *argv[1:]]
 
 
+def env_digest(value: str) -> str:
+    """The SHA-256 hex digest a baseline file holds in place of an environment value."""
+    return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def baseline_digests(env: Mapping[str, str]) -> dict[str, str]:
+    """``env`` as a baseline: each key name with its value's digest, sorted by key."""
+    return {key: env_digest(env[key]) for key in sorted(env)}
+
+
+def write_baseline(path: Path, env: Mapping[str, str]) -> Path:
+    """Write ``env`` as a baseline file (key names and value digests, no value) and return it."""
+    path.write_text(json.dumps(baseline_digests(env), indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def added_env(
     baseline: Mapping[str, str],
     child: Mapping[str, str],
     ignore: frozenset[str] = CONTROL_ENV,
 ) -> dict[str, str]:
-    """Keys the client added to or changed over ``baseline``, each value masked, sorted by key."""
+    """Keys of ``child`` added or changed over ``baseline`` (value digests), each value masked."""
     return {
         key: ENV_MASK
         for key in sorted(child)
-        if key not in ignore and baseline.get(key) != child[key]
+        if key not in ignore and baseline.get(key) != env_digest(child[key])
     }
+
+
+def mask_text(text: str) -> str:
+    """``text`` with each credential shape and each named credential value masked."""
+    for shape in _SHAPE_MASKS:
+        text = shape.sub(CREDENTIAL_MASK, text)
+    text = _CREDENTIAL_MEMBER.sub(rf"\g<1>{CREDENTIAL_MASK}\g<2>", text)
+    return _CREDENTIAL_ASSIGNMENT.sub(_mask_assignment, text)
+
+
+def mask_argv(argv: Sequence[str]) -> list[str]:
+    """A copy of ``argv`` with every credential masked, a credential flag's value included."""
+    return [
+        CREDENTIAL_MASK if index > 0 and _CREDENTIAL_FLAG.match(argv[index - 1]) else mask_text(arg)
+        for index, arg in enumerate(argv)
+    ]
 
 
 def _mask(value: Any) -> Any:
@@ -283,11 +369,17 @@ def _mask(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [_mask(item) for item in value]
+    if isinstance(value, str):
+        return mask_text(value)
     return value
 
 
 def mask_credentials(line: dict[str, Any]) -> dict[str, Any]:
-    """A copy of one wire line with every credential on it replaced by its placeholder."""
+    """A copy of one wire line with every credential on it replaced by its placeholder.
+
+    A credential key's value becomes its ``CREDENTIAL_MASKS`` placeholder, and every other string,
+    an unparsed line's text included, goes through ``mask_text``.
+    """
     masked: dict[str, Any] = _mask(line)
     return masked
 
@@ -311,6 +403,91 @@ def normalize_line(line: dict[str, Any]) -> dict[str, Any]:
     """A copy of one wire line with its volatile values (Claude request ids) pinned."""
     normalized: dict[str, Any] = _pin(line)
     return normalized
+
+
+class WirePins:
+    """The two-way map between a run's live values and the pinned values a fixture holds.
+
+    A fixture holds no run-volatile value: a Claude request id is pinned to
+    ``req_<n>_@HEX@``, an ACP terminal id to ``term_@<n>@`` (numbered by first sight), and each
+    placeholder's live value (a run directory, the interpreter path) to the placeholder. A fake
+    agent writes a fixture's stdout line with each pin mapped back to the live value it read on
+    stdin, so a recorded reply still echoes the live id when the fixture is replayed.
+    """
+
+    def __init__(self, placeholders: Sequence[tuple[str, str]] = ()) -> None:
+        # Longest live value first: a resolved run path contains its unresolved form.
+        self._substitutions = sorted(
+            ((token, live) for token, live in placeholders if live),
+            key=lambda pair: len(pair[1]),
+            reverse=True,
+        )
+        self._tokens: dict[str, str] = {}
+        for token, live in placeholders:
+            self._tokens.setdefault(token, live)
+        self._pinned: dict[str, str] = {}
+        self._live: dict[str, str] = {}
+        self._terminals = 0
+
+    def _register(self, live: str, pinned: str) -> None:
+        if live not in self._pinned:
+            self._pinned[live] = pinned
+            self._live.setdefault(pinned, live)
+
+    def observe(self, value: Any, key: str | None = None) -> None:
+        """Learn the volatile ids that one received stdin line carries."""
+        if isinstance(value, dict):
+            for item_key, item in value.items():
+                self.observe(item, item_key)
+        elif isinstance(value, list):
+            for item in value:
+                self.observe(item)
+        elif isinstance(value, str):
+            request = CLAUDE_REQUEST_ID.match(value)
+            if key == "request_id" and request is not None:
+                self._register(value, request.group(1) + CLAUDE_REQUEST_HEX)
+            elif ACP_TERMINAL_ID.match(value) and value not in self._pinned:
+                self._terminals += 1
+                self._register(value, f"term_@{self._terminals}@")
+
+    def normalize(self, value: Any) -> Any:
+        """A copy of ``value`` with every live value replaced by its pin."""
+        if isinstance(value, dict):
+            return {key: self.normalize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.normalize(item) for item in value]
+        if isinstance(value, str):
+            if value in self._pinned:
+                return self._pinned[value]
+            for token, live in self._substitutions:
+                value = value.replace(live, token)
+        return value
+
+    def denormalize(self, value: Any) -> Any:
+        """A copy of ``value`` with every pin replaced by the live value it stands for."""
+        if isinstance(value, dict):
+            return {key: self.denormalize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.denormalize(item) for item in value]
+        if isinstance(value, str):
+            if value in self._live:
+                return self._live[value]
+            for token, live in self._tokens.items():
+                value = value.replace(token, live)
+        return value
+
+
+def load_placeholders(path: Path) -> list[tuple[str, str]]:
+    """Read a placeholders file; an absent file means no placeholders."""
+    if not path.is_file():
+        return []
+    document = _read_json(path)
+    if not isinstance(document, list) or not all(
+        isinstance(pair, list) and len(pair) == 2 and all(isinstance(part, str) for part in pair)
+        for pair in document
+    ):
+        raise AgentWireError(f"{path.name}: placeholders are not a list of string pairs")
+    return [(token, live) for token, live in document]
 
 
 def _resolve_reference(reference: str, index: int, path: str, received: list[Any]) -> Any:
@@ -416,18 +593,20 @@ def _raise_terminated(signum: int, frame: FrameType | None) -> None:
         raise _Terminated
 
 
-def _walk_script(script: dict[str, Any], stdin: TextIO, stdout: TextIO) -> _Walk:
+def _walk_script(script: dict[str, Any], stdin: TextIO, stdout: TextIO, pins: WirePins) -> _Walk:
     walk = _Walk(lines=[], complete=True, status=script["exit"])
     _WALKING.set()
     try:
-        return _walk_lines(script, stdin, stdout, walk)
+        return _walk_lines(script, stdin, stdout, walk, pins)
     except _Terminated:
         return _Walk(walk.lines, complete=False, status=TERMINATED_EXIT)
     finally:
         _WALKING.clear()
 
 
-def _walk_lines(script: dict[str, Any], stdin: TextIO, stdout: TextIO, walk: _Walk) -> _Walk:
+def _walk_lines(
+    script: dict[str, Any], stdin: TextIO, stdout: TextIO, walk: _Walk, pins: WirePins
+) -> _Walk:
     received: list[dict[str, Any]] = []
     for entry in script["lines"]:
         if entry["dir"] == "stdin":
@@ -435,11 +614,12 @@ def _walk_lines(script: dict[str, Any], stdin: TextIO, stdout: TextIO, walk: _Wa
             if not text:
                 return _Walk(walk.lines, complete=False, status=EARLY_EOF_EXIT)
             message = _parse_stdin_line(text)
+            pins.observe(message)
             received.append(message)
             walk.lines.append({"dir": "stdin", "json": message})
             continue
         try:
-            reply = render_reply(entry["json"], received)
+            reply = pins.denormalize(render_reply(entry["json"], received))
         except AgentWireError as error:
             sys.stderr.write(f"agent wire fake: {error}\n")
             return _Walk(walk.lines, complete=False, status=SCRIPT_REFUSED_EXIT)
@@ -463,12 +643,14 @@ def _load_script(binary: str, path: Path) -> dict[str, Any]:
     return script
 
 
-def _load_baseline(path: Path) -> dict[str, str]:
+def load_baseline(path: Path) -> dict[str, str]:
+    """Read a baseline file; refuse one that holds anything but key names and value digests."""
     baseline = _read_json(path)
     if not isinstance(baseline, dict) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in baseline.items()
+        isinstance(key, str) and isinstance(value, str) and SHA256_HEX.match(value)
+        for key, value in baseline.items()
     ):
-        raise AgentWireError(f"{path.name}: the baseline is not a string-to-string object")
+        raise AgentWireError(f"{path.name}: the baseline is not a key-to-SHA-256 object")
     return baseline
 
 
@@ -481,15 +663,18 @@ def run_fake(binary: str, argv: list[str], stdin: TextIO, stdout: TextIO) -> int
     home = Path(argv[0]).resolve().parent
     try:
         script = _load_script(binary, _control_path(SCRIPT_ENV, home / f"{binary}.script.json"))
-        baseline = _load_baseline(_control_path(BASELINE_ENV, home / BASELINE_FILE))
+        baseline = load_baseline(_control_path(BASELINE_ENV, home / BASELINE_FILE))
+        pins = WirePins(
+            load_placeholders(_control_path(PLACEHOLDERS_ENV, home / PLACEHOLDERS_FILE))
+        )
     except AgentWireError as error:
         sys.stderr.write(f"agent wire fake {binary}: {error}\n")
         return SCRIPT_REFUSED_EXIT
     in_main_thread = threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGTERM, _raise_terminated) if in_main_thread else None
     try:
-        walk = _walk_script(script, stdin, stdout)
-        _write_capture(binary, argv, home, script, baseline, walk)
+        walk = _walk_script(script, stdin, stdout, pins)
+        _write_capture(binary, argv, home, script, baseline, walk, pins)
     finally:
         if in_main_thread:
             signal.signal(signal.SIGTERM, previous)
@@ -503,14 +688,18 @@ def _write_capture(
     script: dict[str, Any],
     baseline: dict[str, str],
     walk: _Walk,
+    pins: WirePins,
 ) -> None:
     capture = {
         "session": script["session"],
         "client": binary,
-        "argv": normalize_argv(argv, binary),
-        "env": added_env(baseline, os.environ),
+        "argv": mask_argv(normalize_argv([argv[0], *pins.normalize(argv[1:])], binary)),
+        "env": added_env(baseline, os.environ, CONTROL_ENV | PLATFORM_ENV),
         "lines": [
-            {"dir": line["dir"], "json": mask_credentials(normalize_line(line["json"]))}
+            {
+                "dir": line["dir"],
+                "json": mask_credentials(normalize_line(pins.normalize(line["json"]))),
+            }
             for line in walk.lines
         ],
         "exit": walk.status,
