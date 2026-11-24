@@ -1,0 +1,17 @@
+{
+  "family": "chat_history",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "history": [
+      {
+        "method": "GET",
+        "route": "/api/chat/{conversation_id}/messages"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/chat/{conversation_id}/messages"
+      }
+    ]
+  }
+}
