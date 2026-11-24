@@ -30,6 +30,7 @@ from scripts.parity_waivers import (
     cite_waiver,
     load_waivers,
 )
+from tests.contracts import platform_http
 
 CORPUS_DIR = Path(__file__).resolve().parent / "http"
 MANIFEST_NAME = "manifest.json"
@@ -250,7 +251,9 @@ def normalize_response(case: Mapping[str, Any], response: httpx.Response) -> dic
 
     A case whose ``cors_headers`` is true also keeps every ``access-control-`` header, after the
     allowlisted ones and in name order. It is a fixed prefix, never a list a case names, so no
-    case can opt in to a credential header.
+    case can opt in to a credential header. A case whose ``platform_http`` is true records the
+    platform form (``platform_http.py``): its extra headers, its session cookie object and a
+    base64 form of a body that is neither JSON nor text.
     """
     headers = {
         name: response.headers[name]
@@ -262,13 +265,19 @@ def normalize_response(case: Mapping[str, Any], response: httpx.Response) -> dic
         for name in sorted(names):
             if name.startswith(CORS_HEADER_PREFIX):
                 headers[name] = response.headers[name]
-    captured = {
+    captured: dict[str, Any] = {
         "response": {
             "status": response.status_code,
             "headers": headers,
             "body": _response_body(response),
         }
     }
+    if platform_http.opted_in(case):
+        headers.update(platform_http.extra_headers(response))
+        captured["response"]["body"] = platform_http.response_body(response)
+        cookie = platform_http.session_cookie(response)
+        if cookie is not None:
+            captured["response"][platform_http.COOKIE_KEY] = cookie
     normalized: dict[str, Any] = _normalized(captured, case["mask"])["response"]
     return normalized
 

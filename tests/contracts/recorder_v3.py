@@ -46,6 +46,7 @@ from tests.contracts import (
     pilot_replay,
     pilot_send,
     pilot_writer,
+    platform_http,
     recorder_v3_pins,
 )
 from tests.contracts.comms.fake_edge import FakeEdge
@@ -467,6 +468,11 @@ def _normalize_response(case: Mapping[str, Any], raw: Any, window: Window) -> An
         masked = http_corpus.apply_masks({"response": response}, mask)["response"]
         return [_canonical_frame(frame) for frame in masked]
     response = http_corpus.redact_secrets(json_form(raw))
+    if corpus_v3.case_kind(case) == "http" and platform_http.unredacted_session_cookie(response):
+        raise RecorderError(
+            f"{case.get('name')}: the session cookie value is not redacted; its route needs "
+            "a /session_cookie/value response secret field"
+        )
     if corpus_v3.case_kind(case) == "http":
         # As the Rust comparison does: unordered collections sort first, the masks then apply to
         # the sorted answer, and the field rules observe the masked answer.
@@ -679,8 +685,7 @@ def _send(
             request["method"],
             request["path"],
             params=request["query"],
-            headers=headers,
-            json=request["body"],
+            **platform_http.body_arguments(request, headers),
         )
         # Redacted with allowlisted headers but not masked: _normalize_response masks the answer
         # after it sorts the unordered collections.

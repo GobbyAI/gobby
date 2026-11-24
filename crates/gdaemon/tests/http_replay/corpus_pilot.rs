@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::corpus::CorpusError;
 
 /// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
-pub const V3_KEY_ORDER: [&str; 22] = [
+pub const V3_KEY_ORDER: [&str; 23] = [
     "schema_version",
     "name",
     "kind",
@@ -25,6 +25,7 @@ pub const V3_KEY_ORDER: [&str; 22] = [
     "db_delta",
     "side_effects",
     "cors_headers",
+    "platform_http",
     "normalizers",
     "mask",
     "waiver",
@@ -182,6 +183,7 @@ pub fn check_pilot_keys(case: &Value) -> Result<(), CorpusError> {
     if let Some(tags) = case.get("tags") {
         check_tags(case, tags)?;
     }
+    check_platform_keys(case)?;
     Ok(())
 }
 
@@ -225,4 +227,117 @@ fn is_observed_tag(tag: &str) -> bool {
             chars.next().is_some_and(|first| first.is_ascii_uppercase())
                 && chars.all(|c| c.is_ascii_alphanumeric())
         })
+}
+
+/// The non-JSON request body forms a platform case may declare (Python `platform_http.BODY_FORMS`).
+const BODY_FORMS: [&str; 2] = ["multipart", "content"];
+/// The keys a multipart part may carry.
+const PART_KEYS: [&str; 5] = ["name", "filename", "content_type", "text", "base64"];
+
+/// The platform keys (Python `platform_http.case_key_refusal`): `platform_http` is true on an
+/// http case, a `multipart` or `content` request body comes with a null `body`, and
+/// `expected_status` is an HTTP status on a REST tool invocation.
+fn check_platform_keys(case: &Value) -> Result<(), CorpusError> {
+    let kind = case.get("kind").and_then(Value::as_str);
+    if let Some(flag) = case.get("platform_http")
+        && (flag != &Value::Bool(true) || kind != Some("http"))
+    {
+        return Err(refuse(
+            case,
+            "platform_http, when present, is true on an http case",
+        ));
+    }
+    if let Some(request) = case.get("request") {
+        check_platform_request(request).map_err(|detail| refuse(case, detail))?;
+    }
+    if let Some(status) = case
+        .get("invocation")
+        .and_then(|invocation| invocation.get("expected_status"))
+    {
+        let rest = case
+            .get("invocation")
+            .and_then(|invocation| invocation.get("transport"))
+            .and_then(Value::as_str)
+            == Some("rest");
+        if kind != Some("mcp") || !rest {
+            return Err(refuse(
+                case,
+                "expected_status is only for a REST tool invocation",
+            ));
+        }
+        if !status
+            .as_u64()
+            .is_some_and(|code| (100..=599).contains(&code))
+        {
+            return Err(refuse(case, "expected_status is an HTTP status integer"));
+        }
+    }
+    Ok(())
+}
+
+fn check_platform_request(request: &Value) -> Result<(), &'static str> {
+    let forms: Vec<&str> = BODY_FORMS
+        .into_iter()
+        .filter(|form| request.get(form).is_some())
+        .collect();
+    let Some(form) = forms.first() else {
+        return Ok(());
+    };
+    if forms.len() > 1 {
+        return Err("a request declares multipart or content, not both");
+    }
+    if request.get("body").is_some_and(|body| !body.is_null()) {
+        return Err("a request with multipart or content has a null body");
+    }
+    if *form == "multipart" {
+        let parts = request
+            .get("multipart")
+            .and_then(Value::as_array)
+            .filter(|parts| !parts.is_empty())
+            .ok_or("multipart is a non-empty list of parts")?;
+        return parts.iter().try_for_each(check_part);
+    }
+    let content = request
+        .get("content")
+        .and_then(Value::as_object)
+        .ok_or("content is an object of a content_type and a base64 string")?;
+    let shaped = content.len() == 2
+        && ["content_type", "base64"]
+            .iter()
+            .all(|key| content.get(*key).is_some_and(Value::is_string));
+    if shaped {
+        Ok(())
+    } else {
+        Err("content is an object of a content_type and a base64 string")
+    }
+}
+
+fn check_part(part: &Value) -> Result<(), &'static str> {
+    let part = part
+        .as_object()
+        .filter(|map| map.keys().all(|key| PART_KEYS.contains(&key.as_str())))
+        .ok_or(
+            "each multipart part is an object of name, filename, content_type, text or base64",
+        )?;
+    if !part
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.is_empty())
+    {
+        return Err("each multipart part needs a name");
+    }
+    for key in ["filename", "content_type"] {
+        if part.get(key).is_some_and(|value| !value.is_string()) {
+            return Err("a multipart part's filename and content_type are strings");
+        }
+    }
+    let payloads: Vec<&Value> = ["text", "base64"]
+        .iter()
+        .filter_map(|key| part.get(*key))
+        .collect();
+    match payloads.as_slice() {
+        [payload] if payload.is_string() => Ok(()),
+        [_] => Err("a multipart part's text or base64 is a string"),
+        _ => Err("each multipart part holds exactly one of text or base64"),
+    }
 }

@@ -24,6 +24,9 @@ from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
 SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team"})
 PRINCIPAL_KINDS = frozenset({"session", "agent_run"})
+# A principal of this kind is one more user row, beside the machine owner, with no session.
+USER_KIND = "user"
+_LABEL = re.compile(r"[a-z][a-z0-9_]*")
 HOME_NAME = ".gobby-home"
 
 
@@ -84,6 +87,8 @@ class SeededCase:
     checkout: Path | None = None
     principals: Mapping[str, Principal] = field(default_factory=dict)
     projects: Mapping[str, str] = field(default_factory=dict)
+    # The further users a case seeds (principal ``kind: "user"``): label to user id.
+    users: Mapping[str, str] = field(default_factory=dict)
 
 
 def case_project_id(case_name: str) -> str:
@@ -134,6 +139,7 @@ def _apply_case_seeds(
     checkout: Path | None = None
     principals: dict[str, Principal] = {}
     others: dict[str, str] = {}
+    users: dict[str, str] = {}
     for order, step in enumerate(case.get("seed", []) or []):
         if not isinstance(step, Mapping) or ("git" not in step and len(step) != 1):
             raise SeedError(f"{name}: seed step {order} is not one seed object")
@@ -157,7 +163,12 @@ def _apply_case_seeds(
                 continue
         if kind == "project":
             raise SeedError(f"{name}: a case seeds its project once")
-        if kind == "principal":
+        if kind == "principal" and isinstance(body, Mapping) and body.get("kind") == USER_KIND:
+            label = str(body.get("label", ""))
+            if label in principals or label in users:
+                raise SeedError(f"{name}: principal label {label!r} is seeded twice")
+            users[label] = _seed_user(name, label, database=database)
+        elif kind == "principal":
             target = project_id
             if isinstance(body, Mapping) and body.get("project"):
                 target = others.get(str(body["project"]), "")
@@ -166,6 +177,8 @@ def _apply_case_seeds(
             principal = _seed_principal(
                 name, body, database=database, project_id=target, run_token=run_token
             )
+            if principal.label in users:
+                raise SeedError(f"{name}: principal label {principal.label!r} is seeded twice")
             principals[principal.label] = principal
         elif kind == "git":
             try:
@@ -180,8 +193,40 @@ def _apply_case_seeds(
             ):
                 principals[principal.label] = principal
     return SeededCase(
-        project_id=project_id, checkout=checkout, principals=principals, projects=others
+        project_id=project_id,
+        checkout=checkout,
+        principals=principals,
+        projects=others,
+        users=users,
     )
+
+
+def user_id(case_name: str, label: str) -> str:
+    """The fixed id of a seeded user."""
+    return str(uuid.uuid5(PILOT_NS, f"{case_name}/{label}"))
+
+
+def _seed_user(name: str, label: str, *, database: PostgresHubDatabase) -> str:
+    """Write one more user, beside the machine owner, with a fixed id and a random password.
+
+    The password is generated here and kept nowhere, the same way the owner's is.
+    """
+    from gobby.identity import hash_password
+
+    if _LABEL.fullmatch(label) is None:
+        raise SeedError(f"{name}: a user principal needs a [a-z][a-z0-9_]* label")
+    identifier = user_id(name, label)
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (%s, %s, %s, %s)",
+            (
+                identifier,
+                f"{identifier}@corpus.invalid",
+                label,
+                hash_password(secrets.token_urlsafe(32)),
+            ),
+        )
+    return identifier
 
 
 def _ensure_machine(database: PostgresHubDatabase) -> None:
@@ -241,7 +286,8 @@ def _seed_principal(
     from gobby.workflows.state_manager import SessionVariableManager
 
     if not isinstance(body, Mapping) or body.get("kind") not in PRINCIPAL_KINDS:
-        raise SeedError(f"{name}: a principal seed needs a kind of {sorted(PRINCIPAL_KINDS)}")
+        kinds = sorted(PRINCIPAL_KINDS | {USER_KIND})
+        raise SeedError(f"{name}: a principal seed needs a kind of {kinds}")
     label = str(body.get("label", ""))
     sessions = SessionManager(database)
     session = sessions.register(
@@ -283,15 +329,21 @@ def _seed_principal(
     )
 
 
-_PLACEHOLDER = re.compile(r"@(run_id|session_id):([a-z][a-z0-9_]*)@|@fail_once_key@")
+_PLACEHOLDER = re.compile(r"@(run_id|session_id|user_id):([a-z][a-z0-9_]*)@|@fail_once_key@")
 
 
 def resolve_placeholders(value: Any, *, seeded: SeededCase, case_name: str) -> Any:
-    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@`` and ``@fail_once_key@`` in a copy."""
+    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@user_id:<label>@`` and
+    ``@fail_once_key@`` in a copy."""
 
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":
             return case_name
+        if match.group(1) == "user_id":
+            user = seeded.users.get(match.group(2))
+            if user is None:
+                raise SeedError(f"{case_name}: no seeded user {match.group(2)!r}")
+            return user
         principal = seeded.principals.get(match.group(2))
         if principal is None:
             raise SeedError(f"{case_name}: no seeded principal {match.group(2)!r}")

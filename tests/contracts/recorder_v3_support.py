@@ -190,16 +190,18 @@ def send_mcp_rest(
 ) -> Any:
     """Call one proxied tool through its REST route and return the JSON body the route answers.
 
-    The body is the recording. Only a non-200 answer is refused here; what a tool-level result
-    means is left to the case.
+    The body is the recording. Only an answer other than the invocation's ``expected_status``
+    (200 when it declares none) is refused here; what a tool-level result means is left to the
+    case.
     """
     server, tool = invocation["server"], invocation["tool"]
+    expected = invocation.get("expected_status", 200)
     response = client.post(
         f"{REST_TOOL_PREFIX}{server}/tools/{tool}",
         headers=dict(operator),
         json=invocation["arguments"],
     )
-    if response.status_code != 200:
+    if response.status_code != expected:
         raise RecorderError(f"REST tool {server}:{tool} answered {response.status_code}")
     try:
         return response.json()

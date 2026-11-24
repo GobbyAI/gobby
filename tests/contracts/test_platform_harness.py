@@ -273,6 +273,48 @@ def test_a_raw_request_body_reaches_the_wire_through_the_policy(tmp_path: Path) 
     assert sent[-1].content == data, "the raw body's bytes are not sent as declared"
 
 
+@pytest.mark.parametrize(
+    "path", ["/api/mcp/tools/call", "/api/mcp/gobby-probe/tools/probe", "/mcp"]
+)
+def test_a_declared_body_on_a_tool_route_is_refused_before_the_policy(
+    tmp_path: Path, path: str
+) -> None:
+    # A tool route's body names the tool call the policy checks, so it must stay JSON.
+    case = _body_case("platform_probe_tool", path, content=RAW_CONTENT)
+    sent, refusal = _wire(case, tmp_path)
+    assert sent == [], "a request reached the wire"
+    assert refusal is not None and "takes a JSON body only" in refusal, (
+        f"a declared body on {path} is not refused as JSON-only: {refusal}"
+    )
+
+
+def test_a_wire_body_other_than_its_declaration_is_refused() -> None:
+    case = _body_case("platform_probe_raw", content=RAW_CONTENT)
+    wire = httpx.Request(
+        "POST",
+        f"{ORIGIN}{PROBE_ROUTE}",
+        headers={"content-type": "application/octet-stream"},
+        content=b"other bytes",
+    )
+    with pytest.raises(pilot_policy.SendRefusedError, match="differs from its declared content"):
+        pilot_send.declared_body_view(wire, case=case, origin=ORIGIN)
+    plain = _body_case("platform_probe_plain")
+    assert pilot_send.declared_body_view(wire, case=plain, origin=ORIGIN) is wire, (
+        "a case without a declared body form is not checked as it is"
+    )
+
+
+def test_an_unlisted_route_that_sets_a_session_cookie_is_refused(tmp_path: Path) -> None:
+    cookie = secrets.token_hex(32)
+    case = _pipeline_case("platform_probe_unlisted", "POST", "/api/auth/logout", platform_http=True)
+    answer = httpx.Response(
+        200, headers=[("set-cookie", f"{COOKIE_NAME}={cookie}; Path=/")], json={"ok": True}
+    )
+    raw = http_corpus.normalize_response({**case, "mask": []}, answer)
+    with pytest.raises(RecorderError, match="session cookie value is not redacted"):
+        _collect(case, raw, tmp_path)
+
+
 def _rest(invocation: Mapping[str, Any], status: int) -> tuple[Any, str | None]:
     """Call ``send_mcp_rest`` against an answer of ``status``; return its body or refusal."""
 

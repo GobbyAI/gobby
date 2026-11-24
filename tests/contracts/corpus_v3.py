@@ -25,6 +25,7 @@ from tests.contracts.http_corpus import (
     CorpusError,
     is_known_credential,
 )
+from tests.contracts.platform_http import case_key_refusal
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -95,6 +96,7 @@ V3_KEY_ORDER = (
     "db_delta",
     "side_effects",
     "cors_headers",
+    "platform_http",
     "normalizers",
     "mask",
     "waiver",
@@ -359,6 +361,9 @@ def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[s
             raise CorpusError(f"{file_name}: group {case['group']!r} is not declared")
     if "tags" in case:
         _check_tags(case["tags"], file_name)
+    platform = case_key_refusal(case)
+    if platform is not None:
+        raise CorpusError(f"{file_name}: {platform}")
 
 
 def _check_tags(tags: Any, file_name: str) -> None:
