@@ -584,7 +584,9 @@ def _run_case(
 
             def deliver(sent: Mapping[str, Any]) -> Any:
                 if context is None:
-                    return _send(kind, sent, client, daemon, operator=operator, scratch=scratch)
+                    return _send(
+                        kind, sent, client, daemon, operator=operator, scratch=scratch, run=run
+                    )
                 return _send(
                     kind,
                     prepared.sent,
@@ -593,6 +595,7 @@ def _run_case(
                     operator=operator,
                     scratch=scratch,
                     context=context,
+                    run=run,
                 )
 
             sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
@@ -652,10 +655,12 @@ def _send(
     operator: Mapping[str, str],
     scratch: Path,
     context: Any = None,
+    run: RunDatabase | None = None,
 ) -> Any:
     """Send one case of the given kind and return its raw response, redacted by kind.
 
-    With a recipe ``context`` the case's declared credential sends its recipe's headers.
+    With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
+    case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
@@ -698,12 +703,11 @@ def _send(
     if kind == "ws":
         return send_ws(f"ws://127.0.0.1:{daemon.ws_port}/", invocation["frames"], operator=operator)
     if kind == "cli":
-        return send_cli(
-            invocation["argv"],
-            stdin=invocation.get("stdin"),
-            scratch=scratch,
-            daemon_url=daemon.http_url,
-        )
+        from tests.contracts.recorder_v3_cli import send_cli_case
+
+        if run is None:
+            raise RecorderError("a cli case needs its run database")
+        return send_cli_case(case, run=run, daemon=daemon, scratch=scratch)
     raise RecorderError(f"unknown kind {kind!r}")
 
 

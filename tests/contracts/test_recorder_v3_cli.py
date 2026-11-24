@@ -9,14 +9,16 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from gobby.config.bootstrap import load_bootstrap
 from gobby.utils.daemon_url import resolve_daemon_url
 from gobby.utils.local_token import read_local_api_token
-from tests.contracts import recorder_v3_cli
+from tests.contracts import recorder_v3, recorder_v3_cli
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3 import RunDatabase
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
@@ -77,6 +79,15 @@ def _script(tmp_path: Path, name: str, text: str) -> Path:
     path.write_text(text)
     path.chmod(0o755)
     return path
+
+
+def _no_http_client() -> httpx.Client:
+    """A client whose every request fails the test: a cli case sends no HTTP request."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"a cli case sent {request.method} {request.url}")
+
+    return httpx.Client(base_url="http://127.0.0.1:9", transport=httpx.MockTransport(refuse))
 
 
 def _lines(stdout: str, prefix: str) -> list[str]:
@@ -213,3 +224,44 @@ def test_a_case_timeout_comes_from_its_invocation() -> None:
 def test_a_case_timeout_that_is_not_a_positive_number_is_refused(value: object) -> None:
     with pytest.raises(CorpusError, match="timeout_s"):
         recorder_v3_cli.invocation_timeout({"argv": ["status"], "timeout_s": value})
+
+
+def test_the_recorder_sends_a_cli_case_in_its_familys_sealed_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe = _script(tmp_path, "probe.sh", PROBE)
+    monkeypatch.setattr(recorder_v3_cli, "CLI_ENTRY_POINT", probe)
+    run = _run_database()
+    credential = _credential()
+    daemon = SimpleNamespace(
+        http_url=FAMILY_DAEMON_URL, ws_port=61235, operator_token=lambda: credential
+    )
+    case = {
+        "kind": "cli",
+        "family": "cli_probe",
+        "invocation": {"argv": ["status"], "stdin": "typed\n", "timeout_s": 10},
+    }
+    with _no_http_client() as client:
+        response = recorder_v3._send(
+            "cli", case, client, daemon, operator={}, scratch=tmp_path, run=run
+        )
+    home = tmp_path.resolve() / "cli" / "cli_probe" / "home"
+    assert response["exit"] == 3, response
+    assert _lines(response["stdout"], "stdin=") == ["typed"]
+    assert _lines(response["stdout"], "home=") == [str(home)]
+    assert _lines(response["stdout"], "url=") == [FAMILY_DAEMON_URL]
+    bootstrap = load_bootstrap(str(home / "bootstrap.yaml"), resolve_database_url=True)
+    assert (bootstrap.database_url, bootstrap.daemon_port) == (run.url, 61234)
+    assert bootstrap.websocket_port == 61235
+    assert read_local_api_token(home / "bootstrap.yaml") == credential
+
+
+def test_the_recorder_refuses_a_cli_case_without_its_run_database(tmp_path: Path) -> None:
+    daemon = SimpleNamespace(http_url=FAMILY_DAEMON_URL, ws_port=61235, operator_token=_credential)
+    case = {"kind": "cli", "family": "cli_probe", "invocation": {"argv": ["status"]}}
+    with (
+        _no_http_client() as client,
+        pytest.raises(recorder_v3.RecorderError, match="run database"),
+    ):
+        recorder_v3._send("cli", case, client, daemon, operator={}, scratch=tmp_path)
+    assert not (tmp_path / "cli").exists()

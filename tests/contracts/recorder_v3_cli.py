@@ -12,15 +12,26 @@ under the account's real home.
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+import yaml
+
+from tests.contracts.http_corpus import CorpusError
+from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
 from tests.contracts.recorder_v3_support import RecorderError
+from tests.e2e import conftest as e2e
+from tests.fixtures.hub_guard import HARNESS_DATABASE_PATTERN, HubGuardError, check_derived_url
 
 if TYPE_CHECKING:
+    from tests.contracts.recorder_daemon_v3 import RecorderDaemon
     from tests.contracts.recorder_v3 import RunDatabase
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +39,9 @@ CLI_ENTRY_POINT = REPO_ROOT / ".venv" / "bin" / "gobby"
 CLI_TIMEOUT_SECONDS = 120.0
 # The operator's daemon, websocket and UI ports; a sandbox never names one.
 OPERATOR_PORTS = frozenset({60887, 60888, 60889})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Each family's sandbox root is <scratch>/cli/<family>.
+CLI_ROOT_NAME = "cli"
 
 
 class CliSandboxError(RecorderError):
@@ -54,25 +68,122 @@ class CliRun:
     timed_out: bool = False
 
 
+def _daemon_port(daemon_url: str) -> int:
+    """The family daemon's port, once the URL is proven loopback and off the operator's ports."""
+    parts = urlsplit(daemon_url)
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise CliSandboxError(f"the CLI daemon URL {daemon_url!r} has no valid port") from exc
+    if parts.scheme != "http" or parts.hostname not in LOOPBACK_HOSTS:
+        raise CliSandboxError(f"the CLI daemon URL {daemon_url!r} is not a loopback http URL")
+    if port is None or port in OPERATOR_PORTS:
+        raise CliSandboxError(f"the CLI daemon URL {daemon_url!r} names no family daemon port")
+    return port
+
+
+def _check_run_database(run: RunDatabase) -> None:
+    """Admit only the run's own derived harness database on the isolated test hub.
+
+    The redirect check reads an empty env: the CLI child's env is built from nothing, so no
+    libpq variable of this process reaches it.
+    """
+    if HARNESS_DATABASE_PATTERN.fullmatch(run.name) is None:
+        raise CliSandboxError(f"the CLI database {run.name!r} is not a per-run harness database")
+    try:
+        check_derived_url(run.url, run.name, env={})
+    except HubGuardError as exc:
+        raise CliSandboxError(f"the CLI database URL is not the run's own database: {exc}") from exc
+
+
+def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
+    """Write ``path`` at mode 0600 through a sibling file, so no reader sees a partial file."""
+    staged = path.with_name(f".{path.name}.staged")
+    staged.unlink(missing_ok=True)
+    descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(yaml.safe_dump(dict(values), sort_keys=False))
+    staged.chmod(0o600)
+    os.replace(staged, path)
+
+
 def open_cli_sandbox(
-    root: Path, *, run: RunDatabase, daemon_url: str, credential: str
+    root: Path,
+    *,
+    run: RunDatabase,
+    daemon_url: str,
+    credential: str,
+    websocket_port: int | None = None,
 ) -> CliSandbox:
     """Seal a CLI home under ``root`` bound to ``daemon_url``, ``run`` and ``credential``.
 
     Refuses a daemon URL that is not loopback or names an operator port, a database other than
-    the run's own derived harness database, and a root at or under the account's real home.
+    the run's own derived harness database, and a root at or under the account's real home. The
+    checks run before anything is written. Reopening a family's root rewrites its bootstrap.yaml
+    for the daemon and database it is bound to now; the home's other files are kept. The
+    websocket and UI ports are the family daemon's or free ones, never an operator default.
     """
-    return CliSandbox(root=root, home=root, cwd=root, daemon_url="", database_url="", credential="")
+    port = _daemon_port(daemon_url)
+    _check_run_database(run)
+    if not credential:
+        raise CliSandboxError("a CLI sandbox needs a credential minted for this run")
+    resolved = root.resolve()
+    account = real_home().resolve()
+    if resolved.is_relative_to(account):
+        raise CliSandboxError(f"the CLI sandbox root {resolved} lies under the real home")
+    home = resolved / "home"
+    cwd = resolved / "cwd"
+    files_home = home / "files"
+    for directory in (files_home, cwd):
+        directory.mkdir(parents=True, exist_ok=True)
+    _write_bootstrap(
+        home / "bootstrap.yaml",
+        {
+            "datastore_mode": "local",
+            "bind_host": "127.0.0.1",
+            "daemon_port": port,
+            "websocket_port": websocket_port or e2e.find_free_port(),
+            "ui_port": e2e.find_free_port(),
+            "database_url": run.url,
+            "files_home": str(files_home),
+            "api_key": credential,
+        },
+    )
+    return CliSandbox(
+        root=resolved,
+        home=home,
+        cwd=cwd,
+        daemon_url=daemon_url,
+        database_url=run.url,
+        credential=credential,
+    )
 
 
 def cli_env(sandbox: CliSandbox) -> dict[str, str]:
-    """The CLI child's whole environment, built from nothing for ``sandbox``."""
-    return {}
+    """The CLI child's whole environment, built from nothing for ``sandbox``.
+
+    PATH takes its system directories from the isolation module, behind the checkout's venv.
+    The database URL and the credential reach the child only through the home's bootstrap.yaml.
+    """
+    return {
+        "PATH": os.pathsep.join([str(CLI_ENTRY_POINT.parent), *SYSTEM_PATH_DIRS]),
+        "HOME": str(sandbox.home),
+        "GOBBY_HOME": str(sandbox.home),
+        "GOBBY_TEST_PROTECT": "1",
+        "GOBBY_DAEMON_URL": sandbox.daemon_url,
+        "LANG": "C.UTF-8",
+        "COLUMNS": "80",
+    }
 
 
 def invocation_timeout(invocation: Mapping[str, Any]) -> float:
     """The case's ``timeout_s`` (a positive number), or CLI_TIMEOUT_SECONDS when it gives none."""
-    return CLI_TIMEOUT_SECONDS
+    if "timeout_s" not in invocation:
+        return CLI_TIMEOUT_SECONDS
+    value = invocation["timeout_s"]
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        raise CorpusError(f"invocation timeout_s must be a positive number, not {value!r}")
+    return float(value)
 
 
 def run_cli(
@@ -83,5 +194,57 @@ def run_cli(
     timeout_s: float,
     binary: Path | None = None,
 ) -> CliRun:
-    """Run ``binary`` (the checkout's gobby entry point by default) in ``sandbox``."""
-    return CliRun(response={"exit": 0, "stdout": "", "stderr": ""})
+    """Run ``binary`` (the checkout's gobby entry point by default) in ``sandbox``.
+
+    The child leads its own process group, so an expired timeout kills everything it started
+    and its pipes close; the expiry is returned as a failed run, never raised.
+    """
+    command = [str(binary if binary is not None else CLI_ENTRY_POINT), *argv]
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=cli_env(sandbox),
+        cwd=str(sandbox.cwd),
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    ) as child:
+        try:
+            stdout, stderr = child.communicate(input=stdin or "", timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = child.communicate()
+            notice = f"gobby {' '.join(argv)} timed out after {timeout_s}s\n"
+            exit_code = child.returncode or -int(signal.SIGKILL)
+            response = {"exit": exit_code, "stdout": stdout, "stderr": stderr + notice}
+            return CliRun(response=response, timed_out=True)
+    return CliRun(response={"exit": child.returncode, "stdout": stdout, "stderr": stderr})
+
+
+def send_cli_case(
+    case: Mapping[str, Any], *, run: RunDatabase, daemon: RecorderDaemon, scratch: Path
+) -> dict[str, Any]:
+    """Run one cli case in its family's sealed home, bound to ``daemon`` and ``run``.
+
+    The credential is the daemon's bootstrap key, minted when the run's daemon started.
+    """
+    invocation = case["invocation"]
+    sandbox = open_cli_sandbox(
+        scratch / CLI_ROOT_NAME / str(case["family"]),
+        run=run,
+        daemon_url=daemon.http_url,
+        credential=daemon.operator_token(),
+        websocket_port=daemon.ws_port,
+    )
+    result = run_cli(
+        invocation["argv"],
+        sandbox=sandbox,
+        stdin=invocation.get("stdin"),
+        timeout_s=invocation_timeout(invocation),
+    )
+    return result.response
