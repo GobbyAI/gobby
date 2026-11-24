@@ -72,6 +72,18 @@ pub fn bad_gateway(target: impl std::fmt::Display, error: impl Error) -> Respons
     json_response(StatusCode::BAD_GATEWAY, body, false)
 }
 
+/// Python's 404 for a request no route claims, which the no-worker form answers where the
+/// worker form would proxy. The log names the method and the path, never the query.
+pub fn not_found<B>(request: &axum::http::Request<B>) -> Response<Body> {
+    tracing::info!(
+        target: "gobby.daemon",
+        method = %request.method(),
+        path = %request.uri().path(),
+        "no route claims this request"
+    );
+    json_response(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}), false)
+}
+
 pub(crate) fn json_response(
     status: StatusCode,
     body: serde_json::Value,

@@ -171,8 +171,13 @@ impl FrontDoor {
             claims::Flow::Answer(response) => return response,
             claims::Flow::Continue(request) => request,
         };
+        // An upgrade no claim answered splices to the worker; with no worker it answers 404.
         if ws::is_upgrade(request.headers()) {
-            ws::splice(&state, request).await
+            if state.client.forwards() {
+                ws::splice(&state, request).await
+            } else {
+                health::not_found(&request)
+            }
         } else if state.ws_listener {
             upgrade_required()
         } else {
