@@ -79,6 +79,8 @@ SPAWN_CASES: dict[str, Required] = {
     ),
     "local-resume-session-launch": Required("local_spawn_tool", (_TOOL, "resolve_seat_resume")),
     "local-resume-session-refused": Required("local_spawn_tool", (_TOOL, "resolve_seat_resume")),
+    "local-resume-seat-replaced": Required("local_spawn_tool", (_TOOL, "resumed_seat_plan")),
+    "local-resume-seat-gone": Required("local_spawn_tool", (_TOOL, "resumed_seat_plan")),
     "remote-spawn-routes-one-frame": Required(
         "remote_spawn", ("gobby.hub.spawn_payload", "build_spawn_payload")
     ),
