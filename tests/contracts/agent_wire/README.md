@@ -20,15 +20,25 @@ the fake agents. `fakes/<binary>.py` is the entry point of each fake.
 One JSON file per session, named by its `session` value:
 
 - `client`: the binary, one of `claude`, `codex` and `grok`.
-- `argv`: the argv the fake received, with `argv[0]` replaced by the binary name.
+- `argv`: the argv the fake received, with `argv[0]` replaced by the binary name and every
+  credential masked (see below).
 - `env`: the keys the client added to or changed over the recorder's baseline environment, each
   value replaced by `@MASKED@`. Keys the client removed are not recorded.
 - `lines`: the ordered wire lines, each `{"dir": "stdin" | "stdout", "json": {...}}`.
 - `exit`: the fake's exit status.
 
-Every credential on the wire is masked before a line is written: an `apiKey` value (the Codex
-login API key) becomes `@CODEX_API_KEY@`. A stdin line that is not a JSON object is recorded as
-`{"@unparsed@": "<the line>"}`.
+Every credential on the wire and in argv is masked before a capture is written:
+
+- an `apiKey` member of a wire line (the Codex login API key) becomes `@CODEX_API_KEY@`;
+- in every other string, an argv element and an unparsed line included, `loader.mask_text`
+  turns a credential shape (the shapes of `tests/contracts/comms/credential_scan.py` and an
+  `sk-` key) and a named credential value (`"apiKey": "..."`, `api_key=...`, `--api-key=...`)
+  into `@CREDENTIAL@`;
+- an argv element after a credential flag (`--api-key <value>`) becomes `@CREDENTIAL@`.
+
+A stdin line that is not a JSON object is recorded as `{"@unparsed@": "<the line, masked>"}`.
+`fixture_problems` refuses a fixture whose argv or lines still carry an unmasked credential,
+and names the index, never the value.
 
 No fixture holds a run-volatile value. `loader.WirePins` pins them both ways:
 
@@ -104,7 +114,10 @@ recording puts first on `PATH`, which is where each client already looks for its
 launcher runs the fake with the checkout importable. A fake reads `<binary>.script.json`,
 `baseline.json` and writes `<binary>.capture.json` beside its launcher; `AGENT_WIRE_SCRIPT`,
 `AGENT_WIRE_BASELINE` and `AGENT_WIRE_CAPTURE` override those paths, and they are never
-recorded as client-added keys.
+recorded as client-added keys. `baseline.json` holds each key name with the SHA-256 digest of
+its value (`loader.write_baseline`), never the value, so no inherited value lands on disk;
+`loader.load_baseline` refuses any other shape, and the fake compares digests to find the keys
+the client added or changed.
 
 A script is a session fixture. The fake walks its `lines` in order. For a `stdin` line it reads
 one line and records it without judging it. For a `stdout` line it writes the scripted object,

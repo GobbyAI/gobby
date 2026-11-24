@@ -43,7 +43,7 @@ import pytest
 
 from tests.contracts import pilot_family, rules_corpus
 from tests.contracts.agent_wire import loader, sessions
-from tests.contracts.comms.credential_scan import find_credential_shapes
+from tests.contracts.comms import credential_scan
 
 pytestmark = pytest.mark.unit
 
@@ -92,22 +92,32 @@ def _stdin_text(lines: list[dict[str, Any]]) -> str:
     return "".join(json.dumps(line) + "\n" for line in lines)
 
 
+def _controlled_env(tmp_path: Path, bin_dir: Path | None = None) -> dict[str, str]:
+    """The fake's whole environment for one test run, independent of the ambient environment.
+
+    It holds PATH (``bin_dir`` first when given), a run HOME, ``LC_ALL=C`` (so Python's C-locale
+    coercion adds no ``LC_CTYPE``), the checkout on PYTHONPATH and the keys Windows needs to
+    start a process. No inherited value reaches the baseline file.
+    """
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    path = os.defpath if bin_dir is None else f"{bin_dir}{os.pathsep}{os.defpath}"
+    env = {key: os.environ[key] for key in sessions.KEPT_ENV if key in os.environ}
+    env.update({"PATH": path, "HOME": str(home), "LC_ALL": "C", "PYTHONPATH": str(REPO_ROOT)})
+    return env
+
+
 def _run_fake(
     binary: str, args: list[str], tmp_path: Path, script: dict[str, Any] | None, stdin: str
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     """Run ``fakes/<binary>.py`` as its own process with the script and capture in ``tmp_path``."""
     capture = tmp_path / f"{binary}.capture.json"
-    baseline = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in loader.CONTROL_ENV and key != "GOBBY_HOOKS_DISABLED"
-    }
-    baseline["PYTHONPATH"] = str(REPO_ROOT)
+    baseline = _controlled_env(tmp_path)
     env = dict(baseline)
     # The one key this run adds over the baseline, standing in for a client-added key.
     env["GOBBY_HOOKS_DISABLED"] = "1"
     env[loader.CAPTURE_ENV] = str(capture)
-    env[loader.BASELINE_ENV] = str(_write_json(tmp_path / "baseline.json", baseline))
+    env[loader.BASELINE_ENV] = str(loader.write_baseline(tmp_path / "baseline.json", baseline))
     if script is not None:
         env[loader.SCRIPT_ENV] = str(_write_json(tmp_path / f"{binary}.script.json", script))
     completed = subprocess.run(
@@ -205,10 +215,84 @@ def test_added_env_masks_only_keys_the_client_added_or_changed() -> None:
         loader.SCRIPT_ENV: "/s.json",
         loader.CAPTURE_ENV: "/c.json",
     }
-    assert loader.added_env(baseline, child) == {
+    assert loader.added_env(loader.baseline_digests(baseline), child) == {
         "GOBBY_HOOKS_DISABLED": loader.ENV_MASK,
         "HOME": loader.ENV_MASK,
     }
+
+
+def test_baseline_file_holds_key_names_and_value_digests_only(tmp_path: Path) -> None:
+    inherited = {"PATH": "/opt/wire/bin", "INHERITED_TOKEN": "inherited-secret-value"}
+    path = loader.write_baseline(tmp_path / loader.BASELINE_FILE, inherited)
+    text = path.read_text(encoding="utf-8")
+    leaked = [key for key, value in inherited.items() if value in text]
+    assert leaked == [], f"the baseline file holds the values of {leaked}"
+    written = json.loads(text)
+    assert sorted(written) == sorted(inherited), f"the baseline names {sorted(written)}"
+    assert loader.load_baseline(path) == written
+    child = {**inherited, "PATH": "/usr/bin", "GOBBY_HOOKS_DISABLED": "1"}
+    assert loader.added_env(written, child) == {
+        "GOBBY_HOOKS_DISABLED": loader.ENV_MASK,
+        "PATH": loader.ENV_MASK,
+    }
+
+
+def test_load_baseline_refuses_raw_values_without_naming_them(tmp_path: Path) -> None:
+    path = _write_json(tmp_path / loader.BASELINE_FILE, {"INHERITED_TOKEN": "raw-inherited-value"})
+    refusal: str | None = None
+    try:
+        loader.load_baseline(path)
+    except loader.AgentWireError as error:
+        refusal = str(error)
+    assert refusal is not None, "load_baseline accepted a baseline of raw values"
+    assert "raw-inherited-value" not in refusal, "the refusal repeats the raw value"
+
+
+def test_loader_credential_shapes_cover_the_credential_scan() -> None:
+    loader_shapes = {name: pattern.pattern for name, pattern in loader.CREDENTIAL_SHAPES}
+    missing = [
+        name
+        for name, pattern in credential_scan.SHAPES
+        if loader_shapes.get(name) != pattern.pattern
+    ]
+    assert missing == [], f"the fake does not mask the credential scan shapes {missing}"
+
+
+# Each argv carries one credential at the given index; none may survive into a fixture.
+CREDENTIAL_ARGVS = (
+    (["codex", "--api-key", "argv-flag-secret", "app-server"], 2),
+    (["codex", "--api-key=argv-inline-secret", "app-server"], 1),
+    (["codex", "-c", "model_providers.wire.api_key=argv-config-secret", "app-server"], 2),
+    (["codex", "--profile", "sk-argvShapedSecret0001", "app-server"], 2),
+    (["claude", "--mcp-config", '{"apiKey": "argv-json-secret"}'], 2),
+)
+
+
+@pytest.mark.parametrize(("argv", "index"), CREDENTIAL_ARGVS)
+def test_fixture_problems_refuse_a_credential_in_argv(argv: list[str], index: int) -> None:
+    fixture = _synthetic_fixture()
+    fixture["client"] = argv[0]
+    fixture["argv"] = argv
+    problems = loader.fixture_problems(fixture)
+    assert any(f"argv[{index}]" in line for line in problems), f"not refused: {problems}"
+    assert not any(argv[index] in line for line in problems), "a problem repeats the credential"
+    masked = loader.mask_argv(argv)
+    assert argv[index] not in json.dumps(masked), f"mask_argv kept the credential: {masked}"
+    assert loader.mask_argv(masked) == masked, f"mask_argv is not idempotent on {masked}"
+    fixture["argv"] = masked
+    assert loader.fixture_problems(fixture) == []
+
+
+def test_mask_credentials_masks_an_unparsed_line() -> None:
+    raw = 'not json {"apiKey": "sk-unparsedSecret0001", "token": 1'
+    masked = loader.mask_credentials({loader.UNPARSED_KEY: raw})
+    text = masked[loader.UNPARSED_KEY]
+    assert "sk-unparsedSecret0001" not in text, f"the unparsed line kept its credential: {text}"
+    assert text.startswith("not json "), f"the unparsed text was replaced whole: {text}"
+    fixture = _synthetic_fixture()
+    fixture["lines"][0] = {"dir": "stdin", "json": {loader.UNPARSED_KEY: raw}}
+    problems = loader.fixture_problems(fixture)
+    assert any("lines[0]" in line for line in problems), f"not refused: {problems}"
 
 
 def test_mask_credentials_replaces_the_codex_login_api_key() -> None:
@@ -266,9 +350,8 @@ def test_installed_launcher_finds_its_script_and_capture_beside_it(tmp_path: Pat
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     loader.install_fakes(bin_dir)
-    baseline = {key: value for key, value in os.environ.items() if key not in loader.CONTROL_ENV}
-    baseline["PATH"] = f"{bin_dir}{os.pathsep}{baseline.get('PATH', '')}"
-    _write_json(bin_dir / loader.BASELINE_FILE, baseline)
+    baseline = _controlled_env(tmp_path, bin_dir)
+    loader.write_baseline(bin_dir / loader.BASELINE_FILE, baseline)
     script = _script_for("codex")
     _write_json(bin_dir / "codex.script.json", script)
     stdin_lines = [line["json"] for line in script["lines"] if line["dir"] == "stdin"]
@@ -317,6 +400,51 @@ def test_fake_writes_scripted_stdout_and_captures_the_wire(binary: str, tmp_path
     assert recorded["complete"] is True
 
 
+def test_fake_masks_credentials_in_its_argv(tmp_path: Path) -> None:
+    args = [
+        "--api-key",
+        "argv-flag-secret",
+        "-c",
+        "model_providers.wire.api_key=argv-config-secret",
+        "app-server",
+    ]
+    script = _script_for("codex")
+    stdin_lines = [line["json"] for line in script["lines"] if line["dir"] == "stdin"]
+    completed, capture = _run_fake("codex", args, tmp_path, script, _stdin_text(stdin_lines))
+    assert completed.returncode == 0, f"codex exited {completed.returncode}: {completed.stderr}"
+    text = capture.read_text(encoding="utf-8")
+    assert "argv-flag-secret" not in text and "argv-config-secret" not in text
+    assert json.loads(text)["argv"] == [
+        "codex",
+        "--api-key",
+        loader.CREDENTIAL_MASK,
+        "-c",
+        f"model_providers.wire.api_key={loader.CREDENTIAL_MASK}",
+        "app-server",
+    ]
+
+
+def test_fake_masks_credentials_in_an_unparsed_stdin_line(tmp_path: Path) -> None:
+    script = _script_for("codex")
+    # The reply names its id, so the walk finishes although the first line is not JSON.
+    script["lines"][1]["json"]["id"] = 1
+    unparsed = 'login {"apiKey": "unparsed-login-secret"} key=sk-unparsedShape0001'
+    stdin = unparsed + "\n" + _stdin_text([script["lines"][2]["json"]])
+    completed, capture = _run_fake("codex", CLIENT_ARGV["codex"], tmp_path, script, stdin)
+    assert completed.returncode == 0, f"codex exited {completed.returncode}: {completed.stderr}"
+    text = capture.read_text(encoding="utf-8")
+    assert "unparsed-login-secret" not in text and "sk-unparsedShape0001" not in text
+    first = json.loads(text)["lines"][0]
+    assert first == {
+        "dir": "stdin",
+        "json": {
+            loader.UNPARSED_KEY: (
+                f'login {{"apiKey": "{loader.CREDENTIAL_MASK}"}} key={loader.CREDENTIAL_MASK}'
+            )
+        },
+    }, f"the unparsed line was recorded as {first}"
+
+
 def test_fake_writes_its_capture_when_stdin_closes_early(tmp_path: Path) -> None:
     script = _script_for("codex")
     first = script["lines"][0]["json"]
@@ -335,12 +463,11 @@ def test_fake_writes_its_capture_when_stdin_closes_early(tmp_path: Path) -> None
 def test_fake_writes_its_capture_when_terminated_mid_script(tmp_path: Path) -> None:
     script = _script_for("codex")
     capture = tmp_path / "codex.capture.json"
-    baseline = {key: value for key, value in os.environ.items() if key not in loader.CONTROL_ENV}
-    baseline["PYTHONPATH"] = str(REPO_ROOT)
+    baseline = _controlled_env(tmp_path)
     env = {
         **baseline,
         loader.CAPTURE_ENV: str(capture),
-        loader.BASELINE_ENV: str(_write_json(tmp_path / "baseline.json", baseline)),
+        loader.BASELINE_ENV: str(loader.write_baseline(tmp_path / "baseline.json", baseline)),
         loader.SCRIPT_ENV: str(_write_json(tmp_path / "codex.script.json", script)),
     }
     # The Codex client's close sends SIGTERM while stdin is still open.
@@ -431,7 +558,8 @@ TERMINAL_SECRET_KEY = "SECRET_TOKEN"
 TERMINAL_CHILD_KEYS = ("PATH", "GOBBY_HOOKS_DISABLED", "GOBBY_ACP_CHILD_TOOL")
 
 BYPASS_SESSION = "grok_handshake_pre_tool_bypass"
-# The in-process vector of the ACP handshake-time pre-tool bypass (R10, recorded as observed).
+# The in-process vector of the ACP handshake-time pre-tool bypass, a known Python defect
+# recorded as observed: no daemon surface reaches it deterministically.
 # It sits under ``vectors/`` so the manifest's fixture check never reads it as a session. Shape:
 # ``vector``; ``known_bad`` (true); ``session`` (the paired wire session); ``pre_tool_decision``
 # (what the recorder's callback answers); ``calls``, one per client call, each with ``phase``
@@ -838,17 +966,29 @@ def test_codex_login_masks_the_api_key() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "method", "code"),
+    ("name", "method", "answer"),
     [
-        ("codex_server_request_approval", CODEX_APPROVAL_METHOD, None),
-        ("codex_unhandled_server_request", CODEX_UNHANDLED_METHOD, -32601),
+        # The recorder's registered handler accepts; its answer is the reply's whole result.
+        (
+            "codex_server_request_approval",
+            CODEX_APPROVAL_METHOD,
+            {"result": {"decision": "accept"}},
+        ),
+        ("codex_unhandled_server_request", CODEX_UNHANDLED_METHOD, {"error": {"code": -32601}}),
     ],
 )
-def test_codex_client_answers_the_server_request(name: str, method: str, code: int | None) -> None:
+def test_codex_client_answers_the_server_request(
+    name: str, method: str, answer: Mapping[str, Any]
+) -> None:
     exchanges = _rpc_exchanges(_session(name), "stdout", method)
     assert exchanges, f"{name} records no server {method} request"
-    codes = [reply and reply.get("error", {}).get("code") for _, reply in exchanges]
-    assert codes == [code] * len(exchanges), f"{name} answered {method} with codes {codes}"
+    unanswered = [request for request, reply in exchanges if reply is None]
+    assert unanswered == [], f"{name} has no client answer to {unanswered}"
+    unmatched = [reply for _, reply in exchanges if not _contains(answer, reply)]
+    assert unmatched == [], f"{name} answered {method} with {unmatched}, not {answer}"
+    if "result" in answer:
+        results = [reply["result"] for _, reply in exchanges if reply is not None]
+        assert results == [answer["result"]] * len(exchanges), f"{name} results {results}"
 
 
 def test_every_fixture_passes_the_credential_scan() -> None:
@@ -857,7 +997,7 @@ def test_every_fixture_passes_the_credential_scan() -> None:
     findings = [
         f"{path.name}: {shape}"
         for path in paths
-        for shape in find_credential_shapes(path.read_text(encoding="utf-8"))
+        for shape in credential_scan.find_credential_shapes(path.read_text(encoding="utf-8"))
     ]
     assert findings == [], f"credential shapes on the wire: {findings}"
 

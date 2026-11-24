@@ -9,9 +9,11 @@ a temporary PATH directory by its binary name, which is where the clients alread
 A session fixture holds:
 
 - ``session``: the fixture name, matching the file stem; ``client``: one of ``CLIENTS``.
-- ``argv``: the argv the fake agent received, with ``argv[0]`` normalized to the binary name.
+- ``argv``: the argv the fake agent received, with ``argv[0]`` normalized to the binary name and
+  each credential masked by ``mask_argv``.
 - ``env``: the environment keys the client added or changed over the recorder's baseline, each
-  value replaced by ``ENV_MASK``.
+  value replaced by ``ENV_MASK``. The baseline file holds key names and value digests only
+  (``write_baseline``), so no inherited value is written to disk.
 - ``lines``: the ordered wire lines, each ``{"dir": "stdin" | "stdout", "json": <object>}``.
 - ``exit``: the fake agent's exit status.
 
@@ -31,6 +33,7 @@ placeholders to ``placeholders.json`` there (see ``WirePins``), and ``SCRIPT_ENV
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -78,11 +81,35 @@ VERSION_PROBES = (["-v"], ["--version"])
 
 # Credential keys on the wire and the placeholder each is replaced with, wherever it appears.
 CREDENTIAL_MASKS = {"apiKey": CODEX_API_KEY_MASK}
+# What a credential inside free text (an argv element, an unparsed stdin line) becomes.
+CREDENTIAL_MASK = "@CREDENTIAL@"
+# Value shapes that are credentials wherever they appear. The first three are the shapes of
+# ``tests/contracts/comms/credential_scan.py`` (a test keeps them equal); a fake agent cannot
+# import that module, whose import chain is far slower than a client's start timeout.
+CREDENTIAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("slack_bot_token", re.compile(r"\bxox[abposr]-[0-9A-Za-z-]{10,}")),
+    ("telegram_bot_token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")),
+    ("generated_fake_secret", re.compile(r"corpus-fake-")),
+    ("openai_style_key", re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")),
+)
+# A shape is masked through the rest of its token, so no tail of a secret stays behind.
+_SHAPE_MASKS = tuple(
+    re.compile(pattern.pattern + r"[A-Za-z0-9_-]*") for _, pattern in CREDENTIAL_SHAPES
+)
+# Names that mark the value beside them as a credential in free text.
+_CREDENTIAL_NAME = r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password)"
+# ``"<name>": "<value>"`` inside text that did not parse as JSON (or a JSON argv element).
+_CREDENTIAL_MEMBER = re.compile(rf'(?i)("{_CREDENTIAL_NAME}"\s*:\s*")(?:[^"\\]|\\.)*(")')
+# ``<name>=<value>``, ``--<name>=<value>`` and dotted config keys such as ``a.b.api_key=<value>``.
+_CREDENTIAL_ASSIGNMENT = re.compile(rf"(?i)(\b[\w.-]*{_CREDENTIAL_NAME}=)[^\s\"'&;,]+")
+# A flag whose next argv element is a credential, such as ``--api-key <value>``.
+_CREDENTIAL_FLAG = re.compile(rf"(?i)^--?[\w.-]*{_CREDENTIAL_NAME}$")
 # The Claude SDK's control request id: ``req_<counter>_<4 random bytes as hex>``.
 CLAUDE_REQUEST_ID = re.compile(r"^(req_\d+_)[0-9a-f]{8}$")
 # The ACP client's terminal id, ``term_<uuid4 hex>``, pinned to ``term_@<n>@`` by first sight.
 ACP_TERMINAL_ID = re.compile(r"^term_[0-9a-f]{32}$")
 REPLY_REFERENCE = re.compile(r"^@stdin\[(\d+)\]((?:\.[^.@]+)+)@$")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 REPO_ROOT = AGENT_WIRE_DIR.parents[2]
 # The key a received stdin line is recorded under when it is not a JSON object.
 UNPARSED_KEY = "@unparsed@"
@@ -202,7 +229,12 @@ def _argv_problems(argv: object, client: object) -> list[str]:
     binary = client if client in CLIENTS else None
     if argv[0] != binary and (binary is not None or argv[0] not in CLIENTS):
         return [f"argv[0] {argv[0]!r} is not the binary name {binary!r}"]
-    return []
+    # A problem names the index only, so an unmasked credential never reaches a log.
+    return [
+        f"argv[{index}] carries an unmasked credential"
+        for index, (arg, masked) in enumerate(zip(argv, mask_argv(argv), strict=True))
+        if arg != masked
+    ]
 
 
 def _env_problems(env: object) -> list[str]:
@@ -269,17 +301,49 @@ def normalize_argv(argv: list[str], binary: str) -> list[str]:
     return [binary, *argv[1:]]
 
 
+def env_digest(value: str) -> str:
+    """The SHA-256 hex digest a baseline file holds in place of an environment value."""
+    return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def baseline_digests(env: Mapping[str, str]) -> dict[str, str]:
+    """``env`` as a baseline: each key name with its value's digest, sorted by key."""
+    return {key: env_digest(env[key]) for key in sorted(env)}
+
+
+def write_baseline(path: Path, env: Mapping[str, str]) -> Path:
+    """Write ``env`` as a baseline file (key names and value digests, no value) and return it."""
+    path.write_text(json.dumps(baseline_digests(env), indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def added_env(
     baseline: Mapping[str, str],
     child: Mapping[str, str],
     ignore: frozenset[str] = CONTROL_ENV,
 ) -> dict[str, str]:
-    """Keys the client added to or changed over ``baseline``, each value masked, sorted by key."""
+    """Keys of ``child`` added or changed over ``baseline`` (value digests), each value masked."""
     return {
         key: ENV_MASK
         for key in sorted(child)
-        if key not in ignore and baseline.get(key) != child[key]
+        if key not in ignore and baseline.get(key) != env_digest(child[key])
     }
+
+
+def mask_text(text: str) -> str:
+    """``text`` with each credential shape and each named credential value masked."""
+    for shape in _SHAPE_MASKS:
+        text = shape.sub(CREDENTIAL_MASK, text)
+    text = _CREDENTIAL_MEMBER.sub(rf"\g<1>{CREDENTIAL_MASK}\g<2>", text)
+    return _CREDENTIAL_ASSIGNMENT.sub(rf"\g<1>{CREDENTIAL_MASK}", text)
+
+
+def mask_argv(argv: Sequence[str]) -> list[str]:
+    """A copy of ``argv`` with every credential masked, a credential flag's value included."""
+    return [
+        CREDENTIAL_MASK if index > 0 and _CREDENTIAL_FLAG.match(argv[index - 1]) else mask_text(arg)
+        for index, arg in enumerate(argv)
+    ]
 
 
 def _mask(value: Any) -> Any:
@@ -292,11 +356,17 @@ def _mask(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [_mask(item) for item in value]
+    if isinstance(value, str):
+        return mask_text(value)
     return value
 
 
 def mask_credentials(line: dict[str, Any]) -> dict[str, Any]:
-    """A copy of one wire line with every credential on it replaced by its placeholder."""
+    """A copy of one wire line with every credential on it replaced by its placeholder.
+
+    A credential key's value becomes its ``CREDENTIAL_MASKS`` placeholder, and every other string,
+    an unparsed line's text included, goes through ``mask_text``.
+    """
     masked: dict[str, Any] = _mask(line)
     return masked
 
@@ -560,12 +630,14 @@ def _load_script(binary: str, path: Path) -> dict[str, Any]:
     return script
 
 
-def _load_baseline(path: Path) -> dict[str, str]:
+def load_baseline(path: Path) -> dict[str, str]:
+    """Read a baseline file; refuse one that holds anything but key names and value digests."""
     baseline = _read_json(path)
     if not isinstance(baseline, dict) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in baseline.items()
+        isinstance(key, str) and isinstance(value, str) and SHA256_HEX.match(value)
+        for key, value in baseline.items()
     ):
-        raise AgentWireError(f"{path.name}: the baseline is not a string-to-string object")
+        raise AgentWireError(f"{path.name}: the baseline is not a key-to-SHA-256 object")
     return baseline
 
 
@@ -578,7 +650,7 @@ def run_fake(binary: str, argv: list[str], stdin: TextIO, stdout: TextIO) -> int
     home = Path(argv[0]).resolve().parent
     try:
         script = _load_script(binary, _control_path(SCRIPT_ENV, home / f"{binary}.script.json"))
-        baseline = _load_baseline(_control_path(BASELINE_ENV, home / BASELINE_FILE))
+        baseline = load_baseline(_control_path(BASELINE_ENV, home / BASELINE_FILE))
         pins = WirePins(
             load_placeholders(_control_path(PLACEHOLDERS_ENV, home / PLACEHOLDERS_FILE))
         )
@@ -608,7 +680,7 @@ def _write_capture(
     capture = {
         "session": script["session"],
         "client": binary,
-        "argv": normalize_argv([argv[0], *pins.normalize(argv[1:])], binary),
+        "argv": mask_argv(normalize_argv([argv[0], *pins.normalize(argv[1:])], binary)),
         "env": added_env(baseline, os.environ, CONTROL_ENV | PLATFORM_ENV),
         "lines": [
             {

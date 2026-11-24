@@ -382,7 +382,7 @@ def replay(fixture: Mapping[str, Any], bin_dir: Path) -> Replay:
     run = Run(root=root)
     try:
         with run_environment(bin_dir, root) as baseline:
-            _write_json(bin_dir / loader.BASELINE_FILE, baseline)
+            loader.write_baseline(bin_dir / loader.BASELINE_FILE, baseline)
             asyncio.run(asyncio.wait_for(driver(run), SESSION_TIMEOUT_SECONDS))
     finally:
         shutil.rmtree(unresolved, ignore_errors=True)
@@ -401,7 +401,11 @@ def _replies(capture: Mapping[str, Any]) -> dict[Any, dict[str, Any]]:
 
 
 def bypass_vector(result: Replay) -> dict[str, Any]:
-    """The handshake-time pre-tool bypass as Python's calls and results (R10, known bad)."""
+    """The handshake-time pre-tool bypass as Python's calls and results.
+
+    It records a known Python defect as observed: the handshake-time write runs with no pre-tool
+    check, and the prompt-time write is denied.
+    """
     writes = [
         line["json"]
         for line in result.capture["lines"]
