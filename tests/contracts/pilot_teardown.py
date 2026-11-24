@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import signal
 import time
+from pathlib import Path
 
 import psutil
 
@@ -89,3 +90,14 @@ def _stop_group(root: psutil.Process, *, timeout: float) -> None:
         root.wait(timeout=REAP_SECONDS)
     except (psutil.NoSuchProcess, psutil.TimeoutExpired):
         pass
+
+
+def stop_run_hosts(socket_dir: Path, run_root: Path) -> None:
+    """Stop every gterm host serving ``socket_dir`` for the stopped daemon run in ``run_root``.
+
+    ``run_root`` is the working directory the daemon was started in, which its runner and
+    every process the runner forks inherit.
+    """
+    from tests.e2e import conftest as e2e
+
+    e2e.stop_terminal_host(socket_dir)

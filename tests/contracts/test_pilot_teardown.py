@@ -5,6 +5,9 @@ The root stands in for the front door: it forwards SIGTERM to its child and then
 without reaping it, so the exited child stays a zombie, as the backend runner does under the
 front door's grace. The denied-signal tests use a synthetic process object instead, with the
 group kill replaced by a recorder, so nothing is signalled.
+
+The host-stop tests run on a fake clock that only the stop's sleeps advance, so no test waits out
+a settle in wall time; the drained-host case stands in a recorder for the host and its drain.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import psutil
@@ -255,3 +258,79 @@ def test_a_denied_signal_falls_through_to_the_group_kill(
         escaped = False
     assert not escaped, "a denied signal escaped the stop"
     assert killed == [(UNREAL_PID, signal.SIGKILL)], "the denied root's group was not killed"
+
+
+class _FakeClock:
+    """A monotonic clock that only ``sleep`` advances, with a hook run after each sleep."""
+
+    def __init__(self, on_sleep: Callable[[float], None] | None = None) -> None:
+        self.now = 0.0
+        self.on_sleep = on_sleep
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        if self.on_sleep is not None:
+            self.on_sleep(self.now)
+
+
+def _install_clock(monkeypatch: pytest.MonkeyPatch, clock: _FakeClock) -> None:
+    monkeypatch.setattr(pilot_teardown, "time", clock)
+    monkeypatch.setattr(e2e, "time", clock)
+
+
+@pytest.mark.parametrize("host", [False, True], ids=["no_host", "drained_host"])
+def test_the_host_stop_skips_the_settle_once_nothing_of_the_run_lives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: bool
+) -> None:
+    # The daemon is stopped and no process runs in its working directory, so nothing can
+    # still start a host: the stop drains what serves the directory and returns.
+    run_root, socket_dir = tmp_path / "run", tmp_path / "sockets"
+    run_root.mkdir()
+    socket_dir.mkdir()
+    clock = _FakeClock()
+    _install_clock(monkeypatch, clock)
+    drained: list[Path] = []
+    monkeypatch.setattr(
+        e2e, "_hosts_serving", lambda _dir: [UNREAL_PID] if host and not drained else []
+    )
+    monkeypatch.setattr(e2e, "_drain_terminal_host", drained.append)
+    pilot_teardown.stop_run_hosts(socket_dir, run_root)
+    assert drained == ([socket_dir.resolve()] if host else []), "the serving host was not drained"
+    assert clock.now <= pilot_teardown.POLL_SECONDS, (
+        f"the host stop waited {clock.now:.2f} s although no process of the run could still "
+        "start a host"
+    )
+
+
+def test_the_host_stop_waits_while_a_process_of_the_run_lives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: list[psutil.Process]
+) -> None:
+    # A process still running in the run's working directory could yet exec a host, so the
+    # stop keeps watching until it is gone.
+    run_root, socket_dir = tmp_path / "run", tmp_path / "sockets"
+    run_root.mkdir()
+    socket_dir.mkdir()
+    lingering = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        cwd=run_root,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    started.append(psutil.Process(lingering.pid))
+    gone_at = 0.25
+
+    def end_lingering(now: float) -> None:
+        if now >= gone_at and lingering.poll() is None:
+            lingering.kill()
+            lingering.wait(timeout=SETTLE_SECONDS)
+
+    clock = _FakeClock(end_lingering)
+    _install_clock(monkeypatch, clock)
+    pilot_teardown.stop_run_hosts(socket_dir, run_root)
+    assert lingering.poll() is not None, (
+        "the host stop returned while a process of the run could still start a host"
+    )
+    assert clock.now >= gone_at, "the host stop returned before the run's process was gone"
