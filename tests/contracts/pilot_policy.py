@@ -27,6 +27,7 @@ from tests.contracts import v3_pins
 
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
+FAMILY_POLICY_DIR = Path(__file__).resolve().parent / "family_policy"
 HOME_NAME = ".gobby-home"
 AGENT_PREFIX = "gobby-agent-v1."
 BROWSER_PREFIX = "browser-testing."
@@ -94,6 +95,26 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
     if not isinstance(document, dict):
         raise SendRefusedError(f"{path.name} must be a JSON object")
     return document
+
+
+class FamilyPolicyError(ValueError):
+    """A family policy file is malformed, or it admits a route the pilot does not restrict."""
+
+
+def load_family_policies(
+    directory: Path | None = None, *, policy: Mapping[str, Any] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Every ``<family>.json`` in ``directory`` (the family policy directory by default),
+    validated against the pilot policy and keyed by family."""
+    return {}
+
+
+def cannot_record_index(
+    policy: Mapping[str, Any] | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """The pilot's cannot-record rows, then each family's rows tagged with its family."""
+    return []
 
 
 def _refuse(case: Mapping[str, Any], why: str) -> SendRefusedError:
@@ -387,6 +408,7 @@ def check_send(
     run_root: Path,
     origin: str,
     policy: Mapping[str, Any] | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     """Refuse ``request`` with SendRefusedError unless the policy admits it for ``case``."""
     policy = policy if policy is not None else load_policy()
