@@ -263,7 +263,18 @@
     "tasks_ops_append_description_section_under_protection.json",
     "tasks_ops_wire_affected_files_from_run_under_protection.json",
     "tasks_mcp_authority_protected_update.json",
-    "tasks_mcp_authority_protected_label_remove.json"
+    "tasks_mcp_authority_protected_label_remove.json",
+    "tasks_mcp_authority_owner_release.json",
+    "tasks_mcp_authority_owner_close.json",
+    "tasks_mcp_authority_owner_update.json",
+    "tasks_mcp_authority_lineage_close.json",
+    "tasks_mcp_authority_coordinator_claim_foreign.json",
+    "tasks_mcp_authority_coordinator_release_foreign.json",
+    "tasks_mcp_authority_seat_claims_claim_foreign.json",
+    "tasks_mcp_authority_claim_scope_in_claim_foreign.json",
+    "tasks_mcp_authority_claim_scope_out_claim_foreign.json",
+    "tasks_mcp_authority_releaser_release_own.json",
+    "tasks_mcp_authority_releaser_release_foreign.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
