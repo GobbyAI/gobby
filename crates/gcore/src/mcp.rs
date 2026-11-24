@@ -44,6 +44,8 @@ pub enum RegistryError {
     DuplicateServer { server: String },
     #[error("duplicate tool name {server}/{tool}")]
     DuplicateTool { server: String, tool: String },
+    #[error("conflicting descriptions for server {server}")]
+    ConflictingServerDescription { server: String },
     #[error("invalid public name {name:?}")]
     InvalidName { name: String },
     #[error("schema for {server}/{tool} exposes ToolContext")]
