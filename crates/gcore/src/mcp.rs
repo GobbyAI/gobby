@@ -40,8 +40,6 @@ pub enum ToolError {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RegistryError {
-    #[error("duplicate server name {server}")]
-    DuplicateServer { server: String },
     #[error("duplicate tool name {server}/{tool}")]
     DuplicateTool { server: String, tool: String },
     #[error("conflicting descriptions for server {server}")]
@@ -121,7 +119,8 @@ impl ToolDefinition {
     }
 }
 
-/// One public server exported by a family crate.
+/// One family's contribution to a public server; several families may
+/// contribute to the same server name.
 pub struct ToolServer {
     name: &'static str,
     description: &'static str,
@@ -177,9 +176,13 @@ impl RegisteredTool {
     }
 }
 
+/// One public server, possibly composed from several families. `tools` keeps
+/// discovery order (family order, then each family's declared order) and
+/// `index` maps a tool name to its position.
 struct RegisteredServer {
     description: &'static str,
-    tools: BTreeMap<&'static str, RegisteredTool>,
+    tools: Vec<RegisteredTool>,
+    index: BTreeMap<&'static str, usize>,
 }
 
 pub struct ToolRegistry {
@@ -187,20 +190,29 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// Several families may contribute tools to one server. Construction fails
+    /// only on a duplicate server:tool or on contributors that disagree about
+    /// the server's description.
     pub fn new(families: Vec<Box<dyn ToolFamily>>) -> Result<Self, RegistryError> {
-        let mut servers = BTreeMap::new();
+        let mut servers: BTreeMap<&'static str, RegisteredServer> = BTreeMap::new();
         for family in families {
             let server = family.server();
             validate_name(server.name)?;
-            if servers.contains_key(server.name) {
-                return Err(RegistryError::DuplicateServer {
+            let registered = servers
+                .entry(server.name)
+                .or_insert_with(|| RegisteredServer {
+                    description: server.description,
+                    tools: Vec::new(),
+                    index: BTreeMap::new(),
+                });
+            if registered.description != server.description {
+                return Err(RegistryError::ConflictingServerDescription {
                     server: server.name.into(),
                 });
             }
-            let mut tools = BTreeMap::new();
             for definition in server.tools {
                 validate_name(definition.name)?;
-                if tools.contains_key(definition.name) {
+                if registered.index.contains_key(definition.name) {
                     return Err(RegistryError::DuplicateTool {
                         server: server.name.into(),
                         tool: definition.name.into(),
@@ -223,23 +235,16 @@ impl ToolRegistry {
                 let canonical_json =
                     canonical_definition_json(definition.description, &definition.input_schema);
                 let definition_hash = hash_canonical(&canonical_json);
-                tools.insert(
-                    definition.name,
-                    RegisteredTool {
-                        definition,
-                        validator,
-                        canonical_json,
-                        definition_hash,
-                    },
-                );
+                registered
+                    .index
+                    .insert(definition.name, registered.tools.len());
+                registered.tools.push(RegisteredTool {
+                    definition,
+                    validator,
+                    canonical_json,
+                    definition_hash,
+                });
             }
-            servers.insert(
-                server.name,
-                RegisteredServer {
-                    description: server.description,
-                    tools,
-                },
-            );
         }
         Ok(Self { servers })
     }
@@ -255,11 +260,15 @@ impl ToolRegistry {
         self.servers
             .get(server)
             .into_iter()
-            .flat_map(|server| server.tools.values())
+            .flat_map(|server| server.tools.iter())
     }
 
     pub fn tool(&self, server: &str, tool: &str) -> Option<&RegisteredTool> {
-        self.servers.get(server)?.tools.get(tool)
+        let server = self.servers.get(server)?;
+        server
+            .index
+            .get(tool)
+            .map(|&position| &server.tools[position])
     }
 
     pub async fn call(
