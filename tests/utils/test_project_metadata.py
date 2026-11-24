@@ -15,10 +15,14 @@ import pytest
 from click.testing import CliRunner, Result
 
 from gobby.cli.extensions import hooks
-from gobby.config.validation_detection import save_project_validation_detection
+from gobby.config.validation_detection import (
+    load_project_validation_detection,
+    save_project_validation_detection,
+)
 from gobby.project_verification.refresh import ProjectVerificationReadError, _write_verification
 from gobby.servers.tool_approvals import (
     clear_project_approval_rules,
+    load_project_approval_rules,
     migrate_project_approval_rules,
     save_project_approval_rules,
 )
@@ -163,6 +167,14 @@ INVALID_CONTENTS = {
 }
 # A malformed file already refuses through the CLI's own read; the rest do not.
 CLI_INVALID_CONTENTS = {k: v for k, v in INVALID_CONTENTS.items() if k != "malformed"}
+# Nested deeper than the JSON decoder's recursion limit.
+NESTED_JSON = b"[" * 200_000 + b"]" * 200_000
+# Contents a lenient reader cannot decode, which it must read as it reads malformed JSON.
+UNDECODABLE_CONTENTS = {"invalid_utf8": b"\xff", "nested": NESTED_JSON}
+LENIENT_READERS: dict[str, Callable[[str | None], object]] = {
+    "approval_rules": load_project_approval_rules,
+    "validation_detection": load_project_validation_detection,
+}
 
 
 def _writer_id(writer: Writer) -> str:
@@ -381,6 +393,79 @@ def test_read_strict_refuses_invalid_metadata(content: bytes, tmp_path: Path) ->
         read_strict(project_file)
 
     assert isinstance(excinfo.value, ProjectMetadataInvalidError), repr(excinfo.value)
+    assert project_file.read_bytes() == content
+
+
+def test_read_strict_refuses_nested_json_as_invalid(tmp_path: Path) -> None:
+    """JSON nested past the decoder's recursion limit is invalid metadata, not a crash."""
+    project_file = _seed_bytes(tmp_path, NESTED_JSON)
+
+    with (
+        project_metadata_lock(project_file),
+        pytest.raises((ValueError, RecursionError)) as excinfo,
+    ):
+        read_strict(project_file)
+
+    assert isinstance(excinfo.value, ProjectMetadataInvalidError), repr(excinfo.value)
+    assert project_file.read_bytes() == NESTED_JSON
+
+
+@pytest.mark.parametrize("writer", LIBRARY_SAVERS, ids=_writer_id)
+def test_saver_refuses_nested_json_as_invalid_keeping_bytes_and_mode(
+    writer: Writer, tmp_path: Path
+) -> None:
+    """A saver refuses deeply nested metadata as invalid and leaves the file untouched."""
+    root = tmp_path / "repo"
+    project_file = _seed_bytes(root, NESTED_JSON)
+
+    with pytest.raises((ValueError, RecursionError)) as excinfo:
+        writer.run(root)
+
+    assert isinstance(excinfo.value, ProjectMetadataInvalidError), repr(excinfo.value)
+    assert project_file.read_bytes() == NESTED_JSON
+    assert _mode(project_file) == 0o755
+    assert _leftovers(project_file) == []
+
+
+@pytest.mark.parametrize("writer", CLI_TOGGLES, ids=_writer_id)
+def test_hooks_toggle_refuses_nested_json_as_a_read_failure(writer: Writer, tmp_path: Path) -> None:
+    """A toggle reports deeply nested metadata as a read failure and keeps its bytes."""
+    root = tmp_path / "repo"
+    project_file = _seed_bytes(root, NESTED_JSON)
+
+    result = writer.run(root)
+
+    assert isinstance(result, Result)
+    assert result.exit_code == 1, result.output
+    assert "Failed to read project.json:" in result.output, repr(result.exception)
+    assert project_file.read_bytes() == NESTED_JSON
+    assert _mode(project_file) == 0o755
+    assert _leftovers(project_file) == []
+
+
+def _lenient_answer(reader: Callable[[str | None], object], root: Path) -> object:
+    """Return the reader's answer, or the decode error it let escape."""
+    try:
+        return reader(str(root))
+    except (UnicodeDecodeError, RecursionError) as exc:
+        return exc
+
+
+@pytest.mark.parametrize("content", UNDECODABLE_CONTENTS.values(), ids=UNDECODABLE_CONTENTS.keys())
+@pytest.mark.parametrize("reader", sorted(LENIENT_READERS))
+def test_lenient_reader_reads_undecodable_metadata_as_malformed(
+    reader: str, content: bytes, tmp_path: Path
+) -> None:
+    """Non-UTF-8 or deeply nested metadata reads exactly as malformed JSON does."""
+    read = LENIENT_READERS[reader]
+    malformed_root = tmp_path / "malformed"
+    _seed_bytes(malformed_root, b"{not json")
+    undecodable_root = tmp_path / "undecodable"
+    project_file = _seed_bytes(undecodable_root, content)
+
+    answer = _lenient_answer(read, undecodable_root)
+
+    assert answer == read(str(malformed_root)), repr(answer)
     assert project_file.read_bytes() == content
 
 

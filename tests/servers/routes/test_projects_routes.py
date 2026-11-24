@@ -1305,6 +1305,9 @@ _METADATA_INVALID = (422, {"detail": "Project metadata is invalid"})
 _METADATA_UNAVAILABLE = (503, {"detail": "Project metadata is unavailable"})
 _SHORT_LOCK_DEADLINE = 0.05
 _LOCK_SIDECAR_NAME = ".project.json.lock"
+# Nested deeper than the JSON decoder's recursion limit.
+_NESTED_JSON = b"[" * 200_000 + b"]" * 200_000
+_UNDECODABLE_METADATA = {"invalid_utf8": b"\xff\xfe", "nested_json": _NESTED_JSON}
 _POLICY_FIELDS: dict[str, dict[str, Any]] = {
     "approval_rules": {"approval_rules": ["tool:Write"]},
     "validation_detection": {"validation_detection": {"builtin_matchers_enabled": False}},
@@ -1338,6 +1341,7 @@ _METADATA_FAULTS: dict[str, tuple[_FaultArranger, tuple[int, dict[str, str]]]] =
     "string_root": (_write_bytes_fault(b'"x"'), _METADATA_INVALID),
     "null_root": (_write_bytes_fault(b"null"), _METADATA_INVALID),
     "invalid_utf8": (_write_bytes_fault(b"\xff\xfe"), _METADATA_INVALID),
+    "nested_json": (_write_bytes_fault(_NESTED_JSON), _METADATA_INVALID),
     "directory_at_path": (_directory_fault, _METADATA_UNAVAILABLE),
     "lock_held_past_deadline": (_held_lock_fault, _METADATA_UNAVAILABLE),
 }
@@ -1405,3 +1409,37 @@ class TestProjectMetadataRefusals:
         persisted = project_manager.get(isolated.project.id)
         assert persisted is not None
         assert persisted.name == original_name
+
+    @pytest.mark.parametrize("method", ["put", "patch"])
+    @pytest.mark.parametrize("content", sorted(_UNDECODABLE_METADATA))
+    def test_name_only_update_answers_over_undecodable_metadata(
+        self,
+        refusal_client: TestClient,
+        project_manager: LocalProjectManager,
+        tmp_path: Path,
+        method: str,
+        content: str,
+    ) -> None:
+        """A rename that writes no policy answers 200 and reads such a file as malformed."""
+        isolated = _install_local_checkout(
+            project_manager.db,
+            tmp_path / "undecodable-metadata-repo",
+            name=_unique_name("undecodable-metadata"),
+        )
+        project_file = Path(isolated.root_path) / ".gobby" / "project.json"
+        project_file.write_bytes(_UNDECODABLE_METADATA[content])
+        new_name = _unique_name("renamed")
+
+        response = getattr(refusal_client, method)(
+            f"/api/projects/{isolated.project.id}", json={"name": new_name}
+        )
+
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["name"] == new_name
+        assert payload["approval_rules"] == []
+        assert payload["validation_detection"] is None
+        assert project_file.read_bytes() == _UNDECODABLE_METADATA[content]
+        persisted = project_manager.get(isolated.project.id)
+        assert persisted is not None
+        assert persisted.name == new_name
