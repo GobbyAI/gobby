@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 from psycopg import sql
 
 from tests.contracts import pilot_teardown
+from tests.fixtures.build_timeout import outside_test_timeout
 
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
@@ -187,15 +188,16 @@ def _build_native_members() -> tuple[Path, ...]:
     zig_packages = real_home() / ".cache" / "zig" / "p"
     if "LIBGHOSTTY_VT_ZIG_SYSTEM_DIR" not in env and zig_packages.is_dir():
         env["LIBGHOSTTY_VT_ZIG_SYSTEM_DIR"] = str(zig_packages)
-    result = subprocess.run(
-        command,
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=CARGO_BUILD_TIMEOUT_SECONDS,
-    )
+    with outside_test_timeout():
+        result = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=CARGO_BUILD_TIMEOUT_SECONDS,
+        )
     if result.returncode != 0:
         raise NativeBuildError(f"the native build failed: {result.stderr.strip()[-2000:]}")
     artifacts = tuple(_debug_dir() / member for member in NATIVE_MEMBERS)
