@@ -694,10 +694,19 @@ async def test_snapshot_asks_the_host_for_the_requested_mode() -> None:
 
 
 @pytest.mark.asyncio
-async def test_snapshot_of_vanished_terminal_is_empty() -> None:
+@pytest.mark.parametrize(
+    "code",
+    [
+        "not_found",
+        # The host answers this while it retires a terminal whose child exited
+        # during the capture, before the exit tail is recorded.
+        "terminal_gone",
+    ],
+)
+async def test_snapshot_of_vanished_terminal_is_empty(code: str) -> None:
     runtime, host = _runtime()
     terminal = _native_terminal(host)
-    host.snapshot_error = "not_found"
+    host.snapshot_error = code
     vanished = await runtime.snapshot(terminal, lines=30)
     assert vanished.text == ""
     assert vanished.truncated is False
