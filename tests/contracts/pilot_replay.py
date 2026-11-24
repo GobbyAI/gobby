@@ -409,11 +409,13 @@ def record_family(
     real_home: Path | None = None,
     hooks: RecordHooks | None = None,
     cases: Sequence[str] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
 ) -> FamilyRecording:
     """Record every template of one family, group by group, in manifest or reverse order.
 
     With ``cases`` only the named cases are recorded, and no daemon starts for a group none of
-    whose cases is named.
+    whose cases is named. ``response_secret_fields`` names the answers' secret fields beyond
+    the pilot's.
 
     The roles each case newly records in the run database must match the role issuer block.
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
@@ -484,6 +486,7 @@ def record_family_to(
     scratch: Path,
     reverse: bool = False,
     cases: Sequence[str] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
 ) -> FamilyRecording:
     """Record one family and write each case into ``out`` through the one writer.
 
