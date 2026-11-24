@@ -108,7 +108,7 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
 /// is given: every project and session selector at any depth must equal the claim.
 pub fn selectors_match(body: &Value, project_id: &str, session_id: Option<&str>) -> bool {
     let _ = (body, project_id, session_id);
-    true
+    false
 }
 
 /// Whether the capability behind a class B session is still live, read on every request.

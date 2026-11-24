@@ -11,56 +11,38 @@
 //! reaches its handler, a refused status answers `{"authenticated": false}`, and a path
 //! outside the protected prefixes passes through.
 //!
-//! While Python owns class B (the compiled default), the front door declines the native
-//! claim for a class B candidate at every native serving point, except claims under
-//! `/api/internal/`, so Python decides the request.
+//! The front door's serving points, under both owners, are in the sibling module
+//! `class_b_door`.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Method, Request, Response, StatusCode};
-use axum::routing::get;
+use axum::http::{Method, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use gobby_core::admission::{AgentClaims, Refusal};
-use gobby_core::api_key_format;
-use gobby_core::bootstrap::RouteBackend;
-use gobby_core::route_family::{
-    BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
-};
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::browser::{
     ACTIVE_LIMIT, BROWSER_COOKIE_PREFIX, BrowserSession, BrowserTestingRegistry,
     CapabilityLiveness, ClassBGate, ClassBRequest, Clock, SESSION_SECONDS, TOKEN_LIMIT,
     class_b_candidate, confine, decide, gate, route_allowed, selectors_match,
     unauthenticated_status,
 };
-use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
-use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::routes::RouteTable;
-use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http1 as server_http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 
 use super::headers;
 
-const USER: &str = "user-1";
+pub(super) const USER: &str = "user-1";
 const PROJECT: &str = "proj-a";
 const SESSION: &str = "sess-1";
 const NOW: f64 = 1_700_000_000.0;
-const FORGED: &str = "browser-testing.forged.0000";
+pub(super) const FORGED: &str = "browser-testing.forged.0000";
 
-fn claims() -> AgentClaims {
+pub(super) fn claims() -> AgentClaims {
     AgentClaims {
         kind: "agent_run".into(),
         session_id: SESSION.into(),
@@ -90,13 +72,13 @@ fn registry_at(now: f64) -> (Arc<Mutex<f64>>, BrowserTestingRegistry) {
 }
 
 /// A liveness check the test switches, counting every read.
-struct Liveness {
+pub(super) struct Liveness {
     live: AtomicBool,
-    calls: AtomicUsize,
+    pub(super) calls: AtomicUsize,
 }
 
 impl Liveness {
-    fn new(live: bool) -> Self {
+    pub(super) fn new(live: bool) -> Self {
         Self {
             live: AtomicBool::new(live),
             calls: AtomicUsize::new(0),
@@ -973,393 +955,5 @@ async fn a_valid_cookie_is_admitted_or_refused_by_route() {
             Some(axum::http::HeaderValue::from_static("application/json")),
             Bytes::from_static(br#"{"authenticated":false}"#)
         )
-    );
-}
-
-// Front-door serving points, under the compiled default owner (Python).
-
-/// A route-table family answering `native` on one item route, counting its runs.
-struct TableFamily {
-    name: &'static str,
-    prefixes: &'static [&'static str],
-    item: &'static str,
-    backend: RouteBackend,
-    hits: &'static AtomicUsize,
-}
-
-impl TableFamily {
-    fn leak(
-        name: &'static str,
-        prefixes: &'static [&'static str],
-        item: &'static str,
-        backend: RouteBackend,
-    ) -> &'static TableFamily {
-        Box::leak(Box::new(TableFamily {
-            name,
-            prefixes,
-            item,
-            backend,
-            hits: Box::leak(Box::new(AtomicUsize::new(0))),
-        }))
-    }
-
-    fn hits(&self) -> usize {
-        self.hits.load(Ordering::SeqCst)
-    }
-}
-
-impl RouteFamily<FrontDoorState> for TableFamily {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn prefixes(&self) -> &'static [&'static str] {
-        self.prefixes
-    }
-
-    fn router(&self) -> Router<FrontDoorState> {
-        let hits = self.hits;
-        let handler = move || async move {
-            hits.fetch_add(1, Ordering::SeqCst);
-            "native"
-        };
-        Router::new().route(self.item, get(handler).post(handler))
-    }
-
-    fn default_backend(&self) -> RouteBackend {
-        self.backend
-    }
-}
-
-/// One row per claim phase, plus a native-only internal row.
-static PHASE_CLAIMS: &[RouteClaim] = &[
-    RouteClaim {
-        method: None,
-        path: PathMatch::Exact("/class-b/before-unchecked"),
-        gate: Gate::BeforeRefusal,
-        credential: Credential::Unchecked,
-        peer: PeerRule::Any,
-        kind: Kind::Any,
-    },
-    RouteClaim {
-        method: None,
-        path: PathMatch::Exact("/class-b/before-authenticated"),
-        gate: Gate::BeforeRefusal,
-        credential: Credential::AfterAuthenticate,
-        peer: PeerRule::Any,
-        kind: Kind::Any,
-    },
-    RouteClaim {
-        method: None,
-        path: PathMatch::Exact("/class-b/after-unchecked"),
-        gate: Gate::AfterRefusal,
-        credential: Credential::Unchecked,
-        peer: PeerRule::Any,
-        kind: Kind::Any,
-    },
-    RouteClaim {
-        method: None,
-        path: PathMatch::Exact("/class-b/after-authenticated"),
-        gate: Gate::AfterRefusal,
-        credential: Credential::AfterAuthenticate,
-        peer: PeerRule::Any,
-        kind: Kind::Any,
-    },
-    RouteClaim {
-        method: None,
-        path: PathMatch::Exact("/api/internal/class-b"),
-        gate: Gate::AfterRefusal,
-        credential: Credential::Unchecked,
-        peer: PeerRule::LoopbackOnly,
-        kind: Kind::Any,
-    },
-];
-
-/// A claim-phase family answering `native` on every row, counting its runs.
-struct ClaimFamily {
-    runs: AtomicUsize,
-}
-
-impl ClaimFamily {
-    fn leak() -> &'static ClaimFamily {
-        Box::leak(Box::new(ClaimFamily {
-            runs: AtomicUsize::new(0),
-        }))
-    }
-
-    fn runs(&self) -> usize {
-        self.runs.load(Ordering::SeqCst)
-    }
-}
-
-impl RouteFamily<FrontDoorState> for ClaimFamily {
-    fn name(&self) -> &'static str {
-        "class_b_claims"
-    }
-
-    fn prefixes(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn router(&self) -> Router<FrontDoorState> {
-        Router::new()
-    }
-
-    fn default_backend(&self) -> RouteBackend {
-        RouteBackend::Native
-    }
-
-    fn route_claims(&self) -> &'static [RouteClaim] {
-        PHASE_CLAIMS
-    }
-
-    fn serve_claim<'a>(
-        &'a self,
-        _state: &'a FrontDoorState,
-        _peer: SocketAddr,
-        _request: Request<Body>,
-    ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
-        Box::pin(async move {
-            self.runs.fetch_add(1, Ordering::SeqCst);
-            Err(Response::new(Body::from("native")))
-        })
-    }
-}
-
-/// What the stub backend saw: the path and its `Cookie` header.
-type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
-
-/// A backend that answers every request with the body `backend` and records it.
-async fn recording_backend() -> (SocketAddr, Seen) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("stub backend");
-    let addr = listener.local_addr().expect("stub backend address");
-    let seen: Seen = Arc::default();
-    let record = Arc::clone(&seen);
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let record = Arc::clone(&record);
-            tokio::spawn(async move {
-                let service = service_fn(move |request: Request<Incoming>| {
-                    let cookie = request
-                        .headers()
-                        .get("cookie")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned);
-                    record
-                        .lock()
-                        .expect("backend record")
-                        .push((request.uri().path().to_owned(), cookie));
-                    async {
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
-                            b"backend",
-                        ))))
-                    }
-                });
-                let _ = server_http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
-    (addr, seen)
-}
-
-/// Accepts any well-formed key and names one fixed identity.
-struct AnyKey;
-
-impl KeyResolver for AnyKey {
-    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
-        Box::pin(async {
-            Ok(Some(KeyIdentity {
-                user_id: "user-1".into(),
-                machine_id: "machine-1".into(),
-                key_id: "key-1".into(),
-            }))
-        })
-    }
-}
-
-fn door(
-    backend: SocketAddr,
-    resolver: Option<Arc<dyn KeyResolver>>,
-    families: &[&'static dyn RouteFamily<FrontDoorState>],
-) -> FrontDoor {
-    let auth = Arc::new(
-        AuthState::new("boot-secret".into(), resolver, Default::default()).expect("auth state"),
-    );
-    let state = FrontDoorState::new(backend, BackendState::Down, auth);
-    let table = RouteTable::new(families, &BTreeMap::new(), &state);
-    FrontDoor::new(state, table)
-}
-
-fn request(method: Method, path: &str, pairs: &[(&'static str, &str)]) -> Request<Body> {
-    let mut request = Request::builder()
-        .method(method)
-        .uri(path)
-        .body(Body::empty())
-        .expect("a request");
-    *request.headers_mut() = headers(pairs);
-    request
-}
-
-async fn body_of(door: &FrontDoor, request: Request<Body>) -> String {
-    let peer: SocketAddr = "127.0.0.1:4000".parse().expect("loopback peer");
-    let response = door.handle(request, peer, false).await;
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("response body")
-        .to_bytes();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-const CLASS_B_COOKIE: &str = "gobby_session=browser-testing.payload.signature";
-
-#[tokio::test]
-async fn a_class_b_cookie_on_a_route_table_entry_reaches_python() {
-    let (backend, seen) = recording_backend().await;
-    let table = TableFamily::leak(
-        "class_b_table",
-        &["/class-b-table"],
-        "/class-b-table/item",
-        RouteBackend::Native,
-    );
-    let compare = TableFamily::leak(
-        "class_b_compare",
-        &["/class-b-compare"],
-        "/class-b-compare/item",
-        RouteBackend::Compare,
-    );
-    let door = door(backend, None, &[table, compare]);
-    let cases: [(Method, &str, &str, &str); 7] = [
-        (
-            Method::GET,
-            "/class-b-table/item",
-            CLASS_B_COOKIE,
-            "backend",
-        ),
-        (
-            Method::POST,
-            "/class-b-table/item",
-            CLASS_B_COOKIE,
-            "backend",
-        ),
-        (
-            Method::GET,
-            "/class-b-compare/item",
-            CLASS_B_COOKIE,
-            "backend",
-        ),
-        // A Python-owned GET the allowlist admits stays Python's.
-        (Method::GET, "/python-owned/page", CLASS_B_COOKIE, "backend"),
-        (
-            Method::GET,
-            "/class-b-table/item",
-            "gobby_session=class-a; gobby_session=browser-testing.payload.signature",
-            "backend",
-        ),
-        (
-            Method::GET,
-            "/class-b-table/item",
-            "gobby_session=browser-testing.payload.signature; gobby_session=class-a",
-            "native",
-        ),
-        (Method::GET, "/class-b-table/item", "theme=dark", "native"),
-    ];
-    let mut actual = Vec::new();
-    let mut expected = Vec::new();
-    for (method, path, cookie, answer) in &cases {
-        let body = body_of(&door, request(method.clone(), path, &[("cookie", cookie)])).await;
-        actual.push((format!("{method} {path} [{cookie}]"), body));
-        expected.push((format!("{method} {path} [{cookie}]"), (*answer).to_owned()));
-    }
-    assert_eq!(actual, expected);
-    assert_eq!((table.hits(), compare.hits()), (2, 0));
-    assert_eq!(seen.lock().expect("backend record").len(), 5);
-}
-
-#[tokio::test]
-async fn a_class_b_cookie_is_declined_in_every_claim_phase_but_internal_claims() {
-    let (backend, seen) = recording_backend().await;
-    let family = ClaimFamily::leak();
-    let door = door(backend, None, &[family]);
-    let paths = [
-        ("/class-b/before-unchecked", "backend"),
-        ("/class-b/before-authenticated", "backend"),
-        ("/class-b/after-unchecked", "backend"),
-        ("/class-b/after-authenticated", "backend"),
-        ("/api/internal/class-b", "native"),
-    ];
-    let mut actual = Vec::new();
-    for (path, _) in &paths {
-        let body = body_of(
-            &door,
-            request(Method::GET, path, &[("cookie", CLASS_B_COOKIE)]),
-        )
-        .await;
-        actual.push((*path, body));
-    }
-    let expected: Vec<(&str, String)> = paths
-        .iter()
-        .map(|(path, answer)| (*path, (*answer).to_owned()))
-        .collect();
-    assert_eq!(actual, expected);
-    assert_eq!(family.runs(), 1);
-    let forwarded: Vec<String> = seen
-        .lock()
-        .expect("backend record")
-        .iter()
-        .map(|(path, _)| path.clone())
-        .collect();
-    assert_eq!(
-        forwarded,
-        [
-            "/class-b/before-unchecked",
-            "/class-b/before-authenticated",
-            "/class-b/after-unchecked",
-            "/class-b/after-authenticated",
-        ]
-    );
-}
-
-#[tokio::test]
-async fn a_forged_class_b_cookie_with_a_valid_api_key_reaches_python_on_a_native_post() {
-    let (backend, seen) = recording_backend().await;
-    let table = TableFamily::leak(
-        "class_b_table",
-        &["/class-b-table"],
-        "/class-b-table/item",
-        RouteBackend::Native,
-    );
-    let claims_family = ClaimFamily::leak();
-    let door = door(backend, Some(Arc::new(AnyKey)), &[table, claims_family]);
-    let bearer = format!("Bearer {}", api_key_format::generate());
-    let forged_cookie = format!("gobby_session={FORGED}");
-    let mut bodies = Vec::new();
-    for path in ["/class-b-table/item", "/class-b/after-authenticated"] {
-        let pairs = [
-            ("authorization", bearer.as_str()),
-            ("cookie", forged_cookie.as_str()),
-        ];
-        bodies.push(body_of(&door, request(Method::POST, path, &pairs)).await);
-    }
-    assert_eq!(bodies, ["backend", "backend"]);
-    assert_eq!((table.hits(), claims_family.runs()), (0, 0));
-    let forwarded = seen.lock().expect("backend record").clone();
-    assert_eq!(
-        forwarded,
-        [
-            (
-                "/class-b-table/item".to_owned(),
-                Some(forged_cookie.clone())
-            ),
-            (
-                "/class-b/after-authenticated".to_owned(),
-                Some(forged_cookie)
-            ),
-        ]
     );
 }

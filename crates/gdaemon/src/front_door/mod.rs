@@ -74,6 +74,19 @@ impl FrontDoorState {
         }
     }
 
+    /// Sets who owns class B cookies, with the registry and liveness check the native owner
+    /// decides them by. `new` keeps the compiled default, `BrowserTestingOwner::Python`;
+    /// the native owner is a test-only configuration until CP-WAVE5-CUT switches it.
+    pub fn with_browser_testing(
+        self,
+        owner: admission::browser::BrowserTestingOwner,
+        registry: Arc<admission::browser::BrowserTestingRegistry>,
+        liveness: Arc<dyn admission::browser::CapabilityLiveness>,
+    ) -> Self {
+        let _ = (owner, registry, liveness);
+        self
+    }
+
     /// The supervisor's current wait reason for the backend, reported beside its state when
     /// the supervisor is waiting. Read from the runtime so the listener state stays small.
     pub fn backend_wait(&self) -> Option<String> {

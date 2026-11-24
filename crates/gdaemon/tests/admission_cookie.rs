@@ -7,10 +7,13 @@
 //! follows `AuthStore.validate_session`: the sha256 of the token names the row, an expired
 //! row is deleted, and anything else that is not a live row is 401 `session_invalid`. The
 //! database cases run against the isolated test hub, each on its own run database.
-//! The class B `browser-testing.` cookie has its own module, [`class_b`].
+//! The class B `browser-testing.` cookie has its own module, [`class_b`], and its front
+//! door serving points another, [`class_b_door`].
 
 #[path = "admission_cookie/class_b.rs"]
 mod class_b;
+#[path = "admission_cookie/class_b_door.rs"]
+mod class_b_door;
 
 use std::sync::Arc;
 use std::time::Duration;
