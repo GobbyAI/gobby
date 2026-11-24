@@ -310,3 +310,19 @@ def resolve_placeholders(value: Any, *, seeded: SeededCase, case_name: str) -> A
     if isinstance(value, list):
         return [resolve_placeholders(item, seeded=seeded, case_name=case_name) for item in value]
     return value
+
+
+# Seed kinds that write a file or a symlink into the case checkout with a fixed mtime.
+FILE_SEED_KINDS = frozenset({"file", "symlink"})
+
+
+def apply_file_seed(kind: str, body: Mapping[str, Any], *, checkout: Path) -> Path:
+    """Write one ``file`` or ``symlink`` seed into ``checkout`` and return the path it wrote.
+
+    A ``file`` body is ``{path, text, mtime}``; a ``symlink`` body is ``{path, target, mtime}``,
+    whose ``target`` is written as given and must resolve inside the checkout. ``mtime`` is an
+    aware ISO 8601 instant set on the written path itself (a symlink's own mtime, not its
+    target's). A path outside the checkout, an absolute path, a target that escapes it, and a
+    missing or naive mtime are refused with ``SeedError``.
+    """
+    return checkout

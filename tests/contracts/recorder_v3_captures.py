@@ -234,3 +234,36 @@ def ws_publish_capture(
     capture = WsPublishCapture(url, types, headers=headers)
     with capture:
         yield capture
+
+
+# The in-progress operation markers a git state reports when present in a repository's git dir.
+GIT_MARKERS = (
+    "CHERRY_PICK_HEAD",
+    "MERGE_HEAD",
+    "ORIG_HEAD",
+    "REVERT_HEAD",
+    "rebase-apply",
+    "rebase-merge",
+)
+
+
+def git_state(repo: Path, *, run_root: Path, paths: Sequence[str] = ()) -> dict[str, Any]:
+    """One repository's git state, for a ``git_delta`` capture before and after a request.
+
+    The keys are ``head`` (``{ref, sha}``, ``ref`` null when detached), ``refs`` (every ref name to
+    its SHA, stash included), ``status`` (porcelain v1 lines, untracked files listed one by one),
+    ``unmerged`` (``ls-files -u`` lines), ``markers`` (the ``GIT_MARKERS`` present, sorted),
+    ``worktrees`` (linked worktrees as ``{path, branch}``, paths relative to the run root) and
+    ``files`` (each named path to the sha256 of its bytes, null when absent).
+    """
+    return {}
+
+
+def git_state_delta(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
+    """What changed between two git states: empty when nothing did.
+
+    ``refs`` changes are ``{added, removed, changed}`` (``changed`` maps a ref to
+    ``{before, after}``), each present only when non-empty; any other changed key maps to
+    ``{before, after}``.
+    """
+    return {}

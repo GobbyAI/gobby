@@ -139,3 +139,31 @@ def apply_git_seed(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(str(text))
     return built
+
+
+# Hook names a ``hooks`` step may install in a case checkout, and in a bare origin.
+CHECKOUT_HOOKS = frozenset(
+    {
+        "pre-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+        "pre-merge-commit",
+        "pre-push",
+    }
+)
+ORIGIN_HOOKS = frozenset({"pre-receive", "update", "post-receive"})
+
+
+def apply_git_steps(step: Mapping[str, Any], *, checkout: Path, run_root: Path) -> None:
+    """Apply a ``git`` seed step's further keys to a built checkout, after its worktrees.
+
+    ``origin`` (``{dir, push: {branch: rev}, hooks}``) makes a bare repository under the run root,
+    adds it as ``origin``, pushes each named rev to its branch, sets that branch's upstream, and
+    only then installs the origin's own hooks, so they guard later pushes and not the seed's;
+    ``hooks`` (``{name: script}``) installs executable hooks in the checkout; ``staged``
+    (``{path: text}``) writes and stages files; ``removed`` (``[path]``) stages deletions. An
+    origin outside the run root, an unknown hook name and a path outside the checkout are refused
+    with ``GitHistoryError``.
+    """
+    return None

@@ -488,3 +488,85 @@ fn a_multipart_body_encodes_its_parts_in_order_under_one_boundary() {
         "the boundary was not lengthened past a part that holds it"
     );
 }
+
+/// `case` with `seed` in its key-order place after `request`.
+fn seeded_case(name: &str, seeds: Value) -> Value {
+    let mut object = case(name, "operator", &[])
+        .as_object()
+        .expect("case object")
+        .clone();
+    object.insert("seed".into(), seeds);
+    reorder_seed(object)
+}
+
+#[test]
+fn a_catalog_case_may_seed_files_and_symlinks_with_mtimes() {
+    // File and symlink seeds write into the case checkout (Python `recorder_v3_seeds.SEED_KINDS`).
+    let seeds = json!([
+        {"project": {}},
+        {"file": {"path": "plans/real.md", "text": "synthetic\n", "mtime": "2026-01-02T03:04:05+00:00"}},
+        {"symlink": {"path": "plans/link.md", "target": "real.md", "mtime": "2026-01-02T03:04:05+00:00"}}
+    ]);
+    let refusal = parse_case(&seeded_case("catalog_probe_files", seeds))
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        refusal.is_none(),
+        "the loader refused file and symlink seeds: {refusal:?}"
+    );
+}
+
+#[test]
+fn a_catalog_git_step_may_stage_remove_push_to_an_origin_and_install_hooks() {
+    // The git step's further keys (Python `corpus_v3.GIT_STEP_KEYS`).
+    let seeds = json!([
+        {"project": {}},
+        {
+            "git": "synthetic",
+            "staged": {"c.txt": "c\n"},
+            "removed": ["b.txt"],
+            "origin": {"dir": "origins/synthetic", "push": {"trunk": "trunk"}, "hooks": {}},
+            "hooks": {"pre-commit": "#!/bin/sh\nexit 1\n"}
+        }
+    ]);
+    let refusal = parse_case(&seeded_case("catalog_probe_git_steps", seeds))
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        refusal.is_none(),
+        "the loader refused the new git step keys: {refusal:?}"
+    );
+}
+
+#[test]
+fn a_catalog_case_may_name_the_git_delta_channel() {
+    // A git_delta effect names the repositories it snapshots (Python `corpus_v3.CHANNELS`).
+    let listed = case_with_side_effects(
+        "catalog_probe_git_delta",
+        json!([{"channel": "git_delta", "match": {"repos": ["checkout", "wt-side"]}}]),
+    );
+    let refusal = parse_case(&listed).err().map(|error| error.to_string());
+    assert!(
+        refusal.is_none(),
+        "the loader refused a git_delta side effect: {refusal:?}"
+    );
+    for (what, matched) in [
+        ("no repos", json!({})),
+        ("an empty list", json!({"repos": []})),
+        ("an absolute path", json!({"repos": ["/tmp/elsewhere"]})),
+        ("an escaping path", json!({"repos": ["../elsewhere"]})),
+        ("a non-list", json!({"repos": "checkout"})),
+    ] {
+        let unnamed = case_with_side_effects(
+            "catalog_probe_git_delta",
+            json!([{"channel": "git_delta", "match": matched}]),
+        );
+        let refusal = parse_case(&unnamed).err().map(|error| error.to_string());
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|text| text.contains("repos")),
+            "{what} loads: {refusal:?}"
+        );
+    }
+}
