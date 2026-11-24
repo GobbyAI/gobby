@@ -9,20 +9,36 @@
 //! control and passes under an echo by design. The three waiver and native-extension tests call
 //! `classify` alone, so they never reach `observe`. The two ranked-sequence tests cover the
 //! self-replay's token expansion: a `@seq:<n>@` token comes back as the integer text `<n>`, so a
-//! document-level `seq_rank` pointer replays as recorded.
+//! document-level `seq_rank` pointer replays as recorded. The large-body test sends a case through
+//! `observe` to a backend that keeps what it read: the backend must read the generated text, and the
+//! observed answer must hold the placeholder again. The slow late-frame test holds the hop's late
+//! write well past the driver's quiet window; the frame still precedes the peer's close, so it is
+//! part of the observation.
 
+use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use gobby_daemon::front_door::waivers::WaiverManifest;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
 
 use super::backend::WsHop;
 use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
+use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
-    Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
-    frame, no_waivers, observe, open_window, v3_case,
+    Case, DriverError, Observation, QUIET, Replay, TEXT_FIN, Transports, classify, expand_token,
+    expanded, frame, no_waivers, observe, open_window, v3_case,
 };
 
 /// Flips the first byte of each client chunk: a rewrite that keeps the length of the bytes.
@@ -196,6 +212,28 @@ async fn a_late_ws_frame_after_the_reply_is_observed_and_is_a_diff() {
 }
 
 #[tokio::test]
+async fn a_frame_the_peer_sends_before_its_close_is_observed_after_a_quiet_gap() {
+    // The hop holds its late write for five quiet windows after the stub's end of stream, and
+    // closes the client leg only after that write, so the frame is still part of the exchange.
+    let (_, case) = v3_case("ws_terminal_list.json");
+    let home = tempfile::tempdir().expect("home");
+    let mut transports = Transports::recorded();
+    transports.ws_hop = Some(WsHop {
+        late_reply: frame(TEXT_FIN, br#"{"type":"late"}"#, false),
+        late_delay: Some(QUIET * 5),
+        ..WsHop::default()
+    });
+    let observed = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect("observe");
+    assert_eq!(
+        observed.response.as_array().map(Vec::len),
+        Some(3),
+        "a frame sent before the peer's close is missed after {QUIET:?} of quiet"
+    );
+}
+
+#[tokio::test]
 async fn a_client_frame_sent_after_the_reply_is_refused() {
     // The client sends one more frame after the stub's reply. The front door forwards it, so the
     // backend's client leg is longer than the invocation and the replay must not match.
@@ -329,5 +367,87 @@ async fn a_document_seq_rank_pointer_self_replays() {
     assert!(
         matches!(replay, Ok(Replay::Match)),
         "a ranked sequence token self-replays: {replay:?}"
+    );
+}
+
+/// The length of the last request body a backend read, if any request reached it.
+type Received = Arc<Mutex<Option<usize>>>;
+
+/// An HTTP backend that reads each request's whole body, keeps its length, and answers the status
+/// and JSON body of `answer`.
+async fn reading_backend(answer: &Value) -> (SocketAddr, Received) {
+    let status = u16::try_from(answer["status"].as_u64().expect("answer status")).expect("u16");
+    let body = Bytes::from(serde_json::to_vec(&answer["body"]).expect("answer body"));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let addr = listener.local_addr().expect("backend addr");
+    let received = Received::default();
+    let kept = received.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (kept, body) = (kept.clone(), body.clone());
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let (kept, body) = (kept.clone(), body.clone());
+                    async move {
+                        let read = request.into_body().collect().await.map(|b| b.to_bytes());
+                        *kept.lock().expect("received") = read.ok().map(|bytes| bytes.len());
+                        let response = Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(Full::new(body))
+                            .expect("backend response");
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, received)
+}
+
+#[tokio::test]
+async fn a_large_body_case_sends_the_generated_text_and_observes_its_placeholder() {
+    // The backend answers the recording with its placeholder expanded, as the daemon echoes the
+    // text it stored, so the observation holds the placeholder only if `observe` contracts it.
+    let (_, case) = v3_case("tasks_http_create_large_body.json");
+    let window = open_window();
+    let request = case.request.clone().expect("a request");
+    let sent = serde_json::to_vec(&expand(request["body"].clone()))
+        .expect("serialize the expanded body")
+        .len();
+    let answer = expanded(expand(case.response.clone().expect("a response")), &window);
+    let (backend, received) = reading_backend(&answer).await;
+    let mut transports = Transports::recorded();
+    transports.http_backend = Some(backend);
+    let home = tempfile::tempdir().expect("home");
+
+    let observed = observe(&case, home.path(), &window, &transports)
+        .await
+        .expect("observe");
+    let read = *received.lock().expect("received");
+    let description = observed.response["body"]["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+
+    assert_eq!(
+        read,
+        Some(sent),
+        "the backend read {read:?} body bytes; the expanded request body is {sent} bytes"
+    );
+    assert!(
+        description == placeholder(LARGE_BODY_BYTES),
+        "the observed description is {} characters, not its placeholder",
+        description.len()
+    );
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "the large body case replays: {replay:?}"
     );
 }

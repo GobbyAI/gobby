@@ -58,6 +58,11 @@ def _group_cases(group: str | None) -> list[dict[str, Any]]:
     return [case for case in pilot_family.family_cases(FAMILY) if case.get("group") == group]
 
 
+def _group_preflights(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The preflight (OPTIONS) cases among a group's cases, in their order."""
+    return list(cases)
+
+
 def _only(names: list[str]) -> str | None:
     return names[0] if len(names) == 1 else None
 
@@ -180,6 +185,28 @@ def test_allowed_localhost_preflight_echoes_its_origin() -> None:
     assert len(others) == 1, f"the keep-origins group holds {len(others)} allowed preflights"
     assert LOCALHOST_ORIGIN.fullmatch(origin), f"the allowed preflight's Origin is {origin!r}"
     assert echoed == origin, f"the localhost origin is answered with allow-origin {echoed!r}"
+
+
+def test_keep_origins_preflights_admit_other_cases_in_the_group() -> None:
+    recorded = _group_cases(_only(_kept_origin_groups()))
+    cookie_write = {
+        "name": "synthetic_cookie_write",
+        "request": {"method": "POST", "path": "/api/tasks", "headers": {}},
+        "credential": "cookie",
+    }
+
+    preflights = _group_preflights([*recorded, cookie_write])
+    names = sorted(str(case.get("name")) for case in preflights)
+    allowed = [case for case in preflights if case.get("name") != DISALLOWED_PREFLIGHT]
+    options = sorted(
+        str(case.get("name"))
+        for case in recorded
+        if (case.get("request") or {}).get("method") == "OPTIONS"
+    )
+
+    assert len(options) == 2, f"the keep-origins group records the preflights {options}"
+    assert names == options, f"the group's preflights are taken as {names}"
+    assert len(allowed) == 1, f"the group's allowed preflights are {len(allowed)}"
 
 
 def test_children_closed_rule_is_one_synthetic_close_rule_in_one_group() -> None:

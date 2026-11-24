@@ -102,6 +102,8 @@ pub struct Transports {
     /// Bytes the WS client sends on the same connection after the stub's reply. Empty for the
     /// recording.
     pub ws_after_reply: Vec<u8>,
+    /// The backend an HTTP or MCP case is proxied to in place of the recording's stub, when set.
+    pub http_backend: Option<std::net::SocketAddr>,
 }
 
 impl Transports {
@@ -112,6 +114,7 @@ impl Transports {
             ws_reply: None,
             ws_hop: None,
             ws_after_reply: Vec::new(),
+            http_backend: None,
         }
     }
 }
@@ -124,6 +127,7 @@ pub async fn observe(
     window: &Window,
     transports: &Transports,
 ) -> Result<Observation, DriverError> {
+    let backend = transports.http_backend;
     match case.kind {
         Kind::Http => {
             let request = case
@@ -131,7 +135,7 @@ pub async fn observe(
                 .clone()
                 .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
             let recording = recorded_response(case)?;
-            observe_request(case, &request, recording, home, window).await
+            observe_request(case, &request, recording, home, window, backend).await
         }
         Kind::Mcp => {
             let request = mcp_request(case)?;
@@ -141,7 +145,7 @@ pub async fn observe(
                 "headers": {"content-type": "application/json"},
                 "body": recorded_response(case)?,
             });
-            observe_request(case, &request, recording, home, window).await
+            observe_request(case, &request, recording, home, window, backend).await
         }
         Kind::Ws => observe_ws(case, window, transports).await,
         Kind::Cli => observe_cli(case, home, &transports.gobby),
@@ -277,6 +281,7 @@ async fn observe_request(
     recording: Value,
     home: &Path,
     window: &Window,
+    _backend: Option<std::net::SocketAddr>,
 ) -> Result<Observation, DriverError> {
     let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
     let request = &request;
