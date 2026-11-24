@@ -51,10 +51,83 @@ fn expand_user(path: &Path) -> PathBuf {
     }
 }
 
-/// Python's non-strict `Path.resolve()` (`os.path.realpath(strict=False)`): the path is made
-/// absolute, then walked one component at a time. A `..` pops the prefix resolved so far, an
-/// existing prefix has its symlinks resolved, and a component that does not exist stays
-/// lexical.
+/// Python's non-strict `Path.resolve()`, which is `posixpath.realpath(strict=False)` on unix:
+/// the path is walked one component at a time from `/` or the working directory. A `..` pops
+/// the path resolved so far; a symlink (`lstat`) is replaced by its `readlink` target, an
+/// absolute one restarting at `/`; anything else, a missing component included, is kept as
+/// spelled. A link met again before its target is resolved is a loop and is kept as a path.
+///
+/// `fs::canonicalize` is not used: `realpath(3)` answers the on-disk case of a
+/// case-insensitive volume, where Python keeps the spelling it was given.
+#[cfg(unix)]
+pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    /// A component still to walk, or the marker that the link before it is fully resolved.
+    enum Part {
+        Name(OsString),
+        Resolved(PathBuf),
+    }
+    fn parts(path: &OsStr) -> impl DoubleEndedIterator<Item = Part> + '_ {
+        path.as_bytes()
+            .split(|byte| *byte == b'/')
+            .map(|name| Part::Name(OsStr::from_bytes(name).to_owned()))
+    }
+
+    let mut rest: Vec<Part> = parts(path.as_os_str()).rev().collect();
+    let mut resolved = if path.has_root() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    };
+    // A link's resolved target, or `None` while its target is still being walked.
+    let mut seen: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    while let Some(part) = rest.pop() {
+        let name = match part {
+            Part::Resolved(link) => {
+                seen.insert(link, Some(resolved.clone()));
+                continue;
+            }
+            Part::Name(name) => name,
+        };
+        if name.is_empty() || name == "." {
+            continue;
+        }
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&name);
+        let is_link = std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if !is_link {
+            resolved = candidate;
+            continue;
+        }
+        if let Some(known) = seen.get(&candidate) {
+            resolved = known.clone().unwrap_or(candidate);
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(&candidate) else {
+            resolved = candidate;
+            continue;
+        };
+        if target.has_root() {
+            resolved = PathBuf::from("/");
+        }
+        seen.insert(candidate.clone(), None);
+        rest.push(Part::Resolved(candidate));
+        rest.extend(parts(target.as_os_str()).rev());
+    }
+    resolved
+}
+
+/// Python's `ntpath.realpath(strict=False)` resolves through the final-path API, which does
+/// answer the on-disk spelling, so each existing prefix is canonicalized and a missing tail is
+/// kept as spelled. Compile-checked only (ruling 31).
+#[cfg(not(unix))]
 pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut resolved = PathBuf::new();
@@ -87,7 +160,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     disk.unwrap_or(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(unix, windows)))]
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
