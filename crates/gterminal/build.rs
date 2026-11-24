@@ -153,9 +153,9 @@ fn main() {
             ),
             None => panic!(
                 "zig build for vendored libghostty-vt failed: {status}. No local Zig package \
-                 dir holds every non-lazy pin, so Zig fetched them: {}. Run \
-                 scripts/build_vendored_libghostty_vt.sh to fill one, or set \
-                 LIBGHOSTTY_VT_ZIG_SYSTEM_DIR to a complete Zig package dir.",
+                 dir holds every non-lazy pin ({}), so this build had to fetch; if the error \
+                 above is a fetch failure, run scripts/build_vendored_libghostty_vt.sh to fill \
+                 one, or set LIBGHOSTTY_VT_ZIG_SYSTEM_DIR to a complete Zig package dir.",
                 missing_pins_report(&vendored_dir)
             ),
         }
