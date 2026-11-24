@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[path = "build_zig.rs"]
@@ -33,6 +33,25 @@ fn env_bool(name: &str) -> Option<bool> {
     }
 }
 
+/// Each local Zig package dir the vt-engine build could use, with the
+/// non-lazy pins it lacks.
+fn missing_pins_report(vendored_dir: &Path) -> String {
+    let manifest = vendored_dir.join("build.zig.zon");
+    let global_cache = build_zig::zig_global_cache_dir(|name| env::var_os(name), cfg!(windows));
+    build_zig::package_dir_candidates(vendored_dir, global_cache.as_deref())
+        .iter()
+        .map(|candidate| {
+            let missing = build_zig::missing_pins(&manifest, candidate);
+            if candidate.is_dir() {
+                format!("{} lacks {}", candidate.display(), missing.join(", "))
+            } else {
+                format!("{} does not exist", candidate.display())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_zig.rs");
@@ -56,6 +75,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GTERM_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=ZIG");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    for zig_cache_var in [
+        "ZIG_GLOBAL_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "HOME",
+        "LOCALAPPDATA",
+    ] {
+        println!("cargo:rerun-if-env-changed={zig_cache_var}");
+    }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let vendored_dir = manifest_dir.join("vendor/libghostty-vt");
@@ -98,7 +125,13 @@ fn main() {
         .arg(out_dir.join("zig-cache"))
         .arg("--global-cache-dir")
         .arg(out_dir.join("zig-global-cache"));
-    if let Ok(system_dir) = env::var("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR") {
+    // A package dir that holds every non-lazy pin builds offline: the one
+    // LIBGHOSTTY_VT_ZIG_SYSTEM_DIR names, else the vendored or machine one.
+    // Both defaults are only read. With none, Zig fetches as before.
+    let system_dir = env::var_os("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR")
+        .map(PathBuf::from)
+        .or_else(|| build_zig::default_system_dir(&vendored_dir));
+    if let Some(system_dir) = &system_dir {
         command.arg("--system").arg(system_dir);
     }
 
@@ -112,10 +145,21 @@ fn main() {
         }
         Err(err) => panic!("failed to execute zig build for vendored libghostty-vt: {err}"),
     };
-    assert!(
-        status.success(),
-        "zig build for vendored libghostty-vt failed: {status}"
-    );
+    if !status.success() {
+        match &system_dir {
+            Some(system_dir) => panic!(
+                "zig build for vendored libghostty-vt failed: {status} (--system {})",
+                system_dir.display()
+            ),
+            None => panic!(
+                "zig build for vendored libghostty-vt failed: {status}. No local Zig package \
+                 dir holds every non-lazy pin, so Zig fetched them: {}. Run \
+                 scripts/build_vendored_libghostty_vt.sh to fill one, or set \
+                 LIBGHOSTTY_VT_ZIG_SYSTEM_DIR to a complete Zig package dir.",
+                missing_pins_report(&vendored_dir)
+            ),
+        }
+    }
 
     // The installed archive is a Cargo-owned artifact, so cached build-script
     // output never names a source checkout that may be deleted.

@@ -143,3 +143,21 @@ test-group = 'harness-full-daemon'
 # so they join the serial database group with the other DB-backed suites.
 filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
+
+# The daemon suites run gterm and the gdaemon fixture examples. Build them before
+# any test's timeout starts. Two cargo invocations, because one build of both
+# packages would unify their features and rebuild each against the other's set.
+[scripts.setup.gdaemon-test-gterm]
+command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", "--bin", "gterm"]
+
+[scripts.setup.gdaemon-test-prereqs]
+command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture"]
+
+[[profile.default.scripts]]
+filter = '''package(gobby-daemon) & binary(suite) & (
+    test(/^full_daemon::/) |
+    test(/^loopback_network::/) |
+    test(/^startup_no_worker::/) |
+    test(/^lifecycle::/)
+)'''
+setup = ['gdaemon-test-gterm', 'gdaemon-test-prereqs']
