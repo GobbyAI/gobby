@@ -9,6 +9,11 @@
 //!
 //! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
 //! either leg come from the recording, as they do for an HTTP observation.
+//!
+//! The sealed run mirrors the Python recorder's sandbox layout: a temporary root holding `home`
+//! and `cwd`, with the CLI started in `cwd`. Its stdout and stderr come back with that root, its
+//! home and cwd, the daemon's port, and the ids, timestamps and SHAs they print aliased
+//! (`text_alias`), as the recorder aliases them, so the recording and the run compare equal.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +23,7 @@ use serde_json::json;
 use super::corpus::Case;
 use super::differential::Observation;
 use super::normalize::Window;
+use super::text_alias::{alias_response, run_text};
 use super::{
     DriverError, Transports, expanded, recorded_response, self_db_delta, self_side_effects, shape,
     text_list,
@@ -101,21 +107,37 @@ fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value
     let stdin = invocation["stdin"].as_str().map(str::to_owned);
     let (host, port) = daemon_endpoint(url)?;
     let binary = resolved_binary(binary)?;
-    let home = tempfile::Builder::new()
-        .prefix("gobby-cli-home-")
+    let sandbox = tempfile::Builder::new()
+        .prefix("gobby-cli-sandbox-")
         .tempdir()
         .map_err(DriverError::Io)?;
+    let root = sandbox.path().canonicalize().map_err(DriverError::Io)?;
+    let home = root.join("home");
+    let cwd = root.join("cwd");
+    for directory in [&home, &cwd] {
+        std::fs::create_dir(directory).map_err(DriverError::Io)?;
+    }
     std::fs::write(
-        home.path().join("bootstrap.yaml"),
+        home.join("bootstrap.yaml"),
         format!("bind_host: {host}\ndaemon_port: {port}\n"),
     )
     .map_err(DriverError::Io)?;
+    let run = run_text(
+        &json!({
+            "sandbox": root.to_string_lossy(),
+            "home": home.to_string_lossy(),
+            "cwd": cwd.to_string_lossy(),
+        }),
+        &json!({"daemon": port}),
+    )
+    .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let mut command = Command::new(&binary);
     command
         .args(&argv)
         .env_clear()
-        .env("HOME", home.path())
-        .env("GOBBY_HOME", home.path())
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("GOBBY_HOME", &home)
         .env("GOBBY_DAEMON_URL", url)
         .env("PATH", CLI_PATH)
         .stdin(if stdin.is_some() {
@@ -130,9 +152,10 @@ fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value
         std::io::Write::write_all(&mut pipe, text.as_bytes()).map_err(DriverError::Io)?;
     }
     let output = child.wait_with_output().map_err(DriverError::Io)?;
-    Ok(json!({
+    let response = json!({
         "exit": output.status.code().unwrap_or(-1),
         "stdout": String::from_utf8_lossy(&output.stdout),
         "stderr": String::from_utf8_lossy(&output.stderr),
-    }))
+    });
+    Ok(alias_response(&response, &run))
 }

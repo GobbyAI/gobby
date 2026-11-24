@@ -76,9 +76,11 @@ async fn a_cli_case_runs_in_a_sealed_home_bound_to_its_daemon_url() {
         .expect("the probe's stdout is text")
         .to_owned();
 
+    // The observer aliases the run's roots and the daemon's port in CLI output, so the URL names
+    // exactly the replay's daemon port and the homes are exactly the sealed run's own home.
     assert_eq!(
         reported(&stdout, "url="),
-        Some(target_url().as_str()),
+        Some("http://127.0.0.1:@port:daemon@"),
         "the CLI does not get the replay's daemon URL as GOBBY_DAEMON_URL:\n{stdout}"
     );
     let bootstrap: Vec<&str> = stdout
@@ -91,22 +93,26 @@ async fn a_cli_case_runs_in_a_sealed_home_bound_to_its_daemon_url() {
     );
     assert!(
         bootstrap.contains(&"bind_host: 127.0.0.1")
-            && bootstrap.contains(&format!("daemon_port: {TARGET_PORT}").as_str()),
+            && bootstrap.contains(&"daemon_port: @port:daemon@"),
         "the sealed bootstrap.yaml is not bound to the replay's daemon:\n{stdout}"
     );
     assert!(
         !stdout.contains(DEFAULT_DAEMON_PORT),
         "the CLI's environment names the default daemon port:\n{stdout}"
     );
-    let home = reported(&stdout, "home=").unwrap_or_default();
+    assert_eq!(
+        reported(&stdout, "home="),
+        Some("@root:home@"),
+        "the CLI does not run in the sealed home of its own run:\n{stdout}"
+    );
     assert_eq!(
         reported(&stdout, "gobby_home="),
-        Some(home),
+        Some("@root:home@"),
         "HOME and GOBBY_HOME differ:\n{stdout}"
     );
     assert!(
-        !home.is_empty() && Path::new(home) != shared.path(),
-        "the CLI does not run in a home of its own:\n{stdout}"
+        !stdout.contains(&shared.path().display().to_string()),
+        "the CLI runs in the shared home:\n{stdout}"
     );
 }
 

@@ -10,10 +10,16 @@
 //! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), and declared ports
 //! become `@port:<name>@`. The UUID, SHA, timestamp and port passes match only where no ASCII
 //! letter or digit directly precedes or follows the span.
+//!
+//! Each pass scans left to right and never backtracks: at each position it reads the longest span
+//! of its shape, and a span whose boundary check or validation fails stays literal while the scan
+//! moves on by one byte. Every span starts with an ASCII byte, so the scan only ever splits text
+//! at a character boundary, and it aliases the same spans the Python scan does.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// A run's roots or ports break the declaration rules. The message names the entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,36 +40,393 @@ pub struct RunText {
     pub ports: Vec<(String, u16)>,
 }
 
+const UUID_LENGTH: usize = 36;
+const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
+const SHA_LENGTHS: [usize; 2] = [40, 64];
+const MAX_FRACTION_DIGITS: usize = 6;
+const MICROS: i64 = 1_000_000;
+/// Each field of `YYYY-MM-DD?HH:MM:SS`: its offset, its width, and the separators that may
+/// follow it.
+const TIMESTAMP_FIELDS: [(usize, usize, &[u8]); 6] = [
+    (0, 4, b"-"),
+    (5, 2, b"-"),
+    (8, 2, b"T "),
+    (11, 2, b":"),
+    (14, 2, b":"),
+    (17, 2, b""),
+];
+
+fn refused(detail: String) -> TextAliasError {
+    TextAliasError(detail)
+}
+
+fn check_name(kind: &str, name: &str) -> Result<(), TextAliasError> {
+    let mut bytes = name.bytes();
+    let head = bytes.next().is_some_and(|b| b.is_ascii_lowercase());
+    let tail = bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if head && tail {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "run {kind} name {name:?} is not a token name"
+        )))
+    }
+}
+
 /// Validate a run's declared roots (`{name: absolute path}`) and ports (`{name: 1..=65535}`).
 /// A name must be a token name (`[a-z][a-z0-9_]*`); a root must be absolute, not `/` and not end
 /// with `/`; no two names may share a root or a port.
 pub fn run_text(roots: &Value, ports: &Value) -> Result<RunText, TextAliasError> {
     let roots = roots
         .as_object()
-        .ok_or_else(|| TextAliasError(format!("roots {roots} are not an object")))?
-        .iter()
-        .map(|(name, path)| (name.clone(), path.as_str().unwrap_or_default().to_owned()))
-        .collect();
+        .ok_or_else(|| refused(format!("roots {roots} are not an object")))?;
     let ports = ports
         .as_object()
-        .ok_or_else(|| TextAliasError(format!("ports {ports} are not an object")))?
+        .ok_or_else(|| refused(format!("ports {ports} are not an object")))?;
+    let mut run = RunText::default();
+    let mut root_owner: HashMap<&str, &str> = HashMap::new();
+    for (name, path) in roots {
+        check_name("root", name)?;
+        let path = path
+            .as_str()
+            .filter(|path| path.starts_with('/'))
+            .ok_or_else(|| refused(format!("run root {name} ({path}) must be an absolute path")))?;
+        if path == "/" {
+            return Err(refused(format!(
+                "run root {name} names the filesystem root"
+            )));
+        }
+        if path.ends_with('/') {
+            return Err(refused(format!(
+                "run root {name} ({path:?}) ends with a slash"
+            )));
+        }
+        if let Some(owner) = root_owner.insert(path, name) {
+            return Err(refused(format!(
+                "run roots {owner} and {name} share the root {path:?}"
+            )));
+        }
+        run.roots.push((name.clone(), path.to_owned()));
+    }
+    let mut port_owner: HashMap<u16, &str> = HashMap::new();
+    for (name, port) in ports {
+        check_name("port", name)?;
+        let number = port
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| {
+                refused(format!(
+                    "run port {name} ({port}) is not a port from 1 to 65535"
+                ))
+            })?;
+        if let Some(owner) = port_owner.insert(number, name) {
+            return Err(refused(format!(
+                "run ports {owner} and {name} share the port {number}"
+            )));
+        }
+        run.ports.push((name.clone(), number));
+    }
+    Ok(run)
+}
+
+/// One span of a unit's text: literal text later passes still scan, a finished alias, or a
+/// timestamp's instant (microseconds since the epoch) waiting for its rank.
+enum Piece {
+    Text(String),
+    Alias(String),
+    Stamp(i64),
+}
+
+type Unit = Vec<Piece>;
+
+/// The byte at `index`, or 0 (no class's member) past either end.
+fn at(text: &[u8], index: usize) -> u8 {
+    text.get(index).copied().unwrap_or(0)
+}
+
+/// The byte before `index`, or 0 at the start.
+fn before(text: &[u8], index: usize) -> u8 {
+    index.checked_sub(1).map_or(0, |prev| at(text, prev))
+}
+
+fn is_hex(byte: u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+}
+
+fn is_path_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+}
+
+fn bounded(text: &[u8], start: usize, end: usize) -> bool {
+    !before(text, start).is_ascii_alphanumeric() && !at(text, end).is_ascii_alphanumeric()
+}
+
+/// A pass's matcher: the end of the span it finds at an index of a literal piece, and the piece
+/// that replaces the span.
+type Matcher<'a> = dyn FnMut(&[u8], usize) -> Option<(usize, Piece)> + 'a;
+
+/// Replace each span `matcher` finds in the literal pieces; finished pieces pass through.
+fn scan(units: Vec<Unit>, matcher: &mut Matcher<'_>) -> Vec<Unit> {
+    let mut scanned = Vec::with_capacity(units.len());
+    for pieces in units {
+        let mut out = Vec::new();
+        for piece in pieces {
+            let Piece::Text(text) = piece else {
+                out.push(piece);
+                continue;
+            };
+            let bytes = text.as_bytes();
+            let (mut start, mut index) = (0, 0);
+            while index < bytes.len() {
+                match matcher(bytes, index) {
+                    None => index += 1,
+                    Some((end, alias)) => {
+                        if index > start {
+                            out.push(Piece::Text(text[start..index].to_owned()));
+                        }
+                        out.push(alias);
+                        start = end;
+                        index = end;
+                    }
+                }
+            }
+            if start < bytes.len() {
+                out.push(Piece::Text(text[start..].to_owned()));
+            }
+        }
+        scanned.push(out);
+    }
+    scanned
+}
+
+fn numbered(kind: &str, seen: &mut HashMap<Vec<u8>, usize>, value: &[u8]) -> Piece {
+    let next = seen.len() + 1;
+    let number = *seen.entry(value.to_vec()).or_insert(next);
+    Piece::Alias(format!("@{kind}:{number}@"))
+}
+
+fn root_at(text: &[u8], index: usize, path: &[u8]) -> Option<usize> {
+    let end = index + path.len();
+    let found = text.get(index..end) == Some(path);
+    (found && !is_path_char(before(text, index)) && !is_path_char(at(text, end))).then_some(end)
+}
+
+fn uuid_at(text: &[u8], index: usize) -> Option<usize> {
+    let end = index + UUID_LENGTH;
+    let span = text.get(index..end)?;
+    let shaped = span.iter().enumerate().all(|(offset, &byte)| {
+        if UUID_DASHES.contains(&offset) {
+            byte == b'-'
+        } else {
+            is_hex(byte)
+        }
+    });
+    (shaped && bounded(text, index, end)).then_some(end)
+}
+
+fn sha_at(text: &[u8], index: usize) -> Option<usize> {
+    if before(text, index).is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut end = index;
+    while is_hex(at(text, end)) {
+        end += 1;
+    }
+    (SHA_LENGTHS.contains(&(end - index)) && !at(text, end).is_ascii_alphanumeric()).then_some(end)
+}
+
+fn digits(text: &[u8], index: usize, count: usize) -> Option<i64> {
+    let span = text.get(index..index + count)?;
+    span.iter().try_fold(0_i64, |value, &byte| {
+        byte.is_ascii_digit()
+            .then(|| value * 10 + i64::from(byte - b'0'))
+    })
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The timestamp that starts at `index`: its end and its instant.
+fn timestamp_at(text: &[u8], index: usize) -> Option<(usize, i64)> {
+    if before(text, index).is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut fields = [0_i64; 6];
+    for (slot, (offset, width, separators)) in fields.iter_mut().zip(TIMESTAMP_FIELDS) {
+        *slot = digits(text, index + offset, width)?;
+        if !separators.is_empty() && !separators.contains(&at(text, index + offset + width)) {
+            return None;
+        }
+    }
+    let [year, month, day, hour, minute, second] = fields;
+    let mut end = index + 19;
+    let mut micros = 0_i64;
+    if at(text, end) == b'.' && at(text, end + 1).is_ascii_digit() {
+        let mut count = 0;
+        while count < MAX_FRACTION_DIGITS && at(text, end + 1 + count).is_ascii_digit() {
+            count += 1;
+        }
+        let fraction = digits(text, end + 1, count)?;
+        let scale = 10_i64.pow(u32::try_from(MAX_FRACTION_DIGITS - count).ok()?);
+        micros = fraction * scale;
+        end += 1 + count;
+    }
+    let mut offset_seconds = 0_i64;
+    let sign = at(text, end);
+    if sign == b'Z' {
+        end += 1;
+    } else if matches!(sign, b'+' | b'-')
+        && at(text, end + 3) == b':'
+        && let (Some(hours), Some(minutes)) = (digits(text, end + 1, 2), digits(text, end + 4, 2))
+    {
+        if hours >= 24 || minutes >= 60 {
+            return None;
+        }
+        let direction = if sign == b'+' { 1 } else { -1 };
+        offset_seconds = direction * (hours * 3600 + minutes * 60);
+        end += 6;
+    }
+    if at(text, end).is_ascii_alphanumeric() {
+        return None;
+    }
+    if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    if hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
+    Some((end, (seconds - offset_seconds) * MICROS + micros))
+}
+
+fn port_at<'a>(
+    text: &[u8],
+    index: usize,
+    names: &'a HashMap<String, &str>,
+) -> Option<(usize, &'a str)> {
+    if before(text, index).is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut end = index;
+    while at(text, end).is_ascii_digit() {
+        end += 1;
+    }
+    let digits = std::str::from_utf8(&text[index..end]).ok()?;
+    let name = names.get(digits)?;
+    (!at(text, end).is_ascii_alphanumeric()).then_some((end, *name))
+}
+
+/// Each timestamp replaced by its dense rank among the unit's instants.
+fn ranked(units: Vec<Unit>) -> Vec<Unit> {
+    let instants: BTreeSet<i64> = units
         .iter()
-        .map(|(name, port)| {
-            let number = port.as_u64().and_then(|n| u16::try_from(n).ok());
-            (name.clone(), number.unwrap_or_default())
+        .flatten()
+        .filter_map(|piece| match piece {
+            Piece::Stamp(instant) => Some(*instant),
+            _ => None,
         })
         .collect();
-    Ok(RunText { roots, ports })
+    let ranks: BTreeMap<i64, usize> = instants.into_iter().zip(1..).collect();
+    units
+        .into_iter()
+        .map(|pieces| {
+            pieces
+                .into_iter()
+                .map(|piece| match piece {
+                    Piece::Stamp(instant) => Piece::Alias(format!("@ts:{}@", ranks[&instant])),
+                    other => other,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn joined(pieces: Unit) -> String {
+    pieces
+        .into_iter()
+        .map(|piece| match piece {
+            Piece::Text(text) | Piece::Alias(text) => text,
+            Piece::Stamp(instant) => unreachable!("the timestamp at {instant} was ranked"),
+        })
+        .collect()
 }
 
 /// Alias one unit's texts, in order, with one set of counters and ranks.
 pub fn alias_texts(texts: &[String], run: &RunText) -> Vec<String> {
-    let _declared = run.roots.len() + run.ports.len();
-    texts.to_vec()
+    let mut units: Vec<Unit> = texts
+        .iter()
+        .map(|text| {
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![Piece::Text(text.clone())]
+            }
+        })
+        .collect();
+    let mut roots: Vec<&(String, String)> = run.roots.iter().collect();
+    roots.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    for (name, path) in roots {
+        let token = format!("@root:{name}@");
+        units = scan(units, &mut |text, index| {
+            root_at(text, index, path.as_bytes()).map(|end| (end, Piece::Alias(token.clone())))
+        });
+    }
+    let mut uuids = HashMap::new();
+    units = scan(units, &mut |text, index| {
+        uuid_at(text, index).map(|end| (end, numbered("uuid", &mut uuids, &text[index..end])))
+    });
+    let mut shas = HashMap::new();
+    units = scan(units, &mut |text, index| {
+        sha_at(text, index).map(|end| (end, numbered("sha", &mut shas, &text[index..end])))
+    });
+    units = ranked(scan(units, &mut |text, index| {
+        timestamp_at(text, index).map(|(end, instant)| (end, Piece::Stamp(instant)))
+    }));
+    let names: HashMap<String, &str> = run
+        .ports
+        .iter()
+        .map(|(name, port)| (port.to_string(), name.as_str()))
+        .collect();
+    units = scan(units, &mut |text, index| {
+        port_at(text, index, &names)
+            .map(|(end, name)| (end, Piece::Alias(format!("@port:{name}@"))))
+    });
+    units.into_iter().map(joined).collect()
 }
 
 /// Alias a CLI response's stdout then stderr as one unit; its exit code is kept.
 pub fn alias_response(response: &Value, run: &RunText) -> Value {
-    let _declared = run.roots.len() + run.ports.len();
-    response.clone()
+    let Some(object) = response.as_object() else {
+        return response.clone();
+    };
+    let keys: Vec<&str> = ["stdout", "stderr"]
+        .into_iter()
+        .filter(|key| object.get(*key).is_some_and(Value::is_string))
+        .collect();
+    let texts: Vec<String> = keys
+        .iter()
+        .filter_map(|key| object[*key].as_str().map(str::to_owned))
+        .collect();
+    let mut aliased: Map<String, Value> = object.clone();
+    for (key, text) in keys.into_iter().zip(alias_texts(&texts, run)) {
+        aliased.insert(key.to_owned(), Value::String(text));
+    }
+    Value::Object(aliased)
 }

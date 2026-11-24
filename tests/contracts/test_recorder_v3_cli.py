@@ -300,8 +300,10 @@ def test_the_recorder_sends_a_cli_case_in_its_familys_sealed_home(
     home = tmp_path.resolve() / "cli" / "cli_probe" / "home"
     assert response["exit"] == 3, response
     assert _lines(response["stdout"], "stdin=") == ["typed"]
-    assert _lines(response["stdout"], "home=") == [str(home)]
-    assert _lines(response["stdout"], "url=") == [FAMILY_DAEMON_URL]
+    # The recorder aliases the sandbox's roots and ports in CLI output, so the printed home is
+    # exactly the family home and the URL names exactly the family daemon's port.
+    assert _lines(response["stdout"], "home=") == ["@root:home@"]
+    assert _lines(response["stdout"], "url=") == ["http://127.0.0.1:@port:daemon@"]
     bootstrap = load_bootstrap(str(home / "bootstrap.yaml"), resolve_database_url=True)
     assert (bootstrap.database_url, bootstrap.daemon_port) == (run.url, 61234)
     assert bootstrap.websocket_port == 61235

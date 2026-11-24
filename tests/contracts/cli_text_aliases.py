@@ -28,6 +28,10 @@ The passes run in this order, and a later pass never scans the text an earlier p
 Passes 2 to 5 match only where no ASCII letter or digit directly precedes or follows the span.
 Uppercase UUIDs and SHAs, short SHAs and every undeclared number stay literal.
 
+Each pass scans left to right and never backtracks: at each position it reads the longest span
+of its shape, and a span whose boundary check or validation fails stays literal while the scan
+moves on by one character. The Rust port scans the same way, so both alias the same spans.
+
 A run's declarations are refused when a name is not a token name (``[a-z][a-z0-9_]*``), a root
 is not absolute, is ``/`` or ends with ``/``, two names share a root or a port, or a port is not
 an integer from 1 to 65535.
@@ -35,7 +39,9 @@ an integer from 1 to 65535.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import re
+import string
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,19 +58,284 @@ class RunText:
     ports: tuple[tuple[str, int], ...] = ()
 
 
+@dataclass(frozen=True)
+class _Alias:
+    """A finished alias token; no later pass scans it."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class _Stamp:
+    """A timestamp's instant in microseconds since the epoch, ranked once the unit is scanned."""
+
+    instant: int
+
+
+type _Piece = str | _Alias | _Stamp
+type _Matcher = Callable[[str, int], tuple[int, _Alias | _Stamp] | None]
+
+_TOKEN_NAME = re.compile(r"[a-z][a-z0-9_]*")
+_HEX = frozenset("0123456789abcdef")
+_DIGITS = frozenset(string.digits)
+_PATH_CHARS = frozenset(string.ascii_letters + string.digits + "._-")
+_UUID_LENGTH = 36
+_UUID_DASHES = frozenset({8, 13, 18, 23})
+_SHA_LENGTHS = frozenset({40, 64})
+_MAX_FRACTION_DIGITS = 6
+_MICROS = 1_000_000
+
+
+def _check_name(kind: str, name: object) -> None:
+    if not isinstance(name, str) or _TOKEN_NAME.fullmatch(name) is None:
+        raise TextAliasError(f"run {kind} name {name!r} is not a token name")
+
+
 def run_text(roots: Mapping[str, Any], ports: Mapping[str, Any]) -> RunText:
     """Validate a run's declared roots and ports and return them as a ``RunText``."""
+    root_owner: dict[str, str] = {}
+    for name, path in roots.items():
+        _check_name("root", name)
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise TextAliasError(f"run root {name} ({path!r}) must be an absolute path")
+        if path == "/":
+            raise TextAliasError(f"run root {name} names the filesystem root")
+        if path.endswith("/"):
+            raise TextAliasError(f"run root {name} ({path!r}) ends with a slash")
+        if path in root_owner:
+            raise TextAliasError(f"run roots {root_owner[path]} and {name} share the root {path!r}")
+        root_owner[path] = name
+    port_owner: dict[int, str] = {}
+    for name, port in ports.items():
+        _check_name("port", name)
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise TextAliasError(f"run port {name} ({port!r}) is not a port from 1 to 65535")
+        if port in port_owner:
+            raise TextAliasError(f"run ports {port_owner[port]} and {name} share the port {port}")
+        port_owner[port] = name
     return RunText(
-        roots=tuple((str(name), str(path)) for name, path in roots.items()),
-        ports=tuple((str(name), int(port)) for name, port in ports.items()),
+        roots=tuple((name, path) for path, name in root_owner.items()),
+        ports=tuple((name, port) for port, name in port_owner.items()),
     )
+
+
+def _char(text: str, index: int) -> str:
+    return text[index] if 0 <= index < len(text) else ""
+
+
+def _alnum(char: str) -> bool:
+    return char.isascii() and char.isalnum()
+
+
+def _scan(pieces: list[_Piece], match: _Matcher) -> list[_Piece]:
+    """Replace each span ``match`` finds in the literal pieces; finished pieces pass through."""
+    scanned: list[_Piece] = []
+    for piece in pieces:
+        if not isinstance(piece, str):
+            scanned.append(piece)
+            continue
+        start = index = 0
+        while index < len(piece):
+            found = match(piece, index)
+            if found is None:
+                index += 1
+                continue
+            end, alias = found
+            if index > start:
+                scanned.append(piece[start:index])
+            scanned.append(alias)
+            start = index = end
+        if start < len(piece):
+            scanned.append(piece[start:])
+    return scanned
+
+
+def _root_matcher(name: str, path: str) -> _Matcher:
+    alias = _Alias(f"@root:{name}@")
+
+    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+        end = index + len(path)
+        if not text.startswith(path, index):
+            return None
+        if _char(text, index - 1) in _PATH_CHARS or _char(text, end) in _PATH_CHARS:
+            return None
+        return end, alias
+
+    return match
+
+
+def _numbered(kind: str, seen: dict[str, int], value: str) -> _Alias:
+    number = seen.setdefault(value, len(seen) + 1)
+    return _Alias(f"@{kind}:{number}@")
+
+
+def _uuid_matcher(seen: dict[str, int]) -> _Matcher:
+    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+        end = index + _UUID_LENGTH
+        span = text[index:end]
+        if len(span) != _UUID_LENGTH:
+            return None
+        for offset, char in enumerate(span):
+            dash = offset in _UUID_DASHES
+            if (dash and char != "-") or (not dash and char not in _HEX):
+                return None
+        if _alnum(_char(text, index - 1)) or _alnum(_char(text, end)):
+            return None
+        return end, _numbered("uuid", seen, span)
+
+    return match
+
+
+def _sha_matcher(seen: dict[str, int]) -> _Matcher:
+    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+        if _alnum(_char(text, index - 1)):
+            return None
+        end = index
+        while _char(text, end) in _HEX:
+            end += 1
+        if end - index not in _SHA_LENGTHS or _alnum(_char(text, end)):
+            return None
+        return end, _numbered("sha", seen, text[index:end])
+
+    return match
+
+
+def _digits(text: str, index: int, count: int) -> int | None:
+    span = text[index : index + count]
+    if len(span) != count or any(char not in _DIGITS for char in span):
+        return None
+    return int(span)
+
+
+def _days_from_civil(year: int, month: int, day: int) -> int:
+    """Days from 1970-01-01 to a proleptic Gregorian date."""
+    shifted = year - 1 if month <= 2 else year
+    era = shifted // 400
+    year_of_era = shifted - era * 400
+    day_of_year = (153 * ((month + 9) % 12) + 2) // 5 + day - 1
+    day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+
+
+def _days_in_month(year: int, month: int) -> int:
+    if month == 2:
+        leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+        return 29 if leap else 28
+    return 30 if month in (4, 6, 9, 11) else 31
+
+
+# Each field of YYYY-MM-DD?HH:MM:SS: its offset, its width, and the separator that follows it.
+_TIMESTAMP_FIELDS = (
+    (0, 4, "-"),
+    (5, 2, "-"),
+    (8, 2, "T "),
+    (11, 2, ":"),
+    (14, 2, ":"),
+    (17, 2, ""),
+)
+
+
+def _timestamp(text: str, index: int) -> tuple[int, _Stamp] | None:
+    """The timestamp that starts at ``index``: its end and its instant, or None."""
+    if _alnum(_char(text, index - 1)):
+        return None
+    fields: list[int] = []
+    for offset, width, separators in _TIMESTAMP_FIELDS:
+        value = _digits(text, index + offset, width)
+        if value is None:
+            return None
+        if separators and _char(text, index + offset + width) not in tuple(separators):
+            return None
+        fields.append(value)
+    year, month, day, hour, minute, second = fields
+    end = index + 19
+    micros = 0
+    if _char(text, end) == "." and _char(text, end + 1) in _DIGITS:
+        count = 0
+        while count < _MAX_FRACTION_DIGITS and _char(text, end + 1 + count) in _DIGITS:
+            count += 1
+        micros = int(text[end + 1 : end + 1 + count].ljust(_MAX_FRACTION_DIGITS, "0"))
+        end += 1 + count
+    offset_seconds = 0
+    sign = _char(text, end)
+    if sign == "Z":
+        end += 1
+    elif sign in ("+", "-") and _char(text, end + 3) == ":":
+        offset_hours = _digits(text, end + 1, 2)
+        offset_minutes = _digits(text, end + 4, 2)
+        if offset_hours is not None and offset_minutes is not None:
+            if offset_hours >= 24 or offset_minutes >= 60:
+                return None
+            direction = 1 if sign == "+" else -1
+            offset_seconds = direction * (offset_hours * 3600 + offset_minutes * 60)
+            end += 6
+    if _alnum(_char(text, end)):
+        return None
+    if not 1 <= month <= 12 or not 1 <= day <= _days_in_month(year, month):
+        return None
+    if hour >= 24 or minute >= 60 or second >= 60:
+        return None
+    seconds = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    return end, _Stamp((seconds - offset_seconds) * _MICROS + micros)
+
+
+def _port_matcher(names: Mapping[str, str]) -> _Matcher:
+    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+        if _alnum(_char(text, index - 1)):
+            return None
+        end = index
+        while _char(text, end) in _DIGITS:
+            end += 1
+        name = names.get(text[index:end])
+        if name is None or _alnum(_char(text, end)):
+            return None
+        return end, _Alias(f"@port:{name}@")
+
+    return match
+
+
+def _scan_all(units: list[list[_Piece]], match: _Matcher) -> list[list[_Piece]]:
+    return [_scan(pieces, match) for pieces in units]
+
+
+def _ranked(units: list[list[_Piece]]) -> list[list[_Piece]]:
+    """Each timestamp replaced by its dense rank among the unit's instants."""
+    instants = sorted(
+        {piece.instant for pieces in units for piece in pieces if isinstance(piece, _Stamp)}
+    )
+    ranks = {instant: rank for rank, instant in enumerate(instants, start=1)}
+    return [
+        [
+            _Alias(f"@ts:{ranks[piece.instant]}@") if isinstance(piece, _Stamp) else piece
+            for piece in pieces
+        ]
+        for pieces in units
+    ]
+
+
+def _joined(pieces: list[_Piece]) -> str:
+    parts: list[str] = []
+    for piece in pieces:
+        if isinstance(piece, _Stamp):
+            raise TextAliasError(f"the timestamp at {piece.instant} was left unranked")
+        parts.append(piece if isinstance(piece, str) else piece.text)
+    return "".join(parts)
 
 
 def alias_texts(texts: Sequence[str], run: RunText) -> list[str]:
     """Alias one unit's texts, in order, with one set of counters and ranks."""
-    return list(texts)
+    units: list[list[_Piece]] = [[text] if text else [] for text in texts]
+    for name, path in sorted(run.roots, key=lambda root: (-len(root[1].encode()), root[0])):
+        units = _scan_all(units, _root_matcher(name, path))
+    units = _scan_all(units, _uuid_matcher({}))
+    units = _scan_all(units, _sha_matcher({}))
+    units = _ranked(_scan_all(units, _timestamp))
+    units = _scan_all(units, _port_matcher({str(port): name for name, port in run.ports}))
+    return [_joined(pieces) for pieces in units]
 
 
 def alias_cli_response(response: Mapping[str, Any], run: RunText) -> dict[str, Any]:
     """Alias a CLI response's stdout then stderr as one unit; its exit code is kept."""
-    return dict(response)
+    keys = [key for key in ("stdout", "stderr") if isinstance(response.get(key), str)]
+    aliased = alias_texts([response[key] for key in keys], run)
+    return {**response, **dict(zip(keys, aliased, strict=True))}

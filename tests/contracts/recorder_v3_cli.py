@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from tests.contracts.cli_text_aliases import RunText, alias_cli_response, run_text
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
@@ -90,6 +91,8 @@ class CliSandbox:
     daemon_url: str
     database_url: str = field(repr=False)
     credential: str = field(repr=False)
+    websocket_port: int = 0
+    ui_port: int = 0
 
 
 @dataclass(frozen=True)
@@ -238,14 +241,16 @@ def open_cli_sandbox(
     for directory in (files_home, cwd):
         directory.mkdir(parents=True, exist_ok=True)
     _write_stubs(resolved)
+    websocket = websocket_port or e2e.find_free_port()
+    ui = e2e.find_free_port()
     _write_bootstrap(
         home / "bootstrap.yaml",
         {
             "datastore_mode": "local",
             "bind_host": "127.0.0.1",
             "daemon_port": port,
-            "websocket_port": websocket_port or e2e.find_free_port(),
-            "ui_port": e2e.find_free_port(),
+            "websocket_port": websocket,
+            "ui_port": ui,
             "database_url": run.url,
             "files_home": str(files_home),
             "api_key": credential,
@@ -258,6 +263,25 @@ def open_cli_sandbox(
         daemon_url=daemon_url,
         database_url=run.url,
         credential=credential,
+        websocket_port=websocket,
+        ui_port=ui,
+    )
+
+
+def cli_run_text(sandbox: CliSandbox) -> RunText:
+    """What a CLI case's output may name that differs per run: the sandbox's roots and ports.
+
+    The roots are the sandbox root, its home and its cwd; the ports are the family daemon's and
+    the websocket and UI ports its bootstrap.yaml names.
+    """
+    ports = {
+        "daemon": _daemon_port(sandbox.daemon_url),
+        "websocket": sandbox.websocket_port,
+        "ui": sandbox.ui_port,
+    }
+    return run_text(
+        {"sandbox": str(sandbox.root), "home": str(sandbox.home), "cwd": str(sandbox.cwd)},
+        {name: port for name, port in ports.items() if port},
     )
 
 
@@ -338,7 +362,10 @@ def send_cli_case(
 ) -> dict[str, Any]:
     """Run one cli case in its family's sealed home, bound to ``daemon`` and ``run``.
 
-    The credential is the daemon's bootstrap key, minted when the run's daemon started.
+    The credential is the daemon's bootstrap key, minted when the run's daemon started. Its
+    stdout and stderr come back with the sandbox's roots and ports, and the ids, timestamps and
+    SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
+    clocks compare equal.
     """
     invocation = case["invocation"]
     sandbox = open_cli_sandbox(
@@ -354,4 +381,4 @@ def send_cli_case(
         stdin=invocation.get("stdin"),
         timeout_s=invocation_timeout(invocation),
     )
-    return result.response
+    return alias_cli_response(result.response, cli_run_text(sandbox))
