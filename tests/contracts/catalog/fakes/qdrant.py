@@ -15,21 +15,52 @@ can stop a daemon at exactly that point.
 
 from __future__ import annotations
 
+import os
+import socket
 import subprocess
+import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
+from urllib.parse import urlsplit
+
+import httpx
 
 from tests.contracts.catalog.fakes.provider_http import LOOPBACK_HOST
 
 DOCKER = Path("/usr/local/bin/docker")
-QDRANT_IMAGE = ""
+QDRANT_IMAGE = (
+    "qdrant/qdrant@sha256:057ee3a8da769fe7310dd3537b4dc7583bf87a95ce8ac43c0af5a46bc580d1fc"
+)
 QDRANT_HTTP_PORT = 6333
 CONTAINER_PREFIX = "gobby-corpus-qdrant-"
 # Qdrant's default ports, the operator's alternate Qdrant port and the test hub's port.
 FORBIDDEN_PORTS = frozenset({6333, 6334, 26333, 60891})
+DOCKER_TIMEOUT_SECONDS = 60.0
+READY_TIMEOUT_SECONDS = 60.0
+PORT_ATTEMPTS = 5
+# How long a pinned request waits for its release or drop before the proxy drops it itself.
+HOLD_LIMIT_SECONDS = 300.0
+_POLL_SECONDS = 0.2
+# Headers the proxy never copies between its two connections.
+_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "content-encoding",
+        "content-length",
+        "host",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
@@ -42,6 +73,21 @@ class DockerPrecondition:
     reason: str
 
 
+def _run_docker(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(argv), capture_output=True, text=True, timeout=DOCKER_TIMEOUT_SECONDS, check=False
+    )
+
+
+def _attempt(run: Runner, argv: Sequence[str]) -> tuple[int, str]:
+    """One docker call's exit status and stderr; a timeout or an exec failure is a failure."""
+    try:
+        result = run(argv)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 1, str(error)
+    return result.returncode, (result.stderr or "").strip()
+
+
 def docker_precondition(
     *, docker: Path = DOCKER, image: str = QDRANT_IMAGE, run: Runner | None = None
 ) -> DockerPrecondition:
@@ -49,7 +95,18 @@ def docker_precondition(
 
     ``run`` executes one docker argv (``subprocess.run`` with captured text output by default).
     """
-    return DockerPrecondition(available=True, reason="")
+    runner = run or _run_docker
+    if not docker.is_file() or not os.access(docker, os.X_OK):
+        return DockerPrecondition(False, f"no executable docker binary at {docker}")
+    code, detail = _attempt(runner, [str(docker), "info"])
+    if code != 0:
+        return DockerPrecondition(False, f"the docker daemon does not answer: {detail}")
+    code, detail = _attempt(runner, [str(docker), "image", "inspect", image])
+    if code != 0:
+        return DockerPrecondition(
+            False, f"the pinned image {image} is not present locally (nothing is pulled): {detail}"
+        )
+    return DockerPrecondition(True, "")
 
 
 class QdrantContainer:
@@ -64,14 +121,72 @@ class QdrantContainer:
     @property
     def name(self) -> str:
         """The container name: the prefix and the run token."""
-        return ""
+        return CONTAINER_PREFIX + self.run_token
 
     @property
     def url(self) -> str:
         """The container's HTTP origin on loopback."""
         return f"http://{LOOPBACK_HOST}:{self.port}"
 
+    def _docker(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return _run_docker([str(self.docker), *args])
+
+    def _remove(self) -> None:
+        self._docker("rm", "-f", self.name)
+        self.port = 0
+
+    def _start_once(self) -> int:
+        """Run the container and return its published host port."""
+        started = self._docker(
+            "run",
+            "-d",
+            "--pull",
+            "never",
+            "--name",
+            self.name,
+            "-e",
+            "QDRANT__TELEMETRY_DISABLED=true",
+            "-p",
+            f"{LOOPBACK_HOST}::{QDRANT_HTTP_PORT}",
+            self.image,
+        )
+        if started.returncode != 0:
+            raise RuntimeError(f"the Qdrant container did not start: {started.stderr.strip()}")
+        published = self._docker("port", self.name, f"{QDRANT_HTTP_PORT}/tcp")
+        lines = [line for line in published.stdout.splitlines() if line.strip()]
+        if published.returncode != 0 or len(lines) != 1:
+            raise RuntimeError(f"the Qdrant port is not published once: {published.stdout!r}")
+        host, _, port = lines[0].strip().rpartition(":")
+        if host != LOOPBACK_HOST or not port.isdigit():
+            raise RuntimeError(f"the Qdrant port is not on loopback: {lines[0]!r}")
+        return int(port)
+
+    def _wait_ready(self) -> None:
+        deadline = time.monotonic() + READY_TIMEOUT_SECONDS
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            while time.monotonic() < deadline:
+                try:
+                    if client.get(f"{self.url}/readyz").status_code == 200:
+                        return
+                except httpx.TransportError:
+                    pass
+                time.sleep(_POLL_SECONDS)
+        raise RuntimeError(f"the Qdrant container was not ready in {READY_TIMEOUT_SECONDS} s")
+
     def __enter__(self) -> Self:
+        try:
+            for _ in range(PORT_ATTEMPTS):
+                port = self._start_once()
+                if port not in FORBIDDEN_PORTS:
+                    self.port = port
+                    break
+                self._remove()
+            else:
+                raise RuntimeError("docker kept publishing Qdrant on a forbidden port")
+            self._wait_ready()
+        except BaseException:
+            self._remove()
+            raise
         return self
 
     def __exit__(
@@ -80,23 +195,47 @@ class QdrantContainer:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
-        return None
+        self._remove()
 
 
 class Hold:
     """One pinned request at a holdable proxy."""
 
+    def __init__(self, method: str, path_prefix: str, nth: int) -> None:
+        self.method = method
+        self.path_prefix = path_prefix
+        self.nth = nth
+        self.seen = 0
+        self._arrived = threading.Event()
+        self._decided = threading.Event()
+        self._forward = False
+
+    def matches(self, method: str, path: str) -> bool:
+        """Whether a request counts toward this hold."""
+        return method == self.method and path.startswith(self.path_prefix)
+
     def wait_arrived(self, timeout: float) -> bool:
         """Whether the pinned request reached the proxy within ``timeout`` seconds."""
-        return False
+        return self._arrived.wait(timeout)
 
     def release(self) -> None:
         """Forward the held request and answer its client."""
-        return None
+        self._forward = True
+        self._decided.set()
 
     def drop(self) -> None:
         """Close the held request's connection without forwarding it."""
-        return None
+        self._decided.set()
+
+    def pin(self) -> bool:
+        """Park the arrived request until it is decided; whether it is forwarded."""
+        self._arrived.set()
+        self._decided.wait(HOLD_LIMIT_SECONDS)
+        return self._forward
+
+
+class _ProxyServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 
 class HoldableProxy:
@@ -104,8 +243,14 @@ class HoldableProxy:
     it is started."""
 
     def __init__(self, upstream: str) -> None:
-        self.upstream = upstream
+        self.upstream = upstream.rstrip("/")
         self.port = 0
+        self._lock = threading.Lock()
+        self._holds: list[Hold] = []
+        self._log: list[dict[str, Any]] = []
+        self._server: _ProxyServer | None = None
+        self._thread: threading.Thread | None = None
+        self._client: httpx.Client | None = None
 
     @property
     def host(self) -> str:
@@ -119,13 +264,90 @@ class HoldableProxy:
 
     def hold(self, method: str, path_prefix: str, *, nth: int = 1) -> Hold:
         """Pin the ``nth`` request whose method is ``method`` and path starts with the prefix."""
-        return Hold()
+        if nth < 1:
+            raise ValueError("a hold pins the first matching request or a later one")
+        hold = Hold(method.upper(), path_prefix, nth)
+        with self._lock:
+            self._holds.append(hold)
+        return hold
 
     def forwarded(self) -> list[dict[str, Any]]:
         """Each forwarded request as ``{method, path, status}``, in forwarding order."""
-        return []
+        with self._lock:
+            return [dict(entry) for entry in self._log]
+
+    def _pinning(self, method: str, path: str) -> Hold | None:
+        """The hold that pins this request, counting it toward every matching hold."""
+        pinned: Hold | None = None
+        with self._lock:
+            for hold in self._holds:
+                if not hold.matches(method, path):
+                    continue
+                hold.seen += 1
+                if hold.seen == hold.nth and pinned is None:
+                    pinned = hold
+        return pinned
+
+    def _forward(
+        self, method: str, target: str, headers: list[tuple[str, str]], body: bytes
+    ) -> httpx.Response:
+        assert self._client is not None, "the proxy forwards only while it is started"
+        sent = [(name, value) for name, value in headers if name.lower() not in _HOP_HEADERS]
+        response = self._client.request(
+            method, f"{self.upstream}{target}", headers=sent, content=body
+        )
+        with self._lock:
+            self._log.append(
+                {"method": method, "path": urlsplit(target).path, "status": response.status_code}
+            )
+        return response
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _serve(self) -> None:
+                length = int(self.headers.get("content-length") or 0)
+                body = self.rfile.read(length) if length else b""
+                hold = proxy._pinning(self.command, urlsplit(self.path).path)
+                if hold is not None and not hold.pin():
+                    self.close_connection = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    return
+                try:
+                    answer = proxy._forward(self.command, self.path, self.headers.items(), body)
+                except httpx.HTTPError as error:
+                    self.send_error(502, f"the upstream did not answer: {error}")
+                    return
+                payload = answer.content
+                self.send_response(answer.status_code)
+                for name, value in answer.headers.multi_items():
+                    if name.lower() not in _HOP_HEADERS:
+                        self.send_header(name, value)
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _serve
+
+            def log_message(self, *args: Any) -> None:
+                """The proxy's own forwarding log replaces the server's stderr lines."""
+
+        return Handler
 
     def __enter__(self) -> Self:
+        self._client = httpx.Client(trust_env=False, timeout=30.0)
+        server = _ProxyServer((LOOPBACK_HOST, 0), self._handler())
+        self._server = server
+        self.port = server.server_address[1]
+        self._thread = threading.Thread(
+            target=server.serve_forever, name="holdable-proxy", daemon=True
+        )
+        self._thread.start()
         return self
 
     def __exit__(
@@ -134,4 +356,17 @@ class HoldableProxy:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
-        return None
+        with self._lock:
+            holds = list(self._holds)
+        for hold in holds:
+            hold.drop()
+        server, thread, client = self._server, self._thread, self._client
+        self._server = self._thread = self._client = None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=5.0)
+        if client is not None:
+            client.close()
+        self.port = 0

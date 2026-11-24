@@ -44,6 +44,7 @@ CHANNELS = frozenset(
         "external_argv",
         "cli_files_write",
         "provider_loopback",
+        "git_delta",
     }
 )
 # The roots a cli case's cli_files_write side effect may snapshot: the CLI home or its cwd.
@@ -65,7 +66,7 @@ PATTERN_KINDS = frozenset({"http", "mcp"})
 PATTERN_PLACEMENT = "a pattern rule belongs on a response string of an http or mcp case"
 MCP_TRANSPORTS = frozenset({"http", "stdio", "rest"})
 TARGETS = frozenset({"front_door", "backend"})
-GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
+GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty", "staged", "removed", "origin", "hooks"})
 # The REST tool route, the one path on which an http seed step may expect a tool failure.
 REST_TOOL_SEED_PREFIX = "/api/mcp/"
 # The ledger's method for a route served under every method: its key admits any request method.
@@ -817,6 +818,8 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
             raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
     if effect["channel"] == "provider_loopback":
         _check_provider_loopback(effect["match"], file_name)
+    if effect["channel"] == "git_delta":
+        _check_git_delta(effect["match"], file_name)
 
 
 def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
@@ -825,6 +828,24 @@ def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
     named = isinstance(fakes, list) and all(isinstance(fake, str) and fake for fake in fakes)
     if not named or not fakes:
         raise CorpusError(f"{file_name}: a provider_loopback side effect needs a fakes list")
+
+
+def _check_git_delta(match: Mapping[str, Any], file_name: str) -> None:
+    """A ``git_delta`` effect lists the repositories it snapshots, each a relative path that
+    stays under the run root (``checkout`` names the case checkout)."""
+    repos = match.get("repos")
+    named = isinstance(repos, list) and all(_is_run_relative(repo) for repo in repos)
+    if not named or not repos:
+        raise CorpusError(
+            f"{file_name}: a git_delta side effect needs a repos list of paths under the run root"
+        )
+
+
+def _is_run_relative(path: Any) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    parts = PurePosixPath(path).parts
+    return not PurePosixPath(path).is_absolute() and ".." not in parts and "\\" not in path
 
 
 def _check_external_argv(effect: Mapping[str, Any], kind: str, file_name: str) -> None:
