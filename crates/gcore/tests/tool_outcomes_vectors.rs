@@ -2,15 +2,15 @@
 //!
 //! Three sources pin the port:
 //! - the vectors in `tests/contracts/rules/normalize_vectors.json` whose entry is a
-//!   function of the module (the file belongs to P0-DECISIONS and is read, never edited);
-//! - [`PARITY_CASES`]: every case of `tests/hooks/test_tool_outcomes.py` plus the R11
-//!   pins and module branches the Python tests leave out. Each expectation, and each
-//!   `writes` block (the fields Python's call wrote into its event), was produced by
-//!   importing the module by path under `python3 -I -B`; the script is
-//!   `probe-commit1-cases.py` in the GW-1 workspace, and its `check` mode re-verifies
-//!   this table against Python;
-//! - [`DEBT_CASES`] and the D1 tests: the native answers R11 rules for Python's debt
-//!   (D1-D6), where Python crashes or answers differently.
+//!   function of the module (this test reads the file and never writes it);
+//! - [`PARITY_CASES`]: every case of `tests/hooks/test_tool_outcomes.py` plus the
+//!   running-status and explicit-success pins and the module branches the Python tests
+//!   leave out. Each expectation, and each `writes` block (the fields Python's call
+//!   wrote into its event), is the answer of the Python module itself, imported by path
+//!   under `python3 -I -B` and called with the case's `args` and `kwargs`;
+//! - [`DEBT_CASES`] and the deep-JSON test: the native answers where Python crashes or
+//!   answers differently (deep JSON, a null camelCase `isError`, Python's whitespace
+//!   set, exit codes outside i64, and non-finite JSON tokens).
 //!
 //! A case is `{name, fn, args, kwargs, expect}`, with `args` and `kwargs` in Python's
 //! call shape and `expect` in the `dataclasses.asdict` form of `ToolOutcome`.
@@ -67,8 +67,8 @@ const PARITY_CASES: &str = r#"[
 {"name": "top_level_success_false_fails_a_raw_result[2]", "fn": "classify_raw_tool_result", "args": [{"success": false, "isError": false, "error": "boom"}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.success"}},
 {"name": "hook_event_outcome_reads_read_only_rule_inputs[false]", "fn": "hook_event_tool_outcome", "args": [{"tool_name": "Bash", "tool_response": {"stdout": "ok", "stderr": ""}}, {"is_failure": false}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "hook_event.metadata.is_failure"}},
 {"name": "hook_event_outcome_reads_read_only_rule_inputs[true]", "fn": "hook_event_tool_outcome", "args": [{"tool_name": "Bash", "tool_response": {"stdout": "ok", "stderr": ""}}, {"is_failure": true}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "hook_event.metadata.is_failure"}},
-{"name": "r11_running_status_classifies_succeeded", "fn": "classify_raw_tool_result", "args": [{"status": "running"}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
-{"name": "r11_explicit_success_is_not_a_signal", "fn": "classify_raw_tool_result", "args": [{"success": true, "exit_code": 1}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "raw_result_running_status_classifies_succeeded", "fn": "classify_raw_tool_result", "args": [{"status": "running"}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "raw_result_explicit_success_is_not_a_signal", "fn": "classify_raw_tool_result", "args": [{"success": true, "exit_code": 1}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
 {"name": "raw_result_missing", "fn": "classify_raw_tool_result", "args": [null], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.missing"}},
 {"name": "raw_result_empty_string_default_success", "fn": "classify_raw_tool_result", "args": [""], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
 {"name": "raw_result_json_string_success_false", "fn": "classify_raw_tool_result", "args": ["{\"success\": false}"], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.success"}},
@@ -78,6 +78,7 @@ const PARITY_CASES: &str = r#"[
 {"name": "raw_result_error_false_is_an_error", "fn": "classify_raw_tool_result", "args": [{"error": false}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.error"}},
 {"name": "raw_result_explicit_success_beats_nested_failure", "fn": "classify_raw_tool_result", "args": [{"success": true, "result": {"success": false}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.success"}},
 {"name": "raw_result_bool_exit_code_is_not_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": true}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "raw_result_float_exit_code_is_not_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 3.0}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
 {"name": "raw_result_min_i64_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854775808}], "kwargs": {}, "expect": {"status": "failed", "exit_code": -9223372036854775808, "provenance": "tool_output.exit_code"}},
 {"name": "raw_result_balanced_100_deep_json_has_no_signal", "fn": "classify_raw_tool_result", "args": ["[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
 {"name": "raw_result_depth_bound_skips_depth_ten", "fn": "classify_raw_tool_result", "args": [{"result": {"result": {"result": {"result": {"result": {"result": {"result": {"result": {"result": {"result": {"success": false}}}}}}}}}}}], "kwargs": {}, "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
@@ -114,23 +115,32 @@ const PARITY_CASES: &str = r#"[
 {"name": "hook_event_gobby_payload_failure_overrides_success", "fn": "hook_event_tool_outcome", "args": [{"tool_name": "mcp__gobby__list_tools", "tool_output": {"success": false}}, {"is_failure": false}], "kwargs": {}, "expect": {"status": "failed", "exit_code": null, "provenance": "hook_event.metadata.is_failure.mcp_payload_failure"}}
 ]"#;
 
-/// R11's native answers for Python's debt D2-D5. D3's expectations equal Python's (the
-/// debt is that Rust's `str::trim` keeps U+001C to U+001F); D2, D4 and D5 differ from
-/// Python by ruling. D1 needs inputs too long for this table; its tests build them.
+/// The native answers where Python's differ, grouped by `group`. The `strip` group equals
+/// Python's answers (the risk is that Rust's `str::trim` keeps U+001C to U+001F). An
+/// `exit_code_range` integer outside i64 still decides the outcome as Python's
+/// `exit_code != 0` does (it is never 0), and only the exit code itself is dropped.
+/// `serde_json` reads integer text beyond u64 and below i64 as an `f64`, so an integral
+/// `f64` beyond i64 is that integer; a float literal of that size, which Python reads as
+/// no exit code, fails too. A float within i64 stays no exit code, as in Python. The
+/// `null_alias` and `non_finite` groups differ from Python's outcome. Deep JSON needs
+/// inputs too long for this table; its test builds them.
 const DEBT_CASES: &str = r#"[
-{"name": "null_camel_case_is_error_falls_through_in_a_raw_result", "fn": "classify_raw_tool_result", "args": [{"isError": null, "is_error": true, "content": [{"type": "text", "text": "x"}]}], "kwargs": {}, "debt": "D2", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.is_error"}},
-{"name": "null_camel_case_is_error_falls_through_in_a_wrapped_body", "fn": "classify_raw_tool_result", "args": [{"isError": false, "structuredContent": {"isError": null, "is_error": true}}], "kwargs": {}, "debt": "D2", "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
-{"name": "null_camel_case_is_error_falls_through_on_an_event", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "isError": null, "is_error": true}], "kwargs": {}, "debt": "D2", "expect": {"status": "failed", "exit_code": null, "provenance": "event.is_error"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "event.is_error"}}},
-{"name": "status_strip_removes_file_separator_controls", "fn": "classify_raw_tool_result", "args": [{"status": "\u001cfailed\u001f"}], "kwargs": {}, "debt": "D3", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
-{"name": "json_container_strip_removes_file_separator_controls", "fn": "classify_raw_tool_result", "args": ["\u001d{\"success\": false}\u001e"], "kwargs": {}, "debt": "D3", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.success"}},
-{"name": "tool_name_strip_removes_file_separator_controls", "fn": "normalize_tool_outcome", "args": [{"tool_name": "\u001dfunctions.exec\u001e", "success": true}], "kwargs": {}, "debt": "D3", "expect": {"status": "unknown", "exit_code": null, "provenance": null}, "writes": {"tool_outcome": {"status": "unknown"}}},
-{"name": "exit_code_beyond_u64_is_no_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 1180591620717411303424}], "kwargs": {}, "debt": "D4", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
-{"name": "exit_code_above_i64_max_is_no_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 9223372036854775808}], "kwargs": {}, "debt": "D4", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
-{"name": "out_of_range_exit_code_lets_the_next_alias_decide", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 1180591620717411303424, "exit_code": 0}}], "kwargs": {}, "debt": "D4", "expect": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exit_code"}, "writes": {"tool_outcome": {"status": "succeeded", "exit_code": 0, "provenance": "tool_output.exit_code"}}},
-{"name": "stored_out_of_range_exit_code_reads_as_none", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "failed", "exit_code": 9223372036854775808, "provenance": "p"}}], "kwargs": {}, "debt": "D4", "expect": {"status": "failed", "exit_code": null, "provenance": "p"}},
-{"name": "nan_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"x\": NaN}"], "kwargs": {}, "debt": "D5", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
-{"name": "infinity_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"x\": Infinity}"], "kwargs": {}, "debt": "D5", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
-{"name": "negative_infinity_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["[{\"exit_code\": 1}, -Infinity]"], "kwargs": {}, "debt": "D5", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}}
+{"name": "null_camel_case_is_error_falls_through_in_a_raw_result", "fn": "classify_raw_tool_result", "args": [{"isError": null, "is_error": true, "content": [{"type": "text", "text": "x"}]}], "kwargs": {}, "group": "null_alias", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.is_error"}},
+{"name": "null_camel_case_is_error_falls_through_in_a_wrapped_body", "fn": "classify_raw_tool_result", "args": [{"isError": false, "structuredContent": {"isError": null, "is_error": true}}], "kwargs": {}, "group": "null_alias", "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
+{"name": "null_camel_case_is_error_falls_through_on_an_event", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "isError": null, "is_error": true}], "kwargs": {}, "group": "null_alias", "expect": {"status": "failed", "exit_code": null, "provenance": "event.is_error"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "event.is_error"}}},
+{"name": "status_strip_removes_file_separator_controls", "fn": "classify_raw_tool_result", "args": [{"status": "\u001cfailed\u001f"}], "kwargs": {}, "group": "strip", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
+{"name": "json_container_strip_removes_file_separator_controls", "fn": "classify_raw_tool_result", "args": ["\u001d{\"success\": false}\u001e"], "kwargs": {}, "group": "strip", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.success"}},
+{"name": "tool_name_strip_removes_file_separator_controls", "fn": "normalize_tool_outcome", "args": [{"tool_name": "\u001dfunctions.exec\u001e", "success": true}], "kwargs": {}, "group": "strip", "expect": {"status": "unknown", "exit_code": null, "provenance": null}, "writes": {"tool_outcome": {"status": "unknown"}}},
+{"name": "exit_code_beyond_u64_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 1180591620717411303424}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
+{"name": "exit_code_above_i64_max_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 9223372036854775808}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
+{"name": "exit_code_below_i64_min_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854775809}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
+{"name": "integral_float_beyond_i64_reads_as_an_out_of_range_integer", "fn": "classify_raw_tool_result", "args": [{"exit_code": 1e21}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
+{"name": "canonical_status_drops_an_out_of_range_exit_code", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "exit_code": 9223372036854775808}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
+{"name": "out_of_range_first_exit_code_alias_still_decides", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 1180591620717411303424, "exit_code": 0}}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exitCode"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "tool_output.exitCode"}}},
+{"name": "stored_out_of_range_exit_code_reads_as_none", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "failed", "exit_code": 9223372036854775808, "provenance": "p"}}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "p"}},
+{"name": "nan_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"x\": NaN}"], "kwargs": {}, "group": "non_finite", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "infinity_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"x\": Infinity}"], "kwargs": {}, "group": "non_finite", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "negative_infinity_in_json_text_is_not_a_number", "fn": "classify_raw_tool_result", "args": ["[{\"exit_code\": 1}, -Infinity]"], "kwargs": {}, "group": "non_finite", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}}
 ]"#;
 
 fn cases(table: &str) -> Vec<Value> {
@@ -204,11 +214,13 @@ fn outcome_mismatches(table: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn debt_cases(debt: &str) -> Vec<Value> {
-    cases(DEBT_CASES)
+fn debt_cases(group: &str) -> Vec<Value> {
+    let found: Vec<Value> = cases(DEBT_CASES)
         .into_iter()
-        .filter(|case| case["debt"] == debt)
-        .collect()
+        .filter(|case| case["group"] == group)
+        .collect();
+    assert!(!found.is_empty(), "no debt cases in group {group}");
+    found
 }
 
 #[test]
@@ -258,7 +270,7 @@ fn python_tool_outcomes_cases_replay_through_the_port() {
 }
 
 #[test]
-fn d1_deep_json_is_not_a_container_and_never_a_crash() {
+fn deep_json_is_not_a_container_and_never_a_crash() {
     let depth = 100_000;
     let unterminated = Value::String("[".repeat(depth));
     let balanced_beside_failure = Value::String(format!(
@@ -282,49 +294,49 @@ fn d1_deep_json_is_not_a_container_and_never_a_crash() {
 }
 
 #[test]
-fn d2_null_camel_case_is_error_falls_through_to_snake_case() {
-    let mismatches = outcome_mismatches(&debt_cases("D2"));
+fn null_camel_case_is_error_falls_through_to_snake_case() {
+    let mismatches = outcome_mismatches(&debt_cases("null_alias"));
     assert!(
         mismatches.is_empty(),
-        "D2 cases differ:\n{}",
+        "null camelCase isError cases differ:\n{}",
         mismatches.join("\n")
     );
 }
 
 #[test]
-fn d3_strip_keeps_pythons_whitespace_set() {
-    let mismatches = outcome_mismatches(&debt_cases("D3"));
+fn strip_keeps_pythons_whitespace_set() {
+    let mismatches = outcome_mismatches(&debt_cases("strip"));
     assert!(
         mismatches.is_empty(),
-        "D3 cases differ:\n{}",
+        "whitespace strip cases differ:\n{}",
         mismatches.join("\n")
     );
 }
 
 #[test]
-fn d4_exit_code_outside_i64_is_no_exit_code() {
-    let mismatches = outcome_mismatches(&debt_cases("D4"));
+fn exit_code_outside_i64_fails_without_an_exit_code() {
+    let mismatches = outcome_mismatches(&debt_cases("exit_code_range"));
     assert!(
         mismatches.is_empty(),
-        "D4 cases differ:\n{}",
+        "out-of-range exit code cases differ:\n{}",
         mismatches.join("\n")
     );
 }
 
 #[test]
-fn d5_nan_and_infinity_are_not_json_numbers() {
-    let mismatches = outcome_mismatches(&debt_cases("D5"));
+fn nan_and_infinity_are_not_json_numbers() {
+    let mismatches = outcome_mismatches(&debt_cases("non_finite"));
     assert!(
         mismatches.is_empty(),
-        "D5 cases differ:\n{}",
+        "non-finite JSON token cases differ:\n{}",
         mismatches.join("\n")
     );
 }
 
-/// D6: the port takes the event by reference and returns Python's writes. Applying them
-/// to a copy must leave exactly the event Python's mutating call left.
+/// The port takes the event by reference and returns Python's writes. Applying them to a
+/// copy must leave exactly the event Python's mutating call left.
 #[test]
-fn d6_normalize_returns_pythons_writes_for_the_caller_to_apply() {
+fn normalize_returns_pythons_writes_for_the_caller_to_apply() {
     let normalize_cases: Vec<Value> = cases(PARITY_CASES)
         .into_iter()
         .chain(cases(DEBT_CASES))
@@ -351,7 +363,7 @@ fn d6_normalize_returns_pythons_writes_for_the_caller_to_apply() {
     );
 }
 
-/// D10: the stored form omits absent fields (`to_dict`); the replay form keeps them null
+/// The stored form omits absent fields (`to_dict`); the replay form keeps them null
 /// (`dataclasses.asdict`). `succeeded` is the tri-state Python property.
 #[test]
 fn outcome_encodes_its_stored_and_replay_forms() {
