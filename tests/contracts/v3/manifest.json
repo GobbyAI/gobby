@@ -282,7 +282,10 @@
     "tasks_mcp_authority_operator_session_close.json",
     "tasks_mcp_authority_no_session_context_claim.json",
     "tasks_mcp_authority_no_session_context_close.json",
-    "tasks_mcp_authority_force_claim.json"
+    "tasks_mcp_authority_force_claim.json",
+    "tasks_mcp_close_task_closure_snapshot_unavailable.json",
+    "tasks_mcp_authority_coordinate_holder_coordinate.json",
+    "tasks_mcp_authority_coordinate_non_holder_coordinate.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
