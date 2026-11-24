@@ -10,6 +10,9 @@ subclass whose ``now`` reads the fixed instant.
 ``replay_case`` returns the JSON form of the answer (ISO 8601 strings, lists, string keys) so a
 recorded ``expect`` block read back from disk compares equal to a fresh replay. Paths under the
 case's fixture directory or its temporary home are written as ``<fixtures>`` and ``<home>``.
+The replays live in ``sessions_transcripts_replay_records`` (parse, normalize, statistics,
+token events, observations) and ``sessions_transcripts_replay_files`` (paths, archives,
+indexes).
 
 ``GOBBY_CORPUS_RECORD=1`` writes each replay into the raw case file's ``expect`` block; the
 loader's resolved keys never reach the committed JSON.
@@ -18,29 +21,36 @@ loader's resolved keys never reach the committed JSON.
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import importlib
-import io
 import json
 import os
 import pkgutil
 import tempfile
 import types
 from collections.abc import Callable, Iterator, Mapping
-from datetime import date, datetime, tzinfo
-from enum import Enum
+from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import gobby.sessions.transcripts as transcripts_package
-from gobby.sessions.transcripts import get_parser
-from gobby.sessions.transcripts.base import ParsedMessage, ParsedToolEvent
+from tests.contracts.sessions_transcripts_replay_files import (
+    replay_archive,
+    replay_index,
+    replay_path,
+)
+from tests.contracts.sessions_transcripts_replay_records import (
+    replay_normalized,
+    replay_observation,
+    replay_parsed,
+    replay_statistics,
+    replay_token_event,
+)
+from tests.contracts.sessions_transcripts_support import normalize_paths, to_json
 from tests.contracts.vector_clock import FIXED_INSTANT
 from tests.contracts.vector_support import reset_process_globals
 
 RECORD_ENV = "GOBBY_CORPUS_RECORD"
-SESSION_ID = "synthetic-session"
 FIXTURES_PLACEHOLDER = "<fixtures>"
 HOME_PLACEHOLDER = "<home>"
 
@@ -78,88 +88,34 @@ def frozen_parser_clock() -> Iterator[None]:
 
 @contextlib.contextmanager
 def case_home() -> Iterator[Path]:
-    """A temporary ``HOME`` and ``GOBBY_HOME`` for one case, removed on exit."""
+    """A temporary ``HOME``, ``GOBBY_HOME`` and logging directory for one case.
+
+    The parser error log resolves its directory from ``GOBBY_LOGGING_DIR`` before the
+    process's configured logging directory, so pointing it under the case home keeps a
+    replay's unknown-block and malformed-line entries out of the real logs.
+    """
     with tempfile.TemporaryDirectory(prefix="gobby-transcripts-case-") as raw:
         home = Path(raw).resolve()
         gobby_home = home / ".gobby"
         gobby_home.mkdir()
-        with mock.patch.dict(os.environ, {"HOME": str(home), "GOBBY_HOME": str(gobby_home)}):
-            yield home
-
-
-def to_json(value: Any) -> Any:
-    """The JSON form of a replay answer: what ``json.loads`` of its dump would return."""
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {
-            field.name: to_json(getattr(value, field.name)) for field in dataclasses.fields(value)
+        environment = {
+            "HOME": str(home),
+            "GOBBY_HOME": str(gobby_home),
+            "GOBBY_LOGGING_DIR": str(gobby_home / "logs"),
         }
-    if isinstance(value, Mapping):
-        return {str(key): to_json(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [to_json(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        return sorted(to_json(item) for item in value)
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    if isinstance(value, Enum):
-        return to_json(value.value)
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
-
-
-def normalize_paths(value: Any, replacements: Mapping[str, str]) -> Any:
-    """Replace each machine-specific path prefix in every string of ``value``."""
-    if isinstance(value, str):
-        for prefix, placeholder in replacements.items():
-            value = value.replace(prefix, placeholder)
-        return value
-    if isinstance(value, dict):
-        return {key: normalize_paths(item, replacements) for key, item in value.items()}
-    if isinstance(value, list):
-        return [normalize_paths(item, replacements) for item in value]
-    return value
-
-
-def _case_text(case: Mapping[str, Any]) -> str:
-    """The case's transcript text: its fixture file, or the synthetic case's own ``text``."""
-    fixture_path = case.get("fixture_path")
-    if fixture_path is not None:
-        return Path(str(fixture_path)).read_text(encoding="utf-8")
-    text = case.get("text")
-    if not isinstance(text, str):
-        raise ValueError(f"{case.get('id')}: a synthetic case needs its transcript 'text'")
-    return text
-
-
-def _cli_format(case: Mapping[str, Any]) -> str:
-    cli_format = case.get("cli_format")
-    if not isinstance(cli_format, str):
-        raise ValueError(f"{case.get('id')}: the case resolves no 'cli_format'")
-    return cli_format
-
-
-def _record_json(record: ParsedMessage | ParsedToolEvent) -> dict[str, Any]:
-    kind = "message" if isinstance(record, ParsedMessage) else "tool_event"
-    return {"record": kind, **to_json(record)}
-
-
-def replay_parsed(case: Mapping[str, Any], home: Path) -> dict[str, Any]:
-    """Parse the case's text as the full-file processing path does: LF-only lines."""
-    parser = get_parser(
-        _cli_format(case),
-        session_id=str(case.get("session_id", SESSION_ID)),
-        transcript_path=case.get("fixture_path"),
-    )
-    lines = list(io.StringIO(_case_text(case)))
-    records = parser.parse_lines(lines, start_index=0)
-    return {"records": [_record_json(record) for record in records]}
+        with mock.patch.dict(os.environ, environment):
+            yield home
 
 
 REPLAYS: dict[str, Callable[[Mapping[str, Any], Path], dict[str, Any]]] = {
     "parsed": replay_parsed,
+    "normalized": replay_normalized,
+    "statistics": replay_statistics,
+    "token_event": replay_token_event,
+    "observation": replay_observation,
+    "path": replay_path,
+    "archive": replay_archive,
+    "index": replay_index,
 }
 
 

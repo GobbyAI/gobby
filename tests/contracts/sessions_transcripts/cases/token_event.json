@@ -1,0 +1,427 @@
+{
+  "cases": [
+    {
+      "id": "token_event_claude_golden_path",
+      "kind": "token_event",
+      "provenance": "provider_fixture",
+      "fixture": "claude-golden-path",
+      "expect": {
+        "message_count": 21,
+        "payloads": [],
+        "calls": [
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "backfill",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "transcript",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_usage",
+            "args": [],
+            "kwargs": {
+              "session_id": "synthetic-session",
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 0,
+              "context_window": null,
+              "model": null
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_event_codex_golden_path",
+      "kind": "token_event",
+      "provenance": "provider_fixture",
+      "fixture": "codex-golden-path",
+      "expect": {
+        "message_count": 16,
+        "payloads": [],
+        "calls": [
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "backfill",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "transcript",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_usage",
+            "args": [],
+            "kwargs": {
+              "session_id": "synthetic-session",
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 0,
+              "context_window": null,
+              "model": null
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_event_droid_golden_path",
+      "kind": "token_event",
+      "provenance": "provider_fixture",
+      "fixture": "droid-golden-path",
+      "expect": {
+        "message_count": 21,
+        "payloads": [
+          {
+            "type": "token_event",
+            "session_id": "synthetic-session",
+            "project_id": null,
+            "message_id": "droid-assistant-2",
+            "source": "droid",
+            "origin": "transcript",
+            "event_at": "2026-08-27T12:00:05+00:00",
+            "model": "claude-sonnet-4-5",
+            "model_family": "claude-sonnet-4-5",
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 400,
+            "context_window": null,
+            "session_totals": {
+              "input_tokens": 1200,
+              "output_tokens": 300,
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 400
+            }
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "backfill",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "transcript",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "record_batch",
+            "args": [
+              [
+                {
+                  "session_id": "synthetic-session",
+                  "project_id": null,
+                  "message_id": "droid-assistant-2",
+                  "source": "droid",
+                  "origin": "transcript",
+                  "model": "claude-sonnet-4-5",
+                  "input_tokens": 1200,
+                  "output_tokens": 300,
+                  "cache_creation_tokens": 0,
+                  "cache_read_tokens": 400,
+                  "event_at": "2026-08-27T12:00:05+00:00",
+                  "context_window": null,
+                  "metadata": {
+                    "content_type": "text"
+                  },
+                  "model_family": null,
+                  "api_calls": null
+                }
+              ]
+            ],
+            "kwargs": {
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_usage",
+            "args": [],
+            "kwargs": {
+              "session_id": "synthetic-session",
+              "input_tokens": 1200,
+              "output_tokens": 300,
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 400,
+              "context_window": null,
+              "model": "claude-sonnet-4-5"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_context_usage",
+            "args": [
+              "synthetic-session",
+              {
+                "source": "droid",
+                "model": "claude-sonnet-4-5",
+                "context_window": null,
+                "context_used_tokens": 1600,
+                "context_usage_ratio": null,
+                "confidence": "reported",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "raw_prompt_footprint": 1600,
+                "uncached_prompt_tokens": 1200,
+                "cache_read_tokens": 400,
+                "cache_creation_tokens": 0,
+                "output_tokens": 300,
+                "epoch_reset": false
+              }
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_event_grok_golden_path",
+      "kind": "token_event",
+      "provenance": "provider_fixture",
+      "fixture": "grok-golden-path",
+      "expect": {
+        "message_count": 23,
+        "payloads": [],
+        "calls": [
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "backfill",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "transcript",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_usage",
+            "args": [],
+            "kwargs": {
+              "session_id": "synthetic-session",
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 0,
+              "context_window": null,
+              "model": null
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_event_agy_print_tool_calls",
+      "kind": "token_event",
+      "provenance": "provider_fixture",
+      "fixture": "agy-print-tool-calls",
+      "expect": {
+        "message_count": 4,
+        "payloads": [],
+        "calls": [
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "backfill",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "transcript",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_usage",
+            "args": [],
+            "kwargs": {
+              "session_id": "synthetic-session",
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 0,
+              "context_window": null,
+              "model": null
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    }
+  ]
+}

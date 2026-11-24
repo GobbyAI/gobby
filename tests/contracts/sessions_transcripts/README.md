@@ -9,7 +9,12 @@ the live message processor. Nothing here reaches a daemon, a terminal or a provi
   registered transcript parser), the synthesized edge cases and the provider fixtures. Each
   fixture entry names its `cli_format`, its `path` relative to this directory and the `sha256`
   of its bytes.
-- `fixtures/` holds the provider transcripts the fixture entries point at.
+- `fixtures/` holds the provider transcripts the fixture entries point at, one per CLI format:
+  `claude-golden-path`, `codex-golden-path`, `droid-golden-path`, `grok-golden-path` (copies
+  of `tests/sessions/transcripts/fixtures/golden_path/`) and `agy-print-tool-calls` (a copy of
+  `tests/sessions/fixtures/agy/print_tool_calls_terminal.jsonl`). The Droid parser reads the
+  `<stem>.settings.json` beside its transcript, so `droid-golden-path.settings.json` sits next
+  to the Droid fixture; it is not a manifest fixture and carries no pinned hash.
 - `cases/*.json` each hold `{"cases": [...]}`. A case carries `id`, `kind` (one of the manifest's
   case kinds), `provenance` and the inputs its kind reads, plus the recorded `expect` block.
 
@@ -26,17 +31,67 @@ its pinned hash. Cases come back sorted by file name, then in list order, each w
 `fixture_path` itself.
 
 The recorder (`tests/contracts/sessions_transcripts_recorder.py`) runs each case under a
-temporary `HOME` and `GOBBY_HOME`, with process globals reset and the parser modules' wall clock
-frozen at the vector clock's fixed instant, so a fixture without timestamps records the same
-answer every run. Paths under a case's fixture directory or its temporary home are written as
-`<fixtures>` and `<home>`. A kind without a replay yet raises, naming the kind.
+temporary `HOME`, `GOBBY_HOME` and `GOBBY_LOGGING_DIR`, with process globals reset and the
+parser modules' wall clock frozen at the vector clock's fixed instant, so a fixture without
+timestamps records the same answer every run and no parser diagnostic reaches the real logs.
+Paths under a case's fixture directory or its temporary home are written as `<fixtures>` and
+`<home>`. A kind without a replay yet raises, naming the kind. The replays live in
+`sessions_transcripts_replay_records.py` and `sessions_transcripts_replay_files.py`, with
+shared helpers in `sessions_transcripts_support.py`.
 
 `expect` is written by the recorder, never by hand: `GOBBY_CORPUS_RECORD=1` fills every case's
-`expect` block from a fresh replay; a default run leaves the case files unchanged.
+`expect` block from a fresh replay; a default run leaves the case files unchanged. To
+re-record:
+
+```bash
+GOBBY_CORPUS_RECORD=1 GOBBY_TEST_PROTECT=1 uv run python -c \
+  "from tests.contracts import sessions_transcripts_corpus as c; c.record_corpus(c.CORPUS_DIR)"
+```
+
+Review the diff before committing; a re-record that changes an `expect` block is a behavior
+change and needs its own rationale.
 
 Kinds the recorder replays:
 
 - `parsed`: the fixture or synthetic text read as UTF-8, split on line feeds only (as the
   full-file processing path does), through the CLI format's parser `parse_lines`. `expect`
   holds each record in source order: `record` (`message` or `tool_event`) and the record's
-  fields, with timestamps as ISO 8601 strings.
+  fields, with timestamps as ISO 8601 strings. The synthesized edge cases for Unicode line
+  separators inside JSON strings, a truncated final line, unknown record types and interrupted
+  turns are `parsed` cases over Claude text.
+- `normalized`: `normalize_transcript_records` over the parsed records for the CLI format.
+- `statistics`: `compute_message_stats` over the records the full-file processing path counts
+  (every normalized record for AGY, the normalized messages otherwise); `expect` holds the
+  counted-record total and the stats.
+- `token_event`: `TranscriptProcessingMixin._persist_session_token_usage` over the normalized
+  messages, for a session with no model, context window, project or prior usage. The
+  token-event store and the session manager are call-log doubles (every batched event
+  inserts), the host has no hub database and no application context, so context windows
+  resolve from the bundled provider catalog and the default model aliases, and the snapshot
+  clock is the vector clock. `expect` holds the broadcast payloads and the collaborator calls;
+  the store's retention cutoff, a wall-clock value, is written as `<retention_cutoff>`.
+- `observation`: `render_transcript` over the parsed messages with an `ObservationTracker`
+  whose store is a call-log double; `expect` holds the store writes and the rendered groups'
+  ids and roles.
+- `path` (by `operation`): `detect` (`detect_source_from_path` over `paths`), `find`
+  (`find_transcript_on_disk` per query over the case `files`, the owner and local machine
+  matching unless a query names `owner_machine_id`), `supplemental`
+  (`find_supplemental_transcripts_on_disk`) and `effective_source` (`_resolve_effective_source`
+  over a session source, a path and sampled lines). Recency reads the fixed instant, and each
+  case file's mtime is `age_days` (default 0) before it.
+- `archive` (by `operation`): `backup` (`backup_transcript`, its archive's decompressed bytes
+  and block sidecar), `restore` (`restore_transcript` over present, missing, corrupt and
+  truncated archives) and `archive_dir` (`get_archive_dir` per override); each lists the files
+  left under the home.
+- `index` (by `operation`): `build` (`build_index_from_file`), `sidecar`
+  (`rebuild_and_persist_index`, its cache files, sidecar and checkpoint, and a reload),
+  `resume` (`extend_index_from_file` after an append, against a rebuild), `gzip_seek` (a blocked
+  gzip archive and `iter_gzip_block_raw_lines` from each block against a full scan) and
+  `gzip_stale` (`load_gzip_block_index` refusals and `ensure_gzip_block_index` rewrites).
+
+Values that change per run are written as `<key>`: index sidecar `generation`,
+`source_device` and `source_inode`, and gzip `mtime_ns`. Compressed gzip offsets and sizes
+depend on the zlib build, so gzip block indexes keep their uncompressed layout, with
+`members_tile_archive` and `size_matches_archive` checks in place of the compressed numbers.
+A sidecar cache file name, the sha256 of the transcript's absolute path, is written as
+`<sha256 of source path>`.

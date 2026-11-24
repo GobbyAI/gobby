@@ -1,0 +1,837 @@
+{
+  "cases": [
+    {
+      "id": "path_detect_source_per_provider",
+      "kind": "path",
+      "provenance": "synthetic",
+      "operation": "detect",
+      "paths": [
+        "~/.claude/projects/-work-repo/claude-session.jsonl",
+        "~/.codex/sessions/2026/11/23/rollout-2026-11-23T12-00-00-codex-session.jsonl",
+        "/elsewhere/rollout-2026-11-23T12-00-00-loose.jsonl",
+        "~/.grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl",
+        "~/.factory/sessions/-work-repo/droid-session.jsonl",
+        "~/.gemini/antigravity-cli/brain/agy-session/.system_generated/logs/transcript_full.jsonl",
+        "~/notes/transcript.jsonl",
+        "~/.claude/settings.json",
+        ""
+      ],
+      "expect": {
+        "detected": [
+          [
+            "~/.claude/projects/-work-repo/claude-session.jsonl",
+            "claude"
+          ],
+          [
+            "~/.codex/sessions/2026/11/23/rollout-2026-11-23T12-00-00-codex-session.jsonl",
+            "codex"
+          ],
+          [
+            "/elsewhere/rollout-2026-11-23T12-00-00-loose.jsonl",
+            "codex"
+          ],
+          [
+            "~/.grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl",
+            "grok"
+          ],
+          [
+            "~/.factory/sessions/-work-repo/droid-session.jsonl",
+            "droid"
+          ],
+          [
+            "~/.gemini/antigravity-cli/brain/agy-session/.system_generated/logs/transcript_full.jsonl",
+            "agy"
+          ],
+          [
+            "~/notes/transcript.jsonl",
+            null
+          ],
+          [
+            "~/.claude/settings.json",
+            null
+          ],
+          [
+            "",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "path_find_on_disk_per_provider",
+      "kind": "path",
+      "provenance": "synthetic",
+      "operation": "find",
+      "files": [
+        {
+          "path": ".claude/projects/-work-repo/claude-session.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".codex/sessions/2026/11/23/rollout-2026-11-23T12-00-00-codex-session.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".factory/sessions/-work-repo/droid-session.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".gemini/antigravity-cli/brain/agy-session/.system_generated/logs/transcript_full.jsonl",
+          "text": "{}\n"
+        }
+      ],
+      "queries": [
+        {
+          "source": "claude",
+          "external_id": "claude-session"
+        },
+        {
+          "source": "claude",
+          "external_id": "claude-session",
+          "caller_context": "hook",
+          "cwd": "/work/repo"
+        },
+        {
+          "source": "claude",
+          "external_id": "claude-session",
+          "caller_context": "hook"
+        },
+        {
+          "source": "codex",
+          "external_id": "codex-session"
+        },
+        {
+          "source": "codex",
+          "external_id": "codex-session",
+          "caller_context": "hook"
+        },
+        {
+          "source": "grok",
+          "external_id": "grok-session"
+        },
+        {
+          "source": "grok",
+          "external_id": "grok-session",
+          "caller_context": "hook",
+          "cwd": "/work/repo"
+        },
+        {
+          "source": "droid",
+          "external_id": "droid-session"
+        },
+        {
+          "source": "agy",
+          "external_id": "agy-session"
+        },
+        {
+          "source": "agy",
+          "external_id": "agy-session",
+          "caller_context": "hook"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "claude-session"
+            },
+            "found": "<home>/.claude/projects/-work-repo/claude-session.jsonl"
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "claude-session",
+              "caller_context": "hook",
+              "cwd": "/work/repo"
+            },
+            "found": "<home>/.claude/projects/-work-repo/claude-session.jsonl"
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "claude-session",
+              "caller_context": "hook"
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "codex",
+              "external_id": "codex-session"
+            },
+            "found": "<home>/.codex/sessions/2026/11/23/rollout-2026-11-23T12-00-00-codex-session.jsonl"
+          },
+          {
+            "query": {
+              "source": "codex",
+              "external_id": "codex-session",
+              "caller_context": "hook"
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "grok",
+              "external_id": "grok-session"
+            },
+            "found": "<home>/.grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl"
+          },
+          {
+            "query": {
+              "source": "grok",
+              "external_id": "grok-session",
+              "caller_context": "hook",
+              "cwd": "/work/repo"
+            },
+            "found": "<home>/.grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl"
+          },
+          {
+            "query": {
+              "source": "droid",
+              "external_id": "droid-session"
+            },
+            "found": "<home>/.factory/sessions/-work-repo/droid-session.jsonl"
+          },
+          {
+            "query": {
+              "source": "agy",
+              "external_id": "agy-session"
+            },
+            "found": "<home>/.gemini/antigravity-cli/brain/agy-session/.system_generated/logs/transcript_full.jsonl"
+          },
+          {
+            "query": {
+              "source": "agy",
+              "external_id": "agy-session",
+              "caller_context": "hook"
+            },
+            "found": "<home>/.gemini/antigravity-cli/brain/agy-session/.system_generated/logs/transcript_full.jsonl"
+          }
+        ]
+      }
+    },
+    {
+      "id": "path_find_on_disk_refusals",
+      "kind": "path",
+      "provenance": "synthetic",
+      "operation": "find",
+      "files": [
+        {
+          "path": ".claude/projects/-work-repo/claude-session.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".codex/sessions/2026/11/23/rollout-2026-11-23T12-00-00-codex-session.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".factory/sessions/-work-repo/droid-session.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".gemini/antigravity-cli/brain/agy-session/.system_generated/logs/transcript_full.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": ".claude/projects/-old-repo/stale-session.jsonl",
+          "text": "{}\n",
+          "age_days": 120
+        }
+      ],
+      "queries": [
+        {
+          "source": "claude",
+          "external_id": "claude-session",
+          "owner_machine_id": "other-machine"
+        },
+        {
+          "source": "claude",
+          "external_id": "claude-session",
+          "owner_machine_id": null
+        },
+        {
+          "source": "claude",
+          "external_id": "nested/claude-session"
+        },
+        {
+          "source": "claude",
+          "external_id": "nested\\claude-session"
+        },
+        {
+          "source": "claude",
+          "external_id": ""
+        },
+        {
+          "source": "vim",
+          "external_id": "claude-session"
+        },
+        {
+          "source": "claude",
+          "external_id": "claude-session",
+          "max_days": 0
+        },
+        {
+          "source": "claude",
+          "external_id": "stale-session"
+        },
+        {
+          "source": "claude",
+          "external_id": "stale-session",
+          "max_days": 200
+        },
+        {
+          "source": "codex",
+          "external_id": "missing-session"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "claude-session",
+              "owner_machine_id": "other-machine"
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "claude-session",
+              "owner_machine_id": null
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "nested/claude-session"
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "nested\\claude-session"
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": ""
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "vim",
+              "external_id": "claude-session"
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "claude-session",
+              "max_days": 0
+            },
+            "found": {
+              "error": "ValueError",
+              "message": "max_days must be positive"
+            }
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "stale-session"
+            },
+            "found": null
+          },
+          {
+            "query": {
+              "source": "claude",
+              "external_id": "stale-session",
+              "max_days": 200
+            },
+            "found": "<home>/.claude/projects/-old-repo/stale-session.jsonl"
+          },
+          {
+            "query": {
+              "source": "codex",
+              "external_id": "missing-session"
+            },
+            "found": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "path_claude_subagent_transcripts",
+      "kind": "path",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "operation": "supplemental",
+      "files": [
+        {
+          "path": "work/main.jsonl",
+          "text": ""
+        },
+        {
+          "path": "work/main/subagents/agent-z.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": "work/main/subagents/agent-a.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": "work/main/subagents/agent-a.meta.json",
+          "text": "{}\n"
+        },
+        {
+          "path": "work/main/subagents/notes.jsonl",
+          "text": "{}\n"
+        }
+      ],
+      "queries": [
+        {
+          "source": "claude",
+          "transcript": "work/main.jsonl"
+        },
+        {
+          "source": "codex",
+          "transcript": "work/main.jsonl"
+        },
+        {
+          "source": "claude",
+          "transcript": "work/main.txt"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "source": "claude",
+              "transcript": "work/main.jsonl"
+            },
+            "supplemental": [
+              "<home>/work/main/subagents/agent-a.jsonl",
+              "<home>/work/main/subagents/agent-z.jsonl"
+            ]
+          },
+          {
+            "query": {
+              "source": "codex",
+              "transcript": "work/main.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "claude",
+              "transcript": "work/main.txt"
+            },
+            "supplemental": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "path_droid_parent_epochs",
+      "kind": "path",
+      "provenance": "synthetic",
+      "cli_format": "droid",
+      "operation": "supplemental",
+      "files": [
+        {
+          "path": ".factory/sessions/chain/oldest.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"oldest\"}\n"
+        },
+        {
+          "path": ".factory/sessions/chain/middle.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"middle\",\"parent\":\"oldest\"}\n"
+        },
+        {
+          "path": ".factory/sessions/chain/current.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"current\",\"parent\":\"middle\"}\n"
+        },
+        {
+          "path": ".factory/sessions/chain/unrelated.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"unrelated\"}\n"
+        },
+        {
+          "path": ".factory/sessions/header/parent.jsonl",
+          "text": "{\"type\":\"session_start\",\"session_id\":\"parent\"}\n"
+        },
+        {
+          "path": ".factory/sessions/header/current.jsonl",
+          "text": "{\"type\":\"session_start\",\"session_id\":\"current\",\"parent\":\"parent\"}\n"
+        },
+        {
+          "path": ".factory/sessions/invalid/missing-parent.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"missing-parent\",\"parent\":\"missing\"}\n"
+        },
+        {
+          "path": ".factory/sessions/invalid/outside-parent.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"outside-parent\",\"parent\":\"../outside\"}\n"
+        },
+        {
+          "path": ".factory/sessions/invalid/absolute-parent.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"absolute-parent\",\"parent\":\"/absolute\"}\n"
+        },
+        {
+          "path": ".factory/sessions/invalid/numeric-parent.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"numeric-parent\",\"parent\":123}\n"
+        },
+        {
+          "path": ".factory/sessions/invalid/empty-parent.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"empty-parent\",\"parent\":\"\"}\n"
+        },
+        {
+          "path": ".factory/sessions/cycle/current.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"current\",\"parent\":\"parent\"}\n"
+        },
+        {
+          "path": ".factory/sessions/cycle/parent.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"parent\",\"parent\":\"current\"}\n"
+        },
+        {
+          "path": ".factory/sessions/malformed/current.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"current\",\"parent\":\"parent\"}\n"
+        },
+        {
+          "path": ".factory/sessions/malformed/parent.jsonl",
+          "text": "{invalid json}\n"
+        },
+        {
+          "path": ".factory/sessions/mismatch/current.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"current\",\"parent\":\"parent\"}\n"
+        },
+        {
+          "path": ".factory/sessions/mismatch/parent.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"unrelated\"}\n"
+        },
+        {
+          "path": ".factory/sessions/alias/current.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"current\",\"parent\":\"alias\"}\n"
+        },
+        {
+          "path": ".factory/sessions/alias/alias.jsonl",
+          "symlink_to": ".factory/sessions/alias/current.jsonl"
+        },
+        {
+          "path": ".factory/sessions/outside/encoded-cwd/current.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"current\",\"parent\":\"parent\"}\n"
+        },
+        {
+          "path": ".factory/sessions/outside/parent-epoch.jsonl",
+          "text": "{\"type\":\"session_start\",\"id\":\"parent-epoch\"}\n"
+        },
+        {
+          "path": ".factory/sessions/outside/encoded-cwd/parent.jsonl",
+          "symlink_to": ".factory/sessions/outside/parent-epoch.jsonl"
+        }
+      ],
+      "queries": [
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/chain/current.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/header/current.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/invalid/missing-parent.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/invalid/outside-parent.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/invalid/absolute-parent.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/invalid/numeric-parent.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/invalid/empty-parent.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/cycle/current.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/malformed/current.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/mismatch/current.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/alias/current.jsonl"
+        },
+        {
+          "source": "droid",
+          "transcript": ".factory/sessions/outside/encoded-cwd/current.jsonl"
+        },
+        {
+          "source": "claude",
+          "transcript": ".factory/sessions/chain/current.jsonl"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/chain/current.jsonl"
+            },
+            "supplemental": [
+              "<home>/.factory/sessions/chain/oldest.jsonl",
+              "<home>/.factory/sessions/chain/middle.jsonl"
+            ]
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/header/current.jsonl"
+            },
+            "supplemental": [
+              "<home>/.factory/sessions/header/parent.jsonl"
+            ]
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/invalid/missing-parent.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/invalid/outside-parent.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/invalid/absolute-parent.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/invalid/numeric-parent.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/invalid/empty-parent.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/cycle/current.jsonl"
+            },
+            "supplemental": [
+              "<home>/.factory/sessions/cycle/parent.jsonl"
+            ]
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/malformed/current.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/mismatch/current.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/alias/current.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "droid",
+              "transcript": ".factory/sessions/outside/encoded-cwd/current.jsonl"
+            },
+            "supplemental": []
+          },
+          {
+            "query": {
+              "source": "claude",
+              "transcript": ".factory/sessions/chain/current.jsonl"
+            },
+            "supplemental": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "path_effective_source_precedence",
+      "kind": "path",
+      "provenance": "synthetic",
+      "operation": "effective_source",
+      "queries": [
+        {
+          "transcript_path": "~/.codex/sessions/2026/11/23/rollout-2026-11-23T12-00-00-codex-session.jsonl",
+          "session_source": "claude"
+        },
+        {
+          "transcript_path": "~/.claude/projects/-work-repo/claude-session.jsonl",
+          "session_source": "claude",
+          "lines": [
+            "{\"type\":\"session_meta\",\"payload\":{}}\n"
+          ]
+        },
+        {
+          "transcript_path": "~/notes/transcript.jsonl",
+          "session_source": "claude",
+          "lines": [
+            "",
+            "not json\n",
+            "{\"jsonrpc\":\"2.0\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\n"
+          ]
+        },
+        {
+          "transcript_path": null,
+          "session_source": "claude",
+          "lines": [
+            "{\"type\":\"session_start\",\"version\":2}\n"
+          ]
+        },
+        {
+          "transcript_path": null,
+          "session_source": "droid",
+          "lines": [
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\"}}\n"
+          ]
+        },
+        {
+          "transcript_path": null,
+          "session_source": "agy",
+          "lines": [
+            "not json\n",
+            "[]\n"
+          ]
+        },
+        {
+          "transcript_path": null,
+          "session_source": null,
+          "lines": []
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "transcript_path": "~/.codex/sessions/2026/11/23/rollout-2026-11-23T12-00-00-codex-session.jsonl",
+              "session_source": "claude"
+            },
+            "effective": "codex",
+            "detected": "codex"
+          },
+          {
+            "query": {
+              "transcript_path": "~/.claude/projects/-work-repo/claude-session.jsonl",
+              "session_source": "claude",
+              "lines": [
+                "{\"type\":\"session_meta\",\"payload\":{}}\n"
+              ]
+            },
+            "effective": "claude",
+            "detected": "claude"
+          },
+          {
+            "query": {
+              "transcript_path": "~/notes/transcript.jsonl",
+              "session_source": "claude",
+              "lines": [
+                "",
+                "not json\n",
+                "{\"jsonrpc\":\"2.0\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\n"
+              ]
+            },
+            "effective": "grok",
+            "detected": "grok"
+          },
+          {
+            "query": {
+              "transcript_path": null,
+              "session_source": "claude",
+              "lines": [
+                "{\"type\":\"session_start\",\"version\":2}\n"
+              ]
+            },
+            "effective": "droid",
+            "detected": "droid"
+          },
+          {
+            "query": {
+              "transcript_path": null,
+              "session_source": "droid",
+              "lines": [
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\"}}\n"
+              ]
+            },
+            "effective": "codex",
+            "detected": "codex"
+          },
+          {
+            "query": {
+              "transcript_path": null,
+              "session_source": "agy",
+              "lines": [
+                "not json\n",
+                "[]\n"
+              ]
+            },
+            "effective": "agy",
+            "detected": null
+          },
+          {
+            "query": {
+              "transcript_path": null,
+              "session_source": null,
+              "lines": []
+            },
+            "effective": "claude",
+            "detected": null
+          }
+        ]
+      }
+    }
+  ]
+}

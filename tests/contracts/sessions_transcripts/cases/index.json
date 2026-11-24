@@ -1,0 +1,949 @@
+{
+  "cases": [
+    {
+      "id": "edge_gzip_archive_seek_index",
+      "kind": "index",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "edge_case": "gzip_archive_seek_index",
+      "operation": "gzip_seek",
+      "block_size": 600,
+      "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-0\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-0\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-3\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}],\"usage\":{\"input_tokens\":14,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-3\",\"content\":\"step 1\"}]}}\n{\"type\":\"user\",\"uuid\":\"u6\",\"timestamp\":\"2026-08-27T12:00:06Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 2: summarise widget step 2.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a6\",\"timestamp\":\"2026-08-27T12:00:07Z\",\"message\":{\"id\":\"msg-6\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-6\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 2\"}}],\"usage\":{\"input_tokens\":17,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r6\",\"timestamp\":\"2026-08-27T12:00:08Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-6\",\"content\":\"step 2\"}]}}\n{\"type\":\"user\",\"uuid\":\"u9\",\"timestamp\":\"2026-08-27T12:00:09Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 3: summarise widget step 3.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a9\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"id\":\"msg-9\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-9\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 3\"}}],\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r9\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-9\",\"content\":\"step 3\"}]}}\n",
+      "expect": {
+        "layout": {
+          "source_path": "<home>/archive/source.jsonl.gz",
+          "mtime_ns": "<mtime_ns>",
+          "size": "<size>",
+          "block_size": 600,
+          "uncompressed_size": 2568,
+          "raw_line_count": 12,
+          "blocks": [
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 0,
+              "uncompressed_end": 642,
+              "raw_line_start": 0,
+              "raw_line_end": 3
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 642,
+              "uncompressed_end": 1284,
+              "raw_line_start": 3,
+              "raw_line_end": 6
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1284,
+              "uncompressed_end": 1926,
+              "raw_line_start": 6,
+              "raw_line_end": 9
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1926,
+              "uncompressed_end": 2568,
+              "raw_line_start": 9,
+              "raw_line_end": 12
+            }
+          ],
+          "members_tile_archive": true,
+          "size_matches_archive": true
+        },
+        "sidecar": {
+          "schema_version": 1,
+          "source_path": "<home>/archive/source.jsonl.gz",
+          "mtime_ns": "<mtime_ns>",
+          "size": "<size>",
+          "block_size": 600,
+          "uncompressed_size": 2568,
+          "raw_line_count": 12,
+          "blocks": [
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 0,
+              "uncompressed_end": 642,
+              "raw_line_start": 0,
+              "raw_line_end": 3
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 642,
+              "uncompressed_end": 1284,
+              "raw_line_start": 3,
+              "raw_line_end": 6
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1284,
+              "uncompressed_end": 1926,
+              "raw_line_start": 6,
+              "raw_line_end": 9
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1926,
+              "uncompressed_end": 2568,
+              "raw_line_start": 9,
+              "raw_line_end": 12
+            }
+          ]
+        },
+        "decompressed_equals_source": true,
+        "seeks": [
+          {
+            "start_byte": 0,
+            "start_line": 0,
+            "lines": 12,
+            "first": {
+              "byte_offset": 0,
+              "raw_line_no": 0,
+              "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n",
+              "record": null
+            },
+            "equals_full_scan": true
+          },
+          {
+            "start_byte": 642,
+            "start_line": 3,
+            "lines": 9,
+            "first": {
+              "byte_offset": 642,
+              "raw_line_no": 3,
+              "text": "{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n",
+              "record": null
+            },
+            "equals_full_scan": true
+          },
+          {
+            "start_byte": 1284,
+            "start_line": 6,
+            "lines": 6,
+            "first": {
+              "byte_offset": 1284,
+              "raw_line_no": 6,
+              "text": "{\"type\":\"user\",\"uuid\":\"u6\",\"timestamp\":\"2026-08-27T12:00:06Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 2: summarise widget step 2.\"}}\n",
+              "record": null
+            },
+            "equals_full_scan": true
+          },
+          {
+            "start_byte": 1926,
+            "start_line": 9,
+            "lines": 3,
+            "first": {
+              "byte_offset": 1926,
+              "raw_line_no": 9,
+              "text": "{\"type\":\"user\",\"uuid\":\"u9\",\"timestamp\":\"2026-08-27T12:00:09Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 3: summarise widget step 3.\"}}\n",
+              "record": null
+            },
+            "equals_full_scan": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "index_build_claude_golden_path",
+      "kind": "index",
+      "provenance": "provider_fixture",
+      "fixture": "claude-golden-path",
+      "operation": "build",
+      "expect": {
+        "index": {
+          "boundaries": [
+            {
+              "group_index": 0,
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-user-0"
+            },
+            {
+              "group_index": 1,
+              "raw_line_start": 1,
+              "byte_start": 88,
+              "parsed_index_start": 1,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-assistant-synthetic-session:claude:1"
+            },
+            {
+              "group_index": 2,
+              "raw_line_start": 3,
+              "byte_start": 1926,
+              "parsed_index_start": 17,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-user-17"
+            },
+            {
+              "group_index": 3,
+              "raw_line_start": 4,
+              "byte_start": 1988,
+              "parsed_index_start": 18,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-assistant-synthetic-session:claude:18"
+            }
+          ],
+          "total_groups": 4,
+          "parsed_message_count": 21,
+          "raw_record_count": 6,
+          "source": "claude",
+          "session_id": "synthetic-session",
+          "seek_mode": "byte",
+          "mtime_ns": 1795435200000000000,
+          "size": 2384,
+          "tool_first_open": {
+            "claude-edit": 1,
+            "claude-pytest": 2,
+            "claude-claim": 3,
+            "claude-commit": 4,
+            "claude-close": 5,
+            "claude-failed-cat": 6,
+            "claude-read": 7,
+            "claude-pending": 8,
+            "claude-compact": 18
+          },
+          "post_pass_adjustments": [],
+          "parsed_boundaries": [
+            {
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "message_index_start": 0,
+              "role_counts_start": {}
+            }
+          ],
+          "role_message_counts": {
+            "user": 10,
+            "assistant": 11
+          },
+          "session_stats": {
+            "message_count": 21,
+            "turn_count": 2,
+            "tool_call_count": 9,
+            "last_assistant_content": "Compacting."
+          },
+          "next_parser_index": 21,
+          "next_raw_line_no": 6,
+          "safe_to_start_event": true,
+          "logical_size": null,
+          "parser_state": {}
+        }
+      }
+    },
+    {
+      "id": "index_sidecar_layout",
+      "kind": "index",
+      "provenance": "provider_fixture",
+      "fixture": "claude-golden-path",
+      "operation": "sidecar",
+      "expect": {
+        "files": [
+          "<sha256 of source path>.gobby-index.json",
+          "<sha256 of source path>.gobby-index.json.checkpoint",
+          "<sha256 of source path>.gobby-index.json.journal",
+          "<sha256 of source path>.gobby-index.json.lock"
+        ],
+        "sidecar": {
+          "schema_version": 6,
+          "source_path": "<home>/transcripts/sidecar.jsonl",
+          "source_device": "<source_device>",
+          "source_inode": "<source_inode>",
+          "source_head_sha256": "13d057f1096d469afd39f7887756c21e0d633f2e784719d5d687836b828dac53",
+          "source_boundary_sha256": "13d057f1096d469afd39f7887756c21e0d633f2e784719d5d687836b828dac53",
+          "generation": "<generation>",
+          "source_prefix_sha256": "13d057f1096d469afd39f7887756c21e0d633f2e784719d5d687836b828dac53",
+          "source": "claude",
+          "session_id": "synthetic-session",
+          "seek_mode": "byte",
+          "mtime_ns": 1795435200000000000,
+          "size": 2384,
+          "boundaries": [
+            {
+              "group_index": 0,
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-user-0"
+            },
+            {
+              "group_index": 1,
+              "raw_line_start": 1,
+              "byte_start": 88,
+              "parsed_index_start": 1,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-assistant-synthetic-session:claude:1"
+            },
+            {
+              "group_index": 2,
+              "raw_line_start": 3,
+              "byte_start": 1926,
+              "parsed_index_start": 17,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-user-17"
+            },
+            {
+              "group_index": 3,
+              "raw_line_start": 4,
+              "byte_start": 1988,
+              "parsed_index_start": 18,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-assistant-synthetic-session:claude:18"
+            }
+          ],
+          "parsed_boundaries": [
+            {
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "message_index_start": 0,
+              "role_counts_start": {}
+            }
+          ],
+          "parsed_message_count": 21,
+          "raw_record_count": 6,
+          "total_groups": 4,
+          "tool_first_open": {
+            "claude-edit": 1,
+            "claude-pytest": 2,
+            "claude-claim": 3,
+            "claude-commit": 4,
+            "claude-close": 5,
+            "claude-failed-cat": 6,
+            "claude-read": 7,
+            "claude-pending": 8,
+            "claude-compact": 18
+          },
+          "role_message_counts": {
+            "user": 10,
+            "assistant": 11
+          },
+          "session_stats": {
+            "message_count": 21,
+            "turn_count": 2,
+            "tool_call_count": 9,
+            "last_assistant_content": "Compacting."
+          },
+          "next_parser_index": 21,
+          "next_raw_line_no": 6,
+          "safe_to_start_event": true,
+          "logical_size": null,
+          "parser_state": {},
+          "post_pass_adjustments": []
+        },
+        "checkpoint": {
+          "schema_version": 6,
+          "source_path": "<home>/transcripts/sidecar.jsonl",
+          "source_device": "<source_device>",
+          "source_inode": "<source_inode>",
+          "source_head_sha256": "13d057f1096d469afd39f7887756c21e0d633f2e784719d5d687836b828dac53",
+          "source_boundary_sha256": "13d057f1096d469afd39f7887756c21e0d633f2e784719d5d687836b828dac53",
+          "generation": "<generation>",
+          "source": "claude",
+          "session_id": "synthetic-session",
+          "seek_mode": "byte",
+          "mtime_ns": 1795435200000000000,
+          "size": 2384,
+          "next_parser_index": 21,
+          "groups": 4,
+          "parsed_boundaries": 1,
+          "journal_size": 0
+        },
+        "index": {
+          "boundaries": [
+            {
+              "group_index": 0,
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-user-0"
+            },
+            {
+              "group_index": 1,
+              "raw_line_start": 1,
+              "byte_start": 88,
+              "parsed_index_start": 1,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-assistant-synthetic-session:claude:1"
+            },
+            {
+              "group_index": 2,
+              "raw_line_start": 3,
+              "byte_start": 1926,
+              "parsed_index_start": 17,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-user-17"
+            },
+            {
+              "group_index": 3,
+              "raw_line_start": 4,
+              "byte_start": 1988,
+              "parsed_index_start": 18,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-11-23T12:00:00+00:00",
+              "rendered_id": "synthetic-session-assistant-synthetic-session:claude:18"
+            }
+          ],
+          "total_groups": 4,
+          "parsed_message_count": 21,
+          "raw_record_count": 6,
+          "source": "claude",
+          "session_id": "synthetic-session",
+          "seek_mode": "byte",
+          "mtime_ns": 1795435200000000000,
+          "size": 2384,
+          "tool_first_open": {
+            "claude-edit": 1,
+            "claude-pytest": 2,
+            "claude-claim": 3,
+            "claude-commit": 4,
+            "claude-close": 5,
+            "claude-failed-cat": 6,
+            "claude-read": 7,
+            "claude-pending": 8,
+            "claude-compact": 18
+          },
+          "post_pass_adjustments": [],
+          "parsed_boundaries": [
+            {
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "message_index_start": 0,
+              "role_counts_start": {}
+            }
+          ],
+          "role_message_counts": {
+            "user": 10,
+            "assistant": 11
+          },
+          "session_stats": {
+            "message_count": 21,
+            "turn_count": 2,
+            "tool_call_count": 9,
+            "last_assistant_content": "Compacting."
+          },
+          "next_parser_index": 21,
+          "next_raw_line_no": 6,
+          "safe_to_start_event": true,
+          "logical_size": null,
+          "parser_state": {}
+        },
+        "reloaded_equals_built": true
+      }
+    },
+    {
+      "id": "index_resume_equals_rebuild",
+      "kind": "index",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "operation": "resume",
+      "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-0\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-0\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-3\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}],\"usage\":{\"input_tokens\":14,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-3\",\"content\":\"step 1\"}]}}\n",
+      "appended_text": "{\"type\":\"user\",\"uuid\":\"u30\",\"timestamp\":\"2026-08-27T12:00:30Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a30\",\"timestamp\":\"2026-08-27T12:00:31Z\",\"message\":{\"id\":\"msg-30\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-30\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":41,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r30\",\"timestamp\":\"2026-08-27T12:00:32Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-30\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u33\",\"timestamp\":\"2026-08-27T12:00:33Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a33\",\"timestamp\":\"2026-08-27T12:00:34Z\",\"message\":{\"id\":\"msg-33\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-33\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}],\"usage\":{\"input_tokens\":44,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r33\",\"timestamp\":\"2026-08-27T12:00:35Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-33\",\"content\":\"step 1\"}]}}\n",
+      "expect": {
+        "prefix_size": 1284,
+        "grown_size": 2580,
+        "extended": {
+          "boundaries": [
+            {
+              "group_index": 0,
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:00+00:00",
+              "rendered_id": "synthetic-session-user-0"
+            },
+            {
+              "group_index": 1,
+              "raw_line_start": 1,
+              "byte_start": 136,
+              "parsed_index_start": 1,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:01+00:00",
+              "rendered_id": "synthetic-session-assistant-msg-0"
+            },
+            {
+              "group_index": 2,
+              "raw_line_start": 3,
+              "byte_start": 642,
+              "parsed_index_start": 3,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:03+00:00",
+              "rendered_id": "synthetic-session-user-3"
+            },
+            {
+              "group_index": 3,
+              "raw_line_start": 4,
+              "byte_start": 778,
+              "parsed_index_start": 4,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:04+00:00",
+              "rendered_id": "synthetic-session-assistant-msg-3"
+            },
+            {
+              "group_index": 4,
+              "raw_line_start": 6,
+              "byte_start": 1284,
+              "parsed_index_start": 6,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:30+00:00",
+              "rendered_id": "synthetic-session-user-6"
+            },
+            {
+              "group_index": 5,
+              "raw_line_start": 7,
+              "byte_start": 1421,
+              "parsed_index_start": 7,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:31+00:00",
+              "rendered_id": "synthetic-session-assistant-msg-30"
+            },
+            {
+              "group_index": 6,
+              "raw_line_start": 9,
+              "byte_start": 1932,
+              "parsed_index_start": 9,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:33+00:00",
+              "rendered_id": "synthetic-session-user-9"
+            },
+            {
+              "group_index": 7,
+              "raw_line_start": 10,
+              "byte_start": 2069,
+              "parsed_index_start": 10,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:34+00:00",
+              "rendered_id": "synthetic-session-assistant-msg-33"
+            }
+          ],
+          "total_groups": 8,
+          "parsed_message_count": 12,
+          "raw_record_count": 12,
+          "source": "claude",
+          "session_id": "synthetic-session",
+          "seek_mode": "byte",
+          "mtime_ns": 1795435200000000000,
+          "size": 2580,
+          "tool_first_open": {
+            "tool-0": 1,
+            "tool-3": 4,
+            "tool-30": 7,
+            "tool-33": 10
+          },
+          "post_pass_adjustments": [],
+          "parsed_boundaries": [
+            {
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "message_index_start": 0,
+              "role_counts_start": {}
+            }
+          ],
+          "role_message_counts": {
+            "user": 8,
+            "assistant": 4
+          },
+          "session_stats": {
+            "message_count": 12,
+            "turn_count": 0,
+            "tool_call_count": 4,
+            "last_assistant_content": null
+          },
+          "next_parser_index": 12,
+          "next_raw_line_no": 12,
+          "safe_to_start_event": true,
+          "logical_size": null,
+          "parser_state": {}
+        },
+        "rebuilt": {
+          "boundaries": [
+            {
+              "group_index": 0,
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:00+00:00",
+              "rendered_id": "synthetic-session-user-0"
+            },
+            {
+              "group_index": 1,
+              "raw_line_start": 1,
+              "byte_start": 136,
+              "parsed_index_start": 1,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:01+00:00",
+              "rendered_id": "synthetic-session-assistant-msg-0"
+            },
+            {
+              "group_index": 2,
+              "raw_line_start": 3,
+              "byte_start": 642,
+              "parsed_index_start": 3,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:03+00:00",
+              "rendered_id": "synthetic-session-user-3"
+            },
+            {
+              "group_index": 3,
+              "raw_line_start": 4,
+              "byte_start": 778,
+              "parsed_index_start": 4,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:04+00:00",
+              "rendered_id": "synthetic-session-assistant-msg-3"
+            },
+            {
+              "group_index": 4,
+              "raw_line_start": 6,
+              "byte_start": 1284,
+              "parsed_index_start": 6,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:30+00:00",
+              "rendered_id": "synthetic-session-user-6"
+            },
+            {
+              "group_index": 5,
+              "raw_line_start": 7,
+              "byte_start": 1421,
+              "parsed_index_start": 7,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:31+00:00",
+              "rendered_id": "synthetic-session-assistant-msg-30"
+            },
+            {
+              "group_index": 6,
+              "raw_line_start": 9,
+              "byte_start": 1932,
+              "parsed_index_start": 9,
+              "resume_safe": true,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:33+00:00",
+              "rendered_id": "synthetic-session-user-9"
+            },
+            {
+              "group_index": 7,
+              "raw_line_start": 10,
+              "byte_start": 2069,
+              "parsed_index_start": 10,
+              "resume_safe": true,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:34+00:00",
+              "rendered_id": "synthetic-session-assistant-msg-33"
+            }
+          ],
+          "total_groups": 8,
+          "parsed_message_count": 12,
+          "raw_record_count": 12,
+          "source": "claude",
+          "session_id": "synthetic-session",
+          "seek_mode": "byte",
+          "mtime_ns": 1795435200000000000,
+          "size": 2580,
+          "tool_first_open": {
+            "tool-0": 1,
+            "tool-3": 4,
+            "tool-30": 7,
+            "tool-33": 10
+          },
+          "post_pass_adjustments": [],
+          "parsed_boundaries": [
+            {
+              "raw_line_start": 0,
+              "byte_start": 0,
+              "parsed_index_start": 0,
+              "message_index_start": 0,
+              "role_counts_start": {}
+            }
+          ],
+          "role_message_counts": {
+            "user": 8,
+            "assistant": 4
+          },
+          "session_stats": {
+            "message_count": 12,
+            "turn_count": 0,
+            "tool_call_count": 4,
+            "last_assistant_content": null
+          },
+          "next_parser_index": 12,
+          "next_raw_line_no": 12,
+          "safe_to_start_event": true,
+          "logical_size": null,
+          "parser_state": {}
+        },
+        "extended_equals_rebuilt": true
+      }
+    },
+    {
+      "id": "index_gzip_stale_rebuild",
+      "kind": "index",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "operation": "gzip_stale",
+      "block_size": 600,
+      "reblock_size": 1200,
+      "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-0\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-0\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-3\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}],\"usage\":{\"input_tokens\":14,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-3\",\"content\":\"step 1\"}]}}\n{\"type\":\"user\",\"uuid\":\"u6\",\"timestamp\":\"2026-08-27T12:00:06Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 2: summarise widget step 2.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a6\",\"timestamp\":\"2026-08-27T12:00:07Z\",\"message\":{\"id\":\"msg-6\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-6\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 2\"}}],\"usage\":{\"input_tokens\":17,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r6\",\"timestamp\":\"2026-08-27T12:00:08Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-6\",\"content\":\"step 2\"}]}}\n{\"type\":\"user\",\"uuid\":\"u9\",\"timestamp\":\"2026-08-27T12:00:09Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 3: summarise widget step 3.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a9\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"id\":\"msg-9\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-9\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 3\"}}],\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r9\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-9\",\"content\":\"step 3\"}]}}\n",
+      "expect": {
+        "written": {
+          "source_path": "<home>/archive/source.jsonl.gz",
+          "mtime_ns": "<mtime_ns>",
+          "size": "<size>",
+          "block_size": 600,
+          "uncompressed_size": 2568,
+          "raw_line_count": 12,
+          "blocks": [
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 0,
+              "uncompressed_end": 642,
+              "raw_line_start": 0,
+              "raw_line_end": 3
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 642,
+              "uncompressed_end": 1284,
+              "raw_line_start": 3,
+              "raw_line_end": 6
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1284,
+              "uncompressed_end": 1926,
+              "raw_line_start": 6,
+              "raw_line_end": 9
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1926,
+              "uncompressed_end": 2568,
+              "raw_line_start": 9,
+              "raw_line_end": 12
+            }
+          ],
+          "members_tile_archive": true,
+          "size_matches_archive": true
+        },
+        "stale_size": null,
+        "stale_mtime": null,
+        "matching": {
+          "source_path": "<home>/archive/source.jsonl.gz",
+          "mtime_ns": "<mtime_ns>",
+          "size": "<size>",
+          "block_size": 600,
+          "uncompressed_size": 2568,
+          "raw_line_count": 12,
+          "blocks": [
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 0,
+              "uncompressed_end": 642,
+              "raw_line_start": 0,
+              "raw_line_end": 3
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 642,
+              "uncompressed_end": 1284,
+              "raw_line_start": 3,
+              "raw_line_end": 6
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1284,
+              "uncompressed_end": 1926,
+              "raw_line_start": 6,
+              "raw_line_end": 9
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1926,
+              "uncompressed_end": 2568,
+              "raw_line_start": 9,
+              "raw_line_end": 12
+            }
+          ],
+          "members_tile_archive": true,
+          "size_matches_archive": true
+        },
+        "reblocked": {
+          "source_path": "<home>/archive/source.jsonl.gz",
+          "mtime_ns": "<mtime_ns>",
+          "size": "<size>",
+          "block_size": 1200,
+          "uncompressed_size": 2568,
+          "raw_line_count": 12,
+          "blocks": [
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 0,
+              "uncompressed_end": 1284,
+              "raw_line_start": 0,
+              "raw_line_end": 6
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1284,
+              "uncompressed_end": 2568,
+              "raw_line_start": 6,
+              "raw_line_end": 12
+            }
+          ],
+          "members_tile_archive": true,
+          "size_matches_archive": true
+        },
+        "reblock_kept_content": true,
+        "corrupt_sidecar": null,
+        "rebuilt": {
+          "source_path": "<home>/archive/source.jsonl.gz",
+          "mtime_ns": "<mtime_ns>",
+          "size": "<size>",
+          "block_size": 600,
+          "uncompressed_size": 2568,
+          "raw_line_count": 12,
+          "blocks": [
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 0,
+              "uncompressed_end": 642,
+              "raw_line_start": 0,
+              "raw_line_end": 3
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 642,
+              "uncompressed_end": 1284,
+              "raw_line_start": 3,
+              "raw_line_end": 6
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1284,
+              "uncompressed_end": 1926,
+              "raw_line_start": 6,
+              "raw_line_end": 9
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1926,
+              "uncompressed_end": 2568,
+              "raw_line_start": 9,
+              "raw_line_end": 12
+            }
+          ],
+          "members_tile_archive": true,
+          "size_matches_archive": true
+        },
+        "rebuilt_sidecar": {
+          "schema_version": 1,
+          "source_path": "<home>/archive/source.jsonl.gz",
+          "mtime_ns": "<mtime_ns>",
+          "size": "<size>",
+          "block_size": 600,
+          "uncompressed_size": 2568,
+          "raw_line_count": 12,
+          "blocks": [
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 0,
+              "uncompressed_end": 642,
+              "raw_line_start": 0,
+              "raw_line_end": 3
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 642,
+              "uncompressed_end": 1284,
+              "raw_line_start": 3,
+              "raw_line_end": 6
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1284,
+              "uncompressed_end": 1926,
+              "raw_line_start": 6,
+              "raw_line_end": 9
+            },
+            {
+              "compressed_start": "<compressed_start>",
+              "compressed_end": "<compressed_end>",
+              "uncompressed_start": 1926,
+              "uncompressed_end": 2568,
+              "raw_line_start": 9,
+              "raw_line_end": 12
+            }
+          ]
+        },
+        "rebuild_kept_content": true
+      }
+    }
+  ]
+}

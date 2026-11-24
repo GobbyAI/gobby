@@ -32,5 +32,31 @@
     "gzip_archive_seek_index",
     "above_rendered_size_limit"
   ],
-  "fixtures": {}
+  "fixtures": {
+    "claude-golden-path": {
+      "cli_format": "claude",
+      "path": "fixtures/claude-golden-path.jsonl",
+      "sha256": "13d057f1096d469afd39f7887756c21e0d633f2e784719d5d687836b828dac53"
+    },
+    "codex-golden-path": {
+      "cli_format": "codex",
+      "path": "fixtures/codex-golden-path.jsonl",
+      "sha256": "fe6373306a2501ad92de54f3793d2b195d67f131eea130245a2c583dbda26cd5"
+    },
+    "droid-golden-path": {
+      "cli_format": "droid",
+      "path": "fixtures/droid-golden-path.jsonl",
+      "sha256": "b52e8b2398282b2b202b43d55f973340902547d949debc7741596df94b1deb61"
+    },
+    "grok-golden-path": {
+      "cli_format": "grok",
+      "path": "fixtures/grok-golden-path.jsonl",
+      "sha256": "6080ddd1a4255d7d8490b50ca9bc9b2e760232ed105e6292dcc12d492de3584d"
+    },
+    "agy-print-tool-calls": {
+      "cli_format": "agy",
+      "path": "fixtures/agy-print-tool-calls.jsonl",
+      "sha256": "c82c88163b8cbe473456b04c1e2912d51be7baf2d5bdd9ea92a2eeab054307b5"
+    }
+  }
 }
