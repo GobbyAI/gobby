@@ -1,8 +1,9 @@
 //! The periodic group table, native bindings and group statuses.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use gobby_core::recovery_step::RecoverySlot;
@@ -43,6 +44,31 @@ pub struct GroupSpec {
     pub cadence: Cadence,
 }
 
+impl GroupSpec {
+    /// Whether every segment is native, so the group runs without a worker.
+    pub fn is_native_only(&self) -> bool {
+        !self.segments.is_empty()
+            && self
+                .segments
+                .iter()
+                .all(|segment| matches!(segment, SegmentSpec::Native { .. }))
+    }
+
+    /// The `skip_rest_on_error` of this group's native segment for `step`.
+    pub(crate) fn native_skips_rest(&self, step: &str) -> bool {
+        self.segments.iter().any(|segment| {
+            matches!(segment, SegmentSpec::Native { step: name, skip_rest_on_error: true }
+                if name == step)
+        })
+    }
+
+    fn has_native(&self, step: &str) -> bool {
+        self.segments.iter().any(
+            |segment| matches!(segment, SegmentSpec::Native { step: name, .. } if name == step),
+        )
+    }
+}
+
 /// What one native step run reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeOutcome {
@@ -56,10 +82,9 @@ pub struct NativeOutcome {
 pub struct NativeStop(pub watch::Receiver<bool>);
 
 impl NativeStop {
-    /// Resolves once the driver asks the step to stop.
+    /// Resolves once the driver asks the step to stop, or once the driver is gone.
     pub async fn stopped(&mut self) {
-        let _ = &self.0;
-        std::future::pending::<()>().await;
+        let _ = self.0.wait_for(|stop| *stop).await;
     }
 }
 
@@ -112,6 +137,36 @@ pub struct GroupStatus {
     pub start_skew: Vec<SegmentSkew>,
 }
 
+impl GroupStatus {
+    fn new(spec: &GroupSpec) -> Self {
+        Self {
+            group: spec.group.clone(),
+            enabled: false,
+            interval: Some(spec.cadence.next),
+            last_result: None,
+            withheld: None,
+            refused: None,
+            held: Vec::new(),
+            start_skew: Vec::new(),
+        }
+    }
+
+    /// Records `bound` as `segment`'s latest start-skew bound.
+    pub(crate) fn record_skew(&mut self, segment: u32, bound: Duration) {
+        match self
+            .start_skew
+            .iter_mut()
+            .find(|skew| skew.segment == segment)
+        {
+            Some(skew) => skew.bound = bound,
+            None => {
+                self.start_skew.push(SegmentSkew { segment, bound });
+                self.start_skew.sort_by_key(|skew| skew.segment);
+            }
+        }
+    }
+}
+
 /// Every group's status, and the native bindings refused after start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Statuses {
@@ -122,19 +177,42 @@ pub struct Statuses {
 impl Statuses {
     /// The status of `group`, if the table has it.
     pub fn group(&self, group: &str) -> Option<&GroupStatus> {
-        let _ = (&self.groups, group);
-        None
+        self.groups.iter().find(|status| status.group == group)
     }
+}
+
+struct RegistryState {
+    natives: BTreeMap<String, Arc<dyn NativeStep>>,
+    started: bool,
+    refused_bindings: Vec<String>,
+    statuses: Vec<GroupStatus>,
+    /// The attached generation whose op-group results may be recorded.
+    generation: Option<u64>,
 }
 
 /// The lease's group table with its native bindings and statuses.
 pub struct Registry {
     groups: Vec<GroupSpec>,
+    state: Mutex<RegistryState>,
 }
 
 impl Registry {
     pub fn new(groups: Vec<GroupSpec>) -> Self {
-        Self { groups }
+        let statuses = groups.iter().map(GroupStatus::new).collect();
+        Self {
+            groups,
+            state: Mutex::new(RegistryState {
+                natives: BTreeMap::new(),
+                started: false,
+                refused_bindings: Vec::new(),
+                statuses,
+                generation: None,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, RegistryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The table's groups, in order.
@@ -145,11 +223,84 @@ impl Registry {
     /// Binds `native` to the native segment named `step`. Refused once the driver has
     /// started, and the refusal is recorded in [`Registry::statuses`].
     pub fn bind_native(&self, step: &str, native: Arc<dyn NativeStep>) -> Result<(), BindRefused> {
-        let _ = (step, native);
+        let mut state = self.state();
+        if state.started {
+            state.refused_bindings.push(step.to_owned());
+            return Err(BindRefused::Started);
+        }
+        if !self.groups.iter().any(|group| group.has_native(step)) {
+            return Err(BindRefused::UnknownStep);
+        }
+        if state.natives.contains_key(step) {
+            return Err(BindRefused::AlreadyBound);
+        }
+        state.natives.insert(step.to_owned(), native);
         Ok(())
     }
 
     pub fn statuses(&self) -> Statuses {
-        Statuses::default()
+        let state = self.state();
+        Statuses {
+            groups: state.statuses.clone(),
+            refused_bindings: state.refused_bindings.clone(),
+        }
+    }
+
+    /// Closes native bindings for the lease.
+    pub(crate) fn close_bindings(&self) {
+        self.state().started = true;
+    }
+
+    /// The native bound to `step`.
+    pub(crate) fn native(&self, step: &str) -> Option<Arc<dyn NativeStep>> {
+        self.state().natives.get(step).cloned()
+    }
+
+    /// The bound native steps, in table order.
+    pub(crate) fn bound_natives(&self) -> Vec<String> {
+        let state = self.state();
+        let mut bound: Vec<String> = Vec::new();
+        for group in &self.groups {
+            for segment in &group.segments {
+                if let SegmentSpec::Native { step, .. } = segment
+                    && state.natives.contains_key(step)
+                    && !bound.contains(step)
+                {
+                    bound.push(step.clone());
+                }
+            }
+        }
+        bound
+    }
+
+    /// Sets the generation whose op-group results are recorded, and clears every op group's
+    /// admission state.
+    pub(crate) fn set_generation(&self, generation: Option<u64>) {
+        let mut state = self.state();
+        state.generation = generation;
+        for (spec, status) in self.groups.iter().zip(state.statuses.iter_mut()) {
+            if !spec.is_native_only() {
+                status.enabled = false;
+                status.withheld = None;
+                status.refused = None;
+            }
+        }
+    }
+
+    /// Edits group `index`'s status. With `generation`, the edit applies only while that
+    /// generation is attached, so a detached generation's late result is dropped.
+    pub(crate) fn update(
+        &self,
+        index: usize,
+        generation: Option<u64>,
+        edit: impl FnOnce(&mut GroupStatus),
+    ) {
+        let mut state = self.state();
+        if generation.is_some() && state.generation != generation {
+            return;
+        }
+        if let Some(status) = state.statuses.get_mut(index) {
+            edit(status);
+        }
     }
 }

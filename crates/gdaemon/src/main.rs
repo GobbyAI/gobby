@@ -1,24 +1,17 @@
 #![deny(clippy::print_stderr)]
 
-use std::env;
-
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use gobby_core::bootstrap::{bootstrap_path, postgres_database_url_from_bootstrap_file};
 use gobby_core::degradation::redact_database_url;
 use gobby_core::postgres::connect_readwrite;
-use gobby_core::schema::{
-    SchemaIdentityContract, SchemaRunner, sweep_test_schemas as sweep_orphaned_test_schemas,
-};
+use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_daemon::front_door::compare;
 use gobby_daemon::front_door::waivers::WaiverManifest;
 use gobby_daemon::logging;
+use gobby_daemon::periodic::sweep::{resolve_database_url, run_sweep_cli};
 use gobby_daemon::startup::hub::{
     DriverFailure, SchemaConnectUnavailable, transient_schema_failure, verify_database_identity,
 };
-use time::OffsetDateTime;
-
-const DATABASE_URL_ENV: &str = "GOBBY_DATABASE_URL";
 
 #[derive(Debug, Parser)]
 #[command(name = "gdaemon", version, about = "Gobby schema authority")]
@@ -98,7 +91,7 @@ fn main() -> Result<()> {
         } => verify_schema(),
         Command::Schema {
             command: SchemaCommand::SweepTestSchemas { age_hours },
-        } => sweep_test_schemas(age_hours),
+        } => run_sweep_cli(age_hours),
         Command::Serve => gobby_daemon::serve::run(),
         Command::CompareReport { since } => compare_report(since),
     };
@@ -120,31 +113,6 @@ fn compare_report(since: Option<i64>) -> Result<()> {
     if !report.passes() {
         std::process::exit(1);
     }
-    Ok(())
-}
-
-fn sweep_test_schemas(age_hours: u64) -> Result<()> {
-    let age_seconds =
-        i64::try_from(age_hours.saturating_mul(60 * 60)).context("--age-hours is too large")?;
-    let cutoff_epoch = OffsetDateTime::now_utc()
-        .unix_timestamp()
-        .checked_sub(age_seconds)
-        .context("--age-hours is too large")?;
-    let database_url = resolve_database_url()?;
-    let mut client = connect_readwrite(&database_url).map_err(|_| {
-        anyhow::anyhow!(
-            "failed to connect to the Gobby PostgreSQL hub at {}",
-            redact_database_url(&database_url)
-        )
-    })?;
-    let schema = client
-        .query_one("SELECT current_schema()", &[])?
-        .get::<_, Option<String>>(0)
-        .context("PostgreSQL connection has no current schema")?;
-    verify_database_identity(&mut SchemaRunner::new(&mut client, &schema)?, true)
-        .map_err(DriverFailure::redact)?;
-    let dropped = sweep_orphaned_test_schemas(&mut client, cutoff_epoch)?;
-    println!("swept {dropped} orphaned PostgreSQL test schema(s)");
     Ok(())
 }
 
@@ -251,20 +219,6 @@ fn validate_schema_name(schema: &str) -> Result<()> {
     } else {
         anyhow::bail!("invalid PostgreSQL schema name; expected ^[a-z_][a-z0-9_]{{0,62}}$")
     }
-}
-
-fn resolve_database_url() -> Result<String> {
-    if let Some(database_url) = env::var_os(DATABASE_URL_ENV) {
-        let database_url = database_url
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("{DATABASE_URL_ENV} must be valid UTF-8"))?;
-        if !database_url.trim().is_empty() {
-            return Ok(database_url);
-        }
-    }
-    let path = bootstrap_path().context("cannot resolve Gobby bootstrap path")?;
-    postgres_database_url_from_bootstrap_file(&path)?
-        .context("database_url is missing from bootstrap.yaml")
 }
 
 fn print_schema_identity(json: bool) -> Result<()> {

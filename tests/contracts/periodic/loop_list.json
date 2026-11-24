@@ -21,7 +21,7 @@
       "module": "native",
       "starter": "src/gobby/runner_lifecycle_periodic.py:156-165",
       "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": null, "cite": "src/gobby/runner_maintenance/storage_hygiene.py:26"},
-      "iteration_timeout_ms": 300000,
+      "iteration_timeout_ms": null,
       "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false, "needs_worker": false},
       "seams": {"clocks": ["tokio paused clock"], "effects": ["stand-in child process (commit 3)", "postgres::Client schema snapshot (commit 25)"], "state": []},
       "segments": [

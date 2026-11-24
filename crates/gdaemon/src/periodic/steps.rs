@@ -1,0 +1,135 @@
+//! The static group and segment table: every recurring Python job, as the loop list names it.
+//!
+//! Each row is one Python loop iteration. A group whose first run is a deterministic offset
+//! carries a zero first run here: the worker's `periodic.schedule` reply supplies the offset,
+//! and the driver times only native-only groups from this table.
+
+use std::time::Duration;
+
+use gobby_core::recovery_step::RecoverySlot as S;
+
+use crate::periodic::registry::{Cadence, GroupSpec, SegmentSpec};
+use crate::periodic::sweep::sweep_group;
+
+/// One segment of a row: a run of Python steps, or one native step with its skip rule.
+enum Seg {
+    Python(&'static [&'static str]),
+    Native(&'static str, bool),
+}
+
+/// One row of the table: group, first run ms, next ms, iteration timeout ms, slots, node
+/// slots, hub only, segments.
+#[derive(Clone, Copy)]
+struct Row(
+    &'static str,
+    u64,
+    u64,
+    Option<u64>,
+    &'static [S],
+    Option<&'static [S]>,
+    bool,
+    &'static [Seg],
+);
+
+const DAY: u64 = 86_400_000;
+const HOUR: u64 = 3_600_000;
+const MINUTE: u64 = 60_000;
+
+/// Every op group after the native test-schema sweep, in loop-list order.
+#[rustfmt::skip]
+static ROWS: &[Row] = &[
+    Row("metrics-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["tool-metrics-cleanup"])]),
+    Row("tool-result-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["tool-result-cleanup"])]),
+    Row("workflow-audit-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["workflow-audit-retention"])]),
+    Row("metrics-archive", 0, DAY, None, &[], None, true, &[Seg::Python(&["metrics-archive"])]),
+    Row("span-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["span-cleanup"])]),
+    Row("unmodeled-observation-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["unmodeled-observation-cleanup"])]),
+    Row("loop-progress-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["loop-progress-cleanup"])]),
+    Row("memory-reconcile", 0, DAY, None, &[], None, true, &[Seg::Python(&["memory-reconcile"])]),
+    Row("skill-retention-purge", 0, DAY, None, &[], None, true, &[Seg::Python(&["skill-retention-purge"])]),
+    Row("chat-attachment-cleanup", 0, HOUR, None, &[], None, true, &[Seg::Python(&["chat-attachment-sweep"])]),
+    Row("metric-snapshot", 0, MINUTE, None, &[], None, true, &[Seg::Python(&["metric-snapshot"])]),
+    Row("resource-monitor", 0, 5 * MINUTE, None, &[], None, false, &[Seg::Python(&["resource-monitor"])]),
+    Row("approval-timeout-expiry", MINUTE, MINUTE, None, &[S::PipelineRecovery], None, true, &[Seg::Python(&["approval-timeout-expiry"])]),
+    Row("hook-inbox-drain", 0, MINUTE, None, &[], None, false, &[Seg::Python(&["hook-inbox-drain", "hook-inbox-prune"])]),
+    Row("hook-quarantine-retention", 0, HOUR, None, &[], None, false, &[Seg::Python(&["hook-quarantine-retention"])]),
+    Row("hook-receipt-retention", 0, HOUR, None, &[], None, true, &[Seg::Python(&["hook-receipt-retention"])]),
+    Row("zombie-message-cleanup", 0, 6 * HOUR, None, &[], None, true, &[Seg::Python(&["zombie-message-cleanup"])]),
+    Row("comms-message-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&[
+        "comms-messages", "comms-message-attachment-files", "delivered-mailbox-retention",
+        "comms-old-attachments",
+    ])]),
+    Row("expired-isolation-cleanup", HOUR, HOUR, None, &[], None, false, &[Seg::Python(&[
+        "expired-worktrees", "expired-clones", "remote-workspace-expiry",
+        "missing-isolation-records", "isolation-registry-reconcile",
+    ])]),
+    Row("session-expire", 0, HOUR, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[Seg::Python(&[
+        "idle-inactive-sessions", "expire-orphaned-handoffs", "compact-workflow-prune",
+        "expired-session-state", "expire-stale-sessions", "retire-hook-effects",
+        "prune-startup-marks", "prune-thread-hosts", "expire-empty-sessions",
+        "prune-empty-sessions", "soft-deleted-definition-purge", "dream-hidden-purge",
+        "dream-run-history-prune", "prompt-file-cleanup",
+    ])]),
+    Row("session-process", 0, 5 * MINUTE, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[Seg::Python(&["transcript-processing"])]),
+    Row("session-kg", 0, 30 * MINUTE, None, &[S::CoreServices], None, true, &[Seg::Python(&["graph-queue"])]),
+    Row("agent-monitor", 5_000, 30_000, None, &[S::AgentLifecycleMonitor], None, false, &[
+        Seg::Python(&["credential-rotation"]),
+        Seg::Native("reconciliation-pending-reclassify", true),
+        Seg::Python(&[
+            "closed-team-teardown", "parked-non-task-resume", "reconcile-pending-terminations",
+            "reap-stale-pending", "trust-prompts", "loop-prompts", "approval-prompts",
+            "queued-continuation-prompts", "periodic-enters", "attention-agents",
+            "unhealthy-agents", "daemon-stop-orphans", "terminal-run-sessions",
+            "initialization-timeout", "idle-agents", "provider-stalls", "completed-task-agents",
+            "autonomous-stuck-agents", "dispatch-mutex-refresh", "acknowledged-stale-sweep",
+        ]),
+    ]),
+    Row("cron-tick", 0, MINUTE, None, &[S::CronScheduler], None, true, &[Seg::Python(&["check-due-jobs"])]),
+    Row("cron-cleanup", 6 * HOUR, 6 * HOUR, None, &[S::CronScheduler], None, true, &[Seg::Python(&["run-history-cleanup"])]),
+    Row("system-automation", 0, MINUTE, Some(120_000), &[S::SystemAutomationStart, S::PipelineRecovery], None, true, &[Seg::Python(&["stale-claim-sweep", "pipeline-maintenance"])]),
+    Row("model-metadata-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["fetch-models", "replace-model-metadata", "coverage-audit"])]),
+    Row("provider-capability-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["provider-capability-refresh"])]),
+    Row("mcp-oauth-keepalive", 0, MINUTE, None, &[], None, false, &[Seg::Python(&["oauth-keepalive"])]),
+    Row("code-index-maintenance", 0, HOUR, None, &[], None, false, &[Seg::Python(&["code-index-maintenance"])]),
+];
+
+impl Row {
+    fn spec(&self) -> GroupSpec {
+        let Self(group, first_run_ms, next_ms, timeout_ms, slots, node_slots, hub_only, segments) =
+            *self;
+        GroupSpec {
+            group: group.to_owned(),
+            segments: segments
+                .iter()
+                .map(|segment| match segment {
+                    Seg::Python(steps) => SegmentSpec::Python {
+                        steps: steps.iter().map(|step| (*step).to_owned()).collect(),
+                    },
+                    Seg::Native(step, skip_rest_on_error) => SegmentSpec::Native {
+                        step: (*step).to_owned(),
+                        skip_rest_on_error: *skip_rest_on_error,
+                    },
+                })
+                .collect(),
+            slots: slots.to_vec(),
+            node_slots: node_slots.map(<[S]>::to_vec),
+            hub_only,
+            iteration_timeout: timeout_ms.map(Duration::from_millis),
+            cadence: Cadence {
+                first_run: Duration::from_millis(first_run_ms),
+                next: Duration::from_millis(next_ms),
+            },
+        }
+    }
+}
+
+/// The lease's group table: the native test-schema sweep, then every op group.
+pub fn groups() -> Vec<GroupSpec> {
+    std::iter::once(sweep_group())
+        .chain(ROWS.iter().map(Row::spec))
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "steps/tests.rs"]
+mod tests;

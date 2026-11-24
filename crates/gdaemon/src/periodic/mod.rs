@@ -4,9 +4,11 @@
 //! through a [`driver::WorkerPort`], and runs the native steps bound in its [`Registry`] as its
 //! own tasks. Nothing here starts unless the runner mode is [`RunnerMode::Rust`].
 
+mod admission;
 pub mod driver;
 pub mod natives;
 pub mod registry;
+pub mod steps;
 pub mod sweep;
 
 use std::sync::Arc;
@@ -35,8 +37,11 @@ pub fn start(
     registry: Arc<Registry>,
     deps: AdmissionDeps,
 ) -> Option<DriverHandle> {
-    let _ = (mode, registry, deps);
-    Some(DriverHandle::detached())
+    if mode != RunnerMode::Rust {
+        return None;
+    }
+    registry.close_bindings();
+    Some(DriverHandle::spawn(registry, deps))
 }
 
 #[cfg(test)]

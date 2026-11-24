@@ -1,13 +1,28 @@
 //! The native test-schema sweep: the daemon's own binary as a bounded child process.
+//!
+//! The step runs `<current_exe> schema sweep-test-schemas --age-hours 24`, the CLI handler
+//! below, as a child that is killed and reaped at its 300 s run limit and when the lease
+//! stops. Running it as a child keeps no blocking thread in the daemon.
 
+use std::env;
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
+
+use anyhow::{Context, Result};
+use gobby_core::bootstrap::{bootstrap_path, postgres_database_url_from_bootstrap_file};
+use gobby_core::degradation::redact_database_url;
+use gobby_core::postgres::connect_readwrite;
+use gobby_core::schema::{SchemaRunner, sweep_test_schemas as sweep_orphaned_test_schemas};
+use time::OffsetDateTime;
+use tokio::process::Child;
 
 use crate::periodic::registry::{
     Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop, SegmentSpec,
 };
+use crate::startup::hub::{DriverFailure, verify_database_identity};
 
 /// The loop-list group.
 pub const SWEEP_GROUP: &str = "test-schema-sweep";
@@ -20,14 +35,28 @@ pub const SWEEP_RUN_LIMIT: Duration = Duration::from_secs(300);
 /// The next run starts this long after a run finishes.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// The program the sweep runs: the daemon's own executable.
+/// The environment variable the schema CLI reads its database URL from first.
+pub const DATABASE_URL_ENV: &str = "GOBBY_DATABASE_URL";
+/// The cutover's expected-identity override, which a sweep child never inherits.
+const EXPECTED_SCHEMA_IDENTITY_ENV: &str = "GOBBY_EXPECTED_SCHEMA_IDENTITY";
+
+/// The program the sweep runs: the daemon's own executable, never a `PATH` lookup.
 pub fn sweep_program() -> io::Result<PathBuf> {
-    Ok(PathBuf::new())
+    env::current_exe()
 }
 
 /// The sweep CLI's argv after the program.
 pub fn sweep_args() -> Vec<OsString> {
-    Vec::new()
+    let age_hours = SWEEP_AGE_HOURS.to_string();
+    [
+        "schema",
+        "sweep-test-schemas",
+        "--age-hours",
+        age_hours.as_str(),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect()
 }
 
 /// How the sweep child is launched.
@@ -47,8 +76,21 @@ impl SweepLauncher {
     }
 
     /// The child command, killed when dropped.
+    ///
+    /// The child reads its database URL from the same `bootstrap.yaml` the daemon serves
+    /// from: [`DATABASE_URL_ENV`] is removed, because the daemon itself never reads it and an
+    /// inherited value could name another database. The expected-identity override is removed
+    /// as Python's `_run_gdaemon` removes it.
     pub fn command(&self) -> tokio::process::Command {
-        tokio::process::Command::new(&self.program)
+        let mut command = tokio::process::Command::new(&self.program);
+        command
+            .args(&self.args)
+            .env_remove(DATABASE_URL_ENV)
+            .env_remove(EXPECTED_SCHEMA_IDENTITY_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        command
     }
 }
 
@@ -64,7 +106,8 @@ pub fn sweep_group() -> GroupSpec {
         slots: Vec::new(),
         node_slots: None,
         hub_only: true,
-        iteration_timeout: Some(SWEEP_RUN_LIMIT),
+        // The 300 s bound belongs to the child (SWEEP_RUN_LIMIT), not to the iteration.
+        iteration_timeout: None,
         cadence: Cadence {
             first_run: Duration::ZERO,
             next: SWEEP_INTERVAL,
@@ -83,16 +126,119 @@ impl SweepStep {
     }
 }
 
+/// A running sweep child. A run that is dropped before it reaped its child (the driver's
+/// iteration deadline, or an abort) kills the child and reaps it on a task of its own.
+struct RunningChild(Option<Child>);
+
+impl RunningChild {
+    async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let Some(child) = self.0.as_mut() else {
+            return Err(io::Error::other("the sweep child was already reaped"));
+        };
+        let status = child.wait().await;
+        self.0 = None;
+        status
+    }
+
+    /// Kills the child and reaps it.
+    async fn kill(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            if let Err(error) = child.kill().await {
+                tracing::warn!(%error, "failed to kill the test-schema sweep child");
+            }
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+}
+
+fn failed(error: String) -> NativeOutcome {
+    NativeOutcome {
+        ok: false,
+        error: Some(error),
+    }
+}
+
 impl NativeStep for SweepStep {
-    fn run(&self, stop: NativeStop) -> NativeFuture {
-        let _ = (&self.launcher, stop);
-        Box::pin(async {
-            NativeOutcome {
-                ok: false,
-                error: None,
+    fn run(&self, mut stop: NativeStop) -> NativeFuture {
+        let spawned = self.launcher.command().spawn();
+        Box::pin(async move {
+            let mut child = match spawned {
+                Ok(child) => RunningChild(Some(child)),
+                Err(error) => return failed(format!("failed to launch the sweep: {error}")),
+            };
+            tokio::select! {
+                status = child.wait() => match status {
+                    Ok(status) if status.success() => NativeOutcome { ok: true, error: None },
+                    Ok(status) => failed(format!("the sweep exited with {status}")),
+                    Err(error) => failed(format!("failed to wait for the sweep: {error}")),
+                },
+                () = tokio::time::sleep(SWEEP_RUN_LIMIT) => {
+                    child.kill().await;
+                    failed(format!("the sweep was killed at its {}s run limit", SWEEP_RUN_LIMIT.as_secs()))
+                }
+                () = stop.stopped() => {
+                    child.kill().await;
+                    failed("the sweep was killed when the lease stopped".to_owned())
+                }
             }
         })
     }
+}
+
+/// Resolves the schema CLI's database URL: [`DATABASE_URL_ENV`], else `bootstrap.yaml`.
+pub fn resolve_database_url() -> Result<String> {
+    if let Some(database_url) = env::var_os(DATABASE_URL_ENV) {
+        let database_url = database_url
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("{DATABASE_URL_ENV} must be valid UTF-8"))?;
+        if !database_url.trim().is_empty() {
+            return Ok(database_url);
+        }
+    }
+    let path = bootstrap_path().context("cannot resolve Gobby bootstrap path")?;
+    postgres_database_url_from_bootstrap_file(&path)?
+        .context("database_url is missing from bootstrap.yaml")
+}
+
+/// `gdaemon schema sweep-test-schemas --age-hours <age_hours>`: drops the aged, unlocked
+/// test schemas of a hub whose schema identity matches this binary.
+pub fn run_sweep_cli(age_hours: u64) -> Result<()> {
+    let age_seconds =
+        i64::try_from(age_hours.saturating_mul(60 * 60)).context("--age-hours is too large")?;
+    let cutoff_epoch = OffsetDateTime::now_utc()
+        .unix_timestamp()
+        .checked_sub(age_seconds)
+        .context("--age-hours is too large")?;
+    let database_url = resolve_database_url()?;
+    let mut client = connect_readwrite(&database_url).map_err(|_| {
+        anyhow::anyhow!(
+            "failed to connect to the Gobby PostgreSQL hub at {}",
+            redact_database_url(&database_url)
+        )
+    })?;
+    let schema = client
+        .query_one("SELECT current_schema()", &[])?
+        .get::<_, Option<String>>(0)
+        .context("PostgreSQL connection has no current schema")?;
+    verify_database_identity(&mut SchemaRunner::new(&mut client, &schema)?, true)
+        .map_err(DriverFailure::redact)?;
+    let dropped = sweep_orphaned_test_schemas(&mut client, cutoff_epoch)?;
+    println!("swept {dropped} orphaned PostgreSQL test schema(s)");
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
