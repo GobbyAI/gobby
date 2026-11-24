@@ -138,23 +138,31 @@ def resolve_tool_event_context(
                     and session_project_id not in CHECKOUT_FREE_PROJECT_IDS
                 ):
                     from gobby.storage.project_checkouts import resolve_operation_root
-
-                    primary_root = resolve_operation_root(
-                        session_storage.db,
-                        session_project_id,
-                        machine_id,
+                    from gobby.storage.workspace_machine_scope import (
+                        MachineOwnershipMismatchError,
                     )
-                    cwd = primary_root
-                    if (
-                        workspace_path
-                        and Path(workspace_path).resolve() != Path(primary_root).resolve()
-                    ):
-                        cwd = resolve_operation_root(
+
+                    try:
+                        primary_root = resolve_operation_root(
                             session_storage.db,
                             session_project_id,
                             machine_id,
-                            overlay_path=workspace_path,
                         )
+                    except MachineOwnershipMismatchError as exc:
+                        # Another machine's session has no checkout here; the tool decides.
+                        logger.debug("No local checkout for tool event session: %s", exc)
+                    else:
+                        cwd = primary_root
+                        if (
+                            workspace_path
+                            and Path(workspace_path).resolve() != Path(primary_root).resolve()
+                        ):
+                            cwd = resolve_operation_root(
+                                session_storage.db,
+                                session_project_id,
+                                machine_id,
+                                overlay_path=workspace_path,
+                            )
                 external_id = getattr(session, "external_id", None)
                 if external_id:
                     metadata["external_id"] = external_id
