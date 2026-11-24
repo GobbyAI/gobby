@@ -56,7 +56,8 @@ TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded"
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
-# The last five are the pilot keys the startup applier owns; the first three are applied as landed.
+# The first three are applied as landed, the next five are the pilot keys the startup applier owns,
+# and the last sets a variable in the daemon's environment.
 STARTUP_KEYS = frozenset(
     {
         "config",
@@ -67,6 +68,7 @@ STARTUP_KEYS = frozenset(
         "break_glass",
         "git_histories",
         "sql",
+        "keep_cors_origins",
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.
@@ -731,6 +733,8 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     _check_startup_definitions(entry.get("definitions", {}), family, label)
     if not isinstance(entry.get("break_glass", True), bool):
         raise CorpusError(f"{label}: startup {family!r} break_glass must be true or false")
+    if "keep_cors_origins" in entry and entry["keep_cors_origins"] is not True:
+        raise CorpusError(f"{label}: startup {family!r} keep_cors_origins, when present, is true")
     _check_startup_mcp_servers(entry.get("mcp_servers", []), family, label)
     _check_startup_git_histories(entry.get("git_histories", {}), family, label)
     sql = entry.get("sql", [])

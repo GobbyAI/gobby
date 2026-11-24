@@ -161,7 +161,11 @@ class WsPublishCapture:
         self._thread: threading.Thread | None = None
 
     def __enter__(self) -> WsPublishCapture:
-        self._socket = connect(self._url, additional_headers=self._headers, proxy=None)
+        # No frame size limit: an event that echoes a large-body case's text exceeds the client's
+        # default of 1 MiB, and a capped client would close and drop it.
+        self._socket = connect(
+            self._url, additional_headers=self._headers, proxy=None, max_size=None
+        )
         try:
             self._subscribe()
         except BaseException:
