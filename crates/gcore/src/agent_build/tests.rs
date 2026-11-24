@@ -1,6 +1,7 @@
 //! Port of Python's `validate_build_root` (`src/gobby/config/agent_build.py:26-48`), with its
 //! four messages copied.
 
+#[cfg(unix)]
 use super::*;
 
 #[cfg(unix)]
