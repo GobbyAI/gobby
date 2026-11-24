@@ -255,7 +255,15 @@
     "tasks_mcp_hand_off_task_claim_ok.json",
     "tasks_mcp_hand_off_task_claim_team_refusal.json",
     "tasks_mcp_hand_off_task_claim_transfer_refusal.json",
-    "tasks_mcp_authority_team_seat_label_add_other.json"
+    "tasks_mcp_authority_team_seat_label_add_other.json",
+    "tasks_ops_set_affected_files_under_protection.json",
+    "tasks_ops_set_artifact_under_protection.json",
+    "tasks_ops_set_artifacts_atomic_under_protection.json",
+    "tasks_ops_clear_isolation_pair_under_protection.json",
+    "tasks_ops_append_description_section_under_protection.json",
+    "tasks_ops_wire_affected_files_from_run_under_protection.json",
+    "tasks_mcp_authority_protected_update.json",
+    "tasks_mcp_authority_protected_label_remove.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
