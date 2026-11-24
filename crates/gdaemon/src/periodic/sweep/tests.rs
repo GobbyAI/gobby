@@ -1,0 +1,291 @@
+//! The test-schema sweep child (plan commit 3, R4-44, R4-49, R4-50).
+//!
+//! A test binary's `current_exe()` is the test harness, so the bounded-child cases run a
+//! stand-in (`/bin/sh` that records its pid, then `exec`s `/bin/sleep`) through the same
+//! launcher. Virtual deadlines (the 300 s run limit, the 3600 s cadence) run on the paused
+//! clock. Process exits are waited for in real time inside a blocking task, which holds the
+//! paused clock still meanwhile, so a kill and its reap are judged by the process table.
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tokio::time::{Instant, sleep};
+
+use super::*;
+use crate::lifecycle::worker_handshake::RunnerMode;
+use crate::periodic::natives::NATIVE_STEPS;
+use crate::periodic::{AdmissionDeps, DriverHandle, Registry, start};
+
+const SECOND: Duration = Duration::from_secs(1);
+const REAL_LIMIT: Duration = Duration::from_secs(5);
+
+/// A stand-in sweep that appends its pid to `pids` and then runs `tail`.
+fn stand_in(pids: &Path, tail: &str) -> SweepLauncher {
+    SweepLauncher {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            OsString::from("-c"),
+            OsString::from(format!("echo $$ >> '{}'; {tail}", pids.display())),
+        ],
+    }
+}
+
+fn recorded(pids: &Path) -> Vec<i32> {
+    std::fs::read_to_string(pids)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+/// Whether `pid` is still in the process table. A killed child that was not reaped is a
+/// zombie and still answers.
+fn in_process_table(pid: i32) -> bool {
+    // SAFETY: signal 0 delivers nothing; the pid is a stand-in child this test started.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Polls `condition` in real time, holding the paused clock still, for at most 5 s.
+async fn real_wait(condition: impl Fn() -> bool + Send + 'static) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + REAL_LIMIT;
+        loop {
+            if condition() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Runs `work` with the paused clock held still, and returns its output and its real time.
+async fn held_still<F: Future>(work: F) -> (F::Output, Duration) {
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&done);
+    let hold = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + 2 * REAL_LIMIT;
+        while !flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let began = std::time::Instant::now();
+    let output = work.await;
+    let elapsed = began.elapsed();
+    done.store(true, Ordering::SeqCst);
+    let _ = hold.await;
+    (output, elapsed)
+}
+
+fn sweep_lease(launcher: SweepLauncher) -> (Arc<Registry>, DriverHandle) {
+    let registry = Arc::new(Registry::new(vec![sweep_group()]));
+    let _ = registry.bind_native(SWEEP_STEP, Arc::new(SweepStep::new(launcher)));
+    let handle = start(
+        RunnerMode::Rust,
+        Arc::clone(&registry),
+        AdmissionDeps { hub: true },
+    )
+    .expect("Rust mode starts the periodic driver");
+    (registry, handle)
+}
+
+fn sweep_ok(registry: &Registry) -> Option<bool> {
+    registry
+        .statuses()
+        .group(SWEEP_GROUP)
+        .and_then(|status| status.last_result.as_ref().map(|result| result.ok))
+}
+
+#[test]
+fn sweep_program_is_current_exe_with_the_sweep_argv() {
+    let current = std::env::current_exe().expect("the test binary has a path");
+    let program = sweep_program().ok();
+    assert_eq!(
+        program.as_ref(),
+        Some(&current),
+        "the sweep runs the daemon's own binary"
+    );
+    assert!(
+        program.as_ref().is_some_and(|path| path.is_absolute()),
+        "an absolute program is never looked up on PATH"
+    );
+    let argv = ["schema", "sweep-test-schemas", "--age-hours", "24"].map(OsString::from);
+    assert_eq!(
+        sweep_args(),
+        argv,
+        "the sweep CLI with Python's 24 h retention"
+    );
+
+    let launcher = SweepLauncher::production().ok();
+    let command = launcher.as_ref().map(SweepLauncher::command);
+    let std_command = command.as_ref().map(tokio::process::Command::as_std);
+    assert_eq!(
+        std_command.map(|command| PathBuf::from(command.get_program())),
+        Some(current),
+        "the child command's program is current_exe itself"
+    );
+    assert_eq!(
+        std_command.map(|command| command.get_args().map(OsString::from).collect::<Vec<_>>()),
+        Some(argv.to_vec()),
+        "the child command carries the sweep argv"
+    );
+}
+
+#[test]
+fn native_steps_list_the_sweep_once_with_no_family_gate() {
+    let entries: Vec<(&str, &str, Option<&str>)> = NATIVE_STEPS
+        .iter()
+        .map(|entry| (entry.step, entry.group, entry.family))
+        .collect();
+    assert_eq!(
+        entries,
+        [(SWEEP_STEP, SWEEP_GROUP, None)],
+        "R4's one native step is the test-schema sweep, ungated by family"
+    );
+    let built = NATIVE_STEPS
+        .first()
+        .map(|entry| (entry.construct)().is_ok());
+    assert_eq!(built, Some(true), "the production sweep step builds");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sweep_runs_at_startup_then_an_hour_after_each_finish() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pids = dir.path().join("pids");
+    let (registry, _handle) = sweep_lease(stand_in(&pids, "exit 0"));
+    let origin = Instant::now();
+
+    let probe = Arc::clone(&registry);
+    let file = pids.clone();
+    let first = real_wait(move || recorded(&file).len() == 1 && sweep_ok(&probe) == Some(true));
+    assert!(first.await, "the sweep ran once at startup and succeeded");
+    assert_eq!(
+        origin.elapsed(),
+        Duration::ZERO,
+        "the first run is at startup"
+    );
+
+    sleep(3599 * SECOND).await;
+    assert_eq!(
+        recorded(&pids).len(),
+        1,
+        "no second run before the hour is up"
+    );
+    sleep(2 * SECOND).await;
+    let file = pids.clone();
+    let second = real_wait(move || recorded(&file).len() == 2);
+    assert!(
+        second.await,
+        "the second run starts an hour after the first finished"
+    );
+    let pids = recorded(&pids);
+    assert!(pids[0] != pids[1], "each run is its own child: {pids:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sweep_child_is_killed_and_reaped_at_the_run_limit() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pids = dir.path().join("pids");
+    let (registry, _handle) = sweep_lease(stand_in(&pids, "exec /bin/sleep 1000"));
+
+    let file = pids.clone();
+    assert!(
+        real_wait(move || recorded(&file).len() == 1).await,
+        "the sweep child started"
+    );
+    let pid = recorded(&pids)[0];
+    sleep(299 * SECOND).await;
+    assert!(
+        in_process_table(pid),
+        "the child runs until the 300 s bound"
+    );
+    sleep(2 * SECOND).await;
+    assert!(
+        real_wait(move || !in_process_table(pid)).await,
+        "the child was killed and reaped at 300 s"
+    );
+    let probe = Arc::clone(&registry);
+    assert!(
+        real_wait(move || sweep_ok(&probe) == Some(false)).await,
+        "the killed run is a failed iteration"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_replacement_kills_and_reaps_the_child_with_no_overlap() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pids = dir.path().join("pids");
+    let (_old_registry, old) = sweep_lease(stand_in(&pids, "exec /bin/sleep 1000"));
+    let file = pids.clone();
+    assert!(
+        real_wait(move || recorded(&file).len() == 1).await,
+        "the first lease's sweep child started"
+    );
+    let first = recorded(&pids)[0];
+
+    let ((), real) = held_still(old.lease_lost()).await;
+    assert!(real < REAL_LIMIT, "lease loss joined in {real:?}");
+    assert!(
+        !in_process_table(first),
+        "the old child is killed and reaped before the join ends"
+    );
+
+    let (_new_registry, new) = sweep_lease(stand_in(&pids, "exec /bin/sleep 1000"));
+    let file = pids.clone();
+    assert!(
+        real_wait(move || recorded(&file).len() == 2).await,
+        "the next lease runs its own sweep"
+    );
+    sleep(10 * SECOND).await;
+    assert_eq!(
+        recorded(&pids).len(),
+        2,
+        "the lost lease starts no second sweep"
+    );
+    let second = recorded(&pids)[1];
+    assert!(
+        second != first && !in_process_table(first),
+        "the two sweeps never overlap"
+    );
+
+    let ((), real) = held_still(new.lease_lost()).await;
+    assert!(real < REAL_LIMIT, "lease loss joined in {real:?}");
+    assert!(!in_process_table(second), "the second child is reaped too");
+}
+
+#[tokio::test(start_paused = true)]
+async fn teardown_with_a_blocked_child_is_bounded() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pids = dir.path().join("pids");
+    let (_registry, handle) = sweep_lease(stand_in(&pids, "exec /bin/sleep 1000"));
+    let file = pids.clone();
+    assert!(
+        real_wait(move || recorded(&file).len() == 1).await,
+        "the sweep child started"
+    );
+    let pid = recorded(&pids)[0];
+
+    let began = Instant::now();
+    let ((), real) = held_still(handle.drain()).await;
+    assert!(real < REAL_LIMIT, "drain joined in {real:?} of real time");
+    assert!(
+        began.elapsed() <= 35 * SECOND,
+        "drain stayed in its 35 s bound"
+    );
+    assert!(
+        !in_process_table(pid),
+        "the blocked child is killed and reaped at drain"
+    );
+}
