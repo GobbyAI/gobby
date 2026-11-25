@@ -86,11 +86,18 @@ def rust_sources(crates_root: Path) -> Iterator[Path]:
                 yield Path(directory) / file_name
 
 
+def spelling(token: str) -> str:
+    """Fold a token to the hyphenated lowercase form bundled names use."""
+    return token.replace("_", "-").lower()
+
+
 def _hits(
     crates_root: Path, pattern: re.Pattern[str], wanted: Callable[[str], bool]
 ) -> list[SourceHit]:
     hits: list[SourceHit] = []
+    scanned = 0
     for path in rust_sources(crates_root):
+        scanned += 1
         text = path.read_text(encoding="utf-8", errors="replace")
         relative = path.relative_to(crates_root).as_posix()
         line, offset = 1, 0
@@ -100,28 +107,31 @@ def _hits(
             line += text.count("\n", offset, match.start())
             offset = match.start()
             hits.append(SourceHit(relative, line, match.group(0)))
+    if not scanned:
+        # A missing or empty root would let every scan pass without reading anything.
+        raise ValueError(f"no .rs files under {crates_root}")
     return sorted(hits)
 
 
 def _token_hits(crates_root: Path, names: Iterable[str]) -> list[SourceHit]:
     # A whole-token use of a name is a maximal run of token characters equal to that name, so
     # one token regex plus a set lookup finds every name in a single pass. An alternation of
-    # several hundred names is an order of magnitude slower over crates/.
-    gated = frozenset(names)
-    malformed = sorted(name for name in gated if not TOKEN_PATTERN.fullmatch(name))
+    # several hundred names is an order of magnitude slower over crates/. Both sides are
+    # compared by spelling, so a snake_case or capitalized identifier for a name is caught.
+    requested = frozenset(names)
+    malformed = sorted(name for name in requested if not TOKEN_PATTERN.fullmatch(name))
     if malformed:
         raise ValueError(f"definition names outside [{TOKEN_CHARACTERS}]: {malformed}")
-    if not gated:
-        return []
-    return _hits(crates_root, TOKEN_PATTERN, gated.__contains__)
+    gated = frozenset(spelling(name) for name in requested)
+    return _hits(crates_root, TOKEN_PATTERN, lambda token: spelling(token) in gated)
 
 
 def scan_definition_names(
     crates_root: Path, names: Iterable[str], data: GateData
 ) -> list[SourceHit]:
     """Report every whole-token use of a bundled name that the data file does not except."""
-    excepted = data.system_definitions | data.ungated_plain_words
-    return _token_hits(crates_root, (name for name in names if name not in excepted))
+    excepted = {spelling(name) for name in data.system_definitions | data.ungated_plain_words}
+    return _token_hits(crates_root, (name for name in names if spelling(name) not in excepted))
 
 
 def scan_tree_references(crates_root: Path, data: GateData) -> list[SourceHit]:
@@ -142,10 +152,11 @@ def stale_gate_entries(crates_root: Path, names: frozenset[str], data: GateData)
         for entry in sorted(data.ungated_plain_words - names)
     )
     plain_words = data.ungated_plain_words & names
-    still_used = {hit.text for hit in _token_hits(crates_root, plain_words)}
+    still_used = {spelling(hit.text) for hit in _token_hits(crates_root, plain_words)}
     stale.extend(
         f"ungated_plain_words: {entry} no longer appears under crates/"
-        for entry in sorted(plain_words - still_used)
+        for entry in sorted(plain_words)
+        if spelling(entry) not in still_used
     )
     for reader in sorted(data.bundled_tree_readers):
         source = crates_root / reader
@@ -197,14 +208,47 @@ def test_a_bundled_name_inside_a_longer_token_is_not_reported(tmp_path: Path) ->
 def test_a_bundled_name_under_a_target_directory_is_not_reported(tmp_path: Path) -> None:
     _write(tmp_path, "target/debug/build/out.rs", "synthetic-seat\n")
     _write(tmp_path, "alpha/target/gen.rs", "synthetic-seat\n")
+    _write(tmp_path, "alpha/src/lib.rs", "// nothing here\n")
 
     assert scan_definition_names(tmp_path, ["synthetic-seat"], EMPTY_DATA) == []
 
 
 def test_a_bundled_name_outside_rust_files_is_not_reported(tmp_path: Path) -> None:
     _write(tmp_path, "alpha/README.md", "synthetic-seat\n")
+    _write(tmp_path, "alpha/src/lib.rs", "// nothing here\n")
 
     assert scan_definition_names(tmp_path, ["synthetic-seat"], EMPTY_DATA) == []
+
+
+@pytest.mark.parametrize("token", ["synthetic_seat", "SYNTHETIC_SEAT", "Synthetic-Seat"])
+def test_a_snake_case_or_capitalized_spelling_of_a_name_is_reported(
+    tmp_path: Path, token: str
+) -> None:
+    _write(tmp_path, "alpha/src/lib.rs", f"// none\nconst {token}: u8 = 0;\n")
+
+    hits = scan_definition_names(tmp_path, ["synthetic-seat"], EMPTY_DATA)
+
+    assert hits == [SourceHit("alpha/src/lib.rs", 2, token)]
+
+
+def test_an_excepted_name_is_not_reported_in_another_spelling(tmp_path: Path) -> None:
+    _write(tmp_path, "alpha/src/lib.rs", "synthetic_seat\n")
+    data = GateData(frozenset(), frozenset({"synthetic-seat"}), frozenset())
+
+    assert scan_definition_names(tmp_path, ["synthetic-seat"], data) == []
+
+
+@pytest.mark.parametrize("root", ["empty", "missing"])
+def test_a_scan_that_reads_no_rust_file_is_refused(tmp_path: Path, root: str) -> None:
+    crates_root = tmp_path / root
+    if root == "empty":
+        _write(crates_root, "alpha/README.md", "synthetic-seat\n")
+        _write(crates_root, "target/debug/out.rs", "synthetic-seat\n")
+
+    with pytest.raises(ValueError, match="no .rs files under"):
+        scan_definition_names(crates_root, ["synthetic-seat"], EMPTY_DATA)
+    with pytest.raises(ValueError, match="no .rs files under"):
+        scan_tree_references(crates_root, EMPTY_DATA)
 
 
 def test_a_name_the_token_scan_cannot_see_is_refused(tmp_path: Path) -> None:
@@ -280,6 +324,7 @@ def test_a_stale_data_entry_is_reported(tmp_path: Path) -> None:
 def test_no_rust_file_names_a_bundled_definition() -> None:
     names = bundled_definition_names(WORKFLOWS_ROOT)
     data = load_gate_data(GATE_DATA_PATH)
+    assert names, "no bundled definitions were enumerated"
 
     hits = scan_definition_names(CRATES_ROOT, names, data)
 
