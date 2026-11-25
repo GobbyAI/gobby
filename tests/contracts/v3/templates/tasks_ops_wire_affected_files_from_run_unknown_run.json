@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_wire_affected_files_from_run_unknown_run",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "ledger_key": "MCP gobby-tasks-ops:wire_affected_files_from_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "wire_affected_files_from_run",
+    "arguments": {"run_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6e09"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "writer", "agent": "synthetic-plain"}},
+    {"sql": "tasks_ops_wire_affected_files_from_run_unknown_run.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_affected_files",
+      "key": ["task_id", "file_path"],
+      "columns": ["task_id", "file_path", "annotation_source"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

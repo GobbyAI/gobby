@@ -1,0 +1,112 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_close_scope_out_close",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:closer",
+  "tags": [
+    "head:0382b0114a27cf72e67bf7156c34f92cd655f109"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "#1",
+      "reason": "done",
+      "changes_summary": "Synthetic foreign claim close"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "closer",
+        "agent": "synthetic-closer-own"
+      }
+    },
+    {
+      "sql": "tasks_mcp_authority_close_scope_out_close.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bf201",
+    "preview": false,
+    "can_close": false,
+    "closed": false,
+    "blocking_reasons": [],
+    "policy_revision": null,
+    "snapshot_revision": null,
+    "commit_shas": [],
+    "candidate_commit_sha": null,
+    "error": "task_close_scope_forbidden",
+    "message": "The definition's task scope requires the caller's own claim."
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason",
+        "claimed_by_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

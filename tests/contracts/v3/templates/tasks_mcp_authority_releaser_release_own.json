@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_releaser_release_own",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:releaser",
+  "ledger_key": "MCP gobby-tasks:release_task_claim",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "release_task_claim",
+    "arguments": {"task_id": "#1", "holder_session_ref": "#1", "reason": "Synthetic own release"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "releaser", "agent": "synthetic-releaser"}},
+    {"sql": "tasks_mcp_authority_releaser_release_own.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "normalizers": {
+    "/response/result/released_from_session_id": "uuid_ordinal",
+    "/response/result/released_by_session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

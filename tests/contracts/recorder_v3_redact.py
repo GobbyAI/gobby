@@ -8,6 +8,12 @@ registered: it is confined to its listed fields and refused anywhere else.
 
 A compound token's leading scheme label (``<name>-v<n>``) is public and the same for every token
 of its kind, so it is not a component form.
+
+A declared field selects one value by a JSON pointer, or every value under one key name at any
+depth (``key``). A ``#password`` suffix on a pointer or a grant file leaf selects the decoded
+password component of a URL, so only the password is registered and a redacted URL keeps its
+shape. A field's route is one ``METHOD /path``, a route template whose ``{name}`` segments stand
+for any one segment, or ``*`` for every route.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 import yaml
 
 from tests.contracts import secret_dispositions
+from tests.contracts.pilot_policy import route_matches
 
 MIN_SECRET_CHARS = 24
 MIN_COMPONENT_CHARS = 8
@@ -33,6 +40,9 @@ _SCHEME_LABEL = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)*-v[0-9]+")
 BOOTSTRAP_NAME = "bootstrap.yaml"
 CAPABILITY_KEY_NAME = "capability_signing_key"
 KEK_NAME = ".secret_kek"
+ANY_ROUTE = "*"
+PASSWORD_COMPONENT = "password"
+_KIND_SEPARATORS = re.compile(r"[^a-z0-9]+")
 
 
 class SecretTooShortError(ValueError):
@@ -203,7 +213,7 @@ def capture_response_secrets(
     For an ``httpx.Response`` a pointer addresses its JSON body; for a collected answer
     (``{status, headers, body}``) it addresses the answer.
     """
-    selected = [spec for spec in fields if spec.get("route") == route]
+    selected = [spec for spec in fields if _selects_route(str(spec.get("route", "")), route)]
     if not selected:
         return
     if hasattr(response, "headers") and hasattr(response, "content"):
@@ -221,11 +231,53 @@ def capture_response_secrets(
             for cookie in _cookie_values(headers):
                 _register_field(registry, cookie, kind)
             continue
-        value: Any = _pointer(document, str(spec["pointer"]))
+        if "key" in spec:
+            for found_value in _keyed_values(document, str(spec["key"])):
+                _register_field(registry, found_value, kind)
+            continue
+        pointer, _, part = str(spec["pointer"]).partition("#")
+        value: Any = _url_component(_pointer(document, pointer), part)
         if "query" in spec and isinstance(value, str):
             found = parse_qs(urlsplit(value).query).get(str(spec["query"]), [])
             value = found[0] if found else None
         _register_field(registry, value, kind)
+
+
+def _selects_route(declared: str, route: str) -> bool:
+    """Whether a field declared for ``declared`` applies to a response of ``route``."""
+    if declared in (ANY_ROUTE, route):
+        return True
+    method, _, template = declared.partition(" ")
+    sent_method, _, path = route.partition(" ")
+    path = path.split("?", 1)[0]
+    return "{" in template and method == sent_method and route_matches(template, path)
+
+
+def _keyed_values(node: Any, key: str) -> list[Any]:
+    """Every value stored under ``key`` at any depth of a JSON document."""
+    found: list[Any] = []
+    if isinstance(node, Mapping):
+        for name, item in node.items():
+            if name == key:
+                found.append(item)
+            else:
+                found.extend(_keyed_values(item, key))
+    elif isinstance(node, list | tuple):
+        for item in node:
+            found.extend(_keyed_values(item, key))
+    return found
+
+
+def _url_component(value: Any, part: str) -> Any:
+    """The selected component of a value: the whole value, or a URL's decoded password."""
+    if not part:
+        return value
+    if part != PASSWORD_COMPONENT:
+        raise ValueError(f"unknown component selector #{part}")
+    if not isinstance(value, str):
+        return None
+    password = urlsplit(value).password
+    return unquote(password) if password else None
 
 
 def _leaf(document: Any, leaf: str) -> Any:
@@ -235,12 +287,12 @@ def _leaf(document: Any, leaf: str) -> Any:
         if not isinstance(node, Mapping) or token not in node:
             return None
         node = node[token]
-    if part == "password":
-        if not isinstance(node, str):
-            return None
-        password = urlsplit(node).password
-        return unquote(password) if password else None
-    return node
+    return _url_component(node, part)
+
+
+def grant_leaf_kind(leaf: str) -> str:
+    """The placeholder kind of one grant file leaf: ``grant_`` and the leaf in snake case."""
+    return "grant_" + _KIND_SEPARATORS.sub("_", leaf.lower()).strip("_")
 
 
 def capture_grant_file(
@@ -251,7 +303,7 @@ def capture_grant_file(
         return {"path": str(path), "present": False}
     document = json.loads(path.read_text())
     for leaf in leaves:
-        _register_field(registry, _leaf(document, leaf), f"grant_{leaf.split('#')[-1]}")
+        _register_field(registry, _leaf(document, leaf), grant_leaf_kind(leaf))
     return {"path": str(path), "present": True}
 
 

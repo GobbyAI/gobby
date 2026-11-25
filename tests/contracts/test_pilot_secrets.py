@@ -20,12 +20,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, urlsplit
 
 import httpx
 import pytest
 
 from tests.contracts import (
+    pilot_policy,
     pilot_replay,
     pilot_scan,
     pilot_writer,
@@ -126,6 +127,207 @@ def test_response_secret_fields_enter_registry_before_normalization() -> None:
     assert cookie_registered, "a Set-Cookie value is not registered"
     survives = token in json.dumps(registry.redact(response.json()))
     assert not survives, "the captured value survives redaction"
+
+
+HANDSHAKE_ROUTE = "POST /api/runtime/handshake"
+SYNTHETIC_DSN_USER = "synthetic_role"
+SYNTHETIC_DSN_HOST = "127.0.0.1:1"
+SYNTHETIC_DSN_DATABASE = "/synthetic_db"
+SYNTHETIC_ECHO = "synthetic_unlisted_copy"
+KEY_MATERIAL_LEAVES = ("managed_api_token", "managed_signing_key", "grant_signing_secret")
+GRANT_FILE_LEAVES = {
+    "managed_api_token",
+    "signature",
+    "payload_checksum",
+    "capabilities.postgres.dsn#password",
+    "capabilities.falkordb.password",
+    "capabilities.qdrant.api_key",
+}
+PLACEHOLDER_KIND = re.compile(r"[a-z0-9_]+")
+
+
+def _policy_fields() -> list[Mapping[str, Any]]:
+    fields: list[Mapping[str, Any]] = pilot_policy.load_policy()["RESPONSE_SECRET_FIELDS"]
+    return fields
+
+
+def _dsn(password: str) -> str:
+    return (
+        f"postgresql://{SYNTHETIC_DSN_USER}:{quote(password, safe='')}@{SYNTHETIC_DSN_HOST}"
+        f"{SYNTHETIC_DSN_DATABASE}"
+    )
+
+
+def _keeps_dsn_shape(dsn: Any) -> bool:
+    """The DSN keeps its user, host and database, and its password is exactly a placeholder."""
+    if not isinstance(dsn, str):
+        return False
+    parts = urlsplit(dsn)
+    return (
+        parts.scheme == "postgresql"
+        and parts.username == SYNTHETIC_DSN_USER
+        and dsn.endswith(f"@{SYNTHETIC_DSN_HOST}{SYNTHETIC_DSN_DATABASE}")
+        and parts.password is not None
+        and re.fullmatch(r"@redacted:[a-z0-9_]+@", parts.password) is not None
+    )
+
+
+def _surviving_labels(text: str, values: Mapping[str, str]) -> list[str]:
+    return [label for label, value in values.items() if value in text]
+
+
+def test_handshake_grant_secrets_are_declared_response_fields() -> None:
+    password = f"{secrets.token_urlsafe(18)}/{secrets.token_urlsafe(18)}"
+    values = {
+        "grant signature": secrets.token_hex(32),
+        "grant payload_checksum": secrets.token_hex(32),
+        "postgres dsn password": password,
+        "falkordb password": secrets.token_urlsafe(32),
+        "qdrant api_key": secrets.token_urlsafe(32),
+    }
+    grant = {
+        "signature": values["grant signature"],
+        "payload_checksum": values["grant payload_checksum"],
+        "capabilities": {
+            "postgres": {"mode": "direct", "dsn": _dsn(password)},
+            "falkordb": {"mode": "direct", "password": values["falkordb password"]},
+            "qdrant": {"mode": "direct", "api_key": values["qdrant api_key"]},
+        },
+    }
+    echo = " ".join(values.values())
+    answer = {"status": 200, "headers": {}, "body": {"grant": grant, SYNTHETIC_ECHO: echo}}
+    registry = SecretRegistry()
+    recorder_v3_redact.capture_response_secrets(
+        registry, json.loads(json.dumps(answer)), route=HANDSHAKE_ROUTE, fields=_policy_fields()
+    )
+    redacted = registry.redact(answer)
+    # Each check is computed before its assert, so a failure prints labels, never values.
+    leaks = _surviving_labels(json.dumps(redacted), values)
+    whole_dsn = _dsn(password) in _values(registry)
+    public = sorted({"direct", SYNTHETIC_DSN_USER} & _values(registry))
+    shaped = _keeps_dsn_shape(redacted["body"]["grant"]["capabilities"]["postgres"]["dsn"])
+    assert not leaks, f"the declared handshake fields leave these grant secrets raw: {leaks}"
+    assert not whole_dsn, "the whole capability DSN is registered, not its password component"
+    assert not public, f"non-secret grant leaves are registered: {public}"
+    assert shaped, "the recorded DSN does not keep its shape with a placeholder as its password"
+
+
+def test_capture_registers_a_url_password_component() -> None:
+    route = "POST /api/synthetic/dsn"
+    password = f"{secrets.token_urlsafe(18)}+{secrets.token_urlsafe(18)}"
+    fields = [{"route": route, "pointer": "/body/dsn#password", "kind": "synthetic_password"}]
+    answer = {"status": 200, "headers": {}, "body": {"dsn": _dsn(password), "echo": password}}
+    registry = SecretRegistry()
+    recorder_v3_redact.capture_response_secrets(
+        registry, json.loads(json.dumps(answer)), route=route, fields=fields
+    )
+    redacted = registry.redact(answer)
+    registered = password in _values(registry)
+    whole_dsn = _dsn(password) in _values(registry)
+    echo_redacted = redacted["body"]["echo"] == placeholder("synthetic_password")
+    shaped = _keeps_dsn_shape(redacted["body"]["dsn"])
+    assert registered, "a URL password selector does not register the decoded password component"
+    assert not whole_dsn, "a URL password selector registers the whole URL"
+    assert echo_redacted, "the bare password is not redacted outside its URL"
+    assert shaped, "the redacted URL does not keep its shape with a placeholder as its password"
+
+
+def test_key_material_leaves_are_captured_on_any_route() -> None:
+    values = {leaf: secrets.token_urlsafe(32) for leaf in KEY_MATERIAL_LEAVES}
+    body = {
+        "managed_api_token": values["managed_api_token"],
+        "nested": [{"managed_signing_key": values["managed_signing_key"]}],
+        "deeper": {"inner": {"grant_signing_secret": values["grant_signing_secret"]}},
+    }
+    answer = {"status": 200, "headers": {}, "body": body}
+    registry = SecretRegistry()
+    for route in (HANDSHAKE_ROUTE, "POST /api/synthetic/unlisted"):
+        recorder_v3_redact.capture_response_secrets(
+            registry, json.loads(json.dumps(answer)), route=route, fields=_policy_fields()
+        )
+    missing = sorted(leaf for leaf, value in values.items() if value not in _values(registry))
+    assert not missing, (
+        f"key material leaves not captured wherever a response carries them: {missing}"
+    )
+
+
+def test_pipeline_token_and_minted_api_key_are_declared_response_fields() -> None:
+    answers = {
+        "pipeline run token": ("POST /api/pipelines/run", "token"),
+        "pipeline approval token": ("POST /api/pipelines/approve/{token}", "token"),
+        "created api key": ("POST /api/auth/keys", "key"),
+        "bootstrap api key": ("POST /api/auth/keys/bootstrap", "key"),
+    }
+    registry = SecretRegistry()
+    values: dict[str, str] = {}
+    for label, (route, name) in answers.items():
+        values[label] = secrets.token_urlsafe(32)
+        answer = {"status": 202, "headers": {}, "body": {name: values[label], "status": "ok"}}
+        recorder_v3_redact.capture_response_secrets(
+            registry, answer, route=route, fields=_policy_fields()
+        )
+    missing = sorted(label for label, value in values.items() if value not in _values(registry))
+    assert not missing, f"server-minted values not captured by the declared fields: {missing}"
+
+
+def test_grant_file_secret_leaves_are_the_declared_six(tmp_path: Path) -> None:
+    leaves = list(pilot_policy.load_policy()["GRANT_FILE_SECRET_LEAVES"])
+    declared = sorted(GRANT_FILE_LEAVES - set(leaves))
+    extra = sorted(set(leaves) - GRANT_FILE_LEAVES)
+    assert not declared and not extra and len(leaves) == len(set(leaves)), (
+        f"GRANT_FILE_SECRET_LEAVES lacks {declared} and adds {extra}"
+    )
+    password = secrets.token_urlsafe(32)
+    values = {
+        "managed_api_token": secrets.token_urlsafe(32),
+        "signature": secrets.token_hex(32),
+        "payload_checksum": secrets.token_hex(32),
+        "dsn password": password,
+        "falkordb password": secrets.token_urlsafe(32),
+        "qdrant api_key": secrets.token_urlsafe(32),
+    }
+    deployment = secrets.token_hex(8)
+    grant = {
+        "managed_api_token": values["managed_api_token"],
+        "signature": values["signature"],
+        "payload_checksum": values["payload_checksum"],
+        "deployment": {"token": deployment},
+        "capabilities": {
+            "postgres": {"mode": "direct", "dsn": _dsn(password)},
+            "falkordb": {"mode": "direct", "password": values["falkordb password"]},
+            "qdrant": {"mode": "direct", "api_key": values["qdrant api_key"]},
+        },
+    }
+    path = tmp_path / "grant.json"
+    path.write_text(json.dumps(grant))
+    registry = SecretRegistry()
+    recorder_v3_redact.capture_grant_file(registry, path, leaves=leaves)
+    missing = sorted(label for label, value in values.items() if value not in _values(registry))
+    public = bool({"direct", deployment} & _values(registry))
+    assert not missing, f"declared grant file leaves not registered: {missing}"
+    assert not public, "a non-secret or confined grant file leaf is registered"
+
+
+def test_grant_file_leaf_kinds_are_placeholder_names(tmp_path: Path) -> None:
+    grant = {
+        "managed_api_token": secrets.token_urlsafe(32),
+        "signature": secrets.token_hex(32),
+        "payload_checksum": secrets.token_hex(32),
+        "capabilities": {
+            "postgres": {"dsn": _dsn(secrets.token_urlsafe(32))},
+            "falkordb": {"password": secrets.token_urlsafe(32)},
+            "qdrant": {"api_key": secrets.token_urlsafe(32)},
+        },
+    }
+    path = tmp_path / "grant.json"
+    path.write_text(json.dumps(grant))
+    registry = SecretRegistry()
+    recorder_v3_redact.capture_grant_file(registry, path, leaves=sorted(GRANT_FILE_LEAVES))
+    kinds = sorted(entry.kind for entry in registry.entries())
+    malformed = sorted(kind for kind in kinds if PLACEHOLDER_KIND.fullmatch(kind) is None)
+    assert len(kinds) == len(GRANT_FILE_LEAVES), f"{len(kinds)} grant file leaves registered"
+    assert not malformed, f"grant file kinds that are not placeholder names: {malformed}"
+    assert len(set(kinds)) == len(kinds), f"two grant file leaves share a kind: {kinds}"
 
 
 def test_writer_refuses_registry_value_and_leaves_no_file(tmp_path: Path) -> None:
@@ -842,3 +1044,96 @@ def test_disposition_loader_refuses_ident_rule_and_pattern_key(tmp_path: Path) -
             secret_dispositions.load_dispositions(_table_file(tmp_path, name, entry))
     loaded = secret_dispositions.load_dispositions(_table_file(tmp_path, "control", PRESENCE_ENTRY))
     assert len(loaded.entries) == 1, "the well-formed presence entry does not load"
+
+
+def test_committed_table_distinguishes_only_the_project_name_by_its_id() -> None:
+    table = secret_dispositions.load_dispositions()
+    distinct = {
+        (entry.schema, entry.table, entry.column): entry.distinct_by
+        for entry in table.entries
+        if entry.distinct_by
+    }
+    assert distinct == {("public", "projects", "name"): "id"}, (
+        f"the distinct_by entries are {distinct}, not public.projects.name by id"
+    )
+    by_name = {(entry.schema, entry.table, entry.column): entry for entry in table.entries}
+    assert by_name[("public", "projects", "id")].realdata == "typed", "projects.id is not typed"
+
+
+def _synthetic_entry(table: str, column: str, realdata: str, **extra: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "schema": "public",
+        "table": table,
+        "column": column,
+        "recorder": "show",
+        "realdata": realdata,
+        "provenance": "jsonb" if column == "tags" else "synthetic",
+        "reason": "synthetic control",
+    }
+    if realdata == "vocab":
+        entry["vocabulary"] = ["alpha"]
+    entry.update(extra)
+    return entry
+
+
+def _distinct_table(tmp_path: Path, name: str, entries: list[dict[str, Any]]) -> Path:
+    path = tmp_path / f"{name}.json"
+    document = {
+        "schema_version": 1,
+        "column_regex": "secret",
+        "whole_tables": [],
+        "entries": entries,
+    }
+    path.write_text(json.dumps(document))
+    return path
+
+
+def _distinct_entries(**overrides: Any) -> list[dict[str, Any]]:
+    """A synthetic table whose ``label`` is distinguished by its row's ``id``."""
+    entries = {
+        "id": _synthetic_entry("widgets", "id", "typed"),
+        "label": _synthetic_entry("widgets", "label", "presence", distinct_by="id"),
+        "note": _synthetic_entry("widgets", "note", "presence"),
+        "tags": _synthetic_entry("widgets", "tags", "presence"),
+        "kind": _synthetic_entry("widgets", "kind", "vocab"),
+        "hidden": _synthetic_entry("widgets", "hidden", "withhold"),
+        "owner_id": _synthetic_entry("owners", "owner_id", "typed"),
+    }
+    for column, extra in overrides.items():
+        entries[column] = {**entries[column], **extra}
+    return list(entries.values())
+
+
+def test_disposition_loader_refuses_distinct_by_outside_presence_text(tmp_path: Path) -> None:
+    error: DispositionError | None = None
+    try:
+        loaded = secret_dispositions.load_dispositions(
+            _distinct_table(tmp_path, "control", _distinct_entries())
+        )
+    except DispositionError as exc:
+        error = exc
+    assert error is None, f"the well-formed distinct_by entry is refused: {error}"
+    by_column = {entry.column: entry for entry in loaded.entries}
+    assert by_column["label"].distinct_by == "id", "the loader dropped the distinct_by column"
+    assert [entry.column for entry in loaded.entries if entry.distinct_by] == ["label"], (
+        "an entry without distinct_by carries one"
+    )
+    refused: dict[str, tuple[str, dict[str, Any]]] = {
+        "on-typed": ("id", {"id": {"distinct_by": "id"}}),
+        "on-json-presence": ("tags", {"tags": {"distinct_by": "id"}}),
+        "on-vocab": ("kind", {"kind": {"distinct_by": "id"}}),
+        "on-withhold": ("hidden", {"hidden": {"distinct_by": "id"}}),
+        "names-presence": ("label", {"label": {"distinct_by": "note"}}),
+        "names-vocab": ("label", {"label": {"distinct_by": "kind"}}),
+        "names-withheld": ("label", {"label": {"distinct_by": "hidden"}}),
+        "names-itself": ("label", {"label": {"distinct_by": "label"}}),
+        "names-absent": ("label", {"label": {"distinct_by": "missing"}}),
+        "names-other-table": ("label", {"label": {"distinct_by": "owner_id"}}),
+        "not-text": ("label", {"label": {"distinct_by": 1}}),
+        "empty": ("label", {"label": {"distinct_by": ""}}),
+    }
+    for name, (column, overrides) in refused.items():
+        with pytest.raises(DispositionError, match=re.escape(f"widgets.{column}")):
+            secret_dispositions.load_dispositions(
+                _distinct_table(tmp_path, name, _distinct_entries(**overrides))
+            )

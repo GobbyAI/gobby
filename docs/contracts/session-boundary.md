@@ -194,12 +194,48 @@ the separate feedback submission. A staging failure can be retried without
 resubmitting feedback. `set_handoff` owns the composer: no composer state withholds
 the interrupt, and after it compact dispatch wipes whatever the composer holds, an
 operator draft or stuck continuation text included, and only then submits `/compact`.
-Each wipe pass sizes its backspaces to the draft the frame shows and sends nothing
-into a frame that reads empty. Only a polled frame showing the composer empty ends
-the wipe: text that survives every pass, or a frame that never reads, fails the
-delivery with `error_code: "composer_not_clean"` and nothing is typed. A CLI with no
-composer reader (Grok) gets one blind drain pass. Other composer writers
-(`send_keys`, wakes, the continuation pull) keep refusing operator drafts.
+The wipe is one blind pass that reads no frame, because every CLI redraws its screen
+between releases and a frame that reads empty may be stale. Every CLI gets the same
+pass: one Insert key (`ESC [ 2 ~`), then 128 (delete, ctrl+k) pairs and then 128
+(backspace, ctrl+u) pairs. The Insert key comes first because Codex with Vim mode
+enabled ignores all four erase keys while its composer rests in Normal mode, which is
+where the compaction interrupt (Escape) leaves it, and still inserts typed text there.
+Codex 0.171.0 binds plain Insert to `vim_normal.enter_insert`, so the key returns the
+composer to Insert mode, where the pairs edit; its ordinary editor leaves Insert
+unbound. ctrl+k kills
+to the end of the logical line and ctrl+u to its start (Claude Code; Codex 0.171.0
+binds them the same way). The single-character key removes the line break or one
+character, which also dissolves a leading slash, and the kill removes the rest of
+the line, so each pair removes at least one whole logical line of any length: the
+pass clears up to 128 logical lines on each side of the cursor, wherever it sits. If
+a seat's keymap rebinds or unbinds the line kills, the single-character keys alone
+still clear 128 characters on each side. Beyond that bound text can survive and be
+submitted with `/compact`. The erase is demonstrated on Codex 0.171.0 in its ordinary
+editor; Vim Normal mode is proven by a live `set_handoff` on a Codex seat once the
+Insert key is installed. On the other CLIs the line kills are assumed from their
+readline-style editors, and the Insert key is assumed to edit nothing there. The
+claim is limited to editor modes where delete, backspace, ctrl+k and ctrl+u have
+their usual editing meaning. Not covered: a Vim sub-mode other than resting Normal
+(a pending operator, a search, a visual selection), and a draft beyond 128 lines on
+one side of the cursor. For example, when the turn has already settled the sender
+sends no Escape, so a Vim search left open in the composer takes the Insert key as
+query text, the first Backspace on the emptied query closes the search back to Normal
+mode, and the draft survives and is submitted with `/compact`. Ctrl+C is never part
+of the pass, because on an empty
+Codex composer it exits the CLI. Each key re-reads seat ownership before it is
+written, at roughly 10 ms a key, so the pass holds the composer lock for about 5
+seconds (513 keys, computed from the measured ownership check).
+Only a key that cannot be written fails the delivery, with
+`error_code: "composer_not_clean"` and nothing typed. `/compact` is then typed once,
+and a delivery that needed a wipe is never confirmed by a frame read: it stays
+pending the provider's compact boundary (`submit_unverified`), which alone decides
+it, including when surviving text went out with the command. Likewise, a command
+whose frame after Enter is unreadable, shows other text, or still shows the command
+once the Enter retries run out stays pending the boundary rather than failing: that
+evidence is the screen's, not the provider's. The ledger keeps the typed command
+meanwhile, so a retry presses Enter alone and never types it twice; that Enter also
+submits whatever text survived the wipe. Other composer writers (`send_keys`, wakes,
+the continuation pull) keep refusing operator drafts.
 A session whose recorded CLI process no longer owns its terminal gets no keys.
 Ownership is re-read immediately before every compact key and text write,
 so a CLI that exits during a settle wait, an interrupt

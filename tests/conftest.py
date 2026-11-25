@@ -26,6 +26,7 @@ pytest_plugins = [
     "tests.fixtures.socket_paths",
     "tests.fixtures.hang_guard",
     "tests.fixtures.git_repo",
+    "tests.fixtures.build_timeout",
 ]
 
 

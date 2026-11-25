@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_link_commit_invalid_sha",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:worker",
+  "tags": [
+    "head:5810b3335fb31b0ce76f09a0ea95b34a2385e62a"
+  ],
+  "ledger_key": "MCP gobby-tasks:link_commit",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "link_commit",
+    "arguments": {
+      "task_id": "#1",
+      "commit_sha": "synthetic-missing-commit"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "worker",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "git": "candidate"
+    },
+    {
+      "sql": "tasks_mcp_link_commit_invalid_sha.sql"
+    }
+  ],
+  "response": {
+    "error": "Invalid or unresolved commit SHA: synthetic-missing-commit",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "commits"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -51,6 +51,7 @@ const NAMED_KEYS: &[&str] = &[
     "tab",
     "backspace",
     "delete",
+    "insert",
     "ctrl_c",
     "ctrl_k",
     "ctrl_l",

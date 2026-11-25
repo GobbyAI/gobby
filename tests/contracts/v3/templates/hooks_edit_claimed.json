@@ -1,0 +1,114 @@
+{
+  "schema_version": 3,
+  "name": "hooks_edit_claimed",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {"X-Gobby-Envelope-Id": "hooks_edit_claimed"},
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2099-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "post-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_edit_claimed/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {"gobby_agent_run_id": "@run_id:seat@"},
+        "tool_name": "Edit",
+        "tool_input": {
+          "file_path": "@checkout@/synthetic/edited.txt",
+          "old_string": "before",
+          "new_string": "after"
+        },
+        "tool_response": {"filePath": "@checkout@/synthetic/edited.txt", "success": true}
+      }
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    },
+    {"sql": "hooks_edit_claimed.sql"},
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-tasks/tools/claim_task",
+        "credential": "agent_run:seat",
+        "body": {"task_id": "#1"}
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/hooks/execute",
+        "credential": "agent_run:seat",
+        "headers": {"X-Gobby-Envelope-Id": "hooks_edit_claimed/pre"},
+        "body": {
+          "schema_version": 1,
+          "response_capability": "hook-response.v1",
+          "enqueued_at": "2099-01-01T00:00:00Z",
+          "critical": false,
+          "hook_type": "pre-tool-use",
+          "source": "claude",
+          "input_data": {
+            "session_id": "hooks_edit_claimed/seat",
+            "machine_id": "21000000-0000-4000-8000-000000000002",
+            "cwd": "@checkout@",
+            "terminal_context": {"gobby_agent_run_id": "@run_id:seat@"},
+            "tool_name": "Edit",
+            "tool_input": {
+              "file_path": "@checkout@/synthetic/edited.txt",
+              "old_string": "before",
+              "new_string": "after"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": ["session_id"],
+      "columns": ["session_id", "variables"],
+      "order": "set"
+    }
+  ],
+  "normalizers": {"/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"},
+  "mask": [
+    "/db_delta/0/recorded/changed/0/before/project/path",
+    "/db_delta/0/recorded/changed/0/after/project/path",
+    "/db_delta/0/recorded/changed/0/before/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/before/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/after/session_dirty_file_checkouts",
+    "/db_delta/0/recorded/changed/0/after/task_edited_checkout_hashes/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/after/task_edited_checkout_times/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/after/task_edited_file_checkouts/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/after/task_edited_file_checkouts_history/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/after/task_edited_file_checkouts_history_started_at",
+    "/db_delta/0/recorded/changed/0/after/task_live_edit_starts/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/before/_found_work_gate_armed_at",
+    "/db_delta/0/recorded/changed/0/after/_found_work_gate_armed_at",
+    "/db_delta/0/recorded/changed/0/before/edit_write_pending_process",
+    "/db_delta/0/recorded/changed/0/after/edit_write_pending_process",
+    "/db_delta/0/recorded/changed/0/before/task_selection_history/0/epoch",
+    "/db_delta/0/recorded/changed/0/after/task_selection_history/0/epoch"
+  ]
+}

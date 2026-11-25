@@ -24,7 +24,7 @@ from tests.contracts.recorder_v3_seeds import SeededCase
 
 LANDED_CREDENTIALS = frozenset({"none", "operator", "grant"})
 PILOT_SEED_KINDS = frozenset(recorder_v3_seeds.SEED_KINDS - {"http", "sql"})
-PLACEHOLDER_MARKERS = ("@session_id:", "@run_id:", "@fail_once_key@")
+PLACEHOLDER_MARKERS = ("@session_id:", "@run_id:", "@fail_once_key@", "@checkout@")
 RUN_TOKEN_LENGTH = 8
 
 

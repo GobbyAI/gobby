@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_get_affected_files_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:6de551d3a9c2b4b30236ed52f7f1005e614e919b"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:get_affected_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "get_affected_files",
+    "arguments": {
+      "task_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_ops_get_affected_files_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a21",
+      "count": 2,
+      "files": [
+        {
+          "id": 907101,
+          "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a21",
+          "file_path": "synthetic/a.py",
+          "annotation_source": "manual",
+          "created_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": 907102,
+          "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a21",
+          "file_path": "synthetic/b.py",
+          "annotation_source": "observed",
+          "created_at": "2026-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

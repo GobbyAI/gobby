@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "closure_project_policy_blocked",
+  "kind": "mcp",
+  "family": "closure",
+  "backend": "up",
+  "credential": "session:closer",
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "group": "policy_installed",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {"task_id": "#1", "reason": "done"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "closer", "agent": "synthetic-closer"}},
+    {"sql": "closure_project_policy_blocked.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "closed_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "normalizers": {
+    "/response/policy_revision": "alias",
+    "/response/snapshot_revision": "alias"
+  },
+  "mask": []
+}

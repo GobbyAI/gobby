@@ -507,6 +507,8 @@ async fn valid_key_forwards_identity_headers() {
     .await
     .expect("upgrade");
     assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(client);
     let capture = tokio::time::timeout(TIMEOUT, capture)
         .await
         .expect("capture")
@@ -656,6 +658,8 @@ async fn connection_nominated_identity_and_proof_survive_to_the_backend() {
     .await
     .expect("upgrade");
     assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(client);
     let capture = tokio::time::timeout(TIMEOUT, capture)
         .await
         .expect("capture")
@@ -852,6 +856,8 @@ async fn ws_splice_preserves_deflate_and_close() {
     )
     .await
     .expect("backend frames timed out");
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(stream);
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
         .expect("capture timed out")
@@ -1382,6 +1388,8 @@ async fn ws_splice_over_self_signed_tls() {
     )
     .await
     .expect("backend frames timed out");
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(stream);
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
         .expect("capture timed out")
@@ -1666,6 +1674,8 @@ async fn forwarding_headers_carry_only_observed_peer() {
     )
     .await;
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(stream);
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
         .expect("capture timed out")

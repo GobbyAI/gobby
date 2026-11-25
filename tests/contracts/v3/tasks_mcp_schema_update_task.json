@@ -1,0 +1,165 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_update_task",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "update_task",
+      "project_id": "c837b924-ada7-5e43-89f0-2facffaaa276"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"update_task\",\n    \"description\": \"Update task fields.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID\"\n        },\n        \"title\": {\n          \"type\": \"string\",\n          \"description\": \"New title\",\n          \"default\": null\n        },\n        \"description\": {\n          \"type\": \"string\",\n          \"description\": \"New description\",\n          \"default\": null\n        },\n        \"priority\": {\n          \"type\": \"integer\",\n          \"description\": \"New priority\",\n          \"default\": null\n        },\n        \"labels\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\"\n          },\n          \"description\": \"New labels list\",\n          \"default\": null\n        },\n        \"validation_criteria\": {\n          \"type\": \"string\",\n          \"description\": \"Outline the evaluation criteria an agent will use to ensure a high-quality deliverable. Be precise. Give every non-epic task criteria. Name tests as `test: path::test_symbol` and evidence files as `file: path`; those references join the task's declared file scope when its description declares targets. Selected rules decide whether criteria or validation evidence are required for completion.\",\n          \"default\": null\n        },\n        \"parent_task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Parent task reference: #N, N (seq_num), path (1.2.3), or UUID. Empty string clears parent.\",\n          \"default\": null\n        },\n        \"category\": {\n          \"type\": \"string\",\n          \"description\": \"Workflow classification used by routing and selected lifecycle policy.\",\n          \"enum\": [\n            \"code\",\n            \"config\",\n            \"docs\",\n            \"manual\",\n            \"planning\",\n            \"refactor\",\n            \"research\",\n            \"test\"\n          ],\n          \"default\": null\n        },\n        \"task_type\": {\n          \"type\": \"string\",\n          \"description\": \"Task type\",\n          \"enum\": [\n            \"task\",\n            \"bug\",\n            \"feature\",\n            \"epic\",\n            \"chore\",\n            \"refactor\",\n            \"simple_fix\",\n            \"research_spike\",\n            \"architecture_doc\",\n            \"prd_doc\"\n          ],\n          \"default\": null\n        },\n        \"start_date\": {\n          \"type\": \"string\",\n          \"description\": \"Planned start date (ISO 8601, e.g. '2025-03-01'). Optional.\",\n          \"default\": null\n        },\n        \"due_date\": {\n          \"type\": \"string\",\n          \"description\": \"Expected completion date (ISO 8601, e.g. '2025-03-15'). Optional.\",\n          \"default\": null\n        },\n        \"assigned_agent\": {\n          \"type\": \"string\",\n          \"description\": \"Agent name to assign this task to (e.g. 'developer'). Routes leaf work in dispatch.\",\n          \"default\": null\n        },\n        \"implementation_domain\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"backend\",\n            \"frontend\",\n            \"fullstack\"\n          ],\n          \"description\": \"Code task implementation domain. Expansion sets this; dispatch derives the developer agent from it unless manually overridden.\",\n          \"default\": null\n        },\n        \"additional_skills\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\"\n          },\n          \"description\": \"Skill names to load alongside the assigned agent's defaults (e.g. ['example-documentation']).\",\n          \"default\": null\n        },\n        \"affected_files\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\"\n          },\n          \"description\": \"Replacement declared file scope. An empty array clears it.\"\n        },\n        \"escalation_reason\": {\n          \"type\": \"string\",\n          \"description\": \"New reason for a currently escalated task. The escalation timestamp is preserved.\",\n          \"default\": null\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "update_task",
+          "description": "Update task fields.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"
+              },
+              "title": {
+                "type": "string",
+                "description": "New title",
+                "default": null
+              },
+              "description": {
+                "type": "string",
+                "description": "New description",
+                "default": null
+              },
+              "priority": {
+                "type": "integer",
+                "description": "New priority",
+                "default": null
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "New labels list",
+                "default": null
+              },
+              "validation_criteria": {
+                "type": "string",
+                "description": "Outline the evaluation criteria an agent will use to ensure a high-quality deliverable. Be precise. Give every non-epic task criteria. Name tests as `test: path::test_symbol` and evidence files as `file: path`; those references join the task's declared file scope when its description declares targets. Selected rules decide whether criteria or validation evidence are required for completion.",
+                "default": null
+              },
+              "parent_task_id": {
+                "type": "string",
+                "description": "Parent task reference: #N, N (seq_num), path (1.2.3), or UUID. Empty string clears parent.",
+                "default": null
+              },
+              "category": {
+                "type": "string",
+                "description": "Workflow classification used by routing and selected lifecycle policy.",
+                "enum": [
+                  "code",
+                  "config",
+                  "docs",
+                  "manual",
+                  "planning",
+                  "refactor",
+                  "research",
+                  "test"
+                ],
+                "default": null
+              },
+              "task_type": {
+                "type": "string",
+                "description": "Task type",
+                "enum": [
+                  "task",
+                  "bug",
+                  "feature",
+                  "epic",
+                  "chore",
+                  "refactor",
+                  "simple_fix",
+                  "research_spike",
+                  "architecture_doc",
+                  "prd_doc"
+                ],
+                "default": null
+              },
+              "start_date": {
+                "type": "string",
+                "description": "Planned start date (ISO 8601, e.g. '2025-03-01'). Optional.",
+                "default": null
+              },
+              "due_date": {
+                "type": "string",
+                "description": "Expected completion date (ISO 8601, e.g. '2025-03-15'). Optional.",
+                "default": null
+              },
+              "assigned_agent": {
+                "type": "string",
+                "description": "Agent name to assign this task to (e.g. 'developer'). Routes leaf work in dispatch.",
+                "default": null
+              },
+              "implementation_domain": {
+                "type": "string",
+                "enum": [
+                  "backend",
+                  "frontend",
+                  "fullstack"
+                ],
+                "description": "Code task implementation domain. Expansion sets this; dispatch derives the developer agent from it unless manually overridden.",
+                "default": null
+              },
+              "additional_skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Skill names to load alongside the assigned agent's defaults (e.g. ['example-documentation']).",
+                "default": null
+              },
+              "affected_files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Replacement declared file scope. An empty array clears it."
+              },
+              "escalation_reason": {
+                "type": "string",
+                "description": "New reason for a currently escalated task. The escalation timestamp is preserved.",
+                "default": null
+              }
+            },
+            "required": [
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

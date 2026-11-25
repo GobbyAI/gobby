@@ -31,12 +31,14 @@ class PolicyTransport(httpx.BaseTransport):
         run_root: Path,
         origin: str,
         policy: Mapping[str, Any] | None = None,
+        families: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self._inner = inner
         self._case: Mapping[str, Any] = case
         self._run_root = run_root
         self._origin = origin
         self._policy = policy
+        self._families = families
 
     def bind(self, case: Mapping[str, Any]) -> None:
         """Check the following requests against ``case``."""
@@ -62,6 +64,8 @@ class PolicyTransport(httpx.BaseTransport):
                 "headers": dict(step.get("headers") or {}),
             },
         }
+        if owner.get("family") is not None:
+            declared["family"] = owner.get("family")
         self._case = declared
         try:
             yield
@@ -75,6 +79,7 @@ class PolicyTransport(httpx.BaseTransport):
             run_root=self._run_root,
             origin=self._origin,
             policy=self._policy,
+            families=self._families,
         )
         return self._inner.handle_request(request)
 
