@@ -143,10 +143,12 @@ def apply_pilot_startup(
     project_root: Path,
     machine_id: str,
     policy: Mapping[str, Any] | None = None,
+    seed_dir: Path | None = None,
 ) -> None:
     """Apply the pilot startup keys of ``entry`` before the daemon starts.
 
     Every definition is validated before any is written, so a refused entry writes no row.
+    Startup ``sql`` names files under ``seed_dir``, the corpus seed directory when omitted.
     """
     from gobby.storage.definitions.agents import AgentDefinitionManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
@@ -196,6 +198,7 @@ def apply_family_startup(
     home: Path,
     project_root: Path,
     machine_id: str,
+    seed_dir: Path | None = None,
 ) -> None:
     """Apply one daemon's whole startup entry: the landed keys, then the pilot keys."""
     from tests.contracts.recorder_v3_support import apply_startup
@@ -214,6 +217,7 @@ def apply_family_startup(
             home=home,
             project_root=project_root,
             machine_id=machine_id,
+            seed_dir=seed_dir,
         )
 
 
