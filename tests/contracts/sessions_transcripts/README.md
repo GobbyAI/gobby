@@ -35,9 +35,11 @@ temporary `HOME`, `GOBBY_HOME` and `GOBBY_LOGGING_DIR`, with process globals res
 parser modules' wall clock frozen at the vector clock's fixed instant, so a fixture without
 timestamps records the same answer every run and no parser diagnostic reaches the real logs.
 Paths under a case's fixture directory or its temporary home are written as `<fixtures>` and
-`<home>`. A kind without a replay yet raises, naming the kind. The replays live in
-`sessions_transcripts_replay_records.py` and `sessions_transcripts_replay_files.py`, with
-shared helpers in `sessions_transcripts_support.py`.
+`<home>`. A kind without a replay raises, naming the kind. The replays live in
+`sessions_transcripts_replay_records.py`, `sessions_transcripts_replay_files.py`,
+`sessions_transcripts_replay_windows.py`, `sessions_transcripts_replay_cursors.py` and
+`sessions_transcripts_replay_processor.py`, with shared helpers in
+`sessions_transcripts_support.py` and call-log doubles in `sessions_transcripts_doubles.py`.
 
 `expect` is written by the recorder, never by hand: `GOBBY_CORPUS_RECORD=1` fills every case's
 `expect` block from a fresh replay; a default run leaves the case files unchanged. To
@@ -88,6 +90,36 @@ Kinds the recorder replays:
   `resume` (`extend_index_from_file` after an append, against a rebuild), `gzip_seek` (a blocked
   gzip archive and `iter_gzip_block_raw_lines` from each block against a full scan) and
   `gzip_stale` (`load_gzip_block_index` refusals and `ensure_gzip_block_index` rewrites).
+- `window` (by `operation`): `tail` and `head` page a provider fixture through `render_window`
+  by `limit`, advancing by `returned_count`, and compare the pages with `render_transcript`;
+  `incremental` feeds `render_incremental` in each of `batch_sizes`; `reader_limit` reads
+  `TranscriptReader.get_rendered_messages` per query (the limit clamp, offsets, an unknown and
+  a remote-owned session); `gzip` windows a blocked gzip archive directly and through the
+  reader's archive fallback; `budget` (the above-rendered-size-limit edge case) windows a
+  transcript larger than the case's `max_span`, recording the degraded window and the shrinking
+  head and tail pages. Groups are recorded by their wire form, `to_dict()`.
+- `search`: `search_rendered_messages` per query over the full render.
+- `status`: `TranscriptReader.get_transcript_status` per queried session id.
+- `cursor` (by `operation`): `tail`, `fresh_records`, `queued_prompt`, `interrupt_observer`
+  and `turn_settled_observer` run `scenarios`, each opening a tail cursor or building an
+  observer and running file steps (`append`, `truncate`, `replace`, `remove`) and `call` steps
+  in order; `lifecycle_interrupt` and `turn_interrupt_initiated` answer one query each.
+- `compact_boundary` (by `operation`): `between` (`codex_compact_boundary_between` per query),
+  `codex_fresh_compacted` and `droid_fresh_compacted` (cursor scenarios), `reconcile`
+  (processor steps calling `reconcile_codex_transcript`) and `watch` (the out-of-band Codex
+  compact watch on a clock that moves only when it sleeps, with the handoff continuation and
+  release recorded as calls).
+- `processor` (by `operation`): `steps` against one `SessionMessageProcessor` on call-log
+  doubles (websocket server, session manager, communications manager, observation store, the
+  turn lifecycle reducer and the transcript-order hold) with no hub database: register,
+  process, flush, turn completion, unregister, stop and the transcript mirror. Each step
+  records its answer, the collaborator calls it made and the processor's state for the session.
+  The loop clock and the lifecycle module's sleep read one frozen clock, so a turn-completion
+  wait records its sleep count instead of waiting.
+
+Reader, status and processor sessions are the case's `sessions` rows, answered by a session
+manager double; the machine-ownership guard reports `synthetic-machine` as local. A turn
+evidence `event_time`, a wall-clock default, is written as `<event_time>`.
 
 Values that change per run are written as `<key>`: index sidecar `generation`,
 `source_device` and `source_inode`, and gzip `mtime_ns`. Compressed gzip offsets and sizes

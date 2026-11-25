@@ -11,8 +11,10 @@ subclass whose ``now`` reads the fixed instant.
 recorded ``expect`` block read back from disk compares equal to a fresh replay. Paths under the
 case's fixture directory or its temporary home are written as ``<fixtures>`` and ``<home>``.
 The replays live in ``sessions_transcripts_replay_records`` (parse, normalize, statistics,
-token events, observations) and ``sessions_transcripts_replay_files`` (paths, archives,
-indexes).
+token events, observations), ``sessions_transcripts_replay_files`` (paths, archives,
+indexes), ``sessions_transcripts_replay_windows`` (windows, search, status),
+``sessions_transcripts_replay_cursors`` (cursors, Codex compact boundaries) and
+``sessions_transcripts_replay_processor`` (the live message processor).
 
 ``GOBBY_CORPUS_RECORD=1`` writes each replay into the raw case file's ``expect`` block; the
 loader's resolved keys never reach the committed JSON.
@@ -34,17 +36,27 @@ from typing import Any
 from unittest import mock
 
 import gobby.sessions.transcripts as transcripts_package
+from tests.contracts.sessions_transcripts_replay_cursors import (
+    replay_compact_boundary,
+    replay_cursor,
+)
 from tests.contracts.sessions_transcripts_replay_files import (
     replay_archive,
     replay_index,
     replay_path,
 )
+from tests.contracts.sessions_transcripts_replay_processor import replay_processor
 from tests.contracts.sessions_transcripts_replay_records import (
     replay_normalized,
     replay_observation,
     replay_parsed,
     replay_statistics,
     replay_token_event,
+)
+from tests.contracts.sessions_transcripts_replay_windows import (
+    replay_search,
+    replay_status,
+    replay_window,
 )
 from tests.contracts.sessions_transcripts_support import normalize_paths, to_json
 from tests.contracts.vector_clock import FIXED_INSTANT
@@ -116,6 +128,12 @@ REPLAYS: dict[str, Callable[[Mapping[str, Any], Path], dict[str, Any]]] = {
     "path": replay_path,
     "archive": replay_archive,
     "index": replay_index,
+    "window": replay_window,
+    "search": replay_search,
+    "status": replay_status,
+    "cursor": replay_cursor,
+    "compact_boundary": replay_compact_boundary,
+    "processor": replay_processor,
 }
 
 
