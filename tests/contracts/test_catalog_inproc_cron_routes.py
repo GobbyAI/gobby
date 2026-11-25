@@ -5,7 +5,7 @@ scheduler owner is a fresh id per process. So the admin protected-runs answers w
 with no scheduler, for this scheduler's own protected run and for a lease past its action
 timeout at a fixed instant, and the run route's and run tool's answers with no scheduler, are
 recorded in ``catalog/catalog_cron/routes.json`` by calling the route and tool handlers with
-stand-in services on the isolated test hub (rulings K2 b and K5).
+stand-in services on the isolated test hub, with the clock fixed in process.
 """
 
 from __future__ import annotations
