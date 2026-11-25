@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_failing_tools_threshold",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_failing_tools",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_failing_tools",
+    "arguments": {
+      "project_id": "e209d335-f64b-56a3-8457-1bc9b4b1bd17",
+      "threshold": 0.5,
+      "limit": 5
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_metrics_failing_tools_threshold.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "tools": [
+        {
+          "id": "0b5f0000-0000-4000-8000-000000000c03",
+          "project_id": "e209d335-f64b-56a3-8457-1bc9b4b1bd17",
+          "server_name": "synthetic-server-beta",
+          "tool_name": "synthetic_tool_gamma",
+          "call_count": 6,
+          "success_count": 2,
+          "failure_count": 4,
+          "total_latency_ms": 1800.0,
+          "avg_latency_ms": 300.0,
+          "success_rate": 0.3333333333333333,
+          "last_called_at": "2026-11-01T00:00:00+00:00",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "failure_rate": 0.6666667
+        }
+      ],
+      "count": 1,
+      "threshold": 0.5
+    }
+  },
+  "mask": []
+}

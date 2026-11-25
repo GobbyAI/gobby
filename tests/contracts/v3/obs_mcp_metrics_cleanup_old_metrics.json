@@ -1,0 +1,134 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_cleanup_old_metrics",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:cleanup_old_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "cleanup_old_metrics",
+    "arguments": {
+      "retention_days": 7
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_metrics_cleanup_old_metrics.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "deleted_count": 3,
+      "retention_days": 7
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tool_metrics",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "server_name",
+        "tool_name",
+        "call_count"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "server_name": "gobby-metrics",
+            "tool_name": "cleanup_old_metrics",
+            "call_count": 1
+          }
+        ],
+        "removed": [
+          {
+            "id": "@uuid:2@",
+            "server_name": "synthetic-server-alpha",
+            "tool_name": "synthetic_tool_alpha",
+            "call_count": 10
+          },
+          {
+            "id": "@uuid:3@",
+            "server_name": "synthetic-server-alpha",
+            "tool_name": "synthetic_tool_beta",
+            "call_count": 4
+          },
+          {
+            "id": "@uuid:4@",
+            "server_name": "synthetic-server-beta",
+            "tool_name": "synthetic_tool_gamma",
+            "call_count": 6
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "tool_metrics_daily",
+      "key": [
+        "server_name",
+        "tool_name",
+        "date"
+      ],
+      "columns": [
+        "server_name",
+        "tool_name",
+        "date",
+        "call_count",
+        "success_count",
+        "failure_count"
+      ],
+      "normalizers": {},
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "server_name": "synthetic-server-alpha",
+            "tool_name": "synthetic_tool_alpha",
+            "date": "2026-01-01",
+            "call_count": 10,
+            "success_count": 9,
+            "failure_count": 1
+          },
+          {
+            "server_name": "synthetic-server-alpha",
+            "tool_name": "synthetic_tool_beta",
+            "date": "2026-01-01",
+            "call_count": 4,
+            "success_count": 4,
+            "failure_count": 0
+          },
+          {
+            "server_name": "synthetic-server-beta",
+            "tool_name": "synthetic_tool_gamma",
+            "date": "2026-01-01",
+            "call_count": 6,
+            "success_count": 2,
+            "failure_count": 4
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

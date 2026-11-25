@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_provider_capacity_missing_provider",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_provider_capacity",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_provider_capacity",
+    "arguments": {}
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Missing required parameter 'provider'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Missing required parameter 'provider'"
+    ],
+    "server_name": "gobby-metrics",
+    "tool_name": "get_provider_capacity",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ]
+    }
+  },
+  "mask": []
+}

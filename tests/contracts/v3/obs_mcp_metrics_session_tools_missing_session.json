@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_session_tools_missing_session",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_session_tools",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_session_tools",
+    "arguments": {}
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Missing required parameter 'session_id'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Missing required parameter 'session_id'"
+    ],
+    "server_name": "gobby-metrics",
+    "tool_name": "get_session_tools",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    }
+  },
+  "mask": []
+}

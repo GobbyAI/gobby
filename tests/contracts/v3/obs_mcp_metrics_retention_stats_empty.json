@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_retention_stats_empty",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_retention_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_retention_stats",
+    "arguments": {}
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "stats": {
+        "total_metrics": 0,
+        "oldest_metric": null,
+        "newest_metric": null,
+        "total_calls_recorded": null
+      }
+    }
+  },
+  "mask": []
+}

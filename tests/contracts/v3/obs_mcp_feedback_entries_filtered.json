@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_entries_filtered",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "group": "feedback",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP GET /api/feedback/entries",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/entries",
+    "query": {
+      "unreviewed": "true",
+      "kind": "friction",
+      "frequency": "repeated"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_feedback_runs.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "entries": [
+        {
+          "id": "0b5f0000-0000-4000-8000-000000000f11",
+          "session_id": "0b5f0000-0000-4000-8000-000000000f01",
+          "source": "survey",
+          "kind": "friction",
+          "kind_other_label": null,
+          "evidence": "synthetic evidence f11",
+          "impact": "synthetic impact",
+          "frequency": "repeated",
+          "suggestion": null,
+          "disposition": null,
+          "created_at": "2026-08-01T12:00:00Z",
+          "reviewed": false,
+          "review_run_id": null
+        }
+      ]
+    }
+  },
+  "mask": []
+}

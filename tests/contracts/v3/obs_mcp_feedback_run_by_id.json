@@ -1,0 +1,134 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_run_by_id",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "group": "feedback",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP GET /api/feedback/review/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/review/0b5f0000-0000-4000-8000-000000000fa1",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_feedback_runs.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "run": {
+        "id": "0b5f0000-0000-4000-8000-000000000fa1",
+        "status": "completed",
+        "dry_run": false,
+        "window_start": "2026-08-01T12:02:00Z",
+        "window_end": "2026-08-01T12:00:00Z",
+        "rows_considered": 2,
+        "findings": {
+          "clusters": [
+            {
+              "cited_paths": [],
+              "classification": "defect",
+              "digest_note": "Synthetic digest note.",
+              "implementation_paths": [],
+              "observation_ids": [
+                "0b5f0000-0000-4000-8000-000000000f13"
+              ],
+              "proposed_task": {
+                "description": "Synthetic description.",
+                "title": "Synthetic filed fix",
+                "verification_evidence": "Synthetic verification."
+              },
+              "theme": "synthetic theme f13"
+            },
+            {
+              "cited_paths": [],
+              "classification": "noise",
+              "digest_note": "Synthetic digest note.",
+              "implementation_paths": [],
+              "observation_ids": [
+                "0b5f0000-0000-4000-8000-000000000f11"
+              ],
+              "proposed_task": null,
+              "theme": "synthetic theme f11"
+            }
+          ]
+        },
+        "actions": {
+          "filed": [
+            {
+              "observation_ids": [
+                "0b5f0000-0000-4000-8000-000000000f13"
+              ],
+              "task_ref": "#90001",
+              "title": "Synthetic filed fix"
+            }
+          ],
+          "report_path": null,
+          "review_attempts": [
+            {
+              "completed_at": "2026-08-01T13:01:00+00:00",
+              "phase": "validation",
+              "started_at": "2026-08-01T13:00:00+00:00",
+              "status": "completed"
+            }
+          ],
+          "reviewer_agent_run_id": null,
+          "suppressed": [
+            {
+              "observation_ids": [
+                "0b5f0000-0000-4000-8000-000000000f11"
+              ],
+              "reason": "synthetic noise"
+            }
+          ]
+        },
+        "digest_md": "Synthetic digest A.",
+        "error": null,
+        "created_at": "2026-08-01T13:00:00Z",
+        "completed_at": "2026-08-01T13:05:00Z",
+        "observations": [
+          {
+            "created_at": "2026-08-01T12:02:00+00:00",
+            "disposition": null,
+            "evidence": "synthetic evidence f13",
+            "frequency": "always",
+            "id": "0b5f0000-0000-4000-8000-000000000f13",
+            "impact": "synthetic impact",
+            "kind": "useful",
+            "kind_other_label": null,
+            "session_id": "0b5f0000-0000-4000-8000-000000000f01",
+            "source": "survey",
+            "suggestion": null
+          },
+          {
+            "created_at": "2026-08-01T12:00:00+00:00",
+            "disposition": null,
+            "evidence": "synthetic evidence f11",
+            "frequency": "repeated",
+            "id": "0b5f0000-0000-4000-8000-000000000f11",
+            "impact": "synthetic impact",
+            "kind": "friction",
+            "kind_other_label": null,
+            "session_id": "0b5f0000-0000-4000-8000-000000000f01",
+            "source": "survey",
+            "suggestion": null
+          }
+        ]
+      }
+    }
+  },
+  "mask": []
+}

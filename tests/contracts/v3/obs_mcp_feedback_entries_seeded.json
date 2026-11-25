@@ -1,0 +1,97 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_entries_seeded",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "group": "feedback",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP GET /api/feedback/entries",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/entries",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_feedback_runs.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "entries": [
+        {
+          "id": "0b5f0000-0000-4000-8000-000000000f14",
+          "session_id": "0b5f0000-0000-4000-8000-000000000f01",
+          "source": "survey",
+          "kind": "other",
+          "kind_other_label": "synthetic-label",
+          "evidence": "synthetic evidence f14",
+          "impact": "synthetic impact",
+          "frequency": "once",
+          "suggestion": null,
+          "disposition": "noted",
+          "created_at": "2026-08-01T12:03:00Z",
+          "reviewed": false,
+          "review_run_id": null
+        },
+        {
+          "id": "0b5f0000-0000-4000-8000-000000000f13",
+          "session_id": "0b5f0000-0000-4000-8000-000000000f01",
+          "source": "survey",
+          "kind": "useful",
+          "kind_other_label": null,
+          "evidence": "synthetic evidence f13",
+          "impact": "synthetic impact",
+          "frequency": "always",
+          "suggestion": null,
+          "disposition": null,
+          "created_at": "2026-08-01T12:02:00Z",
+          "reviewed": true,
+          "review_run_id": "0b5f0000-0000-4000-8000-000000000fa1"
+        },
+        {
+          "id": "0b5f0000-0000-4000-8000-000000000f12",
+          "session_id": "0b5f0000-0000-4000-8000-000000000f01",
+          "source": "survey",
+          "kind": "bug",
+          "kind_other_label": null,
+          "evidence": "synthetic evidence f12",
+          "impact": "synthetic impact",
+          "frequency": "once",
+          "suggestion": null,
+          "disposition": "fixed",
+          "created_at": "2026-08-01T12:01:00Z",
+          "reviewed": false,
+          "review_run_id": null
+        },
+        {
+          "id": "0b5f0000-0000-4000-8000-000000000f11",
+          "session_id": "0b5f0000-0000-4000-8000-000000000f01",
+          "source": "survey",
+          "kind": "friction",
+          "kind_other_label": null,
+          "evidence": "synthetic evidence f11",
+          "impact": "synthetic impact",
+          "frequency": "repeated",
+          "suggestion": null,
+          "disposition": null,
+          "created_at": "2026-08-01T12:00:00Z",
+          "reviewed": false,
+          "review_run_id": null
+        }
+      ]
+    }
+  },
+  "mask": []
+}

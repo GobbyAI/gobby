@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_entries_bad_kind",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP GET /api/feedback/entries",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/entries",
+    "query": {
+      "kind": "synthetic-kind"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "kind must be one of friction, bug, noise, surprise, missing-affordance, useful, other"
+    }
+  },
+  "mask": []
+}

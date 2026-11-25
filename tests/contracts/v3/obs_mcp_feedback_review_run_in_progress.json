@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_review_run_in_progress",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP POST /api/feedback/review",
+  "request": {
+    "method": "POST",
+    "path": "/api/feedback/review",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_feedback_review_run_in_progress.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "status": "no_rows",
+      "run_id": null,
+      "rows_considered": 0
+    }
+  },
+  "db_delta": [
+    {
+      "table": "feedback_review_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "dry_run",
+        "rows_considered",
+        "error"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_feedback",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "reviewed",
+        "review_run_id"
+      ],
+      "normalizers": {},
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

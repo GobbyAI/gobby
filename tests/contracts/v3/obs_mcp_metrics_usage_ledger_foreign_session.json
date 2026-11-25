@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_usage_ledger_foreign_session",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_usage_ledger",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_usage_ledger",
+    "arguments": {
+      "session_id": "0b5f0000-0000-4000-8000-000000000a55"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-metrics-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Session 0b5f0000-0000-4000-8000-000000000a55 is not in the calling project"
+  },
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_retention_stats_unknown_argument",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_retention_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_retention_stats",
+    "arguments": {
+      "synthetic_unknown": 1
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_unknown'. Valid parameters: []\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_unknown'. Valid parameters: []"
+    ],
+    "server_name": "gobby-metrics",
+    "tool_name": "get_retention_stats",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
+  },
+  "mask": []
+}

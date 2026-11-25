@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_reset_tool_metrics_no_project",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:reset_tool_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "reset_tool_metrics",
+    "arguments": {}
+  },
+  "response": {
+    "success": false,
+    "error": "A project context is required to reset metrics"
+  },
+  "mask": []
+}

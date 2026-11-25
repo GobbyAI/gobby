@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_reset_metrics_project_argument",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:reset_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "reset_metrics",
+    "arguments": {
+      "project_id": "0b5f0000-0000-4000-8000-000000000e99",
+      "tool_name": "synthetic_tool_beta"
+    },
+    "expected_status": 400
+  },
+  "response": {
+    "detail": {
+      "success": false,
+      "error": "project_scope_unresolved",
+      "error_code": "project_scope_unresolved"
+    }
+  },
+  "mask": []
+}

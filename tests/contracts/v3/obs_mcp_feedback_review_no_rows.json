@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_review_no_rows",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP POST /api/feedback/review",
+  "request": {
+    "method": "POST",
+    "path": "/api/feedback/review",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "status": "no_rows",
+      "run_id": null,
+      "rows_considered": 0
+    }
+  },
+  "mask": []
+}

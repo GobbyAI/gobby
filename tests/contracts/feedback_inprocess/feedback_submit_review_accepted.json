@@ -1,0 +1,139 @@
+{
+  "name": "feedback_submit_review_accepted",
+  "ledger_key": "MCP gobby-feedback:submit_review",
+  "request": {
+    "server": "gobby-feedback",
+    "tool": "submit_review",
+    "arguments": {
+      "run_id": "@run_id@",
+      "findings": {
+        "clusters": [
+          {
+            "observation_ids": [
+              "@feedback:1@"
+            ],
+            "cited_paths": [],
+            "implementation_paths": [],
+            "theme": "synthetic theme d11",
+            "classification": "defect",
+            "proposed_task": {
+              "title": "Synthetic filed fix",
+              "description": "Synthetic description.",
+              "verification_evidence": "Synthetic verification."
+            },
+            "digest_note": "Synthetic digest note d11."
+          },
+          {
+            "observation_ids": [
+              "@feedback:2@"
+            ],
+            "cited_paths": [],
+            "implementation_paths": [],
+            "theme": "synthetic theme d12",
+            "classification": "noise",
+            "proposed_task": null,
+            "digest_note": "Synthetic digest note d12."
+          }
+        ]
+      },
+      "summary_md": "# Synthetic synthesis\n\nThe synthetic observations were verified."
+    }
+  },
+  "response": {
+    "success": true,
+    "run_id": "@run_id@",
+    "report_path": "@report_path@"
+  },
+  "db": {
+    "run": {
+      "id": "@run_id@",
+      "status": "running",
+      "dry_run": false,
+      "window_start": "2026-08-01T12:00:00+00:00",
+      "window_end": "2026-08-01T12:01:00+00:00",
+      "rows_considered": 2,
+      "findings": {
+        "clusters": [
+          {
+            "cited_paths": [],
+            "classification": "defect",
+            "digest_note": "Synthetic digest note d11.",
+            "implementation_paths": [],
+            "observation_ids": [
+              "@feedback:1@"
+            ],
+            "proposed_task": {
+              "description": "Synthetic description.",
+              "title": "Synthetic filed fix",
+              "verification_evidence": "Synthetic verification."
+            },
+            "theme": "synthetic theme d11"
+          },
+          {
+            "cited_paths": [],
+            "classification": "noise",
+            "digest_note": "Synthetic digest note d12.",
+            "implementation_paths": [],
+            "observation_ids": [
+              "@feedback:2@"
+            ],
+            "proposed_task": null,
+            "theme": "synthetic theme d12"
+          }
+        ]
+      },
+      "actions": {
+        "report_path": "@report_path@",
+        "reviewer_agent_run_id": "@reviewer_run_id@"
+      },
+      "digest_md": "# Synthetic synthesis\n\nThe synthetic observations were verified.",
+      "error": null,
+      "created_at": "@timestamp@",
+      "completed_at": null,
+      "observations": [
+        {
+          "created_at": "2026-08-01T12:00:00+00:00",
+          "disposition": null,
+          "evidence": "synthetic evidence 1",
+          "frequency": "repeated",
+          "id": "@feedback:1@",
+          "impact": "synthetic impact",
+          "kind": "friction",
+          "kind_other_label": null,
+          "session_id": "0b5f0000-0000-4000-8000-000000000d01",
+          "source": "survey",
+          "suggestion": null
+        },
+        {
+          "created_at": "2026-08-01T12:01:00+00:00",
+          "disposition": null,
+          "evidence": "synthetic evidence 2",
+          "frequency": "repeated",
+          "id": "@feedback:2@",
+          "impact": "synthetic impact",
+          "kind": "friction",
+          "kind_other_label": null,
+          "session_id": "0b5f0000-0000-4000-8000-000000000d01",
+          "source": "survey",
+          "suggestion": null
+        }
+      ]
+    },
+    "feedback": [
+      {
+        "id": "@feedback:1@",
+        "reviewed": false,
+        "review_run_id": null
+      },
+      {
+        "id": "@feedback:2@",
+        "reviewed": false,
+        "review_run_id": null
+      }
+    ]
+  },
+  "side_effects": {
+    "report_written": true,
+    "report": "# Synthetic synthesis\n\nThe synthetic observations were verified.\n\n<!-- gobby-feedback-outcomes -->\n\n## Review evidence and outcomes\n\nRows considered: 2\nCounts by kind: friction 2\n\n## Clusters\n- **synthetic theme d11** [defect, 1 obs]\n  Synthetic digest note d11.\n- **synthetic theme d12** [noise, 1 obs]\n  Synthetic digest note d12.\n\n## Actions\n- None\n\n## Shirked found work\nActionable clusters whose observations were deferred into the survey instead of being filed or fixed in-line per the found-work ladder:\n- **synthetic theme d11** (1 obs; dispositions: none 1)\n\n## Other-label audit\n- No `other` observations in this batch.\n"
+  }
+}

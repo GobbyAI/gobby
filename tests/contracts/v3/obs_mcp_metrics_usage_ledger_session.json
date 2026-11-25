@@ -1,0 +1,127 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_usage_ledger_session",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_usage_ledger",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_usage_ledger",
+    "arguments": {
+      "session_id": "0b5f0000-0000-4000-8000-000000000a51"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-metrics-caller"
+      }
+    },
+    {
+      "sql": "obs_mcp_metrics_usage_ledger_session.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "scope": {
+        "session_id": "0b5f0000-0000-4000-8000-000000000a51"
+      },
+      "rows": [
+        {
+          "event_at": "2026-11-20T09:01:00+00:00",
+          "session_id": "0b5f0000-0000-4000-8000-000000000a51",
+          "message_id": "obs_mcp_metrics_usage_ledger_session-m1",
+          "source": "claude",
+          "model": "synthetic-model-alpha",
+          "api_calls": 1,
+          "input_tokens": 100,
+          "output_tokens": 10,
+          "cache_creation_tokens": 0,
+          "cache_read_tokens": 5,
+          "agent_id": null
+        },
+        {
+          "event_at": "2026-11-20T09:02:00+00:00",
+          "session_id": "0b5f0000-0000-4000-8000-000000000a51",
+          "message_id": "obs_mcp_metrics_usage_ledger_session-m2",
+          "source": "claude",
+          "model": "synthetic-model-alpha",
+          "api_calls": 1,
+          "input_tokens": 40,
+          "output_tokens": 4,
+          "cache_creation_tokens": 1,
+          "cache_read_tokens": 0,
+          "agent_id": null
+        }
+      ],
+      "next_cursor": null,
+      "totals": {
+        "rows": 2,
+        "api_calls": 2,
+        "input_tokens": 140,
+        "output_tokens": 14,
+        "cache_creation_tokens": 1,
+        "cache_read_tokens": 5,
+        "api_calls_complete": true,
+        "by_source": {
+          "claude": {
+            "rows": 2,
+            "api_calls": 2,
+            "api_calls_complete": true,
+            "input_tokens": 140,
+            "output_tokens": 14,
+            "cache_creation_tokens": 1,
+            "cache_read_tokens": 5
+          }
+        }
+      },
+      "spend": {
+        "reported": {
+          "runs": 0,
+          "incomplete_runs": 0,
+          "by_unit": {},
+          "api_duration_ms": null,
+          "wall_duration_ms": null
+        },
+        "unattributed": []
+      },
+      "durations": {
+        "active_span_ms": 60000,
+        "claimed_ms": 0
+      },
+      "attribution_since": null,
+      "coverage": [
+        {
+          "source": "claude",
+          "tokens": {
+            "mode": "exact"
+          },
+          "api_calls": {
+            "mode": "exact"
+          },
+          "spend": {
+            "mode": "reported"
+          },
+          "spend_observed": {
+            "mode": "unknown",
+            "reason": "no reported run"
+          },
+          "unkeyed_rows": 0
+        }
+      ]
+    }
+  },
+  "mask": []
+}
