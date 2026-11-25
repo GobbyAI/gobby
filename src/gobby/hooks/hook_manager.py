@@ -698,8 +698,11 @@ class HookManager(HookManagerDispatchMixin, HookManagerIngressMixin):
             observer_response.modified_input = event.metadata.pop("_modified_input")
             observer_response.auto_approve = event.metadata.pop("_auto_approve", False)
         # Response-metadata effects of an allowed rule evaluation override the handler's.
-        for name, value in event.metadata.pop(RULE_RESPONSE_FIELDS_KEY, {}).items():
-            setattr(observer_response, name, value)
+        # A preserved terminal response is returned unchanged, so observers skip them too.
+        rule_fields = event.metadata.pop(RULE_RESPONSE_FIELDS_KEY, {})
+        if not preserve_original:
+            for name, value in rule_fields.items():
+                setattr(observer_response, name, value)
 
         normalized_tool_name = (event.data or {}).get("tool_name")
         if isinstance(normalized_tool_name, str):
