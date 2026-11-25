@@ -61,13 +61,16 @@
     {
       "table": "task_comments",
       "key": [
-        "task_id",
-        "author_type"
+        "id"
       ],
       "columns": [
+        "id",
         "task_id",
         "author_type"
       ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
       "order": "set"
     }
   ],

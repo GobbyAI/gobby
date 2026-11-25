@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "closure_task_protected_blocked",
+  "kind": "mcp",
+  "family": "closure",
+  "backend": "up",
+  "credential": "session:noland",
+  "tags": [
+    "head:39c540e4c31a27f9f4f5273a089d63cc5e93b504"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "#1",
+      "reason": "done"
+    }
+  },
+  "seed": [
+    {
+      "project": {
+        "policy": {
+          "foreign_claims": true,
+          "labels": [
+            "synthetic-protected-label"
+          ],
+          "subtree_roots": [
+            "#1"
+          ]
+        }
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "noland",
+        "agent": "synthetic-noland"
+      }
+    },
+    {
+      "sql": "closure_task_protected_blocked.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "task_id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b00b9",
+    "preview": false,
+    "can_close": false,
+    "closed": false,
+    "blocking_reasons": [],
+    "policy_revision": null,
+    "snapshot_revision": null,
+    "commit_shas": [],
+    "candidate_commit_sha": null,
+    "error": "task_protected",
+    "message": "task #1 has protected labels: synthetic-protected-label"
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

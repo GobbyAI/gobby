@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:closer",
   "tags": [
-    "head:7952685aab9bb4d2de3279e468143b8c1f694945"
+    "head:39c540e4c31a27f9f4f5273a089d63cc5e93b504"
   ],
   "ledger_key": "MCP gobby-tasks-ops:land_commit",
   "invocation": {
@@ -88,17 +88,21 @@
     {
       "table": "task_comments",
       "key": [
-        "task_id",
-        "author_type"
+        "id"
       ],
       "columns": [
+        "id",
         "task_id",
         "author_type"
       ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
       "order": "set",
       "recorded": {
         "added": [
           {
+            "id": "@uuid:1@",
             "task_id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b0015",
             "author_type": "close_receipt"
           }

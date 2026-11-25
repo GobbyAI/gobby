@@ -1,0 +1,94 @@
+{
+  "schema_version": 3,
+  "name": "closure_invalid_session_blocked",
+  "kind": "mcp",
+  "family": "closure",
+  "backend": "up",
+  "credential": "session:visitor",
+  "tags": [
+    "head:39c540e4c31a27f9f4f5273a089d63cc5e93b504"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b00b7",
+      "reason": "done"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "visitor",
+        "agent": "synthetic-closer",
+        "project": "peer"
+      }
+    },
+    {
+      "sql": "closure_invalid_session_blocked.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "task_id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b00b7",
+    "preview": false,
+    "can_close": false,
+    "closed": false,
+    "blocking_reasons": [],
+    "policy_revision": null,
+    "snapshot_revision": null,
+    "commit_shas": [],
+    "candidate_commit_sha": null,
+    "error": "invalid_session",
+    "message": "Close requires a same-project session."
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
