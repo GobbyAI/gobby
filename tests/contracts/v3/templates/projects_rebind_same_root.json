@@ -20,7 +20,5 @@
       "project": {}
     }
   ],
-  "mask": [
-    "/response/body/checkout/root_path"
-  ]
+  "mask": []
 }

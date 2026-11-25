@@ -27,6 +27,7 @@
       "columns": [
         "id",
         "name",
+        "deleted_at",
         "updated_at"
       ],
       "normalizers": {
@@ -47,5 +48,7 @@
       "order": "set"
     }
   ],
-  "mask": []
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after"
+  ]
 }

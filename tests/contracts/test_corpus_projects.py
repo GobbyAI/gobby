@@ -20,6 +20,8 @@ from tests.contracts import (
     recorder_v3_case,
     rules_corpus,
 )
+from tests.contracts.recorder_v3_redact import RUN_PLACEHOLDER
+from tests.contracts.recorder_v3_seeds import CHECKOUT_PLACEHOLDER
 
 FAMILY = "projects"
 FAMILIES = (FAMILY,)
@@ -124,7 +126,42 @@ CHECKOUT_CASES = (
     "projects_register_same_root",
     "projects_rebind_same_root",
 )
-CHECKOUT_PLACEHOLDER = "@checkout@"
+# Every checkout root an answer echoes, as written: the case's own checkout, or the harness
+# project, whose checkout is the run root.
+_ROOT = "/response/body/checkout/root_path"
+_LISTED = {
+    "/response/body/0/checkout/root_path": RUN_PLACEHOLDER,
+    "/response/body/2/checkout/root_path": CHECKOUT_PLACEHOLDER,
+}
+ROOT_PATHS: dict[str, dict[str, str]] = {
+    **{
+        name: {_ROOT: CHECKOUT_PLACEHOLDER}
+        for name in (
+            "projects_checkouts_get",
+            "projects_get_detail",
+            "projects_get_detail_malformed_metadata",
+            "projects_init_existing_marker",
+            "projects_patch_rename",
+            "projects_patch_rename_malformed_metadata",
+            "projects_put_approval_rules",
+            "projects_put_empty_body",
+            "projects_put_rename",
+            "projects_rebind_same_root",
+            "projects_register_new_checkout",
+            "projects_register_same_root",
+        )
+    },
+    **{
+        name: dict(_LISTED)
+        for name in (
+            "projects_list_default",
+            "projects_list_local_machine",
+            "projects_list_malformed_metadata",
+        )
+    },
+}
+# The cases that soft-delete their project and unregister its checkout.
+SOFT_DELETES = ("projects_delete_ok", "projects_purge_live")
 STDIO_CASES = ("projects_stdio_init_project", "projects_stdio_init_project_named")
 METADATA_REFUSALS = (
     "projects_put_metadata_malformed",
@@ -265,8 +302,8 @@ def test_checkout_cases_send_the_seeded_root_and_keep_the_placeholder() -> None:
             wrong.append(f"{name}: request body {body}")
         if not pilot_family.succeeded(case):
             wrong.append(f"{name}: answered {pilot_family.http_status(case)}")
-        if _pointer(case, "/response/body/checkout/root_path") != "@mask@":
-            wrong.append(f"{name}: checkout root not masked")
+        if _pointer(case, _ROOT) != CHECKOUT_PLACEHOLDER:
+            wrong.append(f"{name}: answered the checkout root {_pointer(case, _ROOT)!r}")
     added = _delta_rows(by_name.get("projects_register_new_checkout"), "project_checkouts", "added")
     if len(added) != 1:
         wrong.append(f"a new checkout adds {added}")
@@ -274,6 +311,22 @@ def test_checkout_cases_send_the_seeded_root_and_keep_the_placeholder() -> None:
         if pilot_family.has_recorded_delta(by_name.get(name) or {}):
             wrong.append(f"{name}: a same-root retry wrote a row")
     assert not wrong, f"the checkout cases record {wrong}"
+
+
+def test_every_echoed_checkout_root_is_compared_as_its_placeholder() -> None:
+    by_name = _by_name()
+    found = {
+        name: {pointer: _pointer(by_name.get(name), pointer) for pointer in pointers}
+        for name, pointers in ROOT_PATHS.items()
+    }
+    assert found == ROOT_PATHS, f"the echoed checkout roots are written as {found}"
+    masked = sorted(
+        f"{case['name']}: {pointer}"
+        for case in by_name.values()
+        for pointer in case.get("mask", [])
+        if pointer.endswith("/root_path")
+    )
+    assert not masked, f"projects cases mask a checkout root: {masked}"
 
 
 def test_metadata_refusals_answer_invalid_and_write_no_row() -> None:
@@ -349,18 +402,21 @@ def test_soft_deleted_and_protected_projects_are_refused() -> None:
 def test_delete_and_failed_purge_both_soft_delete_and_unregister() -> None:
     by_name = _by_name()
     found: dict[str, Any] = {}
-    for name in ("projects_delete_ok", "projects_purge_live"):
+    for name in SOFT_DELETES:
         case = by_name.get(name)
+        changed = _delta_rows(case, "projects", "changed")
+        deleted = [row for row in changed if row.get("column") == "deleted_at"]
         found[name] = (
-            [row.get("column") for row in _delta_rows(case, "projects", "changed")],
+            [row.get("column") for row in changed],
+            [(row.get("before"), row.get("after") is not None) for row in deleted],
             len(_delta_rows(case, "project_checkouts", "removed")),
         )
     found["purge_status"] = _pointer(
         by_name.get("projects_purge_live"), "/response/body/detail/status"
     )
+    soft_delete = (["deleted_at", "updated_at"], [(None, True)], 1)
     assert found == {
-        "projects_delete_ok": (["updated_at"], 1),
-        "projects_purge_live": (["updated_at"], 1),
+        **dict.fromkeys(SOFT_DELETES, soft_delete),
         "purge_status": "failed",
     }, f"delete and the failed purge record {found}"
 

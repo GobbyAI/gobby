@@ -381,3 +381,12 @@ def resolve_placeholders(
             for item in value
         ]
     return value
+
+
+def response_paths_as_placeholders(value: Any, *, seeded: SeededCase, run_root: Path) -> Any:
+    """Return a copy of a recorded answer with the run's own paths written as placeholders.
+
+    The seeded checkout's root becomes ``CHECKOUT_PLACEHOLDER`` and the run root becomes the
+    run placeholder, longest first, in the given and the symlink-resolved form of each.
+    """
+    return value

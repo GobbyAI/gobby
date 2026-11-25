@@ -37,7 +37,5 @@
       "order": "set"
     }
   ],
-  "mask": [
-    "/response/body/checkout/root_path"
-  ]
+  "mask": []
 }

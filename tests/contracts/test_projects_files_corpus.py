@@ -38,7 +38,8 @@ SELECTORS = (
 )
 INVENTORY_SIZE = 36
 CLI_POINTERS = 11
-# The node checkout row matches a project selector, and its node endpoint owner records it.
+# The node checkout row matches no selector; the inventory still names it as excluded, because
+# its node endpoint owner records it.
 EXCLUDED = ("HTTP POST /api/nodes/checkouts",)
 API_DOCS = re.compile(r"/(docs|redoc|openapi\.json)(/|$)")
 ADDITIVE = ("HTTP GET /api/projects/_inventory", "HTTP POST /api/nodes/admission")
@@ -89,8 +90,7 @@ def _index() -> dict[str, list[str]]:
 
 
 def _expected_keys() -> set[str]:
-    keys = {key for key in pilot_family.ledger_keys() if any(s.match(key) for s in SELECTORS)}
-    return keys - set(EXCLUDED)
+    return {key for key in pilot_family.ledger_keys() if any(s.match(key) for s in SELECTORS)}
 
 
 def _recorded() -> dict[str, dict[str, Any]]:
@@ -147,6 +147,7 @@ def test_inventory_is_complete() -> None:
     )
     excluded = [str(row.get("key")) for row in inventory.get("excluded", [])]
     assert excluded == list(EXCLUDED), f"the inventory excludes {excluded}"
+    assert not set(EXCLUDED) & expected, "an excluded key matches a selector"
     assert not [key for key in keys if API_DOCS.search(key)], "the inventory lists API docs rows"
     wrong: list[str] = []
     for row in rows:

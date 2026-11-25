@@ -18,9 +18,7 @@
       "project": {}
     }
   ],
-  "mask": [
-    "/response/body/checkout/root_path"
-  ],
+  "mask": [],
   "normalizers": {
     "/response/body/created_at": "ts_rank",
     "/response/body/updated_at": "ts_rank"
