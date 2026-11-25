@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "closure_commit_shas_blocked",
+  "kind": "mcp",
+  "family": "closure",
+  "backend": "up",
+  "credential": "session:closer",
+  "tags": [
+    "head:134969d897ed3539978e34e4c258ef1f35a40227"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "#1",
+      "reason": "done"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "closer",
+        "agent": "synthetic-closer"
+      }
+    },
+    {
+      "sql": "closure_commit_shas_blocked.sql"
+    },
+    {
+      "git": "candidate"
+    }
+  ],
+  "response": {
+    "success": false,
+    "task_id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b0080",
+    "preview": false,
+    "can_close": false,
+    "closed": false,
+    "blocking_reasons": [
+      "synthetic-closure-commit_shas"
+    ],
+    "policy_revision": "@alias:1@",
+    "snapshot_revision": "@alias:2@",
+    "commit_shas": [
+      "427e27558468"
+    ],
+    "candidate_commit_sha": "427e27558468e475b080b5455c10a46e38c1733b",
+    "error": "closure_policy",
+    "message": "synthetic-closure-commit_shas"
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/policy_revision": "alias",
+    "/response/snapshot_revision": "alias"
+  },
+  "mask": []
+}

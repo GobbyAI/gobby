@@ -649,7 +649,21 @@
     "closure_claimants_blocked.json",
     "closure_claimants_allowed.json",
     "closure_landing_receipts_blocked.json",
-    "closure_landing_receipts_allowed.json"
+    "closure_landing_receipts_allowed.json",
+    "closure_commit_shas_blocked.json",
+    "closure_commit_shas_allowed.json",
+    "closure_candidate_commit_sha_blocked.json",
+    "closure_candidate_commit_sha_allowed.json",
+    "closure_candidate_covers_linked_commits_blocked.json",
+    "closure_candidate_covers_linked_commits_allowed.json",
+    "closure_attribution_complete_blocked.json",
+    "closure_attribution_complete_allowed.json",
+    "closure_task_files_clean_blocked.json",
+    "closure_task_files_clean_allowed.json",
+    "closure_dirty_checkouts_blocked.json",
+    "closure_dirty_checkouts_allowed.json",
+    "closure_unavailable_checkouts_blocked.json",
+    "closure_unavailable_checkouts_allowed.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
