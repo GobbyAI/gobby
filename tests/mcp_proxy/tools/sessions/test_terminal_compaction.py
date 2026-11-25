@@ -37,7 +37,6 @@ from gobby.sessions.transcript_cursor import (
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions import SessionManager
 from gobby.storage.terminals import TerminalManager
-from gobby.terminals.composer import composer_clear_sequence
 from gobby.terminals.composer_ledger import ComposerLedger, bind_composer_ledger
 from gobby.terminals.runtime import SnapshotMode
 from gobby.utils.machine_id import require_machine_id
@@ -49,7 +48,10 @@ _SETTLE = 0.02
 _COMMAND = "/compact"
 _REJECTION = f"'{_COMMAND}' is disabled while a task is in progress"
 _REJECTED_SCREEN = f"\n{_REJECTION}\n> "
-_DRAIN = composer_clear_sequence("grok")
+# The one blind wipe pass every CLI gets: one insert, then 128 (delete, ctrl_k) pairs, then 128
+# (backspace, ctrl_u) pairs.
+_WIPE_PAIRS = 128
+_WIPE = ["insert"] + ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
 
 
 @pytest.fixture(autouse=True)
@@ -175,7 +177,7 @@ async def test_grok_compaction_interrupt_uses_ctrl_c(
     result, mark, clear = await _send(pane, observe)
 
     assert result == (True, None, True, {"submit_unverified": True})
-    assert pane.keys == ["ctrl_c", *_DRAIN, "enter"]
+    assert pane.keys == ["ctrl_c", *_WIPE, "enter"]
     assert "escape" not in pane.keys
     assert pane.typed == [f"{_COMMAND}\n"]
     mark.assert_called_once()
@@ -198,7 +200,7 @@ async def test_grok_rejected_compact_fails_without_being_typed_again() -> None:
             "rejection_message": _REJECTION,
         },
     )
-    assert pane.keys == ["ctrl_c", *_DRAIN, "enter"]
+    assert pane.keys == ["ctrl_c", *_WIPE, "enter"]
     assert pane.typed == [f"{_COMMAND}\n"]
     mark.assert_called_once()
     clear.assert_called_once()
@@ -215,7 +217,7 @@ async def test_grok_settled_turn_is_compacted_without_an_interrupt() -> None:
 
     assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     # Grok has no composer reader, so set_handoff's wipe is one blind drain pass.
-    assert pane.keys == [*_DRAIN, "enter"]
+    assert pane.keys == [*_WIPE, "enter"]
     assert "ctrl_c" not in pane.keys
     assert pane.typed == [f"{_COMMAND}\n"]
     mark.assert_called_once()
@@ -234,7 +236,7 @@ async def test_empty_composer_dispatches_after_terminal_replies(
 
     assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     assert pane.typed == [f"{_COMMAND}\n"]
-    assert pane.keys == [*_DRAIN, "enter"]
+    assert pane.keys == [*_WIPE, "enter"]
     mark.assert_called_once()
     clear.assert_not_called()
 
@@ -604,7 +606,7 @@ async def test_compaction_waits_for_a_live_turn_to_settle_before_submitting() ->
 
     assert polls["n"] >= 2
     assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
-    assert pane.keys == [*_DRAIN, "enter"]
+    assert pane.keys == [*_WIPE, "enter"]
     assert "ctrl_c" not in pane.keys
     assert pane.typed == [f"{_COMMAND}\n"]
     mark.assert_called_once()
@@ -624,7 +626,7 @@ async def test_compaction_interrupts_after_the_turn_settle_wait_times_out() -> N
 
     assert polls["n"] >= 2
     assert result == (True, None, True, {"submit_unverified": True})
-    assert pane.keys == ["ctrl_c", *_DRAIN, "enter"]
+    assert pane.keys == ["ctrl_c", *_WIPE, "enter"]
     assert pane.typed == [f"{_COMMAND}\n"]
     mark.assert_called_once()
     clear.assert_not_called()
@@ -640,7 +642,7 @@ async def test_grok_live_or_unknown_turn_is_interrupted_before_compaction(
     result, mark, clear = await _send(pane, lambda: True, turn_settled=lambda: settled)
 
     assert result == (True, None, True, {"submit_unverified": True})
-    assert pane.keys == ["ctrl_c", *_DRAIN, "enter"]
+    assert pane.keys == ["ctrl_c", *_WIPE, "enter"]
     assert pane.typed == [f"{_COMMAND}\n"]
     mark.assert_called_once()
     clear.assert_not_called()
@@ -648,7 +650,7 @@ async def test_grok_live_or_unknown_turn_is_interrupted_before_compaction(
 
 @pytest.mark.asyncio
 async def test_empty_composer_after_enter_compacts() -> None:
-    """An empty composer authorizes the compact command and it submits once."""
+    """An empty composer gets the command once; the blind wipe leaves it pending its boundary."""
     pane = _GrokPane()
     mark = MagicMock(return_value=True)
     ok, reason, _pending, detail = await _send_terminal_compaction_command(
@@ -663,7 +665,7 @@ async def test_empty_composer_after_enter_compacts() -> None:
     )
     assert ok is True
     assert reason is None
-    assert detail is None
+    assert detail == {"submit_unverified": True}
     assert pane.typed == [f"{_COMMAND}\n"]
 
 
@@ -705,7 +707,7 @@ async def test_readerless_compaction_interrupts_and_wipes_any_composer(
         settle_seconds=_SETTLE,
     )
     assert (ok, reason, pending, detail) == (True, None, True, {"submit_unverified": True})
-    assert pane.keys == ["ctrl_c", *_DRAIN, "enter"]
+    assert pane.keys == ["ctrl_c", *_WIPE, "enter"]
     assert pane.typed == [f"{_COMMAND}\n"]
     mark.assert_called_once_with()
 
