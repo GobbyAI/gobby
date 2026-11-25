@@ -251,22 +251,32 @@ def _set_cookie(response: httpx.Response) -> str:
     return ""
 
 
-def _sign_in(context: RecipeContext, minting: Mapping[str, str], credential: str) -> str:
-    """Mint a sign-in link with ``minting``, exchange it and return the cookie it sets.
+def _mint_link(
+    context: RecipeContext, minting: Mapping[str, str], credential: str, *, kind: str
+) -> str:
+    """Mint a sign-in link with ``minting`` and return its token, registered as ``kind``.
 
-    Both requests carry no Origin, as the daemon's loopback check requires, and the link's
-    path is requested on the recipe's own client, so its port is the one the policy pins. The
-    client's cookie jar is emptied afterwards: the recipe sends the cookie explicitly.
+    The request carries no Origin, as the daemon's loopback check requires.
     """
     client = context.client
     with _declared(client, "POST", SIGN_IN_LINK_PATH, credential):
         minted = client.post(SIGN_IN_LINK_PATH, headers=dict(minting))
     if minted.status_code != 200:
         raise CredentialError(f"the sign-in link mint answered HTTP {minted.status_code}")
-    token = httpx.URL(str(minted.json().get("url", ""))).params.get("token", "")
+    token = str(httpx.URL(str(minted.json().get("url", ""))).params.get("token", ""))
     if not token:
         raise CredentialError("the sign-in link names no token")
-    context.registry.register(token, "sign_in_link")
+    context.registry.register(token, kind)
+    return token
+
+
+def _exchange(context: RecipeContext, token: str) -> str:
+    """Exchange a sign-in link token and return the session cookie it sets, registered.
+
+    The link's path is requested on the recipe's own client, so its port is the one the policy
+    pins. The client's cookie jar is emptied afterwards: the recipe sends the cookie explicitly.
+    """
+    client = context.client
     with _declared(client, "GET", SIGN_IN_PATH, "none"):
         exchanged = client.get(SIGN_IN_PATH, params={"token": token})
     client.cookies.clear()
@@ -275,6 +285,12 @@ def _sign_in(context: RecipeContext, minting: Mapping[str, str], credential: str
         raise CredentialError(f"the sign-in exchange answered HTTP {exchanged.status_code}")
     context.registry.register(cookie, "session_cookie")
     return cookie
+
+
+def _sign_in(context: RecipeContext, minting: Mapping[str, str], credential: str) -> str:
+    """Mint a sign-in link with ``minting``, exchange it and return the cookie it sets."""
+    token = _mint_link(context, minting, credential, kind="sign_in_link")
+    return _exchange(context, token)
 
 
 def _revoke(context: RecipeContext, cookie: str, credential: str) -> None:
@@ -417,9 +433,18 @@ def query_recipe_values(query: Mapping[str, Any], *, context: RecipeContext) -> 
 
     ``SIGN_IN_TOKEN_PLACEHOLDER`` takes a link minted with the operator key and left unexchanged;
     ``CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER`` takes one the recipe has exchanged once. Each token,
-    and the cookie an exchange sets, is registered as it is made.
+    and the cookie an exchange sets, is registered as it is made. A mint or exchange that the
+    daemon refuses raises CredentialError, so the case is never sent.
     """
-    return dict(query)
+    resolved = dict(query)
+    for key, value in query.items():
+        if value not in (SIGN_IN_TOKEN_PLACEHOLDER, CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER):
+            continue
+        token = _mint_link(context, _bearer(context.operator), "operator", kind="sign_in_token")
+        if value == CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER:
+            _exchange(context, token)
+        resolved[key] = token
+    return resolved
 
 
 def fixture_owned_secrets(context: RecipeContext) -> dict[str, str]:

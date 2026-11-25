@@ -145,6 +145,16 @@ def recorder_credential_headers(
     return http_corpus.credential_headers(credential, operator=operator, grant={})
 
 
+def _seed_expected_status(step: Mapping[str, Any]) -> int | None:
+    """The status a seed step declares it answers, or None when it declares none."""
+    if "expected_status" not in step:
+        return None
+    declared = step["expected_status"]
+    if isinstance(declared, bool) or not isinstance(declared, int) or not 100 <= declared <= 599:
+        raise RecorderError(f"seed {step['path']} declares status {declared!r}, not an HTTP status")
+    return int(declared)
+
+
 def send_seed_http(
     client: httpx.Client,
     step: Mapping[str, Any],
@@ -154,14 +164,17 @@ def send_seed_http(
 ) -> None:
     """Send one seed step and refuse a failed answer.
 
-    Every seed answers HTTP 200, or 201 for a create. A seed on the REST tool route must also
-    answer a JSON body whose ``success`` is true, because that route answers a tool-level failure
-    with HTTP 200 as well. With a recipe ``context`` the step's credential sends its recipe's
-    headers, then the step's own headers.
+    Every seed answers HTTP 200, or 201 for a create, unless it declares the one status it must
+    answer in ``expected_status``, as a seeded refusal does; a declaration that is not an HTTP
+    status integer is refused before anything is sent. A 200 or 201 seed on the REST tool route
+    must also answer a JSON body whose ``success`` is true, because that route answers a
+    tool-level failure with HTTP 200 as well. With a recipe ``context`` the step's credential
+    sends its recipe's headers, then the step's own headers.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
     path = step["path"]
+    expected = _seed_expected_status(step)
     with declared_step(client, step["method"], path, step["credential"]):
         headers = case_headers(
             str(step["credential"]),
@@ -173,9 +186,11 @@ def send_seed_http(
         response = client.request(
             step["method"], path, headers=headers, params=step.get("query"), json=step.get("body")
         )
-    if response.status_code not in (200, 201):
+    if expected is not None and response.status_code != expected:
+        raise RecorderError(f"seed {path} answered {response.status_code}, not {expected}")
+    if expected is None and response.status_code not in (200, 201):
         raise RecorderError(f"seed {path} answered {response.status_code}")
-    if not path.startswith(REST_TOOL_PREFIX):
+    if response.status_code not in (200, 201) or not path.startswith(REST_TOOL_PREFIX):
         return
     try:
         body = response.json()

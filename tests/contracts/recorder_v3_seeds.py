@@ -329,9 +329,12 @@ def _seed_principal(
     )
 
 
-_PLACEHOLDER = re.compile(r"@(run_id|session_id|user_id):([a-z][a-z0-9_]*)@|@fail_once_key@")
 # The run user's password, which the run generates and registers; a template commits only this.
 RUN_PASSWORD_PLACEHOLDER = "@test_user_password@"
+_PLACEHOLDER = re.compile(
+    r"@(run_id|session_id|user_id):([a-z][a-z0-9_]*)@|@fail_once_key@|"
+    + re.escape(RUN_PASSWORD_PLACEHOLDER)
+)
 
 
 def resolve_placeholders(
@@ -346,6 +349,10 @@ def resolve_placeholders(
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":
             return case_name
+        if match.group(0) == RUN_PASSWORD_PLACEHOLDER:
+            if not password:
+                raise SeedError(f"{case_name}: the run has no user password to send")
+            return password
         if match.group(1) == "user_id":
             user = seeded.users.get(match.group(2))
             if user is None:
@@ -363,9 +370,12 @@ def resolve_placeholders(
         return _PLACEHOLDER.sub(replace, value)
     if isinstance(value, Mapping):
         return {
-            key: resolve_placeholders(item, seeded=seeded, case_name=case_name)
+            key: resolve_placeholders(item, seeded=seeded, case_name=case_name, password=password)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [resolve_placeholders(item, seeded=seeded, case_name=case_name) for item in value]
+        return [
+            resolve_placeholders(item, seeded=seeded, case_name=case_name, password=password)
+            for item in value
+        ]
     return value
