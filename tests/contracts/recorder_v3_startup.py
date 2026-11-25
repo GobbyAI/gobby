@@ -5,14 +5,22 @@ Every rule is created with the tag ``synthetic`` and never ``default``; a rule e
 definition is validated through its model first and refused when the model would change it.
 Every daemon-side call a definition declares is checked against the send policy's
 ``daemon_side`` list before the daemon starts.
+
+MCP server rows are stored as global servers through the server manager, with ``@python@``
+resolved to the running interpreter and ``@fixtures@`` to the contracts directory on a copy, so
+the declared entry keeps its placeholders. Startup ``sql`` files run in listed order, each in
+its own transaction, after the rows above are written and before the daemon starts.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+import psycopg
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 
@@ -23,6 +31,9 @@ DEFINITION_KINDS = ("rules", "agents", "pipelines")
 # Startup keys applied as daemon environment variables, never as rows: key to (variable, value).
 DAEMON_VARIABLE_KEYS = {"keep_cors_origins": ("GOBBY_TEST_KEEP_CORS_ORIGINS", "1")}
 SYNTHETIC_TAG = "synthetic"
+CONTRACTS_DIR = Path(__file__).resolve().parent
+# The run-time placeholders a startup MCP server's command and arguments may hold.
+RUN_PLACEHOLDERS = {"@python@": sys.executable, "@fixtures@": str(CONTRACTS_DIR)}
 _INVENTORY_TABLES = {
     "rules": "rule_definitions",
     "agents": "agent_definitions",
@@ -135,6 +146,61 @@ def _create_arguments(entry: Mapping[str, Any]) -> dict[str, Any]:
     return arguments
 
 
+def _resolve_run_placeholders(text: str) -> str:
+    for placeholder, value in RUN_PLACEHOLDERS.items():
+        text = text.replace(placeholder, value)
+    return text
+
+
+def mcp_server_upsert_arguments(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The server manager ``upsert`` arguments of one startup row, placeholders resolved.
+
+    The row is read, never changed; a key outside the loader's list is refused.
+    """
+    from gobby.storage.projects import GLOBAL_PROJECT_ID
+    from tests.contracts.corpus_v3 import STARTUP_MCP_KEYS
+
+    unknown = sorted(set(row) - STARTUP_MCP_KEYS)
+    if unknown:
+        raise StartupError(f"the mcp_servers row takes no key {unknown[0]!r}")
+    if not all(isinstance(row.get(key), str) and row[key] for key in ("name", "transport")):
+        raise StartupError("an mcp_servers row needs a name and a transport")
+    arguments: dict[str, Any] = {key: row[key] for key in sorted(row)}
+    arguments["project_id"] = GLOBAL_PROJECT_ID
+    if "command" in row:
+        arguments["command"] = _resolve_run_placeholders(str(row["command"]))
+    if "args" in row:
+        arguments["args"] = [_resolve_run_placeholders(str(arg)) for arg in row["args"]]
+    return arguments
+
+
+def _startup_sql_paths(names: Any, seed_dir: Path) -> list[tuple[str, Path]]:
+    """Each listed startup sql file under ``seed_dir``; a misnamed or missing file is refused."""
+    if not isinstance(names, list):
+        raise StartupError("the sql startup key lists .sql file names")
+    found: list[tuple[str, Path]] = []
+    for name in names:
+        relative = isinstance(name, str) and name.endswith(".sql") and "\\" not in name
+        parts = PurePosixPath(name).parts if relative else ()
+        if not relative or PurePosixPath(name).is_absolute() or ".." in parts:
+            raise StartupError(f"the startup sql file {name!r} is not a relative .sql name")
+        path = seed_dir / name
+        if not path.is_file():
+            raise StartupError(f"the startup sql file {name} does not exist")
+        found.append((name, path))
+    return found
+
+
+def _apply_startup_sql(database: PostgresHubDatabase, files: list[tuple[str, Path]]) -> None:
+    for name, path in files:
+        text = path.read_text()
+        try:
+            with database.transaction() as connection:
+                connection.execute(text)
+        except psycopg.Error as error:
+            raise StartupError(f"the startup sql file {name} failed: {error}") from error
+
+
 def apply_pilot_startup(
     entry: Mapping[str, Any],
     *,
@@ -147,8 +213,10 @@ def apply_pilot_startup(
 ) -> None:
     """Apply the pilot startup keys of ``entry`` before the daemon starts.
 
-    Every definition is validated before any is written, so a refused entry writes no row.
-    Startup ``sql`` names files under ``seed_dir``, the corpus seed directory when omitted.
+    Every definition, server row and sql file name is checked before any is written, so an entry
+    refused by those checks writes no row. A sql file that fails as it runs is refused by its
+    name, after the rows and the files listed before it are written. Startup ``sql`` names files
+    under ``seed_dir``, the corpus seed directory when omitted.
     """
     from gobby.storage.definitions.agents import AgentDefinitionManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
@@ -167,9 +235,14 @@ def apply_pilot_startup(
     )
     if problems:
         raise StartupError(problems[0])
-    for other in ("mcp_servers", "break_glass", "sql"):
-        if other in entry:
-            raise StartupError(f"the {other} startup key is applied by the family that declares it")
+    if "break_glass" in entry:
+        raise StartupError("the break_glass startup key is applied by the family that declares it")
+    servers = [mcp_server_upsert_arguments(row) for row in entry.get("mcp_servers", []) or []]
+    if seed_dir is None:
+        from tests.contracts.corpus_v3 import V3_DIR
+
+        seed_dir = V3_DIR / "seeds"
+    sql_files = _startup_sql_paths(entry.get("sql", []) or [], seed_dir)
     if "git_histories" in entry:
         from tests.contracts.recorder_v3_git import GitHistoryError, apply_git_histories
 
@@ -189,6 +262,13 @@ def apply_pilot_startup(
     pipelines = PipelineDefinitionManager(database)
     for pipeline in definitions.get("pipelines", []) or []:
         pipelines.create(**_create_arguments(pipeline))
+    if servers:
+        from gobby.storage.mcp import LocalMCPManager
+
+        manager = LocalMCPManager(database)
+        for arguments in servers:
+            manager.upsert(**arguments)
+    _apply_startup_sql(database, sql_files)
 
 
 def apply_family_startup(
