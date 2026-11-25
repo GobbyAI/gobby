@@ -92,6 +92,18 @@ def _cannot_record_items(document: Mapping[str, Any]) -> set[str]:
     return {str(row["item"]) for row in document.get("cannot_record", [])}
 
 
+def _excusal_item(key: str) -> str:
+    """The cannot_record item that excuses a ledger row: the key without its transport word.
+
+    An HTTP row is excused by the pilot's ``f"{method} {route}"`` item (pilot_policy's
+    never-sent check), so ``HTTP GET /api/rules`` by ``GET /api/rules``; an MCP row is excused
+    by ``server:tool``, so ``MCP gobby-workflows:list_rules`` by ``gobby-workflows:list_rules``.
+    """
+    transport, _, rest = key.partition(" ")
+    assert transport in ("HTTP", "MCP") and rest, f"not an HTTP or MCP ledger key: {key}"
+    return rest
+
+
 def _route_known(policy: Mapping[str, Any], method: str, path: str) -> bool:
     return any(
         pair.get("method") in (method, "*") and pilot_policy.route_matches(pair["route"], path)
@@ -117,6 +129,15 @@ def test_tpl_family_in_manifest() -> None:
     assert not wrong, f"{FAMILY} cases outside the http and mcp prefixes: {wrong}"
 
 
+def test_excusal_items_follow_the_pilot_item_spelling() -> None:
+    assert _excusal_item("HTTP GET /api/rules") == "GET /api/rules"
+    assert _excusal_item("HTTP PUT /api/rules/{name}") == "PUT /api/rules/{name}"
+    assert _excusal_item(f"MCP {SERVER}:list_rules") == f"{SERVER}:list_rules"
+    never_sent = {"cannot_record": [{"item": "GET /api/rules", "owner": "x"}]}
+    assert pilot_policy._never_sent(never_sent, "GET", "/api/rules")
+    assert _excusal_item("HTTP GET /api/rules") in _cannot_record_items(never_sent)
+
+
 def test_every_registry_row_has_success_and_refusal() -> None:
     cases = _cases()
     rows = _registry_rows()
@@ -124,7 +145,7 @@ def test_every_registry_row_has_success_and_refusal() -> None:
     missing: list[str] = []
     for key in rows:
         outcomes = {pilot_family.succeeded(case) for case in cases if case.get("ledger_key") == key}
-        needed = {False} if key in excused else {True, False}
+        needed = {False} if _excusal_item(key) in excused else {True, False}
         if not needed <= outcomes:
             missing.append(key)
     assert not missing, f"registry rows without a success and a refusal case: {missing}"
