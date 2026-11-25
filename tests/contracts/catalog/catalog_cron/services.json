@@ -1,0 +1,1748 @@
+{
+  "schema_version": 1,
+  "family": "catalog_cron",
+  "cases": [
+    {
+      "id": "service_create_cron",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          },
+          "description": "nightly sample"
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "job": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": "nightly sample",
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "stored": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": "nightly sample",
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_create_interval",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "interval",
+          "interval_seconds": 30,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "job": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "interval",
+            "cron_expr": null,
+            "interval_seconds": 60,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-15T12:01:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "stored": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "interval",
+            "cron_expr": null,
+            "interval_seconds": 60,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-15T12:01:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_create_once",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "once",
+          "run_at": "2027-02-01T09:00:00+01:00",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "job": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "once",
+            "cron_expr": null,
+            "interval_seconds": null,
+            "run_at": "2027-02-01T08:00:00+00:00",
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-02-01T08:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "stored": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "once",
+            "cron_expr": null,
+            "interval_seconds": null,
+            "run_at": "2027-02-01T08:00:00+00:00",
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-02-01T08:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_create_cron_expr_missing",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "ValueError",
+          "message": "Invalid cron expression: None"
+        }
+      }
+    },
+    {
+      "id": "service_create_interval_seconds_missing",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "interval",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "ValueError",
+          "message": "enabled cron job requires a valid future schedule"
+        }
+      }
+    },
+    {
+      "id": "service_create_once_run_at_missing",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "once",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "ValueError",
+          "message": "enabled cron job requires a valid future schedule"
+        }
+      }
+    },
+    {
+      "id": "service_create_cron_minute_61",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "61 * * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "ValueError",
+          "message": "Invalid cron expression: '61 * * * *'"
+        }
+      }
+    },
+    {
+      "id": "service_create_display_name_whitespace",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "display_name": "   ",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "job": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "stored": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_create_timezone_mars_olympus",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "Mars/Olympus",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "job": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "Pacific/Chatham",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-15T12:15:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "stored": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "Pacific/Chatham",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-15T12:15:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_create_timezone_omitted",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "job": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "Pacific/Chatham",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-15T12:15:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "stored": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "Pacific/Chatham",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-15T12:15:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_create_project_explicit",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "project": "explicit",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "job": {
+            "id": "job:created",
+            "project_id": "project:explicit",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "stored": {
+            "id": "job:created",
+            "project_id": "project:explicit",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_create_project_unknown",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "project": "unknown",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "ForeignKeyViolation",
+          "message": "insert or update on table \"cron_jobs\" violates foreign key constraint \"cron_jobs_project_id_fkey\""
+        }
+      }
+    },
+    {
+      "id": "service_create_no_project_context",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "project": "none",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "NotNullViolation",
+          "message": "null value in column \"project_id\" of relation \"cron_jobs\" violates not-null constraint"
+        }
+      }
+    },
+    {
+      "id": "service_create_name_taken_in_other_project",
+      "kind": "vector",
+      "target": "create_job_name_taken",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "UniqueViolation",
+          "message": "duplicate key value violates unique constraint \"cron_jobs_name_key\""
+        }
+      }
+    },
+    {
+      "id": "service_create_handler_action",
+      "kind": "vector",
+      "target": "create_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "handler",
+          "action_config": {
+            "handler": "catalog-cron-unregistered-handler"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "job": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "handler",
+            "action_config": {
+              "handler": "catalog-cron-unregistered-handler"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "stored": {
+            "id": "job:created",
+            "project_id": "project:main",
+            "name": "catalog-cron-created",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "handler",
+            "action_config": {
+              "handler": "catalog-cron-unregistered-handler"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_update_field_none",
+      "kind": "vector",
+      "target": "update_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "description": "kept before the update",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        },
+        "update": {
+          "description": null
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "before": {
+            "id": "job:updated",
+            "project_id": "project:main",
+            "name": "catalog-cron-updated",
+            "display_name": null,
+            "description": "kept before the update",
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "after": {
+            "id": "job:updated",
+            "project_id": "project:main",
+            "name": "catalog-cron-updated",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_update_no_fields",
+      "kind": "vector",
+      "target": "update_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        },
+        "update": {}
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "before": {
+            "id": "job:updated",
+            "project_id": "project:main",
+            "name": "catalog-cron-updated",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "after": {
+            "id": "job:updated",
+            "project_id": "project:main",
+            "name": "catalog-cron-updated",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_update_cron_minute_61",
+      "kind": "vector",
+      "target": "update_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        },
+        "update": {
+          "cron_expr": "61 * * * *"
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "ValueError",
+          "message": "enabled cron job requires a valid future schedule"
+        }
+      }
+    },
+    {
+      "id": "service_update_cron_expr_only",
+      "kind": "vector",
+      "target": "update_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "America/New_York",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        },
+        "update": {
+          "cron_expr": "30 4 * * *"
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "before": {
+            "id": "job:updated",
+            "project_id": "project:main",
+            "name": "catalog-cron-updated",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "America/New_York",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T07:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "after": {
+            "id": "job:updated",
+            "project_id": "project:main",
+            "name": "catalog-cron-updated",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "30 4 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "America/New_York",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T09:30:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_update_display_name_empty",
+      "kind": "vector",
+      "target": "update_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "display_name": "Shown Name",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        },
+        "update": {
+          "display_name": ""
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "before": {
+            "id": "job:updated",
+            "project_id": "project:main",
+            "name": "catalog-cron-updated",
+            "display_name": "Shown Name",
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "after": {
+            "id": "job:updated",
+            "project_id": "project:main",
+            "name": "catalog-cron-updated",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-16T02:00:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_update_system_row",
+      "kind": "vector",
+      "target": "update_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "is_system": true,
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        },
+        "update": {
+          "action_config": {
+            "command": "false"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "SystemRowProtected",
+          "message": "Cron row job:updated is a gobby-managed system-managed row; operator update rejected for field 'action_config'. Use update_system_job_bookkeeping for scheduler state or reconcile_system_job_definition for bundled action repair."
+        }
+      }
+    },
+    {
+      "id": "service_toggle_once_run_at_past",
+      "kind": "vector",
+      "target": "toggle_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "times": 1,
+        "job": {
+          "schedule_type": "once",
+          "run_at": "2026-12-01T09:00:00+00:00",
+          "timezone": "UTC",
+          "enabled": false,
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "states": [
+            {
+              "enabled": false,
+              "next_run_at": null
+            },
+            {
+              "enabled": true,
+              "next_run_at": null
+            }
+          ],
+          "stored": {
+            "id": "job:toggled",
+            "project_id": "project:main",
+            "name": "catalog-cron-toggled",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "once",
+            "cron_expr": null,
+            "interval_seconds": null,
+            "run_at": "2026-12-01T09:00:00+00:00",
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": null,
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_toggle_disable_then_enable",
+      "kind": "vector",
+      "target": "toggle_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "times": 2,
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "*/15 * * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "states": [
+            {
+              "enabled": true,
+              "next_run_at": "2027-01-15T12:15:00+00:00"
+            },
+            {
+              "enabled": false,
+              "next_run_at": null
+            },
+            {
+              "enabled": true,
+              "next_run_at": "2027-01-15T12:15:00+00:00"
+            }
+          ],
+          "stored": {
+            "id": "job:toggled",
+            "project_id": "project:main",
+            "name": "catalog-cron-toggled",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "*/15 * * * *",
+            "interval_seconds": null,
+            "run_at": null,
+            "timezone": "UTC",
+            "action_type": "shell",
+            "action_config": {
+              "command": "true"
+            },
+            "enabled": true,
+            "is_system": false,
+            "next_run_at": "2027-01-15T12:15:00+00:00",
+            "last_run_at": null,
+            "last_status": null,
+            "consecutive_failures": 0,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          }
+        }
+      }
+    },
+    {
+      "id": "service_delete_existing",
+      "kind": "vector",
+      "target": "delete_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "deleted": true,
+          "stored": null
+        }
+      }
+    },
+    {
+      "id": "service_delete_missing",
+      "kind": "vector",
+      "target": "delete_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham"
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "deleted": false,
+          "stored": null
+        }
+      }
+    },
+    {
+      "id": "service_delete_system_row",
+      "kind": "vector",
+      "target": "delete_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "is_system": true,
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "raises": {
+          "type": "SystemRowProtected",
+          "message": "Cron row job:deleted is a gobby-managed system-managed row; operator delete rejected."
+        }
+      }
+    },
+    {
+      "id": "service_list_fifty_five_jobs",
+      "kind": "vector",
+      "target": "list_jobs",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "count": 55,
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "count": 50,
+          "jobs": [
+            "job:listed-54",
+            "job:listed-53",
+            "job:listed-52",
+            "job:listed-51",
+            "job:listed-50",
+            "job:listed-49",
+            "job:listed-48",
+            "job:listed-47",
+            "job:listed-46",
+            "job:listed-45",
+            "job:listed-44",
+            "job:listed-43",
+            "job:listed-42",
+            "job:listed-41",
+            "job:listed-40",
+            "job:listed-39",
+            "job:listed-38",
+            "job:listed-37",
+            "job:listed-36",
+            "job:listed-35",
+            "job:listed-34",
+            "job:listed-33",
+            "job:listed-32",
+            "job:listed-31",
+            "job:listed-30",
+            "job:listed-29",
+            "job:listed-28",
+            "job:listed-27",
+            "job:listed-26",
+            "job:listed-25",
+            "job:listed-24",
+            "job:listed-23",
+            "job:listed-22",
+            "job:listed-21",
+            "job:listed-20",
+            "job:listed-19",
+            "job:listed-18",
+            "job:listed-17",
+            "job:listed-16",
+            "job:listed-15",
+            "job:listed-14",
+            "job:listed-13",
+            "job:listed-12",
+            "job:listed-11",
+            "job:listed-10",
+            "job:listed-09",
+            "job:listed-08",
+            "job:listed-07",
+            "job:listed-06",
+            "job:listed-05"
+          ]
+        }
+      }
+    },
+    {
+      "id": "service_list_retired_rows",
+      "kind": "vector",
+      "target": "list_jobs_retired",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "exclude_removed_automation=False": [
+            "job:kept",
+            "job:removed-name",
+            "job:retired-prefix"
+          ],
+          "exclude_removed_automation=True": [
+            "job:kept"
+          ]
+        }
+      }
+    },
+    {
+      "id": "service_list_equal_created_at",
+      "kind": "vector",
+      "target": "list_jobs_equal_created_at",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "count": 4,
+        "job": {
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "command": "true"
+          }
+        }
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "count": 4,
+          "jobs_sorted": [
+            "job:tied-00",
+            "job:tied-01",
+            "job:tied-02",
+            "job:tied-03"
+          ],
+          "created_at_values": [
+            "2026-06-01T00:00:00+00:00"
+          ]
+        }
+      }
+    },
+    {
+      "id": "service_get_missing",
+      "kind": "vector",
+      "target": "get_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham"
+      },
+      "expect": {
+        "result": null
+      }
+    },
+    {
+      "id": "service_get_malformed_id",
+      "kind": "vector",
+      "target": "get_job",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "job_id": "not-a-cron-id"
+      },
+      "expect": {
+        "result": null
+      }
+    },
+    {
+      "id": "service_runs_list_agent_run_child",
+      "kind": "vector",
+      "target": "list_runs",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "child": "agent_run"
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": [
+          {
+            "id": "run:first",
+            "cron_job_id": "job:with-run",
+            "machine_id": "machine:local",
+            "triggered_at": "<set at runtime>",
+            "started_at": null,
+            "completed_at": null,
+            "status": "dispatched",
+            "output": null,
+            "error": null,
+            "agent_run_id": "agent-run:child",
+            "pipeline_execution_id": null,
+            "scheduler_owner": null,
+            "child": {
+              "type": "agent_run",
+              "id": "agent-run:child",
+              "status": "running",
+              "terminal": false,
+              "missing": false
+            },
+            "created_at": "<set at runtime>"
+          }
+        ]
+      }
+    },
+    {
+      "id": "service_runs_list_pipeline_execution_child",
+      "kind": "vector",
+      "target": "list_runs",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham",
+        "child": "pipeline_execution"
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": [
+          {
+            "id": "run:first",
+            "cron_job_id": "job:with-run",
+            "machine_id": "machine:local",
+            "triggered_at": "<set at runtime>",
+            "started_at": null,
+            "completed_at": null,
+            "status": "dispatched",
+            "output": null,
+            "error": null,
+            "agent_run_id": null,
+            "pipeline_execution_id": "pipeline-execution:child",
+            "scheduler_owner": null,
+            "child": {
+              "type": "pipeline_execution",
+              "id": "pipeline-execution:child",
+              "status": "waiting_approval",
+              "terminal": false,
+              "missing": false
+            },
+            "created_at": "<set at runtime>"
+          }
+        ]
+      }
+    },
+    {
+      "id": "service_run_get",
+      "kind": "vector",
+      "target": "get_run",
+      "kwargs": {
+        "host_tz": "Pacific/Chatham"
+      },
+      "clock": {
+        "instant": "2027-01-15T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_schedule:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "found": {
+            "id": "run:first",
+            "cron_job_id": "job:with-run",
+            "machine_id": "machine:local",
+            "triggered_at": "<set at runtime>",
+            "started_at": null,
+            "completed_at": null,
+            "status": "dispatched",
+            "output": null,
+            "error": null,
+            "agent_run_id": null,
+            "pipeline_execution_id": "pipeline-execution:child",
+            "scheduler_owner": null,
+            "child": {
+              "type": "pipeline_execution",
+              "id": "pipeline-execution:child",
+              "status": "waiting_approval",
+              "terminal": false,
+              "missing": false
+            },
+            "created_at": "<set at runtime>"
+          },
+          "missing": null,
+          "malformed": null
+        }
+      }
+    },
+    {
+      "id": "display_name_gobby_prefix",
+      "kind": "vector",
+      "target": "default_cron_display_name",
+      "kwargs": {
+        "name": "gobby:sample-sweep",
+        "project_names": {}
+      },
+      "expect": {
+        "result": "Sample sweep"
+      }
+    },
+    {
+      "id": "display_name_project_uuid_segment",
+      "kind": "vector",
+      "target": "default_cron_display_name",
+      "kwargs": {
+        "name": "gobby:sample-sweep:project:4f6d3b2a-1c0e-4d9f-8a7b-6c5d4e3f2a10:00000000-0000-4000-8000-00000000abcd",
+        "project_names": {
+          "4f6d3b2a-1c0e-4d9f-8a7b-6c5d4e3f2a10": "Sample Project"
+        }
+      },
+      "expect": {
+        "result": "Sample sweep — Sample Project, 00000000"
+      }
+    },
+    {
+      "id": "display_name_monitor_pattern",
+      "kind": "vector",
+      "target": "default_cron_display_name",
+      "kwargs": {
+        "name": "gobby:monitor:120-145-hourly",
+        "project_names": {}
+      },
+      "expect": {
+        "result": "Monitor tasks #120–#145 (hourly)"
+      }
+    },
+    {
+      "id": "display_name_github_word",
+      "kind": "vector",
+      "target": "default_cron_display_name",
+      "kwargs": {
+        "name": "gobby:github-sample-sync",
+        "project_names": {}
+      },
+      "expect": {
+        "result": "GitHub sample sync"
+      }
+    }
+  ]
+}
