@@ -19,6 +19,9 @@ use crate::startup::readiness::{
 /// The routed target of the start's records.
 const TARGET: &str = "gobby.daemon";
 
+/// The sticky refusal of a Rust start that cannot publish its break-glass credential.
+pub const BREAK_GLASS_UNAVAILABLE: &str = "break-glass credential unavailable";
+
 /// The no-worker form's hub step.
 pub trait HubStep {
     fn run(
@@ -99,6 +102,10 @@ pub enum StartOutcome {
 
 /// Runs the start up to bind for `form`.
 ///
+/// Under the Rust runner mode either form first publishes the break-glass credential under the
+/// home; a start that cannot is a sticky refusal before anything else runs. Python mode writes
+/// none, because its worker writes its own.
+///
 /// The worker form reads the configuration and runs readiness only in Rust mode, then runs the
 /// family start hooks. The no-worker form runs the hub step, the configuration read and
 /// readiness, the content phase and the family start hooks, then finishes the progress state. A
@@ -123,6 +130,15 @@ where
         progress,
         bootstrap_path: _,
     } = inputs;
+    if mode == RunnerMode::Rust
+        && let Err(error) = write_break_glass(prepare.home.clone()).await
+    {
+        tracing::warn!(
+            target: TARGET,
+            "gdaemon serve: could not create the break-glass credential: {error:#}"
+        );
+        return Ok(StartOutcome::Refused(BREAK_GLASS_UNAVAILABLE.to_owned()));
+    }
     match form {
         StartForm::Worker => {
             if mode == RunnerMode::Rust {
@@ -167,6 +183,13 @@ where
             }
         },
     }
+}
+
+/// Publishes the break-glass credential under `home` off the runtime's threads; it fsyncs.
+async fn write_break_glass(home: PathBuf) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || gobby_core::break_glass::ensure_credential(&home))
+        .await??;
+    Ok(())
 }
 
 /// Reads the stored configuration and runs readiness on it; the error is a [`ReadinessFailure`]

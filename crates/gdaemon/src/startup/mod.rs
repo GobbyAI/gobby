@@ -29,6 +29,10 @@
 //! 4. The supervisor's lifetime: the lease, the services, then the worker spawn and its
 //!    initialize phases, whose storage phase applies, verifies and writes identity.
 //!
+//! Under the Rust runner mode either form first publishes the break-glass credential
+//! (`gobby_core::break_glass`), before every step above; a start that cannot write it is a sticky
+//! refusal. The Python mode writes none: its worker writes its own.
+//!
 //! In either form a decided refusal from `before_bind` is published before any listener serves,
 //! and only a full restart retries it.
 //!
