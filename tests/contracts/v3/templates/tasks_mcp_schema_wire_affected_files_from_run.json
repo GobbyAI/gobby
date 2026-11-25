@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_wire_affected_files_from_run",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {"server_name": "gobby-tasks-ops", "tool_name": "wire_affected_files_from_run", "project_id": "97c5cc3a-8270-5a1f-a790-91f5e63db7fc"}
+  },
+  "mask": []
+}

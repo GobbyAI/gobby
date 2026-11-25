@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_get_dependency_tree",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "get_dependency_tree",
+      "project_id": "bc3d4169-6fe5-55c4-8e2d-1408e4f30d1e"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_dependency_tree\",\n    \"description\": \"Get dependency tree showing upstream blockers and downstream dependents.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Root task reference: #N, N (seq_num), path (1.2.3), or UUID\"\n        },\n        \"direction\": {\n          \"type\": \"string\",\n          \"description\": \"\\\"blockers\\\" (upstream), \\\"blocking\\\" (downstream), or \\\"both\\\"\",\n          \"default\": \"both\",\n          \"enum\": [\n            \"blockers\",\n            \"blocking\",\n            \"both\"\n          ]\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_dependency_tree",
+          "description": "Get dependency tree showing upstream blockers and downstream dependents.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Root task reference: #N, N (seq_num), path (1.2.3), or UUID"
+              },
+              "direction": {
+                "type": "string",
+                "description": "\"blockers\" (upstream), \"blocking\" (downstream), or \"both\"",
+                "default": "both",
+                "enum": [
+                  "blockers",
+                  "blocking",
+                  "both"
+                ]
+              }
+            },
+            "required": [
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

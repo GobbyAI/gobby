@@ -1,0 +1,192 @@
+{
+  "schema_version": 3,
+  "name": "hooks_post_tool_claim_observed",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:6293580ed0232aa1fad08cd71d541fd471897662"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_post_tool_claim_observed"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "post-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_post_tool_claim_observed/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {
+          "gobby_agent_run_id": "@run_id:seat@"
+        },
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {
+          "server_name": "gobby-tasks",
+          "tool_name": "claim_task",
+          "arguments": {
+            "task_id": "#1"
+          }
+        },
+        "tool_response": {
+          "success": true,
+          "result": {
+            "task_id": "#1",
+            "claimed": true
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "hooks_post_tool_claim_observed.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "continue": true,
+      "_gobby_delivery_receipt": {
+        "receipt_id": "@uuid:1@",
+        "original_envelope_id": "hooks_post_tool_claim_observed",
+        "delivery_generation": 1
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "8dce8d10-8087-55ef-8b9b-f025741d67d6"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-hook-seat"
+            },
+            "after": {
+              "project": {
+                "id": "3f6674df-544a-5b36-8ed9-ed1070cc99ec",
+                "name": "hooks_post_tool_claim_observed",
+                "path": "@mask@"
+              },
+              "mcp_calls": {
+                "gobby-tasks": [
+                  "claim_task"
+                ]
+              },
+              "_agent_type": "synthetic-hook-seat",
+              "mcp_results": {
+                "gobby-tasks": {
+                  "claim_task": {
+                    "claimed": true,
+                    "task_id": "#1"
+                  }
+                }
+              },
+              "task_claimed": true,
+              "claimed_tasks": {
+                "1085d699-97d0-5877-a4a1-b46a8e559a09": "#1"
+              },
+              "active_task_id": "1085d699-97d0-5877-a4a1-b46a8e559a09",
+              "_last_blocked_tool": "",
+              "tool_block_pending": false,
+              "_last_blocked_reason": "",
+              "task_selection_history": [
+                {
+                  "epoch": "@mask@",
+                  "task_id": "1085d699-97d0-5877-a4a1-b46a8e559a09"
+                }
+              ],
+              "_last_blocked_rule_name": "",
+              "consecutive_tool_blocks": 0,
+              "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+              "_variable_defaults_loaded": true,
+              "claimed_task_extra_skills": [],
+              "claimed_task_requires_tdd": false,
+              "_last_blocked_batch_counted": false,
+              "claimed_task_is_source_work": true,
+              "_found_work_activity_revision": 1,
+              "_gobby_feedback_survey_active": false,
+              "context_compact_block_message": "",
+              "context_compact_guidance_kind": "",
+              "context_compact_guidance_message": "",
+              "_last_blocked_recovery_conditions": [],
+              "context_compact_mid_turn_pressure_band": "none",
+              "unresolvable_claimed_task_extra_skills": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "8dce8d10-8087-55ef-8b9b-f025741d67d6",
+            "task_id": "1085d699-97d0-5877-a4a1-b46a8e559a09",
+            "action": "worked_on"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/task_selection_history/0/epoch",
+    "/db_delta/0/recorded/changed/0/after/project/path"
+  ]
+}

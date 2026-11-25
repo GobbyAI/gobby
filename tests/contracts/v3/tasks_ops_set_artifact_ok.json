@@ -1,0 +1,103 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_set_artifact_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:6de551d3a9c2b4b30236ed52f7f1005e614e919b"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:set_artifact",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "set_artifact",
+    "arguments": {
+      "task_id": "#1",
+      "field": "plan_file_path",
+      "value": "docs/plans/synthetic-plan.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_ops_set_artifact_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a51",
+      "artifacts": {
+        "plan_file_path": "docs/plans/synthetic-plan.md",
+        "plan_file_hash": null,
+        "worktree_path": null,
+        "worktree_id": null,
+        "clone_path": null,
+        "clone_id": null,
+        "base_commit_sha": null,
+        "target_branch": null,
+        "integration_branch": null,
+        "integration_workspace_id": null,
+        "integration_clone_id": null,
+        "expansion_run_id": null,
+        "expansion_attempts": 0,
+        "plan_enhancement_rounds": 0,
+        "plan_enhancement_rounds_completed": 0,
+        "plan_enhancement_converged": false
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_artifacts",
+      "key": [
+        "task_id"
+      ],
+      "columns": [
+        "task_id",
+        "plan_file_path",
+        "worktree_path",
+        "worktree_id",
+        "base_commit_sha"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a51",
+            "plan_file_path": "docs/plans/synthetic-plan.md",
+            "worktree_path": null,
+            "worktree_id": null,
+            "base_commit_sha": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

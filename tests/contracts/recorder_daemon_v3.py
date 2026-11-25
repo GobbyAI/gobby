@@ -28,6 +28,7 @@ from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.local_token import read_managed_signing_key
+from tests.contracts import pilot_teardown
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.recorder_v3_isolation import (
     isolated_daemon_env,
@@ -373,7 +374,7 @@ def isolated_daemon(
     finally:
         if database is not None:
             database.close()
-        e2e.stop_terminal_host(socket_dir)
+        pilot_teardown.stop_run_hosts(socket_dir, root)
         shutil.rmtree(socket_dir, ignore_errors=True)
         if owned:
             shutil.rmtree(root, ignore_errors=True)

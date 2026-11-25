@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_get_task_diff_not_found",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:worker",
+  "tags": [
+    "head:519cea2818d88846e22d89d4692a8ae8b5df1b9b"
+  ],
+  "ledger_key": "MCP gobby-tasks:get_task_diff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_task_diff",
+    "arguments": {
+      "task_id": "#9090"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "worker",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "git": "candidate"
+    }
+  ],
+  "response": {
+    "error": "Invalid task_id: Task #9090 not found in project",
+    "success": false
+  },
+  "mask": []
+}

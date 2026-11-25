@@ -89,7 +89,7 @@ def _daemon_side_entries(definitions: Mapping[str, Any]) -> list[dict[str, Any]]
                     {"kind": "mcp_call", "server": effect.get("server"), "tool": effect.get("tool")}
                 )
             elif effect.get("type") == "run_command":
-                found.append({"kind": "run_command", "argv": list(effect.get("argv") or [])})
+                found.append({"kind": "run_command", "argv": list(effect.get("command") or [])})
     for entry in definitions.get("pipelines", []) or []:
         for step in (entry.get("definition") or {}).get("steps", []) or []:
             mcp = step.get("mcp")

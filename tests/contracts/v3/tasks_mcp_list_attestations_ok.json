@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_attestations_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:5d1d8fd166dce6df75d6d8c84ac66bc26eef7ce2"
+  ],
+  "ledger_key": "MCP gobby-tasks:list_attestations",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "list_attestations",
+    "arguments": {
+      "task_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_list_attestations_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "attestations": [
+        {
+          "kind": "synthetic-implementation",
+          "result": "approved",
+          "summary": "Synthetic implementation recorded.",
+          "evidence": {},
+          "reference": null,
+          "supersedes_id": null,
+          "idempotency_key": null,
+          "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e11",
+          "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c02",
+          "sequence": 1,
+          "session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e06",
+          "agent_definition": "synthetic-plain",
+          "agent_definition_hash": "5e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e11",
+          "agent_capabilities": [],
+          "created_at": "2026-01-01T00:00:00Z"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

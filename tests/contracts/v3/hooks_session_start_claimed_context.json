@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "hooks_session_start_claimed_context",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:6293580ed0232aa1fad08cd71d541fd471897662"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_session_start_claimed_context"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_session_start_claimed_context/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {
+          "gobby_agent_run_id": "@run_id:seat@"
+        },
+        "source": "startup"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "hooks_session_start_claimed_context.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/tasks/5461a99a-969b-5b6e-b78c-1b2427a6bb74/claim",
+        "credential": "operator",
+        "headers": {
+          "X-Gobby-Project-Id": "0f96b704-6ba1-5d64-b4fd-79bb8e24afe6"
+        },
+        "body": {
+          "session_id": "@session_id:seat@"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "continue": true,
+      "hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": "\nGobby Session ID: hooks_session_start_claimed_context#1 (92bcafc5-154b-5ae0-b690-93e005467476)\n\n\n## Claimed Tasks (Persisted)\n\nYou have claimed the following tasks from a previous context. These tasks are still assigned to you.\n\n- #1 [ready] Synthetic claimed task\n\nCLI-Specific Session ID (external_id): hooks_session_start_claimed_context/seat\nmachine_id: 21000000-0000-4000-8000-000000000002\nproject_id: 0f96b704-6ba1-5d64-b4fd-79bb8e24afe6"
+      },
+      "_gobby_delivery_receipt": {
+        "receipt_id": "@uuid:1@",
+        "original_envelope_id": "hooks_session_start_claimed_context",
+        "delivery_generation": 1
+      }
+    }
+  },
+  "db_delta": [],
+  "normalizers": {
+    "/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"
+  },
+  "mask": []
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_release_task_claim_task_has_uncommitted_changes",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:coordinator",
+  "ledger_key": "MCP gobby-tasks:release_task_claim",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "release_task_claim",
+    "arguments": {"task_id": "#1", "holder_session_ref": "#2", "reason": "Synthetic stalled holder"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "coordinator", "agent": "synthetic-coordinator"}},
+    {"git": "base", "dirty": {"synthetic/held.txt": "Synthetic uncommitted task edit.\n"}},
+    {"sql": "tasks_mcp_release_task_claim_task_has_uncommitted_changes.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "claimed_by_session_id"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": ["/response/paths/0"]
+}

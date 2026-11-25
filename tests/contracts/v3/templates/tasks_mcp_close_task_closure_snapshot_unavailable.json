@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_close_task_closure_snapshot_unavailable",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:unseated",
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {"task_id": "#1", "reason": "done", "changes_summary": "Synthetic unseated close"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "agent_run", "label": "unseated", "agent": "default"}},
+    {"sql": "tasks_mcp_close_task_closure_snapshot_unavailable.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "closed_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action"],
+      "normalizers": {"session_id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}
