@@ -1,0 +1,240 @@
+{
+  "session": "claude_mcp_message",
+  "client": "claude",
+  "argv": [
+    "claude",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--system-prompt",
+    "You are the agent wire recording.",
+    "--allowedTools",
+    "mcp__wire__*",
+    "--permission-prompt-tool",
+    "stdio",
+    "--permission-mode",
+    "default",
+    "--mcp-config",
+    "{\"mcpServers\": {\"wire\": {\"type\": \"sdk\", \"name\": \"wire\"}}}",
+    "--include-partial-messages",
+    "--setting-sources=",
+    "--input-format",
+    "stream-json"
+  ],
+  "env": {
+    "CLAUDE_AGENT_SDK_VERSION": "@MASKED@",
+    "CLAUDE_CODE_ENTRYPOINT": "@MASKED@",
+    "MCP_TIMEOUT": "@MASKED@",
+    "PWD": "@MASKED@"
+  },
+  "lines": [
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "control_request",
+        "request_id": "req_1_@HEX@",
+        "request": {
+          "subtype": "initialize",
+          "hooks": null
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "req_1_@HEX@",
+          "response": {
+            "commands": [],
+            "output_style": "default"
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": "agent wire prompt"
+        },
+        "parent_tool_use_id": null,
+        "session_id": "default"
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "control_request",
+        "request_id": "cli_req_1",
+        "request": {
+          "subtype": "mcp_message",
+          "server_name": "wire",
+          "message": {
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+              "protocolVersion": "2025-06-18",
+              "capabilities": {},
+              "clientInfo": {
+                "name": "claude-code",
+                "version": "2.1.0"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "cli_req_1",
+          "response": {
+            "mcp_response": {
+              "jsonrpc": "2.0",
+              "id": 0,
+              "result": {
+                "capabilities": {
+                  "experimental": {},
+                  "tools": {
+                    "listChanged": false
+                  }
+                },
+                "protocolVersion": "2025-06-18",
+                "serverInfo": {
+                  "name": "wire",
+                  "version": "1.0.0"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "control_request",
+        "request_id": "cli_req_2",
+        "request": {
+          "subtype": "mcp_message",
+          "server_name": "wire",
+          "message": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "cli_req_2",
+          "response": {
+            "mcp_response": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "result": {
+                "tools": [
+                  {
+                    "description": "Echo the given text back.",
+                    "inputSchema": {
+                      "properties": {
+                        "text": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "text"
+                      ],
+                      "type": "object"
+                    },
+                    "name": "echo"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "control_request",
+        "request_id": "cli_req_3",
+        "request": {
+          "subtype": "mcp_message",
+          "server_name": "wire",
+          "message": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+              "name": "echo",
+              "arguments": {
+                "text": "hello"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "cli_req_3",
+          "response": {
+            "mcp_response": {
+              "jsonrpc": "2.0",
+              "id": 2,
+              "result": {
+                "content": [
+                  {
+                    "text": "hello",
+                    "type": "text"
+                  }
+                ],
+                "isError": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "result",
+        "subtype": "success",
+        "duration_ms": 0,
+        "duration_api_ms": 0,
+        "is_error": false,
+        "num_turns": 1,
+        "session_id": "session-1",
+        "result": "hello from the fake agent",
+        "total_cost_usd": 0,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      }
+    }
+  ],
+  "exit": 0
+}

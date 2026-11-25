@@ -1,0 +1,158 @@
+{
+  "session": "grok_terminal_pre_tool_block",
+  "client": "grok",
+  "argv": [
+    "grok",
+    "agent",
+    "--no-leader",
+    "--always-approve",
+    "stdio"
+  ],
+  "env": {
+    "GOBBY_ACP_CHILD": "@MASKED@",
+    "GOBBY_HOOKS_DISABLED": "@MASKED@",
+    "OLDPWD": "@MASKED@",
+    "PWD": "@MASKED@",
+    "SHLVL": "@MASKED@"
+  },
+  "lines": [
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientInfo": {
+            "name": "gobby",
+            "version": "1.0.0"
+          },
+          "clientCapabilities": {
+            "terminal": true,
+            "fs": {
+              "readTextFile": true,
+              "writeTextFile": true
+            }
+          }
+        },
+        "id": 1
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocolVersion": 1,
+          "agentCapabilities": {
+            "loadSession": false
+          },
+          "authMethods": [
+            {
+              "id": "cached_token",
+              "name": "Cached token",
+              "description": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "authenticate",
+        "params": {
+          "methodId": "cached_token"
+        },
+        "id": 2
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {}
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "session/new",
+        "params": {
+          "cwd": "@ROOT@/work",
+          "mcpServers": []
+        },
+        "id": 3
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "sessionId": "session-1"
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "session-1",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "agent wire prompt"
+            }
+          ]
+        },
+        "id": 4
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "terminal/create",
+        "params": {
+          "sessionId": "session-1",
+          "command": "@PYTHON@",
+          "args": [
+            "-c",
+            "print('never runs')"
+          ]
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "error": {
+          "code": -32000,
+          "message": "no shell"
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "stopReason": "end_turn"
+        }
+      }
+    }
+  ],
+  "exit": 0
+}

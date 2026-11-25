@@ -1,0 +1,35 @@
+{
+  "family": "agent_wire",
+  "version": 1,
+  "clients": {
+    "claude": {"fake": "fakes/claude.py", "protocol": "claude-stream-json"},
+    "codex": {"fake": "fakes/codex.py", "protocol": "codex-app-server-jsonrpc"},
+    "grok": {"fake": "fakes/grok.py", "protocol": "acp-jsonrpc"}
+  },
+  "sessions": [
+    "grok_handshake_prompt",
+    "grok_fs_read_write",
+    "grok_terminal_lifecycle",
+    "grok_request_permission",
+    "grok_unknown_client_method",
+    "grok_fs_refuses_nested_git_path",
+    "grok_fs_refuses_root_inside_git_dir",
+    "grok_fs_refuses_outside_root",
+    "grok_terminal_env_allowlist",
+    "grok_terminal_output_character_boundary",
+    "grok_terminal_refuses_relative_cwd",
+    "grok_terminal_pre_tool_block",
+    "grok_handshake_pre_tool_bypass",
+    "claude_initialize_prompt",
+    "claude_can_use_tool",
+    "claude_hook_callback",
+    "claude_mcp_message",
+    "claude_interrupt",
+    "claude_set_permission_mode",
+    "claude_set_model",
+    "codex_thread_turn",
+    "codex_account_login",
+    "codex_server_request_approval",
+    "codex_unhandled_server_request"
+  ]
+}
