@@ -37,7 +37,7 @@ from gobby.hooks.health_gate import ensure_daemon_ready, ensure_daemon_ready_asy
 from gobby.hooks.hook_manager_dispatch import HookManagerDispatchMixin
 from gobby.hooks.hook_manager_ingress import HookManagerIngressMixin
 from gobby.hooks.project_context import ProjectIdResolver, resolve_hook_project_context
-from gobby.hooks.rule_evaluator import WorkflowRuleEvaluator
+from gobby.hooks.rule_evaluator import RULE_RESPONSE_FIELDS_KEY, WorkflowRuleEvaluator
 from gobby.hooks.session_activation import reconcile_session_activation
 from gobby.hooks.session_materialize import activate_deferred_session, has_deferred_help_activation
 from gobby.hooks.session_ref_resolution import foreign_originator_reason
@@ -697,6 +697,9 @@ class HookManager(HookManagerDispatchMixin, HookManagerIngressMixin):
         if "_modified_input" in event.metadata:
             observer_response.modified_input = event.metadata.pop("_modified_input")
             observer_response.auto_approve = event.metadata.pop("_auto_approve", False)
+        # Response-metadata effects of an allowed rule evaluation override the handler's.
+        for name, value in event.metadata.pop(RULE_RESPONSE_FIELDS_KEY, {}).items():
+            setattr(observer_response, name, value)
 
         normalized_tool_name = (event.data or {}).get("tool_name")
         if isinstance(normalized_tool_name, str):
