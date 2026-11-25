@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "projects_init_relative_path",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/projects/init",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/init",
+    "query": {},
+    "headers": {},
+    "body": {
+      "path": "relative/corpus-dir"
+    }
+  },
+  "mask": []
+}

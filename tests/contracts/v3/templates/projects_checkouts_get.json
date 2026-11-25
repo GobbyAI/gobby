@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "projects_checkouts_get",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/projects/{project_id}/checkouts",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects/212b3650-a1ef-5904-b9cb-d1686fcfdff0/checkouts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ]
+}

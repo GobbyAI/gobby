@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "projects_hub_list_all_unknown_argument",
+  "kind": "mcp",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-hub:list_all_projects",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_all_projects",
+    "arguments": {
+      "synthetic_unknown": true
+    }
+  },
+  "mask": []
+}

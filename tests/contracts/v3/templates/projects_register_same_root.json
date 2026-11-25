@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "projects_register_same_root",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/6f3348bc-60c7-51db-9805-f12a7ac6fa9d/checkouts",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "@checkout@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ]
+}

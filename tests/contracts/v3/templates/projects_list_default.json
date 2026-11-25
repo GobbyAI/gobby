@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "projects_list_default",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP GET /api/projects",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/0/updated_at",
+    "/response/body/1/created_at",
+    "/response/body/1/updated_at",
+    "/response/body/1/last_activity_at",
+    "/response/body/0/checkout/root_path",
+    "/response/body/2/checkout/root_path"
+  ],
+  "normalizers": {
+    "/response/body/2/created_at": "ts_rank",
+    "/response/body/2/updated_at": "ts_rank"
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "projects_init_existing_marker",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/projects/init",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/init",
+    "query": {},
+    "headers": {},
+    "body": {
+      "path": "@checkout@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ],
+  "normalizers": {
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  }
+}

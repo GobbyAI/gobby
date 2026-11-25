@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "projects_patch_rename_malformed_metadata",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/projects/{project_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/projects/713b4174-2596-5812-927d-711e71504fd5",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "projects-malformed-renamed"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        ".gobby/project.json": "{\"id\": \"truncated"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "updated_at"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ],
+  "normalizers": {
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  }
+}

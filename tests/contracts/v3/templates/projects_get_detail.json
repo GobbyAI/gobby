@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "projects_get_detail",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/projects/{project_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects/c6522c07-1184-59af-9b0a-c46465820aad",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ],
+  "normalizers": {
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  }
+}

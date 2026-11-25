@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "projects_purge_live",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP POST /api/projects/{project_id}/purge",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/62b33e90-d8f2-5aec-80dc-33bba6f470c6/purge",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "updated_at"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "set"
+    },
+    {
+      "table": "project_checkouts",
+      "key": [
+        "project_id",
+        "machine_id"
+      ],
+      "columns": [
+        "project_id",
+        "machine_id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

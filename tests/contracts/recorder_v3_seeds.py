@@ -331,6 +331,8 @@ def _seed_principal(
 
 # The run user's password, which the run generates and registers; a template commits only this.
 RUN_PASSWORD_PLACEHOLDER = "@test_user_password@"
+# The absolute root of the case's seeded checkout, which differs in every run.
+CHECKOUT_PLACEHOLDER = "@checkout@"
 _PLACEHOLDER = re.compile(
     r"@(run_id|session_id|user_id):([a-z][a-z0-9_]*)@|@fail_once_key@|"
     + re.escape(RUN_PASSWORD_PLACEHOLDER)

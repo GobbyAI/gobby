@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "projects_get_none",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/projects/{project_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects/0b5f0000-0000-4000-8000-00000000a404",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

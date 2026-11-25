@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "projects_rebind_same_root",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/f2d346de-0428-5516-8c6a-fc1e91d29b15/checkouts/21000000-0000-4000-8000-000000000002/rebind",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "@checkout@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ]
+}

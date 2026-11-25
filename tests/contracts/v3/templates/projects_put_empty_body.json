@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_empty_body",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/152dbd8b-82b9-52a9-9597-5c10ced04ab8",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ],
+  "normalizers": {
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  }
+}

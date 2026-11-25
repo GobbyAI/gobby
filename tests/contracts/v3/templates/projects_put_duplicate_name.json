@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_duplicate_name",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/581318b3-16b5-5fa8-bfc4-3735aa75f594",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "projects_put_duplicate_name-other"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "other"
+      }
+    }
+  ],
+  "mask": []
+}

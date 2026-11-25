@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "projects_delete_ok",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/projects/{project_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/projects/24f83afc-e0ea-5571-91c2-414a02c76bb9",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "updated_at"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "set"
+    },
+    {
+      "table": "project_checkouts",
+      "key": [
+        "project_id",
+        "machine_id"
+      ],
+      "columns": [
+        "project_id",
+        "machine_id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

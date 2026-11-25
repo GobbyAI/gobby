@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "projects_purge_none",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/projects/{project_id}/purge",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/0b5f0000-0000-4000-8000-00000000a404/purge",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

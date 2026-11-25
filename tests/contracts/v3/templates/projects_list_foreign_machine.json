@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "projects_list_foreign_machine",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/projects",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects",
+    "query": {
+      "machine_id": "21000000-0000-4000-8000-0000000000f9"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

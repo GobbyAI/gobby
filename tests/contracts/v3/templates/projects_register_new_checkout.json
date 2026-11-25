@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "projects_register_new_checkout",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/2cf55bbe-3f67-5ba7-8263-d472ac1264e8/checkouts",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "@checkout@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "projects_register_new_checkout.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "project_checkouts",
+      "key": [
+        "project_id",
+        "machine_id"
+      ],
+      "columns": [
+        "project_id",
+        "machine_id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ]
+}

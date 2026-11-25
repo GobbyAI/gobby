@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_metadata_malformed",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/1d76c507-7bf8-5bf3-9171-29a97030e8a7",
+    "query": {},
+    "headers": {},
+    "body": {
+      "approval_rules": []
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        ".gobby/project.json": "{\"id\": \"truncated"
+      }
+    }
+  ],
+  "mask": []
+}

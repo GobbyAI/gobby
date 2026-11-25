@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_rename",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/48f57392-d16b-54c7-ad62-d47a9c110c73",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "projects-put-renamed"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "updated_at"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/response/body/checkout/root_path"
+  ],
+  "normalizers": {
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  }
+}

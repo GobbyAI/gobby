@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "projects_stdio_init_project",
+  "kind": "mcp",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP stdio gobby:init_project",
+  "invocation": {
+    "transport": "stdio",
+    "server": "gobby",
+    "tool": "init_project",
+    "arguments": {}
+  },
+  "mask": []
+}
