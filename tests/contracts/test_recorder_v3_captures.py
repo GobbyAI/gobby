@@ -19,6 +19,7 @@ PROJECT = "c33ac7e8-3a2a-56cd-90c7-8b0ee97e9448"
 BACKUP = {"root": "backups", "glob": "*/tasks.jsonl"}
 RUNTIME = {"root": "runtime", "glob": "**/grant.json"}
 GRANT_PATH = "managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/grant.json"
+CANONICAL_GRANT_PATH = "managed-executions/@uuid:1@/grant.json"
 
 
 def _home(tmp_path: Path) -> Path:
@@ -87,7 +88,8 @@ def test_a_runtime_capture_keeps_path_and_presence_for_a_written_and_a_rewritten
     issued = home_captures(files_delta(before, written), RUNTIME)
     grant.write_text('{"signature": "synthetic-second"}')
     rotated = home_captures(files_delta(written, snapshot_files(root, RUNTIME["glob"])), RUNTIME)
-    expected = [{"path": GRANT_PATH, "present": True}]
+    assert grant.is_file(), "the grant file is written under its minted execution id"
+    expected = [{"path": CANONICAL_GRANT_PATH, "present": True}]
     assert issued == expected, f"a written runtime file is captured as {issued}"
     assert rotated == expected, f"a rewritten runtime file is captured as {rotated}"
     backup = home_captures(files_delta({}, {f"{PROJECT}/tasks.jsonl": "0"}), BACKUP)
