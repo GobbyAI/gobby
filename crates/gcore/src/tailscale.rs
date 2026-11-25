@@ -4,8 +4,10 @@
 //! `_read_node_info` checks (464 onward) and the `_run_json` command read
 //! (534 onward). The command path is injected, so no test runs the real
 //! `tailscale`. The child inherits this process's environment, as Python's
-//! call passes no `env=`. Every failure answers none and logs one warning,
-//! as `_admitted_mcp_hosts` in src/gobby/servers/app_factory.py does.
+//! call passes no `env=`. On Unix it inherits no descriptor beyond stdio, as
+//! Python's default `close_fds=True` gives it. Every failure answers none and
+//! logs one warning, as `_admitted_mcp_hosts` in src/gobby/servers/app_factory.py
+//! does; no failure panics.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -14,6 +16,16 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+
+/// Starts one job that reads a child pipe; production runs it on a new thread.
+type SpawnReader<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+fn spawn_reader_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("tailscale-read".to_string())
+        .spawn(job)
+        .map(drop)
+}
 
 /// The deadline of `tailscale status --json`, Python's `_READ_TIMEOUT_SECONDS`.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,7 +36,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Runs `<command> status --json` under `timeout` and returns `Self.DNSName`
 /// without its trailing dots, or none with a warning on any failure.
 pub fn node_name(command: &Path, timeout: Duration) -> Option<String> {
-    match read_node_name(command, timeout) {
+    match read_node_name(command, timeout, &spawn_reader_thread) {
         Ok(name) => Some(name),
         Err(reason) => {
             log::warn!(
@@ -36,8 +48,12 @@ pub fn node_name(command: &Path, timeout: Duration) -> Option<String> {
 }
 
 /// `_read_node_info`: every check answers Python's `UiExposeError` text.
-fn read_node_name(command: &Path, timeout: Duration) -> Result<String, String> {
-    let status = run_json(command, &["status", "--json"], timeout)?;
+fn read_node_name(
+    command: &Path,
+    timeout: Duration,
+    spawn_reader: SpawnReader<'_>,
+) -> Result<String, String> {
+    let status = run_json(command, &["status", "--json"], timeout, spawn_reader)?;
     if status.get("BackendState").and_then(Value::as_str) != Some("Running") {
         return Err("Tailscale backend is not running".to_string());
     }
@@ -73,22 +89,38 @@ fn run_json(
     command: &Path,
     arguments: &[&str],
     timeout: Duration,
+    spawn_reader: SpawnReader<'_>,
 ) -> Result<Map<String, Value>, String> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| "tailscale command timeout is out of range".to_string())?;
     // No env is set, so the child inherits this process's environment, as
     // Python's call passes no `env=`.
-    let mut child = Command::new(command)
+    let mut command = Command::new(command);
+    command
         .args(arguments)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => "tailscale executable was not found".to_string(),
-            _ => format!("tailscale command failed: {error}"),
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    stdio_only::apply(&mut command)
+        .map_err(|error| format!("tailscale command failed: {error}"))?;
+    let mut child = command.spawn().map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => "tailscale executable was not found".to_string(),
+        _ => format!("tailscale command failed: {error}"),
+    })?;
     // Both pipes drain while the child runs, so a large status cannot block it.
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let (stdout, stderr) = match drain(child.stdout.take(), spawn_reader)
+        .and_then(|stdout| Ok((stdout, drain(child.stderr.take(), spawn_reader)?)))
+    {
+        Ok(readers) => readers,
+        Err(error) => {
+            // Killing the child closes its pipes, so a reader already started ends.
+            kill(&mut child);
+            return Err(format!(
+                "tailscale command failed: cannot start an output reader: {error}"
+            ));
+        }
+    };
 
     let exit = wait_until(&mut child, deadline)?;
     let stdout = collect(&stdout, deadline)?;
@@ -110,23 +142,110 @@ fn run_json(
     }
 }
 
-/// Reads one child pipe to its end on its own thread.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8>>> {
+/// Reads one child pipe to its end on a job `spawn_reader` starts.
+fn drain(
+    pipe: Option<impl Read + Send + 'static>,
+    spawn_reader: SpawnReader<'_>,
+) -> io::Result<Receiver<io::Result<Vec<u8>>>> {
     let (sender, receiver) = mpsc::channel();
     match pipe {
         Some(mut pipe) => {
-            std::thread::spawn(move || {
+            spawn_reader(Box::new(move || {
                 let mut bytes = Vec::new();
                 let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
                 // The receiver is gone only after a deadline already answered.
                 let _ = sender.send(result);
-            });
+            }))?;
         }
         None => {
             let _ = sender.send(Ok(Vec::new()));
         }
     }
-    receiver
+    Ok(receiver)
+}
+
+/// Leaves the child only stdio: every other descriptor closes at its exec.
+#[cfg(unix)]
+mod stdio_only {
+    use std::io;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    pub(super) fn apply(command: &mut Command) -> io::Result<()> {
+        let open = open_descriptors()?;
+        // SAFETY: the closure runs only in the fork child before exec. It reads a
+        // captured slice, allocates nothing, and calls only async-signal-safe
+        // descriptor operations.
+        unsafe {
+            command.pre_exec(move || seal(&open));
+        }
+        Ok(())
+    }
+
+    /// This process's open descriptors from 3 up, listed before fork because a
+    /// directory read allocates. Walking only these, not every number below the
+    /// descriptor limit, keeps the spawn fast under a limit of a million or more.
+    /// A descriptor another thread opens without close-on-exec between this
+    /// listing and the fork is not in the list.
+    fn open_descriptors() -> io::Result<Vec<i32>> {
+        let mut open = Vec::new();
+        for entry in std::fs::read_dir("/dev/fd")? {
+            if let Some(fd) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<i32>().ok())
+                .filter(|fd| *fd > 2)
+            {
+                open.push(fd);
+            }
+        }
+        Ok(open)
+    }
+
+    /// Marks every descriptor from 3 up close-on-exec. Marking, not closing,
+    /// keeps std's exec-status pipe open until exec reports its outcome.
+    fn seal(open: &[i32]) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: this syscall changes only this fork child's descriptor flags.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3_u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                )
+            } == 0
+            {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+                return Err(error);
+            }
+        }
+        for &fd in open {
+            // SAFETY: fcntl is async-signal-safe and checks each integer descriptor.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 {
+                let error = io::Error::last_os_error();
+                // The listing's own directory descriptor is closed by now.
+                if error.raw_os_error() == Some(libc::EBADF) {
+                    continue;
+                }
+                return Err(error);
+            }
+            if flags & libc::FD_CLOEXEC != 0 {
+                continue;
+            }
+            // SAFETY: the descriptor is open in this fork child; its flags are kept
+            // and close-on-exec is added.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Waits for the child until `deadline`, killing it once the deadline passes.
@@ -181,7 +300,9 @@ fn text_detail(stream: &[u8]) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{READ_TIMEOUT, node_name};
+    use super::{READ_TIMEOUT, node_name, read_node_name, spawn_reader_thread};
+    use std::cell::Cell;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, Once};
@@ -369,6 +490,81 @@ mod tests {
         );
 
         assert_eq!(read(&fake), (Some(format!("inherited-{home}")), Vec::new()));
+    }
+
+    #[test]
+    fn node_name_child_inherits_no_descriptor_beyond_stdio() {
+        // SAFETY: dup takes and returns plain integers; std opens every descriptor
+        // close-on-exec, so only a raw dup leaves one the child could inherit.
+        let raw = unsafe { libc::dup(2) };
+        assert!(raw > 2, "dup failed: {}", std::io::Error::last_os_error());
+        // SAFETY: `raw` was just returned by dup and nothing else owns it.
+        let leaked = unsafe { OwnedFd::from_raw_fd(raw) };
+        let fake = FakeTailscale::script(&format!(
+            "state() {{ if [ -e \"/dev/fd/$1\" ]; then echo open; else echo closed; fi; }}\n\
+             printf '{{\"BackendState\":\"Running\",\"CurrentTailnet\":{{}},\
+             \"Self\":{{\"DNSName\":\"stdio-%s-other-%s.\"}}}}' \"$(state 2)\" \"$(state {fd})\"\n",
+            fd = leaked.as_raw_fd(),
+        ));
+
+        let observed = read(&fake);
+        drop(leaked);
+        assert_eq!(observed, found("stdio-open-other-closed"));
+    }
+
+    #[test]
+    fn node_name_is_none_with_a_warning_when_the_timeout_overflows_the_clock() {
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let marker = dir.path().join("ran");
+        let fake = FakeTailscale::script(&format!(
+            ": > \"{marker}\"\nprintf '{{}}'\n",
+            marker = marker.display(),
+        ));
+
+        let observed = capture_logs(|| node_name(&fake.command(), Duration::MAX));
+        assert_eq!(
+            (observed, marker.exists()),
+            (
+                (None, warning("tailscale command timeout is out of range")),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn node_name_read_fails_and_ends_the_child_when_an_output_reader_cannot_start() {
+        let fake = FakeTailscale::script("exec sleep 30\n");
+        let refuse = |_: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+            Err(std::io::Error::other("fixture reader refused"))
+        };
+        let calls = Cell::new(0);
+        let refuse_second = |job: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                spawn_reader_thread(job)
+            } else {
+                refuse(job)
+            }
+        };
+        let started = Instant::now();
+
+        let observed = [
+            read_node_name(&fake.command(), FIXTURE_TIMEOUT, &refuse),
+            read_node_name(&fake.command(), FIXTURE_TIMEOUT, &refuse_second),
+        ];
+        let elapsed = started.elapsed();
+
+        let expected =
+            "tailscale command failed: cannot start an output reader: fixture reader refused";
+        assert_eq!(
+            (observed, calls.get(), elapsed < Duration::from_secs(5)),
+            (
+                [Err(expected.to_string()), Err(expected.to_string())],
+                2,
+                true
+            ),
+            "elapsed: {elapsed:?}"
+        );
     }
 
     #[test]
