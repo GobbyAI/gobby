@@ -15,6 +15,16 @@ const CLOSED: i32 = 700;
 /// A number above the listing's capacity, so a listing that scanned table slots would miss it.
 const ABOVE_CAPACITY: i32 = 5000;
 
+/// Serializes the tests that open descriptors and fork, so in a shared test process (plain
+/// `cargo test`) one test's child never inherits another test's descriptors.
+static FORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn forking() -> std::sync::MutexGuard<'static, ()> {
+    FORKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What one forked child saw while it sealed its descriptors.
 struct SealReport {
     visits: i64,
@@ -72,9 +82,10 @@ fn inheritable_at(source: &std::fs::File, target: i32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// Fork `/usr/bin/true` through `Command::pre_exec`, seal there with a counting seal, and read
-/// back the visit count, the first visited numbers and the flags of `probes` through a pipe.
-fn seal_in_forked_child(probes: [i32; PROBES]) -> io::Result<SealReport> {
+/// Fork `/usr/bin/true` through `Command::pre_exec`, seal below `bound` there with a counting
+/// seal, and read back the visit count, the first visited numbers and the flags of `probes`
+/// through a pipe.
+fn seal_in_forked_child(probes: [i32; PROBES], bound: i32) -> io::Result<SealReport> {
     let mut ends = [0; 2];
     // SAFETY: pipe writes two new descriptors into the owned array.
     if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
@@ -84,7 +95,6 @@ fn seal_in_forked_child(probes: [i32; PROBES]) -> io::Result<SealReport> {
     let (reader, writer) =
         unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
     let write_fd = writer.as_raw_fd();
-    let bound = inherited_descriptor_bound()?;
     let mut command = std::process::Command::new("/usr/bin/true");
     // SAFETY: the closure runs only in the fork child. It touches stack arrays and captured
     // integers and calls only async-signal-safe descriptor operations.
@@ -132,13 +142,30 @@ fn seal_in_forked_child(probes: [i32; PROBES]) -> io::Result<SealReport> {
     })
 }
 
+/// Each probe is open and close-on-exec in the sealed child.
+fn assert_probes_sealed(probes: [i32; PROBES], report: &SealReport) {
+    for (fd, flags) in probes.into_iter().zip(report.probe_flags) {
+        assert!(flags >= 0, "descriptor {fd} is open in the child");
+        assert_ne!(
+            flags & i64::from(libc::FD_CLOEXEC),
+            0,
+            "descriptor {fd} is close-on-exec after sealing ({} visits below bound {}, first {:?})",
+            report.visits,
+            report.bound,
+            report.visited
+        );
+    }
+}
+
 /// The descriptor numbers this process has open, read from `/dev/fd`.
+#[cfg(target_os = "macos")]
 fn open_descriptor_count() -> io::Result<usize> {
     Ok(std::fs::read_dir("/dev/fd")?.count())
 }
 
 #[test]
 fn sealing_marks_every_open_inherited_descriptor_and_skips_closed_numbers() -> io::Result<()> {
+    let _forking = forking();
     raise_open_file_limit();
     let source = std::fs::File::open("/dev/null")?;
     // SAFETY: F_DUPFD duplicates a live owned descriptor onto the lowest free number >= 3,
@@ -157,15 +184,8 @@ fn sealing_marks_every_open_inherited_descriptor_and_skips_closed_numbers() -> i
         "descriptor {CLOSED} must be closed for this test"
     );
     let probes = [low.as_raw_fd(), high.as_raw_fd(), above.as_raw_fd()];
-    let report = seal_in_forked_child(probes)?;
-    for (fd, flags) in probes.into_iter().zip(report.probe_flags) {
-        assert!(flags >= 0, "descriptor {fd} is open in the child");
-        assert_ne!(
-            flags & i64::from(libc::FD_CLOEXEC),
-            0,
-            "descriptor {fd} is close-on-exec after sealing"
-        );
-    }
+    let report = seal_in_forked_child(probes, inherited_descriptor_bound()?)?;
+    assert_probes_sealed(probes, &report);
     #[cfg(target_os = "macos")]
     {
         let visits = usize::try_from(report.visits).expect("a non-negative visit count");
@@ -191,7 +211,7 @@ fn sealing_marks_every_open_inherited_descriptor_and_skips_closed_numbers() -> i
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_failed_empty_or_full_listing_falls_back_to_the_full_walk() {
+fn a_listing_is_trusted_only_when_it_lists_some_but_not_every_entry() {
     let entry = std::mem::size_of::<libc::proc_fdinfo>();
     let bytes = |entries: usize| libc::c_int::try_from(entries * entry).expect("a small listing");
     assert_eq!(listed_descriptor_count(-1, 16), None, "a failed call");
@@ -208,9 +228,10 @@ fn a_failed_empty_or_full_listing_falls_back_to_the_full_walk() {
 #[cfg(target_os = "macos")]
 #[test]
 fn sealing_work_follows_the_open_descriptors_not_the_open_file_limit() -> io::Result<()> {
+    let _forking = forking();
     raise_open_file_limit();
     let open = open_descriptor_count()?;
-    let report = seal_in_forked_child([0, 1, 2])?;
+    let report = seal_in_forked_child([0, 1, 2], inherited_descriptor_bound()?)?;
     assert!(
         report.bound >= 65_536,
         "the open-file limit was raised far enough to measure: bound {}",
@@ -223,6 +244,51 @@ fn sealing_work_follows_the_open_descriptors_not_the_open_file_limit() -> io::Re
         "sealing visited {} descriptor numbers with {open} open and a bound of {}",
         report.visits,
         report.bound
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_full_listing_falls_back_to_sealing_every_number_below_the_bound() -> io::Result<()> {
+    let _forking = forking();
+    raise_open_file_limit();
+    let source = std::fs::File::open("/dev/null")?;
+    // Enough inheritable descriptors that the child's listing fills its array and is distrusted.
+    let mut filler = Vec::with_capacity(LISTED_DESCRIPTOR_CAPACITY);
+    for _ in 0..LISTED_DESCRIPTOR_CAPACITY {
+        // SAFETY: F_DUPFD duplicates a live owned descriptor onto the lowest free number >= 3,
+        // without close-on-exec; the result is owned below.
+        let raw = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD, 3) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the successful duplication returned a new, unowned descriptor.
+        filler.push(unsafe { OwnedFd::from_raw_fd(raw) });
+    }
+    let first = filler.first().expect("filler descriptors").as_raw_fd();
+    let last = filler.last().expect("filler descriptors").as_raw_fd();
+    assert!(
+        last < ABOVE_CAPACITY,
+        "the filler stays below {ABOVE_CAPACITY}: {last}"
+    );
+    // Past the listing's truncation point, so only the full walk reaches it.
+    let above = inheritable_at(&source, ABOVE_CAPACITY)?;
+    let probes = [first, last, above.as_raw_fd()];
+    // A small explicit bound keeps the full walk to a few thousand numbers.
+    let bound = ABOVE_CAPACITY + 1;
+    let report = seal_in_forked_child(probes, bound)?;
+    assert_probes_sealed(probes, &report);
+    assert_eq!(
+        report.visits,
+        i64::from(bound - 3),
+        "the fallback visits every number from 3 below bound {}",
+        report.bound
+    );
+    let walked: Vec<i64> = (3..).take(VISIT_RECORD).collect();
+    assert_eq!(
+        report.visited, walked,
+        "the fallback walks the numbers in order"
     );
     Ok(())
 }
