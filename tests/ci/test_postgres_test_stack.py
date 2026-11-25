@@ -70,6 +70,8 @@ _POSTGRES_COMMAND_OPTIONS = [
     "max_wal_size=256MB",
     "min_wal_size=80MB",
     "checkpoint_timeout=1min",
+    # Parallel recording lanes and six-worker replay runs exhausted the default 100 clients.
+    "max_connections=400",
 ]
 
 _POSTGRES_COMMAND = [
