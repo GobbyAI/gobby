@@ -2,9 +2,11 @@
 
 Bundled agent, pipeline and rule definitions are user-editable data. Rust code reaches them
 only through the generic engine, so a `.rs` file under `crates/` that spells one of their
-names, or that points at the bundled workflows tree itself, fails this gate. The policy (the
-system definitions code may name, the names that are ordinary words, and the files allowed
-to read the tree) lives in the sibling JSON data file, never in this module.
+names, or that points at the bundled workflows tree itself, fails this gate. The name scan
+also reads the JSON, TOML and YAML fixture data under `crates/`, while SQL stays out because
+schema baselines and migrations carry Python's seeded rows and must stay byte-equal. The
+policy (the system definitions code may name, the names that are ordinary words, and the
+files allowed to read the tree) lives in the sibling JSON data file, never in this module.
 """
 
 from __future__ import annotations
@@ -30,6 +32,8 @@ TREE_FRAGMENT = "install/shared/workflows"
 TOKEN_CHARACTERS = "A-Za-z0-9_-"
 TOKEN_PATTERN = re.compile(f"[{TOKEN_CHARACTERS}]+")
 SKIPPED_DIRECTORY = "target"
+RUST_SUFFIXES = frozenset({".rs"})
+NAME_SCAN_SUFFIXES = RUST_SUFFIXES | {".json", ".toml", ".yaml", ".yml"}
 
 
 @dataclass(frozen=True)
@@ -78,26 +82,31 @@ def bundled_definition_names(workflows_root: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-def rust_sources(crates_root: Path) -> Iterator[Path]:
+def crate_files(crates_root: Path, suffixes: frozenset[str]) -> Iterator[Path]:
     for directory, subdirectories, files in os.walk(crates_root):
         subdirectories[:] = sorted(d for d in subdirectories if d != SKIPPED_DIRECTORY)
         for file_name in sorted(files):
-            if file_name.endswith(".rs"):
-                yield Path(directory) / file_name
+            path = Path(directory) / file_name
+            if path.suffix in suffixes:
+                yield path
 
 
 def spelling(token: str) -> str:
-    """Fold a token to the hyphenated lowercase form bundled names use."""
-    return token.replace("_", "-").lower()
+    """Fold a token so kebab, snake and CamelCase spellings of one name compare equal."""
+    return token.replace("-", "").replace("_", "").lower()
 
 
 def _hits(
-    crates_root: Path, pattern: re.Pattern[str], wanted: Callable[[str], bool]
+    crates_root: Path,
+    pattern: re.Pattern[str],
+    wanted: Callable[[str], bool],
+    suffixes: frozenset[str],
 ) -> list[SourceHit]:
     hits: list[SourceHit] = []
     scanned = 0
-    for path in rust_sources(crates_root):
-        scanned += 1
+    for path in crate_files(crates_root, suffixes):
+        if path.suffix in RUST_SUFFIXES:
+            scanned += 1
         text = path.read_text(encoding="utf-8", errors="replace")
         relative = path.relative_to(crates_root).as_posix()
         line, offset = 1, 0
@@ -117,13 +126,15 @@ def _token_hits(crates_root: Path, names: Iterable[str]) -> list[SourceHit]:
     # A whole-token use of a name is a maximal run of token characters equal to that name, so
     # one token regex plus a set lookup finds every name in a single pass. An alternation of
     # several hundred names is an order of magnitude slower over crates/. Both sides are
-    # compared by spelling, so a snake_case or capitalized identifier for a name is caught.
+    # compared by spelling, so a snake_case, CamelCase or capitalized identifier is caught.
     requested = frozenset(names)
     malformed = sorted(name for name in requested if not TOKEN_PATTERN.fullmatch(name))
     if malformed:
         raise ValueError(f"definition names outside [{TOKEN_CHARACTERS}]: {malformed}")
     gated = frozenset(spelling(name) for name in requested)
-    return _hits(crates_root, TOKEN_PATTERN, lambda token: spelling(token) in gated)
+    return _hits(
+        crates_root, TOKEN_PATTERN, lambda token: spelling(token) in gated, NAME_SCAN_SUFFIXES
+    )
 
 
 def scan_definition_names(
@@ -137,7 +148,7 @@ def scan_definition_names(
 def scan_tree_references(crates_root: Path, data: GateData) -> list[SourceHit]:
     """Report every reference to the bundled workflows tree outside the allowlisted readers."""
     pattern = re.compile(re.escape(TREE_FRAGMENT))
-    hits = _hits(crates_root, pattern, lambda _text: True)
+    hits = _hits(crates_root, pattern, lambda _text: True, RUST_SUFFIXES)
     return [hit for hit in hits if hit.path not in data.bundled_tree_readers]
 
 
@@ -213,15 +224,40 @@ def test_a_bundled_name_under_a_target_directory_is_not_reported(tmp_path: Path)
     assert scan_definition_names(tmp_path, ["synthetic-seat"], EMPTY_DATA) == []
 
 
-def test_a_bundled_name_outside_rust_files_is_not_reported(tmp_path: Path) -> None:
-    _write(tmp_path, "alpha/README.md", "synthetic-seat\n")
+@pytest.mark.parametrize("relative", ["alpha/README.md", "alpha/migrations/001_seed.sql"])
+def test_a_bundled_name_outside_rust_and_fixture_data_files_is_not_reported(
+    tmp_path: Path, relative: str
+) -> None:
+    _write(tmp_path, relative, "synthetic-seat\n")
     _write(tmp_path, "alpha/src/lib.rs", "// nothing here\n")
 
     assert scan_definition_names(tmp_path, ["synthetic-seat"], EMPTY_DATA) == []
 
 
-@pytest.mark.parametrize("token", ["synthetic_seat", "SYNTHETIC_SEAT", "Synthetic-Seat"])
-def test_a_snake_case_or_capitalized_spelling_of_a_name_is_reported(
+@pytest.mark.parametrize("suffix", [".json", ".toml", ".yaml", ".yml"])
+def test_a_bundled_name_in_fixture_data_is_reported_outside_target(
+    tmp_path: Path, suffix: str
+) -> None:
+    _write(tmp_path, "alpha/src/lib.rs", "// nothing here\n")
+    _write(tmp_path, f"alpha/tests/fixtures/corpus{suffix}", 'a = 1\nseat = "synthetic-seat"\n')
+    _write(tmp_path, f"alpha/target/out{suffix}", "synthetic-seat\n")
+
+    hits = scan_definition_names(tmp_path, ["synthetic-seat"], EMPTY_DATA)
+
+    assert hits == [SourceHit(f"alpha/tests/fixtures/corpus{suffix}", 2, "synthetic-seat")]
+
+
+def test_a_tree_reference_in_fixture_data_is_not_a_tree_hit(tmp_path: Path) -> None:
+    _write(tmp_path, "alpha/src/lib.rs", "// nothing here\n")
+    _write(tmp_path, "alpha/tests/fixtures/paths.json", f'["{TREE_FRAGMENT}"]\n')
+
+    assert scan_tree_references(tmp_path, EMPTY_DATA) == []
+
+
+@pytest.mark.parametrize(
+    "token", ["synthetic_seat", "SYNTHETIC_SEAT", "Synthetic-Seat", "SyntheticSeat"]
+)
+def test_a_snake_case_camel_case_or_capitalized_spelling_of_a_name_is_reported(
     tmp_path: Path, token: str
 ) -> None:
     _write(tmp_path, "alpha/src/lib.rs", f"// none\nconst {token}: u8 = 0;\n")
