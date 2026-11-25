@@ -8,12 +8,20 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+import secrets
 from collections.abc import Iterator, Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_writer
-from tests.contracts.recorder_v3_redact import SecretRegistry, placeholder
+from tests.contracts.recorder_v3_isolation import presents_grant
+from tests.contracts.recorder_v3_redact import (
+    SecretRegistry,
+    capture_response_secrets,
+    placeholder,
+)
 
 FAMILIES = ("a1_runtime", "a1_config", "a1_publisher")
 SHARED = ("a1_runtime", "a1_config")
@@ -30,8 +38,28 @@ SECRET_KIND = "secret_value"
 HANDSHAKE_PREFIX = "a1_runtime_handshake_"
 PRINCIPAL_TABLE = "principal_bindings"
 CONFINED_KIND = "deployment_token"
-# Grant leaves that carry key material; each recorded value must hold a placeholder.
-GRANT_SECRET_LEAVES = frozenset({"dsn", "password", "api_key", "signature"})
+# The handshake answer's grant secrets (E-17 (2b)): each recorded value is exactly one
+# placeholder, and for the DSN its password component is.
+SIGNATURE_POINTER = "/body/grant/signature"
+CHECKSUM_POINTER = "/body/grant/payload_checksum"
+DSN_POINTER = "/body/grant/capabilities/postgres/dsn"
+FALKOR_PASSWORD_POINTER = "/body/grant/capabilities/falkordb/password"
+QDRANT_KEY_POINTER = "/body/grant/capabilities/qdrant/api_key"
+GRANT_SECRET_POINTERS = (
+    SIGNATURE_POINTER,
+    CHECKSUM_POINTER,
+    FALKOR_PASSWORD_POINTER,
+    QDRANT_KEY_POINTER,
+)
+# Leaves that carry key material wherever an answer holds them (fact 27).
+KEY_MATERIAL_LEAVES = frozenset(
+    {"managed_api_token", "managed_signing_key", "grant_signing_secret"}
+)
+PLACEHOLDER_SHAPE = re.compile(r"@redacted:[a-z0-9_]+@")
+# A raw dot-separated component left beside a placeholder: a partly redacted compound token.
+COMPONENT_RESIDUE = re.compile(
+    r"[A-Za-z0-9_-]{8,}\.@redacted:[a-z0-9_]+@|@redacted:[a-z0-9_]+@\.[A-Za-z0-9_-]{8,}"
+)
 # A 16-hex value of the confined shape that no run produces, for the writer's refusal.
 SYNTHETIC_CONFINED = "0123456789abcdef"
 UNLISTED_FIELD = "synthetic_unlisted_copy"
@@ -108,6 +136,73 @@ def _leaves(node: Any, key: str = "") -> Iterator[tuple[str, Any]]:
 
 def _adds_principal(case: Mapping[str, Any]) -> bool:
     return any(table == PRINCIPAL_TABLE for table, _ in pilot_family.recorded_rows(case, "added"))
+
+
+def _is_placeholder(value: Any) -> bool:
+    return isinstance(value, str) and PLACEHOLDER_SHAPE.fullmatch(value) is not None
+
+
+def _carries_secret(value: Any) -> bool:
+    """An absent, null or empty field carries no secret (E-17 (2a))."""
+    return value is not None and value != ""
+
+
+def _grant_secret_problems(response: Any) -> list[str]:
+    """Each handshake grant secret that is not exactly one placeholder, by pointer or leaf."""
+    problems = [
+        f"{pointer} is not exactly one placeholder"
+        for pointer in GRANT_SECRET_POINTERS
+        if _carries_secret(value := _pointer(response, pointer)) and not _is_placeholder(value)
+    ]
+    dsn = _pointer(response, DSN_POINTER)
+    if _carries_secret(dsn) and not (
+        isinstance(dsn, str) and _is_placeholder(urlsplit(dsn).password)
+    ):
+        problems.append(f"{DSN_POINTER} holds no placeholder as its password component")
+    problems.extend(
+        f"the leaf {leaf} is not exactly one placeholder"
+        for leaf, value in _leaves(response)
+        if leaf in KEY_MATERIAL_LEAVES and _carries_secret(value) and not _is_placeholder(value)
+    )
+    return problems
+
+
+def _synthetic_handshake_leaks(route: str, fields: list[Mapping[str, Any]]) -> list[str]:
+    """Labels of synthetic grant secrets that survive capture by the declared fields and redaction.
+
+    The answer carries a 64-hex signature and checksum, a DSN password, a FalkorDB password and a
+    compound Qdrant key, each at its grant field and again in an unlisted echo field, so only a
+    registered value (or component) is replaced there. A failure names labels, never values.
+    """
+    components = [secrets.token_hex(8) for _ in range(3)]
+    password = secrets.token_urlsafe(24)
+    values = {
+        "signature": secrets.token_hex(32),
+        "payload_checksum": secrets.token_hex(32),
+        "dsn password": password,
+        "falkordb password": secrets.token_urlsafe(24),
+        "qdrant api_key": ".".join(components),
+    }
+    capabilities = {
+        "postgres": {"mode": "direct", "dsn": f"postgresql://synthetic:{password}@127.0.0.1:1/db"},
+        "falkordb": {"mode": "direct", "password": values["falkordb password"]},
+        "qdrant": {"mode": "direct", "api_key": values["qdrant api_key"]},
+    }
+    grant = {
+        "signature": values["signature"],
+        "payload_checksum": values["payload_checksum"],
+        "capabilities": capabilities,
+    }
+    echo = " ".join([*values.values(), *components])
+    answer = {"status": 200, "headers": {}, "body": {"grant": grant, UNLISTED_FIELD: echo}}
+    registry = SecretRegistry()
+    capture_response_secrets(registry, copy.deepcopy(answer), route=route, fields=fields)
+    text = json.dumps(registry.redact(answer))
+    leaks = [label for label, value in values.items() if value in text]
+    leaks.extend(
+        f"qdrant api_key component {index}" for index, part in enumerate(components) if part in text
+    )
+    return leaks
 
 
 def test_a1_families_in_manifest() -> None:
@@ -205,18 +300,23 @@ def test_a1_bundled_name_scan() -> None:
 
 def test_role_issuers_match_recorded_cases() -> None:
     issuers = {
-        str(name): str(role)
-        for role, names in _policy()["role_issuers"].items()
-        for name in names
-        if str(name).startswith(PREFIX)
+        str(name): str(role) for role, names in _policy()["role_issuers"].items() for name in names
     }
-    assert issuers, "the role_issuers block names no A1 case"
-    cases = {str(c["name"]): c for c in pilot_family.family_cases(*FAMILIES)}
+    assert any(name.startswith(PREFIX) for name in issuers), (
+        "the role_issuers block names no A1 case"
+    )
+    _cases()
+    every = pilot_family.family_cases(*pilot_family.manifest().get("families", {}))
+    cases = {str(c["name"]): c for c in every}
     absent = sorted(set(issuers) - set(cases))
     assert not absent, f"listed role issuers that are not case files: {absent}"
-    issuing = sorted(name for name, case in cases.items() if _adds_principal(case))
-    assert issuing == sorted(issuers), (
-        f"A1 cases that add a principal binding: {issuing}; listed: {sorted(issuers)}"
+    issuing = {name for name, case in cases.items() if _adds_principal(case)}
+    silent = sorted(set(issuers) - issuing)
+    # Ruling N1: an unlisted case may issue the grant mint's role when it presents a grant.
+    unlisted = sorted(n for n in issuing - set(issuers) if not presents_grant(cases[n]))
+    assert not silent and not unlisted, (
+        f"listed cases whose db_delta adds no {PRINCIPAL_TABLE} row: {silent}; "
+        f"unlisted cases that add one: {unlisted}"
     )
 
 
@@ -249,13 +349,14 @@ def test_sentinel_handshake_grant_redacted() -> None:
         for place in places:
             if _pointer(response, place) != confined:
                 wrong.append(f"{name}: {place} is not the placeholder")
-        grant = _pointer(response, "/body/grant")
-        for leaf, value in _leaves(grant):
-            if leaf in GRANT_SECRET_LEAVES and not (
-                isinstance(value, str) and "@redacted:" in value
-            ):
-                wrong.append(f"{name}: grant leaf {leaf} holds no placeholder")
+        wrong.extend(f"{name}: {problem}" for problem in _grant_secret_problems(response))
+        if COMPONENT_RESIDUE.search(json.dumps(case)):
+            wrong.append(f"{name}: a raw dot-separated component stands beside a placeholder")
     assert not wrong, f"handshake answers that are not redacted: {wrong}"
+    request = handshakes[0]["request"]
+    route = f"{request['method']} {request['path']}"
+    leaks = _synthetic_handshake_leaks(route, list(_policy()["RESPONSE_SECRET_FIELDS"]))
+    assert not leaks, f"RESPONSE_SECRET_FIELDS leaves these {route} grant secrets raw: {leaks}"
     hits = pilot_scan.scan_dirs(pilot_family.family_files(cases, ("a1_runtime",)))
     assert not hits, f"a1_runtime files hold refused shapes: {hits}"
     registry = SecretRegistry()
