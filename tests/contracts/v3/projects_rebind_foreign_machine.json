@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "projects_rebind_foreign_machine",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/e006a526-0faa-52f6-8a3f-b669741d65eb/checkouts/21000000-0000-4000-8000-0000000000f9/rebind",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "relative/corpus-dir"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "error": "MachineOwnershipMismatchError",
+        "message": "Project_checkout e006a526-0faa-52f6-8a3f-b669741d65eb belongs to machine 21000000-0000-4000-8000-0000000000f9, not current machine 21000000-0000-4000-8000-000000000002"
+      }
+    }
+  },
+  "mask": []
+}

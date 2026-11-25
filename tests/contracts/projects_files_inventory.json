@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "rows": [
+    {
+      "key": "CLI gobby files",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby files migrate",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects delete",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects list",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects purge",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects rebind",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects refresh-verification",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects rename",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects repair",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "CLI gobby projects show",
+      "owner": "cli",
+      "cases": false,
+      "pointer": "The CLI corpus records this row's stdout, stderr, exit code and deltas"
+    },
+    {
+      "key": "HTTP DELETE /api/chat/attachments/{attachment_id}",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP DELETE /api/projects/{project_id}",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/chat/attachments/limits",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/files/git-diff",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/files/git-status",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/files/image",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/files/projects",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/files/read",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/files/tree",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/files/user-md",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/projects",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/projects/{project_id}",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP GET /api/projects/{project_id}/checkouts",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP PATCH /api/projects/{project_id}",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP POST /api/chat/attachments",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP POST /api/files/write",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP POST /api/projects/init",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP POST /api/projects/{project_id}/checkouts",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP POST /api/projects/{project_id}/purge",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP PUT /api/files/user-md",
+      "owner": "files_hub",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "HTTP PUT /api/projects/{project_id}",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "MCP gobby-hub:list_all_projects",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    },
+    {
+      "key": "MCP stdio gobby:init_project",
+      "owner": "projects",
+      "cases": true,
+      "pointer": null
+    }
+  ],
+  "excluded": [
+    {
+      "key": "HTTP POST /api/nodes/checkouts",
+      "reason": "The node endpoint owner records this row with the node endpoint cases"
+    }
+  ],
+  "additive": [
+    {
+      "surface": "HTTP GET /api/projects/_inventory",
+      "built": false,
+      "evidence": "Not built; once built its native inventory test is the readiness evidence and its native-extension entry lands with it"
+    },
+    {
+      "surface": "HTTP POST /api/nodes/admission",
+      "built": false,
+      "evidence": "Not built; it takes no waiver entry and its native test is the readiness evidence"
+    }
+  ],
+  "divergences": [
+    {
+      "id": "projects.projects-put.cross-store-recovery",
+      "surface": "HTTP PUT /api/projects/{project_id}",
+      "behaviour": "A policy save that raises after project.json was published rolls the row update back but leaves the published file, so the two stores disagree",
+      "lands_in": "the final cut's activation commit"
+    },
+    {
+      "id": "projects.projects-patch.cross-store-recovery",
+      "surface": "HTTP PATCH /api/projects/{project_id}",
+      "behaviour": "A policy save that raises after project.json was published rolls the row update back but leaves the published file, so the two stores disagree",
+      "lands_in": "the final cut's activation commit"
+    },
+    {
+      "id": "projects.projects-put.metadata-refusal",
+      "surface": "HTTP PUT /api/projects/{project_id}",
+      "behaviour": "Malformed or non-object project.json answers 422 and unreadable metadata answers 503, which Python now answers itself, so the recorded refusal is exact and takes no waiver",
+      "lands_in": null
+    },
+    {
+      "id": "projects.projects-patch.metadata-refusal",
+      "surface": "HTTP PATCH /api/projects/{project_id}",
+      "behaviour": "Malformed or non-object project.json answers 422 and unreadable metadata answers 503, which Python now answers itself, so the recorded refusal is exact and takes no waiver",
+      "lands_in": null
+    }
+  ]
+}

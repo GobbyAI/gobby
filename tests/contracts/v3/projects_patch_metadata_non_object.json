@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "projects_patch_metadata_non_object",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP PATCH /api/projects/{project_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/projects/1db3d646-c050-5114-9fc6-b7d8fb0b4bb6",
+    "query": {},
+    "headers": {},
+    "body": {
+      "approval_rules": []
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        ".gobby/project.json": "[]\n"
+      }
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Project metadata is invalid"
+    }
+  },
+  "mask": []
+}

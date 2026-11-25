@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "projects_rebind_relative_root",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/e0d6fb31-f703-5092-a9b6-224020b8942a/checkouts/21000000-0000-4000-8000-000000000002/rebind",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "relative/corpus-dir"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "error": "InvalidCheckoutRootError",
+        "message": "checkout root 'relative/corpus-dir' is not a platform-local normalized absolute path"
+      }
+    }
+  },
+  "mask": []
+}

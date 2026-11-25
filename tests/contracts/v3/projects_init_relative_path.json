@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "projects_init_relative_path",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP POST /api/projects/init",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/init",
+    "query": {},
+    "headers": {},
+    "body": {
+      "path": "relative/corpus-dir"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "error": "InvalidCheckoutRootError",
+        "message": "checkout root 'relative/corpus-dir' is not a platform-local normalized absolute path"
+      }
+    }
+  },
+  "mask": []
+}

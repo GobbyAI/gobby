@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "projects_get_detail",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP GET /api/projects/{project_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects/c6522c07-1184-59af-9b0a-c46465820aad",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "c6522c07-1184-59af-9b0a-c46465820aad",
+      "name": "projects_get_detail",
+      "created_at": "@ts:1@",
+      "updated_at": "@ts:1@",
+      "display_name": "projects_get_detail",
+      "session_count": 0,
+      "open_task_count": 0,
+      "last_activity_at": null,
+      "checkout": {
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "root_path": "@checkout@"
+      },
+      "approval_rules": [],
+      "validation_detection": null
+    }
+  },
+  "normalizers": {
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "cases": {
+    "HTTP GET /api/projects": [
+      "projects_list_default",
+      "projects_list_foreign_machine",
+      "projects_list_local_machine",
+      "projects_list_malformed_metadata",
+      "projects_list_none"
+    ],
+    "HTTP POST /api/projects/init": [
+      "projects_init_existing_marker",
+      "projects_init_missing_path",
+      "projects_init_none",
+      "projects_init_relative_path"
+    ],
+    "HTTP GET /api/projects/{project_id}": [
+      "projects_get_detail",
+      "projects_get_detail_malformed_metadata",
+      "projects_get_none",
+      "projects_get_soft_deleted",
+      "projects_get_unknown"
+    ],
+    "HTTP GET /api/projects/{project_id}/checkouts": [
+      "projects_checkouts_get",
+      "projects_checkouts_get_no_checkout",
+      "projects_checkouts_get_none",
+      "projects_checkouts_get_unknown"
+    ],
+    "HTTP POST /api/projects/{project_id}/checkouts": [
+      "projects_register_new_checkout",
+      "projects_register_none",
+      "projects_register_relative_root",
+      "projects_register_same_root",
+      "projects_register_soft_deleted",
+      "projects_register_unknown"
+    ],
+    "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind": [
+      "projects_rebind_foreign_machine",
+      "projects_rebind_none",
+      "projects_rebind_relative_root",
+      "projects_rebind_same_root",
+      "projects_rebind_unknown"
+    ],
+    "HTTP PUT /api/projects/{project_id}": [
+      "projects_put_approval_rules",
+      "projects_put_duplicate_name",
+      "projects_put_empty_body",
+      "projects_put_metadata_malformed",
+      "projects_put_metadata_non_object",
+      "projects_put_name_null",
+      "projects_put_none",
+      "projects_put_rename",
+      "projects_put_soft_deleted",
+      "projects_put_unknown",
+      "projects_put_validation_invalid"
+    ],
+    "HTTP PATCH /api/projects/{project_id}": [
+      "projects_patch_metadata_malformed",
+      "projects_patch_metadata_non_object",
+      "projects_patch_none",
+      "projects_patch_rename",
+      "projects_patch_rename_malformed_metadata",
+      "projects_patch_unknown"
+    ],
+    "HTTP DELETE /api/projects/{project_id}": [
+      "projects_delete_none",
+      "projects_delete_ok",
+      "projects_delete_protected",
+      "projects_delete_soft_deleted",
+      "projects_delete_unknown"
+    ],
+    "HTTP POST /api/projects/{project_id}/purge": [
+      "projects_purge_live",
+      "projects_purge_none",
+      "projects_purge_protected",
+      "projects_purge_unknown"
+    ],
+    "MCP gobby-hub:list_all_projects": [
+      "projects_hub_list_all_default",
+      "projects_hub_list_all_include_system",
+      "projects_hub_list_all_unknown_argument"
+    ],
+    "MCP stdio gobby:init_project": [
+      "projects_stdio_init_project",
+      "projects_stdio_init_project_named"
+    ]
+  }
+}

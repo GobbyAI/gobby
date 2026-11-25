@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "projects_list_none",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP GET /api/projects",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

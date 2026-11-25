@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "projects_hub_list_all_unknown_argument",
+  "kind": "mcp",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "MCP gobby-hub:list_all_projects",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_all_projects",
+    "arguments": {
+      "synthetic_unknown": true
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_unknown'. Valid parameters: ['include_system']\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_unknown'. Valid parameters: ['include_system']"
+    ],
+    "server_name": "gobby-hub",
+    "tool_name": "list_all_projects",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "include_system": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

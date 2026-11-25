@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "projects_delete_protected",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP DELETE /api/projects/{project_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/projects/00000000-0000-0000-0000-000000000002",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Cannot delete protected project '_global'"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_validation_invalid",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/251ca470-b0dd-59fb-af47-bbd0b75ce925",
+    "query": {},
+    "headers": {},
+    "body": {
+      "validation_detection": {
+        "synthetic_unknown_field": 1
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "1 validation error for ValidationDetectionConfig\nsynthetic_unknown_field\n  Extra inputs are not permitted [type=extra_forbidden, input_value=1, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.12/v/extra_forbidden"
+    }
+  },
+  "mask": []
+}

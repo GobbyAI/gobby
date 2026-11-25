@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "projects_stdio_init_project_named",
+  "kind": "mcp",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "MCP stdio gobby:init_project",
+  "invocation": {
+    "transport": "stdio",
+    "server": "gobby",
+    "tool": "init_project",
+    "arguments": {
+      "name": "projects-stdio",
+      "project_path": "relative/corpus-dir"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": false,\n  \"error\": \"Project initialization requires CLI access. Use 'gobby init' command instead.\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": false,
+        "error": "Project initialization requires CLI access. Use 'gobby init' command instead."
+      }
+    }
+  },
+  "mask": []
+}

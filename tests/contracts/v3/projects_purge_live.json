@@ -1,0 +1,103 @@
+{
+  "schema_version": 3,
+  "name": "projects_purge_live",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP POST /api/projects/{project_id}/purge",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/62b33e90-d8f2-5aec-80dc-33bba6f470c6/purge",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "project_id": "62b33e90-d8f2-5aec-80dc-33bba6f470c6",
+        "status": "failed",
+        "message": "{\"error\":\"unauthorized\",\"message\":\"daemon rejected the credential: project is not admitted\"}"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "deleted_at",
+        "updated_at"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "62b33e90-d8f2-5aec-80dc-33bba6f470c6"
+            },
+            "column": "deleted_at",
+            "before": null,
+            "after": "@mask@"
+          },
+          {
+            "key": {
+              "id": "62b33e90-d8f2-5aec-80dc-33bba6f470c6"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    },
+    {
+      "table": "project_checkouts",
+      "key": [
+        "project_id",
+        "machine_id"
+      ],
+      "columns": [
+        "project_id",
+        "machine_id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "project_id": "62b33e90-d8f2-5aec-80dc-33bba6f470c6",
+            "machine_id": "21000000-0000-4000-8000-000000000002"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after"
+  ]
+}

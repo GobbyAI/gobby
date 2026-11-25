@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "projects_stdio_init_project",
+  "kind": "mcp",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "MCP stdio gobby:init_project",
+  "invocation": {
+    "transport": "stdio",
+    "server": "gobby",
+    "tool": "init_project",
+    "arguments": {}
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "Error executing tool init_project: 1 validation error for init_projectArguments\nname\n  Field required [type=missing, input_value={}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.12/v/missing",
+          "type": "text"
+        }
+      ],
+      "isError": true
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "projects_purge_protected",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP POST /api/projects/{project_id}/purge",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/00000000-0000-0000-0000-000000000002/purge",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "project_id": "00000000-0000-0000-0000-000000000002",
+        "status": "protected",
+        "message": "Project '_global' is protected"
+      }
+    }
+  },
+  "mask": []
+}

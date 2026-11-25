@@ -519,6 +519,7 @@ def _run_case(
     timestamps the window ranks; its request then resolves against what they produced.
     """
     from tests.contracts.recorder_v3_case import prepare_case, resolve_step
+    from tests.contracts.recorder_v3_seeds import response_paths_as_placeholders
 
     kind = corpus_v3.case_kind(case)
     seed = case.get("seed", [])
@@ -592,7 +593,7 @@ def _run_case(
             def deliver(sent: Mapping[str, Any]) -> Any:
                 if context is None:
                     return _send(kind, sent, client, daemon, operator=operator, scratch=scratch)
-                return _send(
+                answer = _send(
                     kind,
                     prepared.sent,
                     client,
@@ -600,6 +601,12 @@ def _run_case(
                     operator=operator,
                     scratch=scratch,
                     context=context,
+                )
+                # Only a case with a seeded checkout writes the run's own paths as placeholders.
+                if prepared.seeded.checkout is None:
+                    return answer
+                return response_paths_as_placeholders(
+                    answer, seeded=prepared.seeded, run_root=daemon.home.parent
                 )
 
             sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)

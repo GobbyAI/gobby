@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "projects_hub_list_all_default",
+  "kind": "mcp",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "MCP gobby-hub:list_all_projects",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_all_projects",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "project_count": 2,
+      "projects": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000e2e",
+          "name": "E2E Test Project",
+          "task_count": 0,
+          "session_count": 0
+        },
+        {
+          "project_id": "450ed9f4-e89c-550f-9ab4-fc3c5dd36e1b",
+          "name": "projects_hub_list_all_default",
+          "task_count": 0,
+          "session_count": 0
+        }
+      ]
+    }
+  },
+  "mask": []
+}

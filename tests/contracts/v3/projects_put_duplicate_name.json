@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_duplicate_name",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/581318b3-16b5-5fa8-bfc4-3735aa75f594",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "projects_put_duplicate_name-other"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "other"
+      }
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "error",
+      "message": "Internal server error",
+      "error_logged": true
+    }
+  },
+  "mask": []
+}

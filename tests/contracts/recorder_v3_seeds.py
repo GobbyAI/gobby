@@ -9,6 +9,7 @@ cluster-wide. Templates name principals by label and the send path resolves the 
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import uuid
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from tests.contracts.recorder_v3_redact import RUN_PLACEHOLDER
 from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
@@ -336,7 +338,11 @@ CHECKOUT_PLACEHOLDER = "@checkout@"
 _PLACEHOLDER = re.compile(
     r"@(run_id|session_id|user_id):([a-z][a-z0-9_]*)@|@fail_once_key@|"
     + re.escape(RUN_PASSWORD_PLACEHOLDER)
+    + "|"
+    + re.escape(CHECKOUT_PLACEHOLDER)
 )
+# A path form ends where the next character could not continue its last path component.
+_PATH_END = r"(?![\w.-])"
 
 
 def resolve_placeholders(
@@ -346,11 +352,17 @@ def resolve_placeholders(
     ``@fail_once_key@`` in a copy.
 
     ``password`` is the run user's password, which ``RUN_PASSWORD_PLACEHOLDER`` resolves to.
+    ``CHECKOUT_PLACEHOLDER`` resolves to the seeded checkout's root, and a case that seeds no
+    checkout is refused.
     """
 
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":
             return case_name
+        if match.group(0) == CHECKOUT_PLACEHOLDER:
+            if seeded.checkout is None:
+                raise SeedError(f"{case_name}: the case seeds no checkout to send")
+            return str(seeded.checkout)
         if match.group(0) == RUN_PASSWORD_PLACEHOLDER:
             if not password:
                 raise SeedError(f"{case_name}: the run has no user password to send")
@@ -389,4 +401,22 @@ def response_paths_as_placeholders(value: Any, *, seeded: SeededCase, run_root: 
     The seeded checkout's root becomes ``CHECKOUT_PLACEHOLDER`` and the run root becomes the
     run placeholder, longest first, in the given and the symlink-resolved form of each.
     """
-    return value
+    forms: dict[str, str] = {}
+    roots = ((run_root, RUN_PLACEHOLDER), (seeded.checkout, CHECKOUT_PLACEHOLDER))
+    for root, placeholder in roots:
+        if root is not None:
+            for form in (str(root), os.path.realpath(root)):
+                forms[form] = placeholder
+    ordered = sorted(forms, key=len, reverse=True)
+    pattern = re.compile("(?:" + "|".join(map(re.escape, ordered)) + ")" + _PATH_END)
+
+    def rewrite(node: Any) -> Any:
+        if isinstance(node, str):
+            return pattern.sub(lambda match: forms[match.group(0)], node)
+        if isinstance(node, Mapping):
+            return {key: rewrite(item) for key, item in node.items()}
+        if isinstance(node, list):
+            return [rewrite(item) for item in node]
+        return node
+
+    return rewrite(value)
