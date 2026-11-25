@@ -120,6 +120,11 @@ fn seed(client: &mut postgres::Client, skip_readiness: bool) -> Result<()> {
     Ok(())
 }
 
+/// Python's body for a path no route claims (Starlette's default 404).
+fn not_found() -> Value {
+    serde_json::json!({"detail": "Not Found"})
+}
+
 fn id(text: &str) -> Uuid {
     Uuid::parse_str(text).expect("a fixture id parses")
 }
@@ -321,8 +326,8 @@ fn assert_refused(port: u16, path: &str, reason: &str, stderr: &str) {
 }
 
 /// Asserts that an admitted boot runs no worker: the native row answers done, gobby start's poll
-/// passes, no backend child is spawned while the lease is held, and a proxied row answers the
-/// down 503 that names the backend target.
+/// passes, no backend child is spawned while the lease is held, and a row no family claims answers
+/// Python's 404.
 fn assert_admitted_without_a_worker(
     root: &FixtureRoot,
     port: u16,
@@ -371,15 +376,10 @@ fn assert_admitted_without_a_worker(
         1,
         "the lease's row is held"
     );
-    let target = format!("127.0.0.1:{}", root.ports.http_backend());
-    let down = serde_json::json!({
-        "status": "unavailable",
-        "backend": {"state": "down", "target": target},
-    });
     assert_eq!(
         tasks,
-        Some((503, down)),
-        "a proxied row answers the down 503"
+        Some((404, not_found())),
+        "a row no family claims answers Python's 404"
     );
     Ok(())
 }
@@ -1035,22 +1035,18 @@ fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()
         .and_then(|bootstrap| bootstrap.api_key)
         .expect("the boot adopted a local API key into the bootstrap");
     let authorization = format!("Authorization: Bearer {key}\r\n");
-    let down = serde_json::json!({
-        "status": "unavailable",
-        "backend": {"state": "down", "target": target.to_string()},
-    });
 
     assert_eq!(
         send_get(root.ports.http, "/api/tasks", &authorization),
-        Some((503, down.clone())),
-        "an authenticated proxied row answers the down 503 without dialing\nfixture stderr:\n{}",
+        Some((404, not_found())),
+        "an authenticated unclaimed row answers Python's 404 without dialing\nfixture stderr:\n{}",
         boot.stderr()
     );
     let upgrade = format!("{authorization}{UPGRADE_HEADERS}");
     assert_eq!(
         send_get(root.ports.http, "/api/upgrade-probe", &upgrade),
-        Some((503, down)),
-        "an authenticated upgrade answers the down 503 without dialing"
+        Some((404, not_found())),
+        "an authenticated unclaimed upgrade answers Python's 404 without dialing"
     );
     for port in [root.ports.http, root.ports.websocket] {
         let _ = send_get(port, "/ws", &upgrade);
@@ -1062,4 +1058,250 @@ fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()
     );
     runtime.block_on(assert_never_dialed(&dialed, Duration::from_secs(1)));
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
+}
+
+/// The no-worker front door in process, against a recording stand-in for the backend target: a
+/// request no family claims answers Python's 404 where the worker form proxies it.
+mod in_process {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use bytes::Bytes;
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_daemon::front_door::auth::AuthState;
+    use gobby_daemon::front_door::health::BackendState;
+    use gobby_daemon::front_door::proxy::{self, ProxyClient};
+    use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+    use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+    use gobby_daemon::startup::StartForm;
+    use http_body_util::BodyExt;
+    use hyper::{HeaderMap, Request, StatusCode};
+    use serde_json::Value;
+
+    use super::super::common::{assert_never_dialed, recording_listener};
+    use super::not_found;
+
+    /// A path no family's prefix covers.
+    const UNCLAIMED: &str = "/api/tasks";
+    /// A path under the native health family's prefix that its router does not route.
+    const UNDER_PREFIX: &str = "/api/health/unrouted-probe";
+    /// A WebSocket upgrade path no family claims.
+    const UPGRADE: &str = "/api/upgrade-probe";
+    /// The message `not_found` logs.
+    const NO_ROUTE: &str = "no route claims this request";
+
+    /// A recording stand-in for the backend target, and its dial count.
+    async fn stub_backend() -> (SocketAddr, Arc<AtomicUsize>) {
+        recording_listener("127.0.0.1:0".parse().expect("an ephemeral address")).await
+    }
+
+    /// A door on `target` whose health family is native, with `client`'s start form.
+    fn door(target: SocketAddr, client: ProxyClient) -> FrontDoor {
+        let auth = AuthState::new("boot-secret".into(), None, Default::default()).expect("auth");
+        let mut state = FrontDoorState::new(target, BackendState::Down, Arc::new(auth));
+        state.client = client;
+        let routes = BTreeMap::from([("health".to_owned(), RouteBackend::Native)]);
+        let table = RouteTable::new(FAMILIES, &routes, &state);
+        FrontDoor::new(state, table)
+    }
+
+    /// A GET of `path`, asking to upgrade to WebSocket when `upgrade`, with `authorization`.
+    fn request(path: &str, upgrade: bool, authorization: Option<&str>) -> Request<Body> {
+        let mut request = Request::get(path);
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        if upgrade {
+            request = request
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("sec-websocket-key", "AAAAAAAAAAAAAAAAAAAAAA==")
+                .header("sec-websocket-version", "13");
+        }
+        request.body(Body::empty()).expect("request")
+    }
+
+    /// The status, headers and collected body `door` answers `request` with.
+    async fn answer(door: &FrontDoor, request: Request<Body>) -> (StatusCode, HeaderMap, Bytes) {
+        let response = door
+            .handle(request, "127.0.0.1:1234".parse().expect("peer"), false)
+            .await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, headers, body)
+    }
+
+    /// Asserts that `door` answers `request` with Python's 404: JSON, no `Retry-After`.
+    async fn assert_not_found(door: &FrontDoor, request: Request<Body>, what: &str) {
+        let (status, headers, body) = answer(door, request).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{what} answers 404; it answered {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        let body: Value = serde_json::from_slice(&body).expect("a JSON body");
+        assert_eq!(body, not_found(), "{what} answers Python's body");
+        assert_eq!(
+            headers.get("content-type").map(|value| value.as_bytes()),
+            Some(b"application/json".as_slice()),
+            "{what} answers JSON"
+        );
+        assert!(
+            headers.get("retry-after").is_none(),
+            "{what} carries no Retry-After"
+        );
+    }
+
+    /// Every log record of this process, each its level, target and fields.
+    fn logs() -> &'static Mutex<Vec<String>> {
+        static LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        LOGS.get_or_init(|| {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let subscriber = tracing_subscriber::Registry::default().with(Capture);
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            Mutex::default()
+        })
+    }
+
+    fn captured() -> Vec<String> {
+        logs()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    struct Capture;
+
+    #[derive(Default)]
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            logs()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!(
+                    "{} {}{}",
+                    event.metadata().level(),
+                    event.metadata().target(),
+                    fields.0
+                ));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_worker_unclaimed_path_answers_404_with_log_ui_off() {
+        let _ = logs();
+        let (target, dialed) = stub_backend().await;
+        let door = door(target, proxy::client_for(StartForm::NoWorker));
+
+        let (status, _, _) =
+            answer(&door, request(UNCLAIMED, false, Some("Bearer not-a-key"))).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a bad key answers 401 before any 404"
+        );
+        assert_not_found(
+            &door,
+            request(&format!("{UNCLAIMED}?token=query-secret"), false, None),
+            UNCLAIMED,
+        )
+        .await;
+
+        let records = captured();
+        let line = records
+            .iter()
+            .find(|record| record.contains(NO_ROUTE))
+            .unwrap_or_else(|| panic!("the 404 is logged: {records:?}"));
+        assert!(
+            line.starts_with("INFO gobby.daemon "),
+            "the record is an info on the daemon target: {line}"
+        );
+        assert!(line.contains(" method=GET"), "the method is logged: {line}");
+        assert!(
+            line.contains(&format!(" path={UNCLAIMED}")),
+            "the path is logged: {line}"
+        );
+        assert!(
+            !line.contains("query-secret") && !line.contains("token="),
+            "the query is never logged: {line}"
+        );
+        assert_never_dialed(&dialed, Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn no_worker_unclaimed_under_prefix_answers_404_ui_off() {
+        let (target, dialed) = stub_backend().await;
+        let door = door(target, proxy::client_for(StartForm::NoWorker));
+
+        assert_not_found(&door, request(UNDER_PREFIX, false, None), UNDER_PREFIX).await;
+        assert_never_dialed(&dialed, Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn no_worker_upgrade_answers_404() {
+        let (target, dialed) = stub_backend().await;
+        let door = door(target, proxy::client_for(StartForm::NoWorker));
+
+        assert_not_found(&door, request(UPGRADE, true, None), UPGRADE).await;
+        assert_never_dialed(&dialed, Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn no_request_reaches_stub_backend() {
+        let (target, dialed) = stub_backend().await;
+        let door = door(target, proxy::client_for(StartForm::NoWorker));
+
+        for (path, upgrade) in [(UNCLAIMED, false), (UNDER_PREFIX, false), (UPGRADE, true)] {
+            assert_not_found(&door, request(path, upgrade, None), path).await;
+        }
+        assert_never_dialed(&dialed, Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn worker_form_still_proxies() {
+        let (target, dialed) = stub_backend().await;
+        let door = door(target, proxy::client());
+
+        for (index, (path, upgrade)) in [(UNCLAIMED, false), (UNDER_PREFIX, false), (UPGRADE, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let (status, _, body) = answer(&door, request(path, upgrade, None)).await;
+            assert_eq!(
+                (status, body.as_ref()),
+                (StatusCode::OK, b"recorded".as_slice()),
+                "{path} answers the backend target's answer"
+            );
+            assert_eq!(
+                dialed.load(Ordering::SeqCst),
+                index + 1,
+                "{path} dialed the backend target"
+            );
+        }
+    }
 }

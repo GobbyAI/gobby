@@ -6,7 +6,7 @@
 //! bootstrap `front_door.routes` map picks a [`RouteBackend`] per family, read once at
 //! start, and a family absent from it takes its `default_backend`. Paths no family
 //! claims, requests a family's `claims` declines, and every upgrade stay on the hyper
-//! proxy.
+//! proxy in the worker form; the no-worker form answers them Python's 404.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,7 +144,7 @@ impl RouteTable {
     /// Serve one non-upgrade request.
     pub async fn dispatch(&self, state: &FrontDoorState, request: Request) -> Response<Body> {
         let Some(entry) = self.lookup(request.uri().path()) else {
-            return proxy::forward(state, request).await;
+            return unclaimed(state, request).await;
         };
         if entry.backend == RouteBackend::Proxy {
             return proxy::forward(state, request).await;
@@ -156,7 +156,7 @@ impl RouteTable {
         match (entry.backend, claimed) {
             (RouteBackend::Native, true) => call(&entry.router, request).await,
             (RouteBackend::Compare, true) => compare(entry, state, request).await,
-            _ => proxy::forward(state, request).await,
+            _ => unclaimed(state, request).await,
         }
     }
 
@@ -257,7 +257,17 @@ fn claims(prefix: &str, path: &str) -> bool {
 }
 
 async fn proxy_fallback(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
-    proxy::forward(&state, request).await
+    unclaimed(&state, request).await
+}
+
+/// A request no route claims: the worker form proxies it, and the no-worker form, which has
+/// no backend to dial, answers Python's 404.
+async fn unclaimed(state: &FrontDoorState, request: Request) -> Response<Body> {
+    if state.client.forwards() {
+        proxy::forward(state, request).await
+    } else {
+        super::health::not_found(&request)
+    }
 }
 
 async fn call(router: &Router, request: Request) -> Response<Body> {
