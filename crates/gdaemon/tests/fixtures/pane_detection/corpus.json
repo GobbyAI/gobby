@@ -2682,6 +2682,16 @@
       }
     },
     {
+      "id": "codex.composer.wrapped_status_fails_closed",
+      "provider": "codex",
+      "detector": "idle.composer",
+      "pane": "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·\n  weekly 97% left · Main [default]\n  ← for agents · ? for shortcuts",
+      "expect": {
+        "state": "draft",
+        "line": null
+      }
+    },
+    {
       "id": "droid.composer.reverse_cursor_placeholder",
       "provider": "droid",
       "detector": "idle.composer",
