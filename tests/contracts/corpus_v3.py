@@ -33,6 +33,9 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
 CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
+# The run home directories a files_home_write capture may snapshot; a match without a root names
+# the first.
+HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
 FIELD_NORMALIZERS = frozenset(
     {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
 )
@@ -42,6 +45,8 @@ UNORDERED = "unordered"
 MCP_TRANSPORTS = frozenset({"http", "stdio", "rest"})
 TARGETS = frozenset({"front_door", "backend"})
 GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
+# The REST tool route, the one path on which an http seed step may expect a tool failure.
+REST_TOOL_SEED_PREFIX = "/api/mcp/"
 TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded", "debt", "scope"})
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
@@ -331,6 +336,8 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
     elif name == "seed":
         if not isinstance(value, list) or not all(_is_seed_step(step) for step in value):
             raise CorpusError(f"{file_name}: each seed step is one http or sql object")
+        for step in value:
+            _check_seed_expect(step, file_name)
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
@@ -341,6 +348,19 @@ def _is_seed_step(step: Any) -> bool:
     if "git" in step:
         return set(step) <= GIT_STEP_KEYS
     return len(step) == 1 and next(iter(step)) in SEED_KINDS
+
+
+def _check_seed_expect(step: Mapping[str, Any], file_name: str) -> None:
+    """An http seed step's ``expect`` is ``tool_failure``, and only on the REST tool route."""
+    http = step.get("http")
+    if not isinstance(http, Mapping) or "expect" not in http:
+        return
+    if http["expect"] != "tool_failure":
+        raise CorpusError(f"{file_name}: a seed step's expect must be 'tool_failure'")
+    if not str(http.get("path", "")).startswith(REST_TOOL_SEED_PREFIX):
+        raise CorpusError(
+            f"{file_name}: a seed step's expect applies only under {REST_TOOL_SEED_PREFIX}"
+        )
 
 
 def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[str, Any]) -> None:
@@ -650,6 +670,13 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         named = isinstance(hosts, list) and all(isinstance(host, str) and host for host in hosts)
         if not named or not hosts:
             raise CorpusError(f"{file_name}: a provider_edge side effect needs a hosts list")
+    if effect["channel"] == "files_home_write":
+        root = effect["match"].get("root", HOME_CAPTURE_ROOTS[0])
+        if root not in HOME_CAPTURE_ROOTS:
+            raise CorpusError(f"{file_name}: a files_home_write capture names an unknown root")
+        glob = effect["match"].get("glob")
+        if not isinstance(glob, str) or not glob:
+            raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
 
 
 def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> None:

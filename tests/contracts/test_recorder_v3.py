@@ -811,6 +811,48 @@ def test_rest_seed_step_refuses_a_success_false_answer() -> None:
         )
 
 
+EXPECTED_FAILURE_STEP = {
+    "method": "POST",
+    "path": "/api/mcp/synthetic-fixture/tools/fail_first",
+    "credential": "none",
+    "body": {"key": "synthetic-key"},
+    "expect": "tool_failure",
+}
+TOOL_FAILURE_BODY = {"success": False, "error": "Error executing tool fail_first: failed once"}
+
+
+def _seed_refusal(client: httpx.Client, step: Mapping[str, Any]) -> str | None:
+    """The refusal ``send_seed_http`` raises for ``step``, or None when the seed is accepted."""
+    try:
+        recorder_v3.send_seed_http(client, step, operator={})
+    except recorder_v3.RecorderError as error:
+        return str(error)
+    return None
+
+
+@pytest.mark.unit
+def test_rest_seed_step_that_expects_a_tool_failure_accepts_the_failure() -> None:
+    seen: list[httpx.Request] = []
+    refusal = _seed_refusal(_client(200, TOOL_FAILURE_BODY, seen), EXPECTED_FAILURE_STEP)
+    assert refusal is None, f"a seed that expects a tool failure refuses the failure: {refusal}"
+    assert json.loads(seen[0].content) == {"key": "synthetic-key"}, "the seed sent another body"
+
+
+@pytest.mark.unit
+def test_rest_seed_step_that_expects_a_tool_failure_refuses_a_success() -> None:
+    succeeded = _seed_refusal(_client(200, {"success": True}), EXPECTED_FAILURE_STEP)
+    assert succeeded is not None, "a seed that expects a tool failure accepts a success"
+    errored = _seed_refusal(_client(500, {"detail": "boom"}), EXPECTED_FAILURE_STEP)
+    assert errored is not None, "a seed that expects a tool failure accepts an HTTP 500"
+
+
+@pytest.mark.unit
+def test_seed_step_off_the_rest_tool_route_refuses_an_expected_tool_failure() -> None:
+    step = {**EXPECTED_FAILURE_STEP, "path": "/api/comms/send"}
+    refusal = _seed_refusal(_client(200, TOOL_FAILURE_BODY), step)
+    assert refusal is not None, "a seed off the REST tool route accepts an expected tool failure"
+
+
 @pytest.mark.unit
 def test_mcp_rest_sender_requires_http_200() -> None:
     invocation = {

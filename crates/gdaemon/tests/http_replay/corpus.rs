@@ -16,7 +16,9 @@ use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
-use super::corpus_pilot::{check_pilot_keys, is_known_credential, is_seed_step, target_of};
+use super::corpus_pilot::{
+    check_pilot_keys, check_seed_expect, is_known_credential, is_seed_step, target_of,
+};
 use super::normalize::parse_unordered;
 
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
@@ -294,6 +296,9 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
             .ok_or_else(|| shape(case, "each seed step is one http or sql object"))?;
         if !steps.iter().all(is_seed_step) {
             return Err(shape(case, "each seed step is one http or sql object"));
+        }
+        for step in steps {
+            check_seed_expect(step).map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {

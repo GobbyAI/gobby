@@ -156,12 +156,15 @@ def send_seed_http(
 
     Every seed answers HTTP 200, or 201 for a create. A seed on the REST tool route must also
     answer a JSON body whose ``success`` is true, because that route answers a tool-level failure
-    with HTTP 200 as well. With a recipe ``context`` the step's credential sends its recipe's
-    headers, then the step's own headers.
+    with HTTP 200 as well. A REST tool seed that declares ``expect: tool_failure`` must instead
+    answer HTTP 200 with ``success`` false, and the key is refused on any other path. With a
+    recipe ``context`` the step's credential sends its recipe's headers, then the step's own
+    headers.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
     path = step["path"]
+    expects_failure = _expects_tool_failure(step)
     with declared_step(client, step["method"], path, step["credential"]):
         headers = case_headers(
             str(step["credential"]),
@@ -173,6 +176,10 @@ def send_seed_http(
         response = client.request(
             step["method"], path, headers=headers, params=step.get("query"), json=step.get("body")
         )
+    if expects_failure and response.status_code != 200:
+        raise RecorderError(
+            f"seed {path} expected a tool failure and answered HTTP {response.status_code}"
+        )
     if response.status_code not in (200, 201):
         raise RecorderError(f"seed {path} answered {response.status_code}")
     if not path.startswith(REST_TOOL_PREFIX):
@@ -181,8 +188,25 @@ def send_seed_http(
         body = response.json()
     except ValueError as error:
         raise RecorderError(f"seed {path} answered no JSON body") from error
-    if not (isinstance(body, dict) and body.get("success") is True):
+    reported = body.get("success") if isinstance(body, dict) else None
+    if expects_failure and reported is not False:
+        raise RecorderError(f"seed {path} expected a tool failure and answered: {body!r}")
+    if not expects_failure and reported is not True:
         raise RecorderError(f"seed {path} did not report success: {body!r}")
+
+
+def _expects_tool_failure(step: Mapping[str, Any]) -> bool:
+    """Whether ``step`` declares an expected tool failure, refusing the key where it cannot apply.
+
+    The key is checked before the step is sent, so a refused declaration sends nothing.
+    """
+    if "expect" not in step:
+        return False
+    if step["expect"] != "tool_failure":
+        raise RecorderError(f"seed {step['path']}: expect must be 'tool_failure'")
+    if not str(step["path"]).startswith(REST_TOOL_PREFIX):
+        raise RecorderError(f"seed {step['path']}: expect applies only under {REST_TOOL_PREFIX}")
+    return True
 
 
 def send_mcp_rest(
