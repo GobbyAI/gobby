@@ -17,20 +17,41 @@ case's argv (``@root:home@`` and ``@root:cwd@`` to the family sandbox's home and
 - the mode's own rules hold: ``external_argv`` says whether the case must, may or must not
   declare an ``external_argv`` side effect, and ``help_flag`` requires ``--help`` in the argv.
 
-The policy lives in cli_send_policy.json beside this module. Family commits add rows to it.
+An argument that still holds a run placeholder after expansion names one the policy does not
+declare, and is refused. The policy lives in cli_send_policy.json beside this module. Family
+commits add rows to it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import json
+import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
+from tests.contracts.corpus_v3 import _KEY_PATTERNS
 from tests.contracts.pilot_policy import SendRefusedError
 
 POLICY_PATH = Path(__file__).resolve().parent / "cli_send_policy.json"
 MODE_KEY = "sandbox"
+POLICY_KEYS = frozenset(
+    {"default_mode", "modes", "placeholders", "reserved_ports", "url_schemes", "rows"}
+)
+EXTERNAL_ARGV_RULES = frozenset({"required", "optional", "forbidden"})
+# Each mode gives exactly these rules: external_argv is one of EXTERNAL_ARGV_RULES, and the
+# other two are booleans.
+MODE_RULES = ("external_argv", "database_url_argv", "help_flag")
+# The run values a placeholder may expand to. The sandbox root is never one: it holds the stub
+# directory and the stubs' capture file, which no case argv may name.
+PLACEHOLDER_VALUES = frozenset({"home", "cwd", "database_url"})
+URL_SCHEME_RULES = frozenset({"loopback", "run_database"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+PLACEHOLDER_PATTERN = re.compile(r"@[a-z_]+:[a-z_]+@")
+# Raises CliSendRefusedError naming the case and the reason.
+Refuse = Callable[[str], NoReturn]
 
 
 class CliSendPolicyError(ValueError):
@@ -49,21 +70,129 @@ class CliSend:
     mode: str
 
 
+def _check_policy(policy: Any) -> dict[str, Any]:
+    """``policy`` once its shape is proven, else CliSendPolicyError naming the first fault."""
+    if not isinstance(policy, dict) or set(policy) != POLICY_KEYS:
+        keys = sorted(policy) if isinstance(policy, dict) else type(policy).__name__
+        raise CliSendPolicyError(f"the CLI send policy keys {keys} are not {sorted(POLICY_KEYS)}")
+    modes = policy["modes"]
+    if not isinstance(modes, dict) or not modes:
+        raise CliSendPolicyError("the CLI send policy defines no modes")
+    for mode, rules in modes.items():
+        if not isinstance(rules, dict) or set(rules) != set(MODE_RULES):
+            raise CliSendPolicyError(f"mode {mode!r} does not give exactly {sorted(MODE_RULES)}")
+        if rules["external_argv"] not in EXTERNAL_ARGV_RULES:
+            raise CliSendPolicyError(
+                f"mode {mode!r} rule external_argv is {rules['external_argv']!r}"
+            )
+        for rule in MODE_RULES[1:]:
+            if not isinstance(rules[rule], bool):
+                raise CliSendPolicyError(f"mode {mode!r} rule {rule} is {rules[rule]!r}")
+    if policy["default_mode"] not in modes:
+        raise CliSendPolicyError(f"the default mode {policy['default_mode']!r} is not defined")
+    placeholders = policy["placeholders"]
+    if not isinstance(placeholders, dict) or not all(
+        isinstance(name, str)
+        and PLACEHOLDER_PATTERN.fullmatch(name)
+        and value in PLACEHOLDER_VALUES
+        for name, value in placeholders.items()
+    ):
+        raise CliSendPolicyError(f"the placeholders {placeholders!r} name an unknown run value")
+    ports = policy["reserved_ports"]
+    if not isinstance(ports, list) or not all(
+        isinstance(port, int) and not isinstance(port, bool) for port in ports
+    ):
+        raise CliSendPolicyError(f"the reserved ports {ports!r} are not a port list")
+    schemes = policy["url_schemes"]
+    if not isinstance(schemes, dict) or not all(
+        isinstance(scheme, str) and rule in URL_SCHEME_RULES for scheme, rule in schemes.items()
+    ):
+        raise CliSendPolicyError(f"the URL schemes {schemes!r} name an unknown rule")
+    rows = policy["rows"]
+    if not isinstance(rows, dict):
+        raise CliSendPolicyError("the CLI send policy rows are not an object")
+    for key, declared in rows.items():
+        if not isinstance(key, str) or _KEY_PATTERNS["cli"].fullmatch(key) is None:
+            raise CliSendPolicyError(f"the row {key!r} is not a CLI ledger key")
+        if not isinstance(declared, list) or not declared:
+            raise CliSendPolicyError(f"the row {key!r} declares no mode")
+        unknown = [mode for mode in declared if mode not in modes]
+        if unknown:
+            raise CliSendPolicyError(f"the row {key!r} names undefined modes {unknown}")
+    return policy
+
+
 def load_cli_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
     """Load and shape-check the CLI send policy at ``path``."""
-    return {}
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CliSendPolicyError(f"the CLI send policy {path} cannot be read: {exc}") from exc
+    return _check_policy(document)
 
 
 def case_mode(case: Mapping[str, Any], policy: Mapping[str, Any]) -> str:
     """The sandbox mode ``case`` declares, or the policy's default mode."""
-    return ""
+    invocation = case.get("invocation") or {}
+    return str(invocation.get(MODE_KEY, policy["default_mode"]))
 
 
 def expand_argv(
     argv: Sequence[str], *, home: Path, cwd: Path, database_url: str, policy: Mapping[str, Any]
 ) -> list[str]:
     """``argv`` with each run placeholder the policy declares replaced by its run value."""
-    return list(argv)
+    values = {"home": str(home), "cwd": str(cwd), "database_url": database_url}
+    expanded = []
+    for arg in argv:
+        for placeholder, value in policy["placeholders"].items():
+            arg = arg.replace(placeholder, values[value])
+        expanded.append(arg)
+    return expanded
+
+
+def _check_url(
+    url: str,
+    *,
+    refuse: Refuse,
+    database_url: str,
+    rules: Mapping[str, Any],
+    policy: Mapping[str, Any],
+) -> None:
+    """Refuse ``url`` unless its scheme's rule admits it."""
+    parts = urlsplit(url)
+    rule = policy["url_schemes"].get(parts.scheme)
+    if rule is None:
+        refuse(f"names the URL {url!r}, whose scheme the policy does not list")
+    if rule == "run_database":
+        if not rules["database_url_argv"]:
+            refuse(f"names the database URL {url!r} outside a mode that admits one")
+        if url != database_url:
+            refuse(f"names the database URL {url!r}, which is not the run's own database")
+        return
+    try:
+        port = parts.port
+    except ValueError:
+        refuse(f"names the URL {url!r}, which has no valid port")
+    if parts.hostname not in LOOPBACK_HOSTS:
+        refuse(f"names the URL {url!r}, which is not on a loopback host")
+    if port in policy["reserved_ports"]:
+        refuse(f"names the URL {url!r}, which is on the reserved port {port}")
+
+
+def _check_path(value: str, *, refuse: Refuse, home: Path, cwd: Path) -> None:
+    """Refuse the path ``value`` unless it resolves under ``home`` or ``cwd``."""
+    if value.startswith("~"):
+        refuse(f"names the path {value!r}, outside the run home and cwd behind a ~ prefix")
+    if ".." in Path(value).parts:
+        refuse(f"names the path {value!r}, which leaves through a .. segment")
+    candidate = Path(value) if value.startswith("/") else cwd / value
+    resolved = candidate.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in (home, cwd)):
+        refuse(f"names the path {value!r}, which resolves to {resolved}, outside the run home")
+
+
+def _is_path_like(value: str) -> bool:
+    return value.startswith(("/", "~", ".")) or "/" in value
 
 
 def check_cli_send(
@@ -75,5 +204,43 @@ def check_cli_send(
     policy: Mapping[str, Any] | None = None,
 ) -> CliSend:
     """Refuse ``case`` with CliSendRefusedError unless the policy admits it; else its send."""
+    checked = policy if policy is not None else load_cli_policy()
+    name = case.get("name", "<unnamed>")
+
+    def refuse(reason: str) -> NoReturn:
+        raise CliSendRefusedError(f"cli case {name!r} {reason}")
+
+    mode = case_mode(case, checked)
+    rules = checked["modes"].get(mode)
+    if rules is None:
+        refuse(f"declares the sandbox mode {mode!r}, which the policy does not define")
+    declared = checked["rows"].get(case.get("ledger_key"))
+    if declared is not None and mode not in declared:
+        refuse(f"runs in mode {mode!r}, but its row {case['ledger_key']!r} declares {declared}")
     invocation = case.get("invocation") or {}
-    return CliSend(argv=list(invocation.get("argv") or []), mode="")
+    argv = expand_argv(
+        list(invocation.get("argv") or []),
+        home=home,
+        cwd=cwd,
+        database_url=database_url,
+        policy=checked,
+    )
+    captures = any(
+        effect.get("channel") == "external_argv" for effect in case.get("side_effects") or []
+    )
+    if rules["external_argv"] == "required" and not captures:
+        refuse(f"runs in mode {mode!r}, which needs an external_argv side effect")
+    if rules["external_argv"] == "forbidden" and captures:
+        refuse(f"runs in mode {mode!r}, which admits no external_argv side effect")
+    if rules["help_flag"] and "--help" not in argv:
+        refuse(f"runs in mode {mode!r}, which needs --help in its argv")
+    for arg in argv:
+        leftover = PLACEHOLDER_PATTERN.search(arg)
+        if leftover is not None:
+            refuse(f"names the placeholder {leftover.group()!r}, which the policy does not declare")
+        value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
+        if "://" in value:
+            _check_url(value, refuse=refuse, database_url=database_url, rules=rules, policy=checked)
+        elif _is_path_like(value):
+            _check_path(value, refuse=refuse, home=home, cwd=cwd)
+    return CliSend(argv=argv, mode=mode)

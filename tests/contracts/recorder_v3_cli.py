@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.cli_text_aliases import RunText, alias_cli_response, run_text
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
@@ -365,7 +366,8 @@ def send_cli_case(
     The credential is the daemon's bootstrap key, minted when the run's daemon started. Its
     stdout and stderr come back with the sandbox's roots and ports, and the ids, timestamps and
     SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
-    clocks compare equal.
+    clocks compare equal. The CLI send policy (``cli_send_policy``) checks the case before its
+    child starts and expands the run placeholders in its argv; a refused case runs nothing.
     """
     invocation = case["invocation"]
     sandbox = open_cli_sandbox(
@@ -375,8 +377,11 @@ def send_cli_case(
         credential=daemon.operator_token(),
         websocket_port=daemon.ws_port,
     )
+    sent = check_cli_send(
+        case, home=sandbox.home, cwd=sandbox.cwd, database_url=sandbox.database_url
+    )
     result = run_cli(
-        invocation["argv"],
+        sent.argv,
         sandbox=sandbox,
         stdin=invocation.get("stdin"),
         timeout_s=invocation_timeout(invocation),
