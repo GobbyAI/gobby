@@ -52,9 +52,16 @@ impl Log {
 struct FakeHub {
     log: Log,
     outcome: Box<dyn Fn() -> HubOutcome<(), HubRefusal> + Send + Sync>,
+    /// The schema verify's scripted outcome; ready unless a case sets it.
+    verify: Box<dyn Fn() -> HubOutcome<(), HubRefusal> + Send + Sync>,
 }
 
 impl HubStep for FakeHub {
+    async fn verify(&self) -> HubOutcome<(), HubRefusal> {
+        self.log.push("verify");
+        (self.verify)()
+    }
+
     async fn run(&self, progress: &StartupProgress) -> HubOutcome<(), HubRefusal> {
         self.log.push("hub");
         let outcome = (self.outcome)();
@@ -202,6 +209,7 @@ impl Rig {
             hub: FakeHub {
                 log: log.clone(),
                 outcome: Box::new(outcome),
+                verify: Box::new(|| HubOutcome::Ready(())),
             },
             reader: FakeReader {
                 log: log.clone(),
@@ -353,8 +361,8 @@ async fn rust_mode_worker_start_runs_readiness_once_before_prepare() {
 
     assert_eq!(
         rig.log.entries(),
-        entries(&["config", "readiness", "epoch", "hook"]),
-        "readiness runs once, before the family start: {}",
+        entries(&["verify", "config", "readiness", "epoch", "hook"]),
+        "the schema verify, then readiness once, before the family start: {}",
         describe(&result)
     );
 }
@@ -603,6 +611,84 @@ async fn fatal_hook_refuses_or_exits_as_its_form_says() {
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_bind_runs_no_gate() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let family = rig.family(passes);
+
+        let result = rig.start(form, RunnerMode::Rust, family).await;
+
+        assert!(
+            matches!(result, Ok(StartOutcome::Admitted(_))),
+            "{form:?}: the Rust start is admitted: {}",
+            describe(&result)
+        );
+        let known = [
+            "verify",
+            "hub",
+            "config",
+            "readiness",
+            "content",
+            "epoch",
+            "hook",
+        ];
+        let log = rig.log.entries();
+        assert!(
+            log.iter().all(|entry| known.contains(&entry.as_str())),
+            "{form:?}: before_bind runs no gate; the gate runs on the held lease: {log:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_refusal_leaves_predecessor_backends_alive() {
+    let detail = "binary-embedded schema identity v1 does not match database schema v2";
+    let mut rig = Rig::new();
+    rig.hub.verify = Box::new(move || {
+        HubOutcome::Refused(HubRefusal::Verify(VerifyRefusal::drift(detail.to_owned())))
+    });
+    let family = rig.family(passes);
+
+    let result = rig.start(StartForm::Worker, RunnerMode::Rust, family).await;
+
+    assert_eq!(
+        describe(&result),
+        format!("Refused({VERIFY_REFUSED})"),
+        "a worker-form verify refusal refuses with its public reason, before any lease or gate"
+    );
+    assert_eq!(
+        rig.log.entries(),
+        entries(&["verify"]),
+        "nothing runs after the refused verify, so the lifetime and its gate never start"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn python_mode_and_no_worker_form_run_no_worker_verify() {
+    let rig = Rig::new();
+    let family = rig.family(passes);
+    let result = rig
+        .start(StartForm::Worker, RunnerMode::Python, family)
+        .await;
+    assert!(
+        !rig.log.entries().contains(&"verify".to_owned()),
+        "a Python-mode worker start verifies nothing itself: {}",
+        describe(&result)
+    );
+
+    let rig = Rig::new();
+    let family = rig.family(passes);
+    let result = rig
+        .start(StartForm::NoWorker, RunnerMode::Rust, family)
+        .await;
+    assert!(
+        !rig.log.entries().contains(&"verify".to_owned()),
+        "the no-worker hub step verifies; no separate verify runs: {}",
+        describe(&result)
+    );
 }
 
 /// Whether `home` holds a break-glass credential file.

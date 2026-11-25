@@ -12,7 +12,8 @@ pub mod standby;
 pub use named_lock::{NamedGuard, NamedLock};
 
 use anyhow::{Result, bail};
-use deadpool_postgres::ClientWrapper;
+use deadpool_postgres::{ClientWrapper, Transaction};
+use futures_util::future::BoxFuture;
 use gobby_core::postgres_pool::Pool;
 use rand::RngCore;
 use std::sync::Arc;
@@ -44,6 +45,15 @@ pub struct Fence {
 struct Authority {
     client: ClientWrapper,
     fence: Fence,
+}
+
+/// Why [`ActiveDaemonLease::run_fenced`] did not return `f`'s value.
+#[derive(Debug)]
+pub enum FencedError<E> {
+    /// The lease is not held, was published lost, or its session failed; the loss is published.
+    Lost(anyhow::Error),
+    /// `f` failed on a live session; its transaction was rolled back and the lease is still held.
+    Inner(E),
 }
 
 /// Publishes the lease as lost without taking its lock, so a monitor that cannot reach the lease
@@ -304,6 +314,36 @@ impl ActiveDaemonLease {
         self.authority = Some(owner);
         loss.0 = None;
         Ok(())
+    }
+
+    /// Runs `f` in one transaction on the session that holds the lease's advisory lock, with
+    /// `statement_timeout` and `lock_timeout` set for that transaction only, so the session's own
+    /// timeouts hold again after its COMMIT or ROLLBACK.
+    ///
+    /// The authority is taken out while the transaction runs, as [`Self::heartbeat`] does, so a
+    /// dropped future or a connection error publishes the loss and closes the session. No
+    /// authority, a published loss, or a failed session is [`FencedError::Lost`]; an error `f`
+    /// returns on a live session is [`FencedError::Inner`], after a ROLLBACK.
+    pub async fn run_fenced<T, E>(
+        &mut self,
+        _statement_timeout: Duration,
+        _lock_timeout: Duration,
+        _f: impl for<'t> FnOnce(&'t Transaction<'t>, &'t Fence) -> BoxFuture<'t, Result<T, E>>,
+    ) -> Result<T, FencedError<E>> {
+        Err(FencedError::Lost(anyhow::anyhow!("unimplemented")))
+    }
+
+    /// The lease session's current value of the setting `name`, read outside any transaction.
+    #[cfg(test)]
+    pub(crate) async fn session_setting(&mut self, name: &str) -> Result<String> {
+        let Some(owner) = &self.authority else {
+            bail!("active-daemon lease is not held");
+        };
+        Ok(owner
+            .client
+            .query_one("SELECT current_setting($1)", &[&name])
+            .await?
+            .try_get(0)?)
     }
 
     pub async fn release(&mut self) -> Result<()> {

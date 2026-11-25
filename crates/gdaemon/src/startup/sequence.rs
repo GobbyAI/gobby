@@ -22,12 +22,17 @@ const TARGET: &str = "gobby.daemon";
 /// The sticky refusal of a Rust start that cannot publish its break-glass credential.
 pub const BREAK_GLASS_UNAVAILABLE: &str = "break-glass credential unavailable";
 
-/// The no-worker form's hub step.
+/// The hub's steps before bind: the no-worker form's hub step, and the Rust-mode worker form's
+/// read-only schema verify.
 pub trait HubStep {
     fn run(
         &self,
         progress: &StartupProgress,
     ) -> impl Future<Output = HubOutcome<(), HubRefusal>> + Send;
+
+    /// Proves the hub's schema identity is this binary's without changing it. A refusal leaves
+    /// every predecessor untouched, because the startup gate runs only later, on the held lease.
+    fn verify(&self) -> impl Future<Output = HubOutcome<(), HubRefusal>> + Send;
 }
 
 /// The production hub step on the bootstrap's database.
@@ -56,6 +61,10 @@ impl HubStep for PgHubStep {
             self.runtime_role,
             progress,
         )
+    }
+
+    fn verify(&self) -> impl Future<Output = HubOutcome<(), HubRefusal>> + Send {
+        std::future::ready(HubOutcome::Ready(()))
     }
 }
 

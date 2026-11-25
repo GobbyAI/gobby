@@ -6,6 +6,7 @@ use super::{
     worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode},
 };
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
+use crate::startup::gate::StartGate;
 use anyhow::{Context, Result, ensure};
 use gobby_terminals::write_api::TokenSlot;
 use std::{
@@ -140,6 +141,8 @@ pub struct BackendSupervisor {
     exit_read_hold: Option<ExitReadHold>,
     /// False when the lifetime holds the lease and runs its services with no backend child.
     spawns: bool,
+    /// The startup predecessor gate, run on the held lease before anything is admitted.
+    gate: Option<Arc<dyn StartGate>>,
 }
 
 impl BackendSupervisor {
@@ -175,7 +178,15 @@ impl BackendSupervisor {
             generations: GenerationSource::default(),
             exit_read_hold: None,
             spawns: true,
+            gate: None,
         }
+    }
+
+    /// The supervisor whose lifetimes run `gate` on the held lease, after the entry heartbeat
+    /// and before anything is admitted. A lifetime with no lease runs no gate.
+    pub fn with_gate(mut self, gate: Arc<dyn StartGate>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// The runner mode the worker handshake runs for.

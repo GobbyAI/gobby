@@ -85,6 +85,12 @@ filter = 'package(gobby-daemon) & (test(retention::tests::database) | test(/^sta
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
+# The startup gate's hub cases terminate backends under their own case's prefix and hold the
+# database-wide lease, so they run one at a time beside the other database groups' cases.
+filter = 'package(gobby-daemon) & (test(/^startup::gate::tests::on_hub::/) | test(/^lifecycle::backend::tests::gate::/))'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
 filter = 'package(gobby-code) & (test(::serial_db::) | test(serial_db::))'
 test-group = 'serial-db'
 
