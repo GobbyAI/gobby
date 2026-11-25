@@ -650,6 +650,34 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
+/// No registered family declares preflight ownership, so every route-table family's
+/// preflights still reach Python. A family that answers its own preflights overrides
+/// `preflight_owned` and changes this list in the same commit.
+#[test]
+fn no_registered_family_owns_its_route_table_preflights() {
+    let methods: Vec<Method> = [
+        "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY",
+    ]
+    .into_iter()
+    .map(|method| Method::from_bytes(method.as_bytes()).expect("a method"))
+    .collect();
+    let mut owning: Vec<(&str, String, &str)> = Vec::new();
+    for family in FAMILIES.iter().copied().chain(surfaces()) {
+        let claimed = family.route_claims().iter().map(|claim| match claim.path {
+            PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => path,
+            PathMatch::Any => "/",
+        });
+        for path in family.prefixes().iter().copied().chain(claimed) {
+            for method in &methods {
+                if family.preflight_owned(method, path) {
+                    owning.push((family.name(), method.to_string(), path));
+                }
+            }
+        }
+    }
+    assert_eq!(owning, Vec::<(&str, String, &str)>::new());
+}
+
 #[test]
 fn families_list_holds_no_surface() {
     let names: Vec<&str> = FAMILIES.iter().map(|family| family.name()).collect();

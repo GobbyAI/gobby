@@ -773,6 +773,10 @@ async fn serve_with_runtime(
         }
         if let Some(context) = &shared.context {
             state.context = Arc::clone(context);
+            // CORS is restart-bound, so the door reads it once, from the epoch at its start.
+            let epoch = context.config_epoch();
+            let policy = crate::front_door::cors::CorsPolicy::from_values(&epoch.active_values);
+            state = state.with_cors(policy);
         }
         if let Some(form) = shared.start_form {
             state.client = crate::front_door::proxy::client_for(form);

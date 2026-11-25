@@ -74,6 +74,11 @@ pub async fn forward(state: &FrontDoorState, request: Request<Body>) -> Response
     }
 }
 
+/// A response extension marking a response the backend produced. Python's CORS layer
+/// already decorated it, so the front door passes it through untouched.
+#[derive(Clone, Copy, Debug)]
+pub struct FromBackend;
+
 /// Why the backend gave no answer.
 #[derive(Debug)]
 pub enum ForwardError {
@@ -126,7 +131,11 @@ pub async fn try_forward(
 
     let request = Request::from_parts(parts, body);
     match state.client.http.request(request).await {
-        Ok(response) => Ok(filter_response(response)),
+        Ok(response) => {
+            let mut response = filter_response(response);
+            response.extensions_mut().insert(FromBackend);
+            Ok(response)
+        }
         Err(error) if error.is_connect() => Err(ForwardError::Unavailable),
         Err(error) => Err(ForwardError::BadGateway(error.into())),
     }

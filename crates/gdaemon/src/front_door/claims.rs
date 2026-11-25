@@ -44,6 +44,14 @@ const BEFORE_REFUSAL_AUTHENTICATED: Phase = (Gate::BeforeRefusal, Credential::Af
 const AFTER_REFUSAL_UNCHECKED: Phase = (Gate::AfterRefusal, Credential::Unchecked);
 const AFTER_REFUSAL_AUTHENTICATED: Phase = (Gate::AfterRefusal, Credential::AfterAuthenticate);
 
+/// The claim phases in the order a request passes them.
+pub(super) const PHASES: [Phase; 4] = [
+    BEFORE_REFUSAL_UNCHECKED,
+    BEFORE_REFUSAL_AUTHENTICATED,
+    AFTER_REFUSAL_UNCHECKED,
+    AFTER_REFUSAL_AUTHENTICATED,
+];
+
 /// Runs every claim phase for one backend-door request, in order. The state is the
 /// request's own copy, so the backend state the refusal gate writes reaches the fallback.
 pub async fn run_claims(

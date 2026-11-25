@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::header::{CONNECTION, HeaderName, HeaderValue, UPGRADE};
+use axum::http::header::{CONNECTION, HeaderName, HeaderValue, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, Request, Response, StatusCode};
 use gobby_core::family::FamilyContext;
 
@@ -55,6 +55,8 @@ pub struct FrontDoorState {
     pub context: Arc<FamilyContext>,
     /// Who decides class B cookies at the native serving points.
     pub browser_testing: admission::browser::BrowserTesting,
+    /// The CORS policy for preflights the front door owns and the responses it makes.
+    pub cors: Arc<cors::CorsPolicy>,
 }
 
 impl FrontDoorState {
@@ -76,6 +78,7 @@ impl FrontDoorState {
             ws_listener: false,
             context: Arc::new(FamilyContext::unconfigured()),
             browser_testing: admission::browser::BrowserTesting::Python,
+            cors: Arc::new(cors::CorsPolicy::default()),
         }
     }
 
@@ -102,8 +105,11 @@ impl FrontDoorState {
 
     /// Sets the CORS policy the front door answers preflights and decorates its own
     /// responses with. `new` keeps the policy of Python's default configuration.
-    pub fn with_cors(self, _policy: cors::CorsPolicy) -> Self {
-        self
+    pub fn with_cors(self, policy: cors::CorsPolicy) -> Self {
+        Self {
+            cors: Arc::new(policy),
+            ..self
+        }
     }
 
     /// The supervisor's current wait reason for the backend, reported beside its state when
@@ -202,18 +208,51 @@ impl FrontDoor {
         request
             .extensions_mut()
             .insert(browser_testing::ObservedPeer(peer));
-        let mut state = backend_state.clone();
-        let request = match claims::run_claims(table, &mut state, peer, request).await {
-            claims::Flow::Answer(response) => return response,
-            claims::Flow::Continue(request) => request,
-        };
-        if ws::is_upgrade(request.headers()) {
-            ws::splice(&state, request).await
-        } else if state.ws_listener {
-            upgrade_required()
-        } else {
-            table.dispatch(&state, request).await
+        let upgrade = ws::is_upgrade(request.headers());
+        // A preflight a native family owns is answered before the claim phases, the
+        // refusal gate and authentication, as Python's outermost CORS layer answers it.
+        if cors::is_preflight(request.method(), request.headers())
+            && cors::requested_method(request.headers()).is_some_and(|method| {
+                table.preflight_owned(backend_state, &method, request.uri().path(), upgrade)
+            })
+        {
+            return backend_state.cors.preflight(request.headers());
         }
+        // CORS skips WebSocket upgrades, as Starlette's does.
+        let origin = if upgrade {
+            None
+        } else {
+            request.headers().get(ORIGIN).cloned()
+        };
+        let mut response = serve_backend(backend_state, table, peer, request).await;
+        if let Some(origin) = origin
+            && response.extensions().get::<proxy::FromBackend>().is_none()
+        {
+            backend_state.cors.decorate(&origin, &mut response);
+        }
+        response
+    }
+}
+
+/// Runs the claim phases for one backend-door request, then splices an upgrade, answers
+/// the upgrade-only listener's plain request, or dispatches through the routing table.
+async fn serve_backend(
+    backend_state: &FrontDoorState,
+    table: &RouteTable,
+    peer: SocketAddr,
+    request: Request<Body>,
+) -> Response<Body> {
+    let mut state = backend_state.clone();
+    let request = match claims::run_claims(table, &mut state, peer, request).await {
+        claims::Flow::Answer(response) => return response,
+        claims::Flow::Continue(request) => request,
+    };
+    if ws::is_upgrade(request.headers()) {
+        ws::splice(&state, request).await
+    } else if state.ws_listener {
+        upgrade_required()
+    } else {
+        table.dispatch(&state, request).await
     }
 }
 

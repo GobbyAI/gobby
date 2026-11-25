@@ -35,6 +35,7 @@ use super::browser_testing::{self, Step};
 use super::compare::{Outcome, Record};
 use super::proxy::{self, ForwardError};
 use super::registry::surfaces;
+use super::{claims, cors};
 
 pub use gobby_core::route_family::RouteFamily;
 
@@ -147,7 +148,12 @@ impl RouteTable {
         let Some(entry) = self.lookup(request.uri().path()) else {
             return proxy::forward(state, request).await;
         };
-        if entry.backend == RouteBackend::Proxy {
+        // A preflight the front door did not answer itself is Python's to answer, never
+        // the native router's.
+        if entry.backend == RouteBackend::Proxy
+            || (entry.backend == RouteBackend::Native
+                && cors::is_preflight(request.method(), request.headers()))
+        {
             return proxy::forward(state, request).await;
         }
         let request = match browser_testing::step(state, request).await {
@@ -192,6 +198,24 @@ impl RouteTable {
                 && claim.credential == credential
                 && claim.matches(method, path, upgrade)
                 && family.claim_enabled(state)
+        })
+    }
+
+    /// Whether the front door answers a CORS preflight for `method` on `path` itself: a
+    /// claim would serve that method in one of the four claim phases, or the path's
+    /// Native or Compare route-table family declares the preflight its own.
+    pub fn preflight_owned(
+        &self,
+        state: &FrontDoorState,
+        method: &Method,
+        path: &str,
+        upgrade: bool,
+    ) -> bool {
+        claims::PHASES.into_iter().any(|(gate, credential)| {
+            self.claimant(state, method, path, upgrade, gate, credential)
+                .is_some()
+        }) || self.lookup(path).is_some_and(|entry| {
+            entry.backend != RouteBackend::Proxy && entry.family.preflight_owned(method, path)
         })
     }
 

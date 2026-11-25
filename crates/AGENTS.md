@@ -159,6 +159,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   `Credential::AfterAuthenticate` runs after authentication, but identity may still
   be absent: a handler that acts on a caller reads `FamilyContext::caller` and
   refuses `None`.
+- CORS. The front door answers a CORS preflight itself, before authentication, when
+  a claim would serve the requested method, or when the path's route-table family
+  returns true from `preflight_owned` (false by default, since `claims` may depend
+  on a caller a preflight does not carry). Every other preflight reaches Python. The
+  front door adds Python's CORS headers to the responses it makes itself and leaves
+  the backend's responses untouched, so no family writes its own CORS handling.
 - Compare. The caller always receives the proxied response, and every outcome goes
   to the compare log that `gdaemon compare-report` summarizes. GET and HEAD run both
   legs and compare them. Any other method proxies once and calls `check_proxied`
