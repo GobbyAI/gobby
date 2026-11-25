@@ -135,3 +135,34 @@ def test_observers_see_the_rule_response_fields_the_caller_receives(
     returned_fields = {name: getattr(returned, name) for name in fields}
     assert {name: getattr(broadcast_response, name) for name in fields} == returned_fields
     assert {name: getattr(webhook_response, name) for name in fields} == returned_fields
+
+
+def test_observers_see_the_rewritten_input_and_approval_the_caller_receives(
+    manager_with_mocks: HookManager,
+) -> None:
+    """An allowed rule that rewrote the tool input, followed by a blocking webhook, returns the
+    preserved block response; the broadcast and the non-blocking webhooks must carry that
+    response's modified_input and auto_approve, not the rule's rewrite and approval."""
+    manager = manager_with_mocks
+    manager.broadcaster = MagicMock()
+    broadcast = MagicMock()
+    dispatch_webhooks = MagicMock()
+    webhook_block = HookResponse(decision="block", reason="synthetic webhook block")
+    rule_response = HookResponse(
+        decision="allow", modified_input={"synthetic": "rewrite"}, auto_approve=True
+    )
+    with (
+        patch("gobby.hooks.hook_manager.schedule_hook_broadcast", broadcast),
+        patch.object(manager, "_evaluate_blocking_webhooks", MagicMock(return_value=webhook_block)),
+        patch.object(manager, "_dispatch_webhooks_async", dispatch_webhooks),
+    ):
+        returned = _handle(manager, HookEventType.BEFORE_TOOL, rule_response, HookResponse())
+
+    broadcast.assert_called_once()
+    dispatch_webhooks.assert_called_once()
+    broadcast_response = broadcast.call_args.args[2]
+    webhook_response = dispatch_webhooks.call_args.args[1]
+    assert returned.decision == "block"
+    returned_fields = (returned.modified_input, returned.auto_approve)
+    assert (broadcast_response.modified_input, broadcast_response.auto_approve) == returned_fields
+    assert (webhook_response.modified_input, webhook_response.auto_approve) == returned_fields
