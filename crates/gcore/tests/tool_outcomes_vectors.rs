@@ -126,8 +126,10 @@ const PARITY_CASES: &str = r#"[
 ///
 /// `serde_json` reads integer text beyond u64 and below i64 as an `f64`, so the rule is
 /// on the `f64`: an integral `f64` of magnitude at least 2^63 is an out-of-range integer.
-/// Integer text just below i64's minimum rounds to the `f64` -2^63 and counts as out of
-/// range; -9223372036854777856 is the first integer below that rounding band. A float
+/// Integer text from -(2^63 + 1) down to -(2^63 + 1024) rounds to the `f64` -2^63 (the
+/// tie at -(2^63 + 1024), -9223372036854776832, rounds to even) and counts as out of
+/// range by that magnitude. -9223372036854776833 is the first integer below that rounding
+/// band and rounds to -(2^63 + 2048). Both band edges are pinned. A float
 /// literal of magnitude at least 2^63 (`1e21`, `9223372036854775808.0`,
 /// `-9223372036854775808.0`), which Python reads as a float and so as no exit code, also
 /// reads as an out-of-range exit code and fails, where Python succeeds. A float of smaller
@@ -146,7 +148,8 @@ const DEBT_CASES: &str = r#"[
 {"name": "exit_code_beyond_u64_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 1180591620717411303424}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
 {"name": "exit_code_above_i64_max_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": 9223372036854775808}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
 {"name": "exit_code_in_the_rounding_band_below_i64_min_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854775809}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
-{"name": "exit_code_below_the_rounding_band_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854777856}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
+{"name": "exit_code_at_the_rounding_band_tie_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854776832}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
+{"name": "exit_code_first_below_the_rounding_band_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854776833}],"kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
 {"name": "integral_float_beyond_i64_reads_as_an_out_of_range_integer", "fn": "classify_raw_tool_result", "args": [{"exit_code": 1e21}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
 {"name": "float_literal_two_to_the_63_reads_as_an_out_of_range_integer", "fn": "classify_raw_tool_result", "args": [{"exit_code": 9223372036854775808.0}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
 {"name": "float_literal_minus_two_to_the_63_reads_as_an_out_of_range_integer", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854775808.0}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
@@ -324,8 +327,11 @@ fn unparsed_container() -> Value {
 }
 
 /// Python raises `RecursionError` on 100,000-deep text. The port never crashes: a raw
-/// result holding such text fails closed, and an event's output field holding it gives
-/// no signal, as it does today.
+/// result holding such text fails closed. An event's output field holding it is pinned at
+/// the answer the port gives before the rewrite, no signal: the fail-closed provenance
+/// belongs to raw results, and the event path has no answer of its own yet. Python fails
+/// that event on the flag already at 130 deep, so the event cell differs from Python from
+/// that depth on.
 #[test]
 fn deep_json_fails_closed_in_a_raw_result_and_never_crashes() {
     let depth = 100_000;
@@ -345,10 +351,14 @@ fn deep_json_fails_closed_in_a_raw_result_and_never_crashes() {
     );
 }
 
-/// Bracket-leading raw result text that `serde_json` refuses for its nesting depth fails
-/// closed. Python parses 130-deep text and reads its flag, so the success case is where
-/// the native answer differs. Text that is not JSON to Python either stays a plain string.
-/// The same deep text one level inside a raw result keeps today's answer.
+/// Bracket-leading text that `serde_json` refuses for its nesting depth fails closed
+/// wherever a raw result holds it: as the whole result, under a nested field, or as a
+/// wrapper's single text block. Python parses 130-deep text and reads its flag, so every
+/// such case differs from Python: the success case in its status, and each failure case
+/// in its provenance (Python's is `tool_output.json.success`,
+/// `tool_output.result.json.success` or `raw_result.wrapped_failure`). An explicit
+/// top-level success flag stays authoritative beside such text, as in Python. Text that
+/// is not JSON to Python either stays a plain string, as in Python.
 #[test]
 fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
     let deep_failure = nested_beside_success(false, 130);
@@ -374,20 +384,21 @@ fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
             json!("[INFO] build ok"),
             default_success.clone(),
         ),
-        (
-            "brace-leading text",
-            json!("{not json"),
-            default_success.clone(),
-        ),
+        ("brace-leading text", json!("{not json"), default_success),
         (
             "130 deep under a nested field",
             json!({"result": deep_failure}),
-            default_success,
+            unparsed_container(),
         ),
         (
             "130 deep in a wrapper's single text block",
             json!({"isError": false, "content": [{"type": "text", "text": deep_failure}]}),
-            json!({"status": "succeeded", "exit_code": null, "provenance": "tool_output.isError"}),
+            unparsed_container(),
+        ),
+        (
+            "130 deep under a nested field beside an explicit success flag",
+            json!({"success": true, "result": deep_failure}),
+            json!({"status": "succeeded", "exit_code": null, "provenance": "tool_output.success"}),
         ),
     ];
     let mismatches: Vec<String> = cases
