@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "layer": "agents_launch",
+  "case_kinds": [
+    "local_spawn",
+    "local_spawn_tool",
+    "remote_spawn",
+    "remote_spawn_tool",
+    "remote_cancel"
+  ],
+  "required": {
+    "case": [
+      "local-agy-launch",
+      "local-claude-launch",
+      "local-codex-launch",
+      "local-droid-launch",
+      "local-droid-not-on-path",
+      "local-grok-launch",
+      "local-placed-bind-busy",
+      "local-placed-launch",
+      "local-placed-preflight-refused",
+      "local-placed-reserve-refused",
+      "local-prepare-typed-failure",
+      "local-prepare-untyped-failure",
+      "local-resume-seat-gone",
+      "local-resume-seat-replaced",
+      "local-resume-session-launch",
+      "local-resume-session-refused",
+      "local-sandboxed-launch",
+      "local-spawn-in-doubt",
+      "local-unknown-provider",
+      "local-unsupported-sandbox-request",
+      "remote-cancel-not-stopped",
+      "remote-closed-task-allowed",
+      "remote-closed-task-refused",
+      "remote-invalid-model",
+      "remote-lease-attach-failed",
+      "remote-loopback-endpoint-frame",
+      "remote-machine-cap-reached",
+      "remote-prepare-failed",
+      "remote-project-cap-reached",
+      "remote-resume-by-reference",
+      "remote-resume-live-target-refused",
+      "remote-resume-other-project-refused",
+      "remote-resume-retype-by-grant",
+      "remote-sandbox-required",
+      "remote-spawn-in-doubt-partial-delivery",
+      "remote-spawn-in-doubt-reply-lost",
+      "remote-spawn-refused",
+      "remote-spawn-refused-before-delivery",
+      "remote-spawn-routes-one-frame",
+      "remote-terminal-row-failed"
+    ]
+  },
+  "cannot_record": [
+    {
+      "code": "remote_loopback_endpoint",
+      "citation": "docs/contracts/node-commands.md:109-118",
+      "reason": "Python has no emitter for this hub-flow code: a remote spawn whose generation endpoint is a loopback address is sent to its node as one agent.spawn frame and the run is marked local, so the corpus records that frame (remote-loopback-endpoint-frame) and no refusal."
+    },
+    {
+      "code": "pending_recovery_refusal",
+      "citation": ".gobby/plans/gdaemon-projects-files-docs-family.md:1011",
+      "reason": "Python has no emitter for this launch refusal: no Python launch path reads the project metadata recovery directory, so the refusal exists only in the native project metadata plan and no case records it."
+    }
+  ]
+}

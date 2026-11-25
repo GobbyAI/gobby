@@ -17,7 +17,7 @@ import importlib
 import json
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
@@ -166,6 +166,17 @@ class Tripwires:
     """The recording stubs standing in for the launch entry points, and what reached them."""
 
     reached: list[str] = field(default_factory=list)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def hub_schema() -> Iterator[None]:
+    """Migrate the cases' test-hub schema once, before any tripwire replaces a launch call.
+
+    Migrating runs the schema tool as a process, which the tripwires and the launcher guard
+    both forbid; a module-scoped fixture is set up before either is active.
+    """
+    with agents_launch_corpus.hub_schema():
+        yield
 
 
 @pytest.fixture(autouse=True)

@@ -1,0 +1,70 @@
+# Agents launch corpus
+
+This directory holds the committed contract for launching an agent run: a local spawn through
+`execute_spawn`, a remote spawn through `spawn_remote_agent`, a call of the `spawn_agent` tool
+for either machine, and a remote cancel through `remote_cancel.cancel`. Every case is replayed
+in process; none starts a process, a terminal or a provider CLI.
+
+- `manifest.json` names the schema version, the case kinds, the required case ids and the
+  `cannot_record` entries: each code Python never emits, the contract that defines it and why
+  no case records it.
+- `cases/local_spawn.json`: one launch per provider, a provider missing from `PATH`, an unknown
+  provider, an unsupported sandbox request, a provider-native sandboxed launch, typed and
+  untyped runtime prepare failures, and a commit whose outcome is in doubt.
+- `cases/local_spawn_tool.json`: placed launches (a reserved tab, a placement that names no
+  workspace, a tab reservation and a pane bind the workspace refuses as busy) and
+  `resume_session_id` (an ended seat resumed unplaced, a live seat refused, a seat whose
+  recorded tab is empty, a seat that recorded no workspace).
+- `cases/remote_spawn.json`: one routed `agent.spawn` frame, a loopback generation endpoint,
+  the machine agent cap, deliveries in doubt, a refusal before delivery, an invalid model, a
+  failed prepare, the sandbox requirement, the runner's refusal, and a terminal row or lease
+  that cannot be written.
+- `cases/remote_spawn_tool.json`: the project agent cap, resume targets (another project's, a
+  live one, a short reference, a retype granted by the definition) and closed-task refusal
+  and override.
+- `cases/remote_cancel.json`: a cancel the node reports as not stopped.
+
+`expect` holds the call's result, the node frames sent, the collaborator call log, each fake
+runtime's launch record (argv, working directory, environment keys, title) and the rows of
+`agent_runs`, `sessions`, `terminals`, `tasks` and `task_dispatch_mutex` after the call. UUIDs
+are written as ordinals or as the seeded role they name, the case root and the repository as
+`<case>` and `<repo>`, times as `<datetime>`; environment values are never recorded.
+
+Each replay runs inside the reusable fake launcher (`tests/contracts/agents_launcher.py`): the
+no-subprocess guard, a fake runtime bound to every spawn request, the sandbox preflight as a
+logged no-op and a scripted `shutil.which`. The node double answers node commands and records
+their frames, the clock is frozen, and the isolated test-hub schema is reset before each case
+seeds its synthetic world under a temporary `HOME` and `GOBBY_HOME`. Host collaborators (the
+trust-profile write, version probes, the managed sandbox install and launch, process start
+times) are doubled and logged.
+
+## Synthetic only
+
+Every agent, workflow, definition, pipeline, rule or team name a case carries starts with
+`synthetic-`; the loader refuses any other name except the `default` system agent. No case
+names, loads or asserts a bundled definition.
+
+## Replay
+
+```bash
+DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test \
+  GOBBY_TEST_PROTECT=1 uv run pytest tests/contracts/test_agents_launch_corpus.py -q
+```
+
+Besides the replay, each case is replayed with its production seam broken (the outcome must
+change) and with its seam starting a process (the launcher guard must refuse it before any
+launch entry point is reached).
+
+## Re-record
+
+A deliberate launch change is re-recorded, not hand-edited. With `GOBBY_CORPUS_RECORD=1`,
+`record_corpus` writes the observed blocks back into the case files:
+
+```bash
+GOBBY_CORPUS_RECORD=1 DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test \
+  GOBBY_TEST_PROTECT=1 uv run python -c \
+  "from tests.contracts import agents_launch_corpus as c; c.record_corpus(c.CORPUS_DIR)"
+```
+
+Review the diff before committing. A re-record that changes an expect block is a behavior
+change and needs its own rationale.
