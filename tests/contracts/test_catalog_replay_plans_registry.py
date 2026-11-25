@@ -54,6 +54,8 @@ EVIDENCE_TOOLS = (
 # read takes only an evidence id and returns no identity field, so it carries no note.
 SWEEP_ROWS: dict[str, tuple[int, ...]] = {
     "bind_static_review_seats": (45, 48),
+    "apply_plan_review_manifest": (45,),
+    "expire_plan_review_evidence": (45,),
     "append_plan_changelog_round": (46,),
     "apply_plan_review_repairs": (46,),
     "finalize_plan_review_evidence": (47,),
@@ -83,7 +85,7 @@ REGISTRY_CASES = (
     "validate_plan_contract_invalid",
     "validate_plan_with_warning",
 )
-# The round-preparing tool takes only its two path refusals (read-plans.md group A); every
+# The round-preparing tool takes only its two path refusals; every
 # other evidence tool takes one happy path and one refusal.
 EVIDENCE_CASES = (
     *(
@@ -208,7 +210,7 @@ def test_identity_bound_tool_carries_its_sweep_note(tool: str) -> None:
 
 def test_rendered_bytes_are_a_cannot_record_row() -> None:
     # A successful render's bytes reach only the model, whose received arguments no case
-    # matches on (K19), so only those bytes are a cannot_record row; the refusals are cases.
+    # matches on, so only those bytes are a cannot_record row; the refusals are cases.
     rows = [
         row
         for row in _family_policy().get("cannot_record", [])
