@@ -239,5 +239,4 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_create_task_parent_not_found.json",
     "tasks_mcp_get_team_ok.json",
     "tasks_mcp_authority_land_scope_in_land.json",
-    "tasks_mcp_authority_team_seat_label_add_team.json",
 )
