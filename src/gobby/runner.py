@@ -333,6 +333,9 @@ class GobbyRunner:
         # dispatch uses it to keep fire-and-forget work off short-lived loops.
         self.main_loop: asyncio.AbstractEventLoop | None = None
         self.http_bound_at_ms: int | None = None
+        # Set by a marked worker's message_processor start op. Until then a worker-form
+        # activate() leaves the processor constructed and stopped.
+        self.processor_start_admitted: bool = False
 
     def _initialize_storage(self, config_path: Path | None, verbose: bool) -> None:
         from gobby.runner_init import init_storage_and_config

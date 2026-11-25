@@ -88,6 +88,12 @@ class AdapterLifecycleOperations:
         self._retry_state: dict[str, _InitRetry] = {}
         self._stopping = False
 
+    def hold_inbound(self) -> None:
+        """Hold inbound delivery and polling until open_inbound(). Unheld by default."""
+
+    def open_inbound(self) -> None:
+        """Release the inbound hold and start the polls recorded while it was held."""
+
     async def start(self) -> None:
         """Load enabled channels from DB, initialize adapters, configure rate limiter."""
         manager = self._manager
