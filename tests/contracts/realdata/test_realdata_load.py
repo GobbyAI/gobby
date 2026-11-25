@@ -901,7 +901,7 @@ def test_loads_synthetic_csv_into_migrated_schema_with_constraints(
 def test_every_not_null_column_without_default_is_selected(
     csv_dir: Path, suffix: str, gdaemon: Path, migrated: MigratedSource
 ) -> None:
-    assert set(load.LOAD_TABLES) == set(FIVE_TABLES), "LOAD_TABLES does not name the five tables"
+    assert set(load.load_tables()) == set(FIVE_TABLES), "load_tables does not name the five tables"
     defaults: dict[tuple[str, str], str | None] = {}
     for _schema, table in FIVE_TABLES:
         selected = {entry.column for entry in _selected(table)}

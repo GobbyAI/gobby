@@ -1,8 +1,10 @@
 """The secret disposition table: the one source for the recorder's denylist and the export rules.
 
 Every entry is schema-qualified, ``{schema, table, column, recorder, realdata, vocabulary?,
-provenance, reason}``. ``recorder`` is ``deny`` or ``show``; ``realdata`` is ``typed``,
-``vocab``, ``presence`` or ``withhold``. Whole tables and the column regex are stored once.
+distinct_by?, provenance, reason}``. ``recorder`` is ``deny`` or ``show``; ``realdata`` is
+``typed``, ``vocab``, ``presence`` or ``withhold``. ``distinct_by`` is allowed only on a
+``presence`` text entry and names a ``typed`` column of the same table, whose value makes each
+exported placeholder distinct. Whole tables and the column regex are stored once.
 Precedence: an explicit entry, then a whole-table entry, then the regex.
 
 A ``show`` entry whose column matches the regex is an explicit show: the recorder records that

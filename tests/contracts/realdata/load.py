@@ -33,6 +33,8 @@ import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import cache
+from types import MappingProxyType
 from typing import IO, Any
 
 import psycopg
@@ -42,7 +44,6 @@ from psycopg.conninfo import make_conninfo
 from tests.contracts.secret_dispositions import (
     SELECTING_RULES,
     TABLE_PATH,
-    DispositionTable,
     load_dispositions,
 )
 from tests.fixtures.hub_guard import HubGuardError, check_test_hub
@@ -56,7 +57,6 @@ TARGET_PORT = 60892
 TARGET_USER = "gobby_test"
 TARGET_PASSWORD = "gobby_test"
 BASE_DATABASE = "gobby_test"
-MAINTENANCE_DATABASE = "postgres"
 DATABASE_PREFIX = "gobby_realdata_"
 REFUSED_ENV_PREFIX = "PG"
 REFUSED_ENV_NAMES: tuple[str, ...] = ("DATABASE_URL",)
@@ -69,17 +69,23 @@ _ENTRY = re.compile(r"(?P<schema>[a-z_][a-z0-9_]*)\.(?P<table>[a-z_][a-z0-9_]*)\
 _COPY_CHUNK = 1 << 16
 
 
-def _selected_columns(table: DispositionTable) -> dict[tuple[str, str], tuple[str, ...]]:
-    """Each exported table's selected columns, in the disposition table's (and export's) order."""
+@cache
+def selected_columns() -> Mapping[tuple[str, str], tuple[str, ...]]:
+    """Each exported table's selected columns, in the disposition table's (and export's) order.
+
+    The disposition table is read on first use, never at import, so the script's environment
+    guard runs before the table is opened.
+    """
     columns: dict[tuple[str, str], list[str]] = {}
-    for entry in table.entries:
+    for entry in load_dispositions().entries:
         if entry.realdata in SELECTING_RULES:
             columns.setdefault((entry.schema, entry.table), []).append(entry.column)
-    return {key: tuple(names) for key, names in columns.items()}
+    return MappingProxyType({key: tuple(names) for key, names in columns.items()})
 
 
-SELECTED_COLUMNS = _selected_columns(load_dispositions())
-LOAD_TABLES: tuple[tuple[str, str], ...] = tuple(SELECTED_COLUMNS)
+def load_tables() -> tuple[tuple[str, str], ...]:
+    """The tables a load accepts, as ``(schema, table)`` pairs."""
+    return tuple(selected_columns())
 
 
 class RealdataError(Exception):
@@ -154,8 +160,9 @@ def assert_identity(connection: psycopg.Connection[Any], dbname: str) -> None:
 
     The server's own view is checked too: its current database and user. Its port is not, as
     the hub publishes 60892 for a server that may listen on another port inside a container.
+    ``dbname`` is a real-data database name, or the base test database for maintenance.
     """
-    if dbname != MAINTENANCE_DATABASE:
+    if dbname != BASE_DATABASE:
         check_database_name(dbname)
     info = connection.info
     client = (info.host, info.port, info.user, info.dbname)
@@ -210,7 +217,7 @@ def _allowlisted(names: Sequence[str]) -> list[tuple[str, str, str]]:
     for name in names:
         match = _ENTRY.fullmatch(name)
         key = (match["schema"], match["table"]) if match else None
-        if key is None or key not in SELECTED_COLUMNS:
+        if key is None or key not in selected_columns():
             raise LoadRefused(f"refused: {name} is not an allowlisted <schema>.<table>.csv export")
         found.append((name, *key))
     return found
@@ -229,7 +236,7 @@ def _open_exports(
         handle = stack.enter_context(os.fdopen(fd, "rb"))
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise LoadRefused(f"refused: {name} is not a regular file")
-        columns = SELECTED_COLUMNS[(schema, table)]
+        columns = selected_columns()[(schema, table)]
         header = handle.readline().decode("utf-8", errors="replace").rstrip("\r\n")
         if header != ",".join(columns):
             raise LoadRefused(
@@ -246,7 +253,7 @@ def _check_gdaemon(gdaemon: Path) -> None:
 
 
 def _create(name: str) -> None:
-    with _connect(MAINTENANCE_DATABASE) as connection:
+    with _connect(BASE_DATABASE) as connection:
         exists = connection.execute(
             "SELECT 1 FROM pg_database WHERE datname = %s", (name,)
         ).fetchone()
@@ -260,8 +267,8 @@ def _create(name: str) -> None:
 
 def _drop_database(name: str) -> None:
     check_database_name(name)
-    with _connect(MAINTENANCE_DATABASE) as connection:
-        assert_identity(connection, MAINTENANCE_DATABASE)
+    with _connect(BASE_DATABASE) as connection:
+        assert_identity(connection, BASE_DATABASE)
         connection.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
