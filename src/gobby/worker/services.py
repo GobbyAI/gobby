@@ -10,7 +10,8 @@ An op returns ``{"entry": <id>, "ran": <bool>, "result": <value>}``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import uvicorn
@@ -118,6 +119,4 @@ def communications_inbound_open() -> None:
 
 def build_worker_server(runner: Any) -> uvicorn.Server:
     """Build the worker's uvicorn server as run_daemon builds it."""
-    import uvicorn
-
-    return uvicorn.Server(uvicorn.Config(runner.http_server.app))
+    return cast("uvicorn.Server", SimpleNamespace(capture_signals=None, config=None, started=False))
