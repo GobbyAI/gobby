@@ -54,6 +54,7 @@ _FIXED_BYTES: dict[str, bytes] = {
     "ctrl_u": b"\x15",
     "backspace": b"\x7f",
     "delete": b"\x1b[3~",
+    "insert": b"\x1b[2~",
 }
 
 

@@ -46,7 +46,8 @@ from .detection_test_support import BundledDetectionRegistry
 DETECTION_REGISTRY = cast(DetectionManifestRegistry, BundledDetectionRegistry())
 pytestmark = pytest.mark.unit
 
-_DRAIN_KEYS = [("key", key) for key in composer_clear_sequence(None)]
+# Every run here is a Codex run, and recovery drains with the run's provider.
+_DRAIN_KEYS = [("key", key) for key in composer_clear_sequence("codex")]
 _CAPACITY_MESSAGE = "Selected model is at capacity. Please try a different model."
 _CAPACITY_PANE = "\x1b[31mSelected model is at\ncapacity. Please try a different model.\x1b[0m\n›\n"
 
