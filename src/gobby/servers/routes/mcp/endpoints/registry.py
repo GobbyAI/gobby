@@ -20,13 +20,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _mcp_manager_is_connected(mcp_manager: Any, name: str) -> bool:
+def _mcp_manager_is_connected(mcp_manager: Any, server_id: str) -> bool:
     is_connected = getattr(type(mcp_manager), "is_connected", None)
     if callable(is_connected):
-        return bool(mcp_manager.is_connected(name))
+        return bool(mcp_manager.is_connected(server_id))
 
     connections = getattr(mcp_manager, "connections", None)
-    return isinstance(connections, dict) and name in connections
+    return isinstance(connections, dict) and server_id in connections
 
 
 async def embed_mcp_tools(
@@ -120,8 +120,9 @@ async def get_mcp_status(
         if server.mcp_manager:
             for config in server.mcp_manager.server_configs:
                 total_servers += 1
-                health = server.mcp_manager.health.get(config.name)
-                is_connected = _mcp_manager_is_connected(server.mcp_manager, config.name)
+                # The manager keys health and connections by server id; the report is by name.
+                health = server.mcp_manager.health.get(config.id)
+                is_connected = _mcp_manager_is_connected(server.mcp_manager, config.id)
                 if is_connected:
                     connected_servers += 1
 
