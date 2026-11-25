@@ -258,7 +258,7 @@ def _read_project_json_for_write(
 
     try:
         data = json.loads(content)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return {}, content, _regular_file_mode(file_stat.st_mode)
     if not isinstance(data, dict):
         return {}, content, _regular_file_mode(file_stat.st_mode)

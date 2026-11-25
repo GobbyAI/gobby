@@ -316,10 +316,10 @@ def hooks_status(json_format: bool) -> None:
     hooks_disabled = False
     if project_json_path.exists():
         try:
-            with open(project_json_path) as f:
+            with open(project_json_path, encoding="utf-8") as f:
                 project_config = json.load(f)
             hooks_disabled = project_config.get("hooks_disabled", False)
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError) as e:
             logger.debug("Failed to read project config %s: %s", project_json_path, e)
 
     # Check env var

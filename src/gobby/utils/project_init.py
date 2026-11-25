@@ -93,7 +93,7 @@ def _fsync_directory(path: Path) -> None:
 def _read_marker_file(path: Path) -> dict[str, Any] | None:
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return None
     return loaded if isinstance(loaded, dict) else None
 
@@ -580,9 +580,9 @@ def _update_project_json_verification(
         return
 
     try:
-        with open(project_file) as f:
+        with open(project_file, encoding="utf-8") as f:
             project_data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError) as e:
         logger.warning("Failed to read project.json for update: %s", e)
         return
 
@@ -622,7 +622,7 @@ def _update_project_json_fields_locked(project_file: Path, fields: dict[str, Any
     try:
         with open(project_file, encoding="utf-8") as f:
             project_data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError) as e:
         logger.warning("Failed to read project.json for field update: %s", e)
         return
 
