@@ -1,4 +1,4 @@
-"""Shared vector support: isolated schema, call log, id normalizer and process-global reset."""
+"""Shared vector helpers: isolated schema, call log, id normalizer and process-global reset."""
 
 from __future__ import annotations
 

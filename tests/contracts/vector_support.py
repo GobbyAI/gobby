@@ -1,4 +1,4 @@
-"""Shared support for the in-process vector families (sessions, agents, worktrees).
+"""Shared helpers for the in-process vector families (sessions, agents, worktrees).
 
 - ``isolated_hub_database``: a migrated, empty schema on the isolated test hub per case.
 - ``CallLog``: collaborator calls recorded in order as a case's side effects, with an

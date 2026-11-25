@@ -37,7 +37,8 @@ READ_METHODS = frozenset({"GET"})
 STOP_ROUTE = "/api/sessions/{session_id}/stop"
 STOP_TABLE = "session_stop_signals"
 RUN_TABLE = "agent_runs"
-TERMINAL_TABLE_PREFIX = "terminal"
+TERMINAL_TABLE = "terminals"
+REACH_TABLES = (RUN_TABLE, TERMINAL_TABLE)
 _VARIABLE = re.compile(r"\{[^{}/]+\}")
 
 # Each sessions debt entry (its waiver id, hyphenated) on the row its case is sent to; the
@@ -278,14 +279,15 @@ def test_remote_owner_cases_refused_past_the_session_lookup() -> None:
 
 def test_remote_owner_refusal_text_names_the_owning_machine() -> None:
     cases = _cases()
+    exempt = _exempt_names()
+    unrecorded = [e for e in OWNERSHIP_ENTRIES if not _tagged(cases, e) and e not in exempt]
+    assert not unrecorded, f"remote-owner entries with no recorded case: {unrecorded}"
     refused = [
         case
         for entry in OWNERSHIP_ENTRIES
         for case in _tagged(cases, entry)
         if pilot_family.http_status(case) == 403
     ]
-    covered = [entry for entry in OWNERSHIP_ENTRIES if _tagged(cases, entry)]
-    assert covered, "no remote-owner case is recorded"
     bare = [str(case["name"]) for case in refused if OWNER_TEXT not in _body_text(case)]
     assert not bare, f"remote-owner refusals that do not name the owning machine: {bare}"
 
@@ -336,32 +338,33 @@ def test_sessions_admission_cases_are_cells_of_the_inventory() -> None:
     assert not stray, f"sessions admission cases outside the inventory's cells: {stray}"
 
 
-def test_admitted_write_cells_reach_no_run_or_terminal() -> None:
+def test_write_cells_reach_no_run_or_terminal() -> None:
     by_name = {str(case["name"]): case for case in _cases()}
-    admitted = [
+    recorded = [
         by_name[cell.case_name]
         for cell in _cells()
-        if cell.method not in READ_METHODS
-        and cell.case_name in by_name
-        and pilot_family.succeeded(by_name[cell.case_name])
+        if cell.method not in READ_METHODS and cell.case_name in by_name
     ]
-    assert admitted, "no admitted write cell of the sessions matrix is recorded"
+    assert any(pilot_family.succeeded(case) for case in recorded), (
+        "no admitted write cell of the sessions matrix is recorded"
+    )
     wrong: list[str] = []
-    for case in admitted:
+    for case in recorded:
         tables = _delta_tables(case)
-        if RUN_TABLE not in tables:
-            wrong.append(f"{case['name']}: no {RUN_TABLE} delta is compared")
+        wrong.extend(
+            f"{case['name']}: no {table} delta is compared"
+            for table in REACH_TABLES
+            if table not in tables
+        )
         touched = {
             table
             for part in ("added", "removed", "changed")
             for table, _row in pilot_family.recorded_rows(case, part)
         }
-        reached = sorted(
-            t for t in touched if t == RUN_TABLE or t.startswith(TERMINAL_TABLE_PREFIX)
-        )
+        reached = sorted(t for t in touched if t in REACH_TABLES)
         if reached:
             wrong.append(f"{case['name']}: records rows in {reached}")
-    assert not wrong, f"admitted sessions write cells that reach a run or a terminal: {wrong}"
+    assert not wrong, f"sessions write cells that reach a run or a terminal: {wrong}"
 
 
 def test_sessions_http_replay_target_in_the_time_gate() -> None:
