@@ -5,7 +5,8 @@ client to the declared event types. Both drain once the stream has been quiet fo
 quiet period, or at the cap. A ``files_home_write`` capture snapshots one root under the run
 home: ``files`` by default, or ``backups``, where ``backup_tasks`` writes
 ``<project-uuid>/tasks.jsonl``; a backup capture keeps path and presence only, and each path must
-hold the case's project id.
+hold the case's project id. The ``runtime`` root holds the files the daemon writes for managed
+executions, such as ``grant.json``; it is captured as path and presence, never content.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from psycopg import sql
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
+from tests.contracts.recorder_v3_delta import files_captures
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
     CAPTURE_QUIET_SECONDS,
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
 
 FILES_ROOT = "files"
 BACKUP_ROOT = "backups"
+RUNTIME_ROOT = "runtime"
 HOME_ROOTS = frozenset({FILES_ROOT, BACKUP_ROOT})
 
 
@@ -46,6 +49,15 @@ def home_files_root(home: Path, match: Mapping[str, Any]) -> Path:
     if not target.is_relative_to(home.resolve()):
         raise RecorderError(f"the {root} capture root lies outside the run home")
     return target
+
+
+def home_captures(delta: Mapping[str, list[str]], match: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The captures of one ``files_home_write`` effect, from the delta of its root.
+
+    A ``files`` or ``backups`` root keeps each changed path with its change. The ``runtime`` root
+    holds files with minted material, so each changed path is kept with its presence only.
+    """
+    return files_captures(delta)
 
 
 def check_home_captures(

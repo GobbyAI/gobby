@@ -3,8 +3,9 @@
 A send-time secret value replaces its template placeholder and is registered before the request
 leaves. The signed credential asks the run's own daemon for a nonce and signs with the run's
 temporary key. A grant file the daemon writes during a case has its declared secret leaves
-registered before the answer is written or compared. A family recording and a family replay pass
-one provider edge to every group daemon and every case.
+registered before the answer is written or compared, and a case that captures the run home's
+runtime directory records that file as its path and presence only. A family recording and a
+family replay pass one provider edge to every group daemon and every case.
 
 No daemon starts here: a scripted transport stands in for the run's daemon, and the family
 driver runs on fakes that keep what they were given. Every comparison that touches a
@@ -56,6 +57,7 @@ from tests.contracts.recorder_v3_redact import (
     placeholder,
 )
 from tests.contracts.recorder_v3_seeds import Principal
+from tests.contracts.recorder_v3_support import RecorderError
 
 pytestmark = pytest.mark.unit
 
@@ -337,6 +339,46 @@ def test_grant_file_leaves_do_not_appear_in_a_written_case(
     token_kind = grant_leaf_kind("managed_api_token")
     placed = placeholder(token_kind) in text
     assert placed, f"the echoed grant token is not the {token_kind} placeholder"
+
+
+RUNTIME_CAPTURE = {
+    "channel": "files_home_write",
+    "match": {"root": "runtime", "glob": "**/grant.json"},
+}
+
+
+@pytest.mark.parametrize("rotated", [False, True], ids=["issued", "rotated"])
+def test_a_grant_file_a_case_writes_is_recorded_as_path_and_presence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rotated: bool
+) -> None:
+    home, operator = _run_home(tmp_path)
+    if rotated:
+        (home / GRANT_FILE).parent.mkdir(parents=True)
+        (home / GRANT_FILE).write_text(json.dumps({"signature": secrets.token_hex(32)}))
+    written: list[dict[str, str]] = []
+    _scripted_pool(monkeypatch, _grant_writer(home, written))
+    registry = SecretRegistry()
+    method, path = GRANT_ROUTE
+    template = {
+        **_template("pilot_input_probe_grant_capture", method, path, {"probe": True}),
+        "side_effects": [copy.deepcopy(RUNTIME_CAPTURE)],
+    }
+    refusal: str | None = None
+    case: dict[str, Any] = {}
+    try:
+        case = _observe(_RunDaemon(home, operator), template, registry, tmp_path / "scratch")
+    except RecorderError as error:
+        refusal = str(error)
+    assert refusal is None, f"the recorder refuses the runtime capture root: {refusal}"
+    recorded = case["side_effects"][0]["recorded"]
+    relative = GRANT_FILE.relative_to("runtime").as_posix()
+    expected = [{"path": relative, "present": True}]
+    assert recorded == expected, f"the grant file is recorded as {recorded}"
+    text = _written(case, registry, tmp_path / "out")
+    values = written[0] if len(written) == 1 else {}
+    leaked = sorted(label for label, value in values.items() if value in text)
+    clean = bool(values) and not leaked
+    assert clean, f"grant file leaves appear in the written case: {leaked}"
 
 
 def _fake_run(monkeypatch: pytest.MonkeyPatch, daemon: Any, edges: list[Any]) -> None:

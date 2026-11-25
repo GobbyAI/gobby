@@ -1,4 +1,5 @@
-"""The files capture root under the run home, and the backup capture's project check."""
+"""The capture roots under the run home, the backup capture's project check, and the runtime
+root's path-and-presence captures."""
 
 from __future__ import annotations
 
@@ -6,12 +7,18 @@ from pathlib import Path
 
 import pytest
 
-from tests.contracts.recorder_v3_captures import check_home_captures, home_files_root
+from tests.contracts.recorder_v3_captures import (
+    check_home_captures,
+    home_captures,
+    home_files_root,
+)
 from tests.contracts.recorder_v3_delta import files_captures, files_delta, snapshot_files
 from tests.contracts.recorder_v3_support import RecorderError
 
 PROJECT = "c33ac7e8-3a2a-56cd-90c7-8b0ee97e9448"
 BACKUP = {"root": "backups", "glob": "*/tasks.jsonl"}
+RUNTIME = {"root": "runtime", "glob": "**/grant.json"}
+GRANT_PATH = "managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/grant.json"
 
 
 def _home(tmp_path: Path) -> Path:
@@ -54,6 +61,37 @@ def test_a_files_capture_needs_no_project() -> None:
 def test_an_unknown_root_is_refused(tmp_path: Path) -> None:
     with pytest.raises(RecorderError, match="unknown root"):
         home_files_root(_home(tmp_path), {"root": "..", "glob": "*"})
+
+
+def test_the_runtime_root_is_the_run_homes_runtime_directory(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    refusal: str | None = None
+    root: Path | None = None
+    try:
+        root = home_files_root(home, RUNTIME)
+    except RecorderError as error:
+        refusal = str(error)
+    assert refusal is None, f"the runtime capture root is refused: {refusal}"
+    assert root == (home / "runtime").resolve()
+
+
+def test_a_runtime_capture_keeps_path_and_presence_for_a_written_and_a_rewritten_file(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "runtime"
+    grant = root / GRANT_PATH
+    before = snapshot_files(root, RUNTIME["glob"])
+    grant.parent.mkdir(parents=True)
+    grant.write_text('{"signature": "synthetic-first"}')
+    written = snapshot_files(root, RUNTIME["glob"])
+    issued = home_captures(files_delta(before, written), RUNTIME)
+    grant.write_text('{"signature": "synthetic-second"}')
+    rotated = home_captures(files_delta(written, snapshot_files(root, RUNTIME["glob"])), RUNTIME)
+    expected = [{"path": GRANT_PATH, "present": True}]
+    assert issued == expected, f"a written runtime file is captured as {issued}"
+    assert rotated == expected, f"a rewritten runtime file is captured as {rotated}"
+    backup = home_captures(files_delta({}, {f"{PROJECT}/tasks.jsonl": "0"}), BACKUP)
+    assert backup == [{"change": "created", "path": f"{PROJECT}/tasks.jsonl"}]
 
 
 def test_a_root_that_resolves_outside_the_run_home_is_refused(tmp_path: Path) -> None:

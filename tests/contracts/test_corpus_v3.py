@@ -993,6 +993,23 @@ def test_provider_edge_channel_requires_a_hosts_list(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_files_home_write_names_a_known_root_and_a_glob(tmp_path: Path) -> None:
+    def effect(match: dict[str, Any]) -> dict[str, Any]:
+        return _v3_http(side_effects=[{"channel": "files_home_write", "match": match}])
+
+    for root in ("files", "backups", "runtime"):
+        listed = effect({"root": root, "glob": "**/*.json"})
+        refusal = _refusal(_write_corpus(tmp_path / root, version=3, cases=[listed]))
+        assert refusal is None, f"the loader refused the {root} capture root: {refusal}"
+    unknown = _refusal(
+        _write_corpus(tmp_path / "unknown", version=3, cases=[effect({"root": "..", "glob": "*"})])
+    )
+    assert unknown is not None and "root" in unknown, "an unknown capture root is accepted"
+    bare = _refusal(_write_corpus(tmp_path / "bare", version=3, cases=[effect({"root": "files"})]))
+    assert bare is not None and "glob" in bare, "a files_home_write capture without a glob loads"
+
+
+@pytest.mark.unit
 def test_startup_block_rejects_undeclared_families_and_unknown_keys(tmp_path: Path) -> None:
     valid = {"communications": COMMUNICATIONS_STARTUP}
     assert corpus_v3.load_cases(_startup_corpus(tmp_path / "valid", valid)) == []
