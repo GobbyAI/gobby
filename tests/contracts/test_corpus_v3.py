@@ -337,6 +337,48 @@ def test_v3_requires_its_required_keys(tmp_path: Path) -> None:
         corpus_v3.load_cases(root)
 
 
+def _seed_case_refusal(root: Path, http_step: Mapping[str, Any]) -> str | None:
+    """The loader's refusal of a case seeded by ``http_step``, or None when the case loads."""
+    case = _v3_http(seed=[{"http": dict(http_step)}])
+    try:
+        corpus_v3.load_cases(_write_corpus(root, version=3, cases=[case]))
+    except CorpusError as error:
+        return str(error)
+    return None
+
+
+EXPECTING_SEED = {
+    "method": "POST",
+    "path": "/api/mcp/synthetic-fixture/tools/fail_first",
+    "credential": "none",
+    "body": {"key": "synthetic-key"},
+    "expect": "tool_failure",
+}
+
+
+@pytest.mark.unit
+def test_an_http_seed_step_may_expect_a_tool_failure_on_the_rest_tool_route(
+    tmp_path: Path,
+) -> None:
+    accepted = _seed_case_refusal(tmp_path / "accepted", EXPECTING_SEED)
+    assert accepted is None, f"a seed step that expects a tool failure is refused: {accepted}"
+    other = _seed_case_refusal(tmp_path / "other", {**EXPECTING_SEED, "expect": "tool_success"})
+    assert other is not None and "expect" in other, (
+        f"a seed step's expect value other than tool_failure is not refused: {other}"
+    )
+
+
+@pytest.mark.unit
+def test_an_http_seed_step_off_the_rest_tool_route_cannot_expect_a_tool_failure(
+    tmp_path: Path,
+) -> None:
+    step = {**EXPECTING_SEED, "path": "/api/comms/send"}
+    refusal = _seed_case_refusal(tmp_path, step)
+    assert refusal is not None and "expect" in refusal, (
+        f"an expected tool failure off the REST tool route is not refused: {refusal}"
+    )
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "case",

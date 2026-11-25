@@ -179,6 +179,48 @@ fn r3_seed_kinds() {
     );
 }
 
+/// A case seeded by one `http` step.
+fn http_seeded(step: Value) -> Value {
+    let seeded = case("pilot_probe_http_seeded", "operator", &[]);
+    let mut object = seeded.as_object().expect("case").clone();
+    object.insert("seed".into(), json!([{"http": step}]));
+    reorder_seed(object)
+}
+
+#[test]
+fn an_http_seed_step_may_expect_a_tool_failure_on_the_rest_tool_route() {
+    let expecting = json!({
+        "method": "POST",
+        "path": "/api/mcp/synthetic-fixture/tools/fail_first",
+        "credential": "none",
+        "body": {"key": "synthetic-key"},
+        "expect": "tool_failure"
+    });
+    let parsed = parse_case(&http_seeded(expecting.clone()));
+    assert!(
+        parsed.is_ok(),
+        "a seed step that expects a tool failure is refused: {parsed:?}"
+    );
+    let mut other = expecting.clone();
+    other["expect"] = json!("tool_success");
+    let refused = parse_case(&http_seeded(other));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("expect")),
+        "a seed step's expect value other than tool_failure is not refused: {refused:?}"
+    );
+    let mut off_route = expecting;
+    off_route["path"] = json!("/api/comms/send");
+    let refused = parse_case(&http_seeded(off_route));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("expect")),
+        "an expected tool failure off the REST tool route is not refused: {refused:?}"
+    );
+}
+
 /// Put `seed` after `request`, where the key order holds it.
 fn reorder_seed(object: Map<String, Value>) -> Value {
     let mut ordered = Map::new();

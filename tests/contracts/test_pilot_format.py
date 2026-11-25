@@ -443,9 +443,11 @@ FIXTURE_SERVER = {
     "command": "@python@",
     "args": ["-I", "@fixtures@/gateway/fixture_mcp_server.py"],
 }
+# The file that creates the table sorts after the file that fills it, so a run in sorted order
+# fails where the listed order (make, then fill) applies.
 STARTUP_SQL = {
-    "first.sql": "CREATE TABLE synthetic_startup_marker (label text);\n",
-    "second.sql": "INSERT INTO synthetic_startup_marker VALUES ('applied');\n",
+    "make_marker.sql": "CREATE TABLE synthetic_startup_marker (label text);\n",
+    "fill_marker.sql": "INSERT INTO synthetic_startup_marker VALUES ('applied');\n",
     "broken.sql": "SELECT label FROM synthetic_absent_table;\n",
 }
 
@@ -521,7 +523,7 @@ def test_startup_mcp_server_row_is_stored_with_interpreter_and_fixture_directory
 
 
 def test_startup_sql_files_run_in_listed_order_before_the_daemon_starts(tmp_path: Path) -> None:
-    entry = {"sql": ["first.sql", "second.sql"]}
+    entry = {"sql": ["make_marker.sql", "fill_marker.sql"]}
     with _migrated(tmp_path) as (database, _token):
         refusal = _apply_family_startup(entry, tmp_path, database)
         markers = _startup_markers(database)
@@ -543,7 +545,7 @@ def test_group_addition_sql_applies_with_the_family_mcp_servers_and_definitions(
         "mcp_servers": [dict(FIXTURE_SERVER)],
         "definitions": {"rules": PROBE_DEFINITIONS["rules"]},
     }
-    added = {"sql": ["first.sql", "second.sql"]}
+    added = {"sql": ["make_marker.sql", "fill_marker.sql"]}
     manifest = {"startup": {FAMILY: family}, "groups": {FAMILY: {"variant": added}}}
     merged = dict(pilot_replay.group_startup(f"{FAMILY}/variant", FAMILY, manifest) or {})
     with _migrated(tmp_path) as (database, _token):
