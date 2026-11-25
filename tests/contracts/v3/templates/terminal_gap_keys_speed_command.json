@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_keys_speed_command",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:send_keys",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "send_keys",
+    "arguments": {
+      "session_id": "@session_id:target@",
+      "keys": "  /FAST",
+      "idempotency_key": "synthetic-key-3"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-terminal-caller"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "target",
+        "agent": "synthetic-terminal-caller"
+      }
+    }
+  ],
+  "mask": []
+}

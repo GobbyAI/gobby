@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_wake_not_admitted",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:send_wake",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "send_wake",
+    "arguments": {
+      "session_id": "@session_id:target@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-terminal-caller"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "target",
+        "agent": "synthetic-wake-guarded"
+      }
+    }
+  ],
+  "mask": [
+    "/response/idempotency_key"
+  ]
+}

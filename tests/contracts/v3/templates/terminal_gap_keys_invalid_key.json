@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_keys_invalid_key",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:send_keys",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "send_keys",
+    "arguments": {
+      "session_id": "0b5f0000-0000-4000-8000-00000000e404",
+      "keys": "x",
+      "idempotency_key": "bad key!"
+    }
+  },
+  "mask": []
+}

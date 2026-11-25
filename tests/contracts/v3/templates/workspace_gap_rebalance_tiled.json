@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_rebalance_tiled",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:rebalance_tab",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "rebalance_tab",
+    "arguments": {
+      "tab": "0b29d798-5efc-59e0-8ae2-906cef9fe146",
+      "rows": 24,
+      "columns": 80,
+      "layout": "tiled",
+      "seats": [
+        {
+          "name": "seat-a",
+          "pane": "3b57af13-ef28-5583-8fa7-d81ffc11298a"
+        },
+        {
+          "name": "seat-b",
+          "pane": null
+        }
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_rebalance_tiled.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/result/tab/updated_at": "ts_rank"
+  },
+  "db_delta": [
+    {
+      "table": "workspaces",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "ref",
+        "name"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "workspace_tabs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "workspace_id",
+        "position",
+        "title",
+        "layout"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "workspace_panes",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "tab_id",
+        "terminal_id",
+        "label"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

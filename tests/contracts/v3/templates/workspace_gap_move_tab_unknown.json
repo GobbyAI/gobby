@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_move_tab_unknown",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:move_tab",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "move_tab",
+    "arguments": {
+      "tab": "0b5f0000-0000-4000-8000-00000000e404",
+      "position": 0
+    }
+  },
+  "mask": []
+}

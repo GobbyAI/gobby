@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_empty",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {
+      "project_id": "20786cf2-5473-5ea6-8f91-c43011cc7bcf"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "normalizers": {
+    "/response/body/snapshot/daemon_epoch": "uuid_ordinal"
+  },
+  "mask": []
+}

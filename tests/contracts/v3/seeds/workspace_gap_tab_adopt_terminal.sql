@@ -1,0 +1,11 @@
+-- Synthetic rows of one case, with fixed ids.
+INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, locator, locator_key, host_epoch, title, rows, cols, project_id, attempt_started_at, created_at, updated_at)
+VALUES ('b0fcffda-cebb-5a3a-973c-94123078866b', 'native', 'gobby', 'live', 'synthetic-spawn-b0fcffda-cebb-5a3a-973c-94123078866b', '21000000-0000-4000-8000-000000000002', '{"host_terminal_id": "synthetic-host-b0fcffda-cebb-5a3a-973c-94123078866b"}', 'synthetic-host-b0fcffda-cebb-5a3a-973c-94123078866b', 'synthetic-stale-epoch', NULL, 24, 80, '38e2002b-4b52-5d73-93bb-9a2816bf2e4c', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO workspaces (id, machine_id, ref, name, created_at, updated_at)
+VALUES ('52f95194-b4ea-5568-9d17-ebad8672d537', '21000000-0000-4000-8000-000000000002', 1011, 'gap-1011', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, locator, locator_key, host_epoch, title, rows, cols, project_id, attempt_started_at, created_at, updated_at)
+VALUES ('ec66748a-91d4-57c3-b13f-b4d250d6c4fb', 'native', 'gobby', 'live', 'synthetic-spawn-ec66748a-91d4-57c3-b13f-b4d250d6c4fb', '21000000-0000-4000-8000-000000000002', '{"host_terminal_id": "synthetic-host-ec66748a-91d4-57c3-b13f-b4d250d6c4fb"}', 'synthetic-host-ec66748a-91d4-57c3-b13f-b4d250d6c4fb', 'synthetic-stale-epoch', NULL, 24, 80, '38e2002b-4b52-5d73-93bb-9a2816bf2e4c', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO workspace_tabs (id, workspace_id, ref, title, project_id, position, layout, created_at, updated_at)
+VALUES ('6924b6b5-1d69-5369-aeff-1e4fe7f7408e', '52f95194-b4ea-5568-9d17-ebad8672d537', 0, 'tab-0', '38e2002b-4b52-5d73-93bb-9a2816bf2e4c', 0, '{"kind": "pane", "pane_id": "83dbfe2c-2a07-5edf-b901-fabb41f139d4"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO workspace_panes (id, tab_id, ref, terminal_id, owns_terminal, label, created_at, updated_at)
+VALUES ('83dbfe2c-2a07-5edf-b901-fabb41f139d4', '6924b6b5-1d69-5369-aeff-1e4fe7f7408e', 0, 'ec66748a-91d4-57c3-b13f-b4d250d6c4fb', false, 'p0', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

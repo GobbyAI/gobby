@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_create_ref_name",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:create_workspace",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "create_workspace",
+    "arguments": {
+      "name": "12"
+    }
+  },
+  "mask": []
+}

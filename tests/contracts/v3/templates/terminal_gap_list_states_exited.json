@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_states_exited",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {
+      "project_id": "c9d62396-b7f6-54bb-8c42-356b5fd1ef66",
+      "states": "exited"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "terminal_gap_list_states_exited.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/snapshot/daemon_epoch": "uuid_ordinal"
+  },
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_missing_project",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

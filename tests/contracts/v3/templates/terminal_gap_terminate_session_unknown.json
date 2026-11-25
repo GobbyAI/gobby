@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_terminate_session_unknown",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:terminate_terminal",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "terminate_terminal",
+    "arguments": {
+      "reference": "0b5f0000-0000-4000-8000-00000000e404"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-terminal-caller"
+      }
+    }
+  ],
+  "mask": []
+}

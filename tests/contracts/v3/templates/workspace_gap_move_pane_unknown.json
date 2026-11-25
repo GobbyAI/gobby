@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_move_pane_unknown",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:move_pane",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "move_pane",
+    "arguments": {
+      "pane": "0b5f0000-0000-4000-8000-00000000e404",
+      "tab": "0b5f0000-0000-4000-8000-00000000e404"
+    }
+  },
+  "mask": []
+}

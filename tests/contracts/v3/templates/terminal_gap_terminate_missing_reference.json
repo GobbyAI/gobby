@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_terminate_missing_reference",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:terminate_terminal",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "terminate_terminal",
+    "arguments": {}
+  },
+  "mask": []
+}

@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_tab_unknown_workspace",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:create_tab",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "create_tab",
+    "arguments": {
+      "workspace": "0b5f0000-0000-4000-8000-00000000e404",
+      "project_id": "955884cc-1934-59cc-abfb-723d1d7ba02c"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

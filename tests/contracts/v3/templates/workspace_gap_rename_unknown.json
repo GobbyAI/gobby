@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_rename_unknown",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:rename_workspace_item",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "rename_workspace_item",
+    "arguments": {
+      "ref": "0b5f0000-0000-4000-8000-00000000e404",
+      "name": "x"
+    }
+  },
+  "mask": []
+}

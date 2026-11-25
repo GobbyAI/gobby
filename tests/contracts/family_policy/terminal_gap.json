@@ -1,0 +1,45 @@
+{
+  "family": "terminal_gap",
+  "cannot_record": [
+    {
+      "item": "MCP gobby-sessions:capture_output reading a live managed terminal, including the null dropped_bytes and total_bytes a host that omits them answers",
+      "reason": "Only an agent spawn binds a live terminal to a session; a recording daemon's sessions are seeded rows with no terminal, so every recorded capture answers the transcript fallback",
+      "owner": "tests/mcp_proxy/tools/sessions/test_terminal.py"
+    },
+    {
+      "item": "MCP gobby-sessions:send_keys delivering to a live managed terminal: the gate outcomes, a cleared draft, a busy composer and an unconfirmed target",
+      "reason": "Only an agent spawn binds a live terminal to a session, and the composer gate reads a CLI screen no recording daemon runs",
+      "owner": "tests/mcp_proxy/tools/sessions/test_terminal_send_keys_gate.py"
+    },
+    {
+      "item": "MCP gobby-sessions:send_wake typing its wake line into a live managed terminal",
+      "reason": "Only an agent spawn binds a live terminal to a session, so a recorded wake stops at its caller, target, admission or no-terminal refusal",
+      "owner": "tests/mcp_proxy/test_sessions_terminal_tools.py"
+    },
+    {
+      "item": "HTTP GET /api/terminals and /api/terminals/{terminal_id} for a pending or live row, the 503 with no terminal manager and the 413 for a page too large",
+      "reason": "A pending or live row answers an attach locator holding the host socket path under the run root, a recording daemon always has a terminal manager, and a page over the size bound needs more rows than a case seeds",
+      "owner": "tests/servers/test_terminals_routes.py"
+    },
+    {
+      "item": "MCP gobby-sessions:terminate_terminal with no terminal service, with a spawn in flight, or with a kill the host leaves unproven",
+      "reason": "A recording daemon always runs its terminal service, holds no spawn in flight between requests, and proves every kill of a seeded row with no process",
+      "owner": "tests/mcp_proxy/tools/sessions/test_terminal_termination.py"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "terminal_gap_inventory": [
+      {"method": "GET", "route": "/api/terminals"},
+      {"method": "GET", "route": "/api/terminals/{terminal_id}"}
+    ]
+  },
+  "tools": {
+    "terminal_gap_tools": [
+      {"server": "gobby-sessions", "tool": "capture_output"},
+      {"server": "gobby-sessions", "tool": "send_keys"},
+      {"server": "gobby-sessions", "tool": "send_wake"},
+      {"server": "gobby-sessions", "tool": "terminate_terminal"}
+    ]
+  }
+}

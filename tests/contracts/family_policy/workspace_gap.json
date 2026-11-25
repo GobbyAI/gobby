@@ -1,0 +1,47 @@
+{
+  "family": "workspace_gap",
+  "cannot_record": [
+    {
+      "item": "MCP gobby-workspaces:read_pane and wait_for_pane_output on a live shell pane, and create_tab or split_pane opening a new shell in the case",
+      "reason": "A live shell's screen holds the recording host's prompt, hostname and paths, and a shell opened in the case answers a minted terminal with the host's process ids",
+      "owner": "tests/mcp_proxy/test_workspaces_registry.py"
+    },
+    {
+      "item": "MCP gobby-workspaces:get_workspace keeping a pane whose spawn is in flight, and a layout tool answering busy for a pane or terminal an op holds",
+      "reason": "The in-flight spawn set lives in daemon memory between the spawn's two writes, which no seed or single request can hold open",
+      "owner": "tests/storage/test_workspaces.py"
+    },
+    {
+      "item": "MCP gobby-workspaces tools addressing another machine's node",
+      "reason": "A recording daemon has one machine and no remote node to relay a ref to",
+      "owner": "tests/terminals/test_workspace_ops.py"
+    }
+  ],
+  "admits": [],
+  "tools": {
+    "workspace_gap_inventory": [
+      {"server": "gobby-workspaces", "tool": "list_nodes"},
+      {"server": "gobby-workspaces", "tool": "list_workspaces"},
+      {"server": "gobby-workspaces", "tool": "get_workspace"}
+    ],
+    "workspace_gap_layout": [
+      {"server": "gobby-workspaces", "tool": "create_workspace"},
+      {"server": "gobby-workspaces", "tool": "close_workspace"},
+      {"server": "gobby-workspaces", "tool": "create_tab"},
+      {"server": "gobby-workspaces", "tool": "close_tab"},
+      {"server": "gobby-workspaces", "tool": "move_tab"},
+      {"server": "gobby-workspaces", "tool": "split_pane"},
+      {"server": "gobby-workspaces", "tool": "close_pane"},
+      {"server": "gobby-workspaces", "tool": "move_pane"},
+      {"server": "gobby-workspaces", "tool": "swap_panes"},
+      {"server": "gobby-workspaces", "tool": "rebalance_tab"},
+      {"server": "gobby-workspaces", "tool": "rename_workspace_item"}
+    ],
+    "workspace_gap_pane_io": [
+      {"server": "gobby-workspaces", "tool": "send_text"},
+      {"server": "gobby-workspaces", "tool": "send_pane_keys"},
+      {"server": "gobby-workspaces", "tool": "read_pane"},
+      {"server": "gobby-workspaces", "tool": "wait_for_pane_output"}
+    ]
+  }
+}

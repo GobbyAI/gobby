@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_get_by_name",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:get_workspace",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "get_workspace",
+    "arguments": {
+      "workspace": "gap-named"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_get_by_name.sql"
+    }
+  ],
+  "mask": []
+}
