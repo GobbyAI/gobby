@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "hooks_fence_operator_unpinned",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "tags": ["scope:peer-resolvable"],
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {"X-Gobby-Envelope-Id": "hooks_fence_operator_unpinned"},
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "pre-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_fence_operator_unpinned/ghost",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "README.md"}
+      }
+    }
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": ["external_id"],
+      "columns": ["external_id", "source", "status"],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

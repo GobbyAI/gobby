@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_land_commit",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "land_commit",
+      "project_id": "66e5ef15-e36d-5f8c-999b-b067e95f7dc3"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"land_commit\",\n    \"description\": \"Land a linked full commit SHA with the land_tasks capability and declared task scope. Selected task_land rules decide required attestations and review. Each attempt records its admission snapshot; later policy or evidence changes apply to later attempts. A landing freeze refuses new landings; an already-landed candidate still reports landed. Disjoint integration changes land as a merge; paths the integration tip also changed and merge conflicts escalate the task to its escalation route. Unlanded candidates never block.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference, <project>#N, or UUID; foreign tasks require authority\"\n        },\n        \"commit_sha\": {\n          \"type\": \"string\",\n          \"description\": \"Full 40-character candidate SHA\"\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"commit_sha\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "land_commit",
+          "description": "Land a linked full commit SHA with the land_tasks capability and declared task scope. Selected task_land rules decide required attestations and review. Each attempt records its admission snapshot; later policy or evidence changes apply to later attempts. A landing freeze refuses new landings; an already-landed candidate still reports landed. Disjoint integration changes land as a merge; paths the integration tip also changed and merge conflicts escalate the task to its escalation route. Unlanded candidates never block.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference, <project>#N, or UUID; foreign tasks require authority"
+              },
+              "commit_sha": {
+                "type": "string",
+                "description": "Full 40-character candidate SHA"
+              }
+            },
+            "required": [
+              "task_id",
+              "commit_sha"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

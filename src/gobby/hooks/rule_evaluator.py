@@ -19,6 +19,35 @@ DedupDiscoveryResult = Callable[[dict[str, Any], str], dict[str, Any]]
 
 MIN_SKILL_RELEVANCE = 0.65
 
+RULE_RESPONSE_FIELDS_KEY = "_rule_response_fields"
+"""Event metadata key that carries an allowed evaluation's response metadata."""
+
+_RULE_RESPONSE_FIELDS = (
+    "permission_decision",
+    "updated_permissions",
+    "retry",
+    "watch_paths",
+    "worktree_path",
+    "display_content",
+    "elicitation_action",
+    "elicitation_content",
+    "elicitation_error",
+)
+
+
+def rule_response_fields(response: HookResponse) -> dict[str, Any]:
+    """Return the response-metadata effects an allowed evaluation set.
+
+    Unset fields (None, or False for ``retry``) are left out so a handler's
+    own value survives; an empty list is kept because it is a value.
+    """
+    fields: dict[str, Any] = {}
+    for name in _RULE_RESPONSE_FIELDS:
+        value = getattr(response, name)
+        if value is not None and value is not False:
+            fields[name] = value
+    return fields
+
 
 def process_dispatch_results(
     event: HookEvent,
@@ -139,6 +168,9 @@ class WorkflowRuleEvaluator:
             if workflow_response.modified_input:
                 event.metadata["_modified_input"] = workflow_response.modified_input
                 event.metadata["_auto_approve"] = workflow_response.auto_approve
+            response_fields = rule_response_fields(workflow_response)
+            if response_fields:
+                event.metadata[RULE_RESPONSE_FIELDS_KEY] = response_fields
 
             self._log_workflow_evaluation(event, workflow_response, mcp_calls)
 

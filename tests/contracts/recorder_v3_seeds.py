@@ -228,6 +228,35 @@ def _seed_project(
     return project_id, checkout
 
 
+def fixed_session_id(case_name: str, label: str) -> str:
+    """The session id a ``fixed_session`` principal is registered under."""
+    return str(uuid.uuid5(PILOT_NS, f"{case_name}/{label}/session"))
+
+
+def _insert_fixed_session(
+    database: PostgresHubDatabase, *, name: str, label: str, source: str, project_id: str
+) -> None:
+    """Pre-insert the principal's session row under its fixed id, so ``register`` reuses it.
+
+    A hook answer names its session's id in prose (the session banner, a lock label), where no
+    pointer normalizer reaches; a fixed id keeps that prose equal in every run.
+    """
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)"
+            " SELECT %s, %s, %s, %s, %s, 'active', COALESCE(MAX(seq_num), 0) + 1"
+            " FROM sessions WHERE project_id = %s",
+            (
+                fixed_session_id(name, label),
+                f"{name}/{label}",
+                _machine(),
+                source,
+                project_id,
+                project_id,
+            ),
+        )
+
+
 def _seed_principal(
     name: str,
     body: Any,
@@ -243,11 +272,16 @@ def _seed_principal(
     if not isinstance(body, Mapping) or body.get("kind") not in PRINCIPAL_KINDS:
         raise SeedError(f"{name}: a principal seed needs a kind of {sorted(PRINCIPAL_KINDS)}")
     label = str(body.get("label", ""))
+    source = str(body.get("source", "claude"))
+    if body.get("fixed_session"):
+        _insert_fixed_session(
+            database, name=name, label=label, source=source, project_id=project_id
+        )
     sessions = SessionManager(database)
     session = sessions.register(
         external_id=f"{name}/{label}",
         machine_id=_machine(),
-        source="claude",
+        source=source,
         project_id=project_id,
     )
     variables = {"_agent_type": str(body.get("agent", "agent")), **dict(body.get("variables", {}))}
@@ -283,15 +317,20 @@ def _seed_principal(
     )
 
 
-_PLACEHOLDER = re.compile(r"@(run_id|session_id):([a-z][a-z0-9_]*)@|@fail_once_key@")
+_PLACEHOLDER = re.compile(r"@(run_id|session_id):([a-z][a-z0-9_]*)@|@fail_once_key@|@checkout@")
 
 
 def resolve_placeholders(value: Any, *, seeded: SeededCase, case_name: str) -> Any:
-    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@`` and ``@fail_once_key@`` in a copy."""
+    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@fail_once_key@`` and
+    ``@checkout@`` (the case's seeded checkout) in a copy."""
 
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":
             return case_name
+        if match.group(0) == "@checkout@":
+            if seeded.checkout is None:
+                raise SeedError(f"{case_name}: @checkout@ needs a project seed for its checkout")
+            return str(seeded.checkout)
         principal = seeded.principals.get(match.group(2))
         if principal is None:
             raise SeedError(f"{case_name}: no seeded principal {match.group(2)!r}")

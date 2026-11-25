@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_de_escalate_task",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "de_escalate_task",
+      "project_id": "85a6505c-f380-552d-868d-ee31e2b02411"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"de_escalate_task\",\n    \"description\": \"Clear explicit escalation after its owner or coordinator records the resolution. Preserves the claim, task metadata and attestation history.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID\"\n        },\n        \"reason\": {\n          \"type\": \"string\",\n          \"description\": \"Why the task is being de-escalated (e.g., 'dependency resolved', 'workaround applied')\"\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"reason\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "de_escalate_task",
+          "description": "Clear explicit escalation after its owner or coordinator records the resolution. Preserves the claim, task metadata and attestation history.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"
+              },
+              "reason": {
+                "type": "string",
+                "description": "Why the task is being de-escalated (e.g., 'dependency resolved', 'workaround applied')"
+              }
+            },
+            "required": [
+              "task_id",
+              "reason"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}
