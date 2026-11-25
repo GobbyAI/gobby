@@ -1,5 +1,5 @@
 {
-  "system_definitions": [],
-  "ungated_plain_words": [],
+  "system_definitions": ["default", "expand-task", "expansion-qa"],
+  "ungated_plain_words": ["assistant", "developer", "orchestrator", "review", "support"],
   "bundled_tree_readers": []
 }
