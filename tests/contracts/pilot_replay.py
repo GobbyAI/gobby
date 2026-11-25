@@ -20,11 +20,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from tests.contracts import pilot_large_body
+from tests.contracts.comms.fake_edge import FakeEdge as FakeEdge
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets
 
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
+    from tests.contracts.recorder_v3_support import ProviderEdgeLog
 
 MCP_LOG_NAME = "mcp.log"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -409,11 +411,12 @@ def record_family(
     real_home: Path | None = None,
     hooks: RecordHooks | None = None,
     cases: Sequence[str] | None = None,
+    edge: ProviderEdgeLog | None = None,
 ) -> FamilyRecording:
     """Record every template of one family, group by group, in manifest or reverse order.
 
     With ``cases`` only the named cases are recorded, and no daemon starts for a group none of
-    whose cases is named.
+    whose cases is named. ``edge`` is the provider edge the group daemons route through.
 
     The roles each case newly records in the run database must match the role issuer block.
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
@@ -484,6 +487,7 @@ def record_family_to(
     scratch: Path,
     reverse: bool = False,
     cases: Sequence[str] | None = None,
+    edge: ProviderEdgeLog | None = None,
 ) -> FamilyRecording:
     """Record one family and write each case into ``out`` through the one writer.
 
@@ -543,7 +547,15 @@ class GroupDaemon:
     one pipeline around its send, and returns the response and the recorded deltas it observed.
     """
 
-    def __init__(self, group: str, family: str, manifest: Mapping[str, Any], run_root: Path):
+    def __init__(
+        self,
+        group: str,
+        family: str,
+        manifest: Mapping[str, Any],
+        run_root: Path,
+        *,
+        edge: ProviderEdgeLog | None = None,
+    ):
         from contextlib import ExitStack
 
         from tests.contracts import recorder_v3, recorder_v3_isolation

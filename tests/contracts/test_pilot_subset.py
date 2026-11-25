@@ -122,7 +122,9 @@ def _fake_group_run(
     """Replace the run database, group daemon, audit and per-case recording with counters."""
 
     @contextmanager
-    def fake_daemon(run: object, *, run_root: Path, startup: object = None) -> Iterator[Any]:
+    def fake_daemon(
+        run: object, *, run_root: Path, startup: object = None, edge: object = None
+    ) -> Iterator[Any]:
         started.append(run_root.name)
         yield _FakeDaemon()
 

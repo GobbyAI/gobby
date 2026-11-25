@@ -336,8 +336,16 @@ def _invalid(context: RecipeContext, form: str) -> dict[str, str]:
     return dict(zip(SIGNED_HEADERS, values, strict=True))
 
 
-def credential_headers(credential: str, *, context: RecipeContext) -> dict[str, str]:
-    """The headers the credential's recipe sends; built values are registered as they are made."""
+def credential_headers(
+    credential: str,
+    *,
+    context: RecipeContext,
+    request: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """The headers the credential's recipe sends; built values are registered as they are made.
+
+    ``request`` is the case request a recipe signs: its method, path, query and body.
+    """
     parsed = parse_credential(credential)
     kind = parsed.kind
     if kind == "none":

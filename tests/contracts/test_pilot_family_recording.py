@@ -106,6 +106,7 @@ def test_family_flags_drive_the_shared_family_recorder(
         scratch: Path,
         reverse: bool,
         cases: Sequence[str] | None,
+        edge: object = None,
     ) -> Any:
         assert cases is None, "a run without --cases named cases"
         calls.append((family, out, corpus_dir, reverse))

@@ -119,8 +119,12 @@ def case_headers(
     *,
     context: recorder_v3_credentials.RecipeContext | None,
     landed: Any,
+    request: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
-    """The credential headers of one send: the recipe's for a pilot case, else the landed ones."""
+    """The credential headers of one send: the recipe's for a pilot case, else the landed ones.
+
+    ``request`` is the request the send carries, for a recipe that signs it.
+    """
     if context is None or credential in LANDED_CREDENTIALS:
         headers: dict[str, str] = landed()
         return headers
