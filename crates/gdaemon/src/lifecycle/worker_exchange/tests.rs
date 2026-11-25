@@ -970,7 +970,7 @@ async fn refused_results_and_refusals_are_definite_and_keep_the_exchange_open() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn periodic_op_failed_is_unknown_and_retires() {
+async fn periodic_op_failed_is_returned_and_retires() {
     let worker = FakeWorker::new(GENERATION);
     worker.script(POLL, &[Answer::OpFailed]);
     worker.delay(POLL, SECOND);
@@ -982,8 +982,11 @@ async fn periodic_op_failed_is_unknown_and_retires() {
     let (outcome, _) = settled(in_flight).await;
     assert_eq!(
         outcome.err(),
-        Some(ExchangeError::Unknown),
-        "a periodic op that raised is ambiguous"
+        Some(ExchangeError::OpFailed(ErrorBody {
+            code: "op_failed".to_owned(),
+            message: "probe raised".to_owned(),
+        })),
+        "a periodic op that raised is returned as OpFailed, an ambiguous outcome"
     );
     let (queued, _) = settled(queued).await;
     assert_eq!(queued.err(), Some(ExchangeError::Closed));
@@ -993,6 +996,33 @@ async fn periodic_op_failed_is_unknown_and_retires() {
         [POLL],
         "nothing follows the raised periodic op"
     );
+    assert_eq!(retires(&mut rig.retires), [retire(GENERATION)]);
+    assert_eq!(rig.driver.state(), ExchangeState::Retired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_port_reports_a_periodic_op_failed_as_unknown_and_retires() {
+    let worker = FakeWorker::new(GENERATION);
+    worker.script(POLL, &[Answer::OpFailed]);
+    let mut rig = rig(&worker);
+
+    let outcome = timeout(
+        SETTLE,
+        rig.client.request(PeriodicRequest::Poll {
+            group: GROUP.to_owned(),
+            attempt: "7:alpha:1".to_owned(),
+            segment: 0,
+        }),
+    )
+    .await
+    .ok();
+    assert_eq!(
+        outcome,
+        Some(Err(PortError::Unknown)),
+        "the periodic driver sees a raised periodic op as Unknown, never Refused"
+    );
+    run_ready().await;
+    assert_eq!(worker.ops(), [POLL], "the poll reached the worker once");
     assert_eq!(retires(&mut rig.retires), [retire(GENERATION)]);
     assert_eq!(rig.driver.state(), ExchangeState::Retired);
 }

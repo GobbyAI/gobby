@@ -26,7 +26,7 @@ use crate::periodic::{Delivered, PeriodicRequest, PortError, PortFuture, WorkerP
 pub const QUEUE_DEPTH: usize = 4;
 /// The reply deadline of `periodic.schedule`, `periodic.start` and `periodic.poll`.
 pub const PERIODIC_DEADLINE: Duration = Duration::from_secs(30);
-/// The reply deadline of any other op invocation: R1's command deadline.
+/// The reply deadline of any other op invocation: the worker command deadline.
 pub const INVOKE_DEADLINE: Duration = COMMAND_REPLY_DEADLINE;
 /// The deadline of a whole lent sequence.
 pub const LEND_DEADLINE: Duration = Duration::from_secs(300);
@@ -73,7 +73,9 @@ pub enum ExchangeError {
     Expired,
     /// The worker refused the request before any effect.
     Refused(ErrorBody),
-    /// A non-periodic op ran and raised; it may have had a partial effect.
+    /// The op ran and raised; it may have had a partial effect. From a `periodic.*` op it is
+    /// ambiguous: the generation is retired, and through [`WorkerPort`] it is
+    /// [`PortError::Unknown`].
     OpFailed(ErrorBody),
     /// The outcome is ambiguous; the generation is retired.
     Unknown,
@@ -124,7 +126,7 @@ impl<C: WorkerChannel + Send + 'static> ExchangeClient<C> {
     /// Queues `request`. Returns [`ExchangeError::Busy`] when the queue is full and
     /// [`ExchangeError::Closed`] once the exchange is draining, closed or retired.
     pub fn try_request(&self, _request: Request<C>) -> Result<ReplyFuture, ExchangeError> {
-        Err(ExchangeError::Closed)
+        Ok(Box::pin(async { Err(ExchangeError::Closed) }))
     }
 }
 
@@ -137,6 +139,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerPort for ExchangeClient<C> {
 /// The owner of one generation's link and session.
 pub struct ExchangeDriver {
     generation: u64,
+    _retire: mpsc::UnboundedSender<Retire>,
 }
 
 impl ExchangeDriver {
@@ -145,11 +148,12 @@ impl ExchangeDriver {
     pub fn spawn<C: WorkerChannel + Send + 'static>(
         _channel: C,
         session: WorkerSession,
-        _retire: mpsc::UnboundedSender<Retire>,
+        retire: mpsc::UnboundedSender<Retire>,
     ) -> (Self, ExchangeClient<C>) {
         (
             Self {
                 generation: session.generation(),
+                _retire: retire,
             },
             ExchangeClient {
                 channel: PhantomData,
