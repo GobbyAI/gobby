@@ -137,7 +137,10 @@ def resolve_tool_event_context(
                     and machine_id
                     and session_project_id not in CHECKOUT_FREE_PROJECT_IDS
                 ):
-                    from gobby.storage.project_checkouts import resolve_operation_root
+                    from gobby.storage.project_checkouts import (
+                        CheckoutNotFoundError,
+                        resolve_operation_root,
+                    )
                     from gobby.storage.workspace_machine_scope import (
                         MachineOwnershipMismatchError,
                     )
@@ -148,8 +151,9 @@ def resolve_tool_event_context(
                             session_project_id,
                             machine_id,
                         )
-                    except MachineOwnershipMismatchError as exc:
-                        # Another machine's session has no checkout here; the tool decides.
+                    except (CheckoutNotFoundError, MachineOwnershipMismatchError) as exc:
+                        # No checkout row for this session here (missing, or another
+                        # machine's session); the tool decides.
                         logger.debug("No local checkout for tool event session: %s", exc)
                     else:
                         cwd = primary_root
