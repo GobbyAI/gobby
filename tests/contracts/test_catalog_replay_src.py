@@ -3,6 +3,10 @@
 The HTTP cases run on temp repositories. Each case that reads or changes a seeded repository
 carries a ``git_delta`` effect over the case checkout, so a replay proves the git state each
 request leaves behind, not only its response.
+
+The status cases a daemon case cannot drive (git failure and timeout, the remote node's reply,
+refusal and timeout, and the 30 s debounce) are in-process cases of the same family, named in
+``test_catalog_inproc_src.py``.
 """
 
 from __future__ import annotations
@@ -47,6 +51,7 @@ EXPECTED_HTTP: tuple[tuple[str, str, int, bool], ...] = (
     ("catalog_src_http_checkout_invalid_ref_plus", CHECKOUT, 400, False),
     ("catalog_src_http_checkout_invalid_ref_space", CHECKOUT, 400, False),
     ("catalog_src_http_checkout_invalid_ref_empty", CHECKOUT, 400, False),
+    ("catalog_src_http_checkout_invalid_ref_inner_plus", CHECKOUT, 400, False),
     ("catalog_src_http_checkout_unknown_project", CHECKOUT, 400, False),
     ("catalog_src_http_checkout_branch_absent", CHECKOUT, 404, True),
     ("catalog_src_http_checkout_remote_tracking_only", CHECKOUT, 404, True),
