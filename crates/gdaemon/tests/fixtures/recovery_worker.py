@@ -42,6 +42,7 @@ from gobby.worker.channel import (
     read_frame,
     take_worker_boot,
 )
+from gobby.worker.facade import WorkerFacade
 from gobby.worker.gate import phase_scope
 from gobby.worker.ops import OPS, DomainOp
 from gobby.worker.phase_ids import PHASE_ORDER, InitPhase
@@ -182,8 +183,6 @@ SYNTHETIC_OPS = {
 
 
 async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
-    from gobby.worker.facade import WorkerFacade
-
     facade = WorkerFacade(credential=credential, ops=SYNTHETIC_OPS, create=worker.create)
     reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=channel_fd))
     try:
