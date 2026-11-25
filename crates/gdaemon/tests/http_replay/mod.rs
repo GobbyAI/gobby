@@ -23,6 +23,7 @@ mod large_body;
 mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
+mod platform_http;
 mod side_effects;
 mod soak;
 mod summary;

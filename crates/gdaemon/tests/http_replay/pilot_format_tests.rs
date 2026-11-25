@@ -497,3 +497,25 @@ fn the_loader_refuses_a_malformed_platform_case_key() {
         assert!(parsed.is_err(), "the loader accepts {form}");
     }
 }
+
+#[test]
+fn the_loader_refuses_request_base64_that_does_not_decode_strictly() {
+    // Python platform_http: base64.b64decode(text, validate=True) refuses a character outside the
+    // alphabet, a missing pad and an embedded newline, for a multipart part and for content alike.
+    for text in ["not base64!!", "AAE", "AA\nEC"] {
+        let content = json!({"content_type": "application/octet-stream", "base64": text});
+        let part = json!([{"name": "file", "filename": "probe.bin", "base64": text}]);
+        for (form, request) in [
+            ("content", probe_request(&[("content", content)])),
+            ("multipart", probe_request(&[("multipart", part)])),
+        ] {
+            let value = platform_case(Some(json!(true)), request);
+            let refused = parse_case(&value).and_then(|_| check_pilot_keys(&value));
+            let detail = refused.map_or_else(|error| error.to_string(), |_| String::new());
+            assert!(
+                detail.contains("base64 is not valid base64"),
+                "the loader accepts {form} base64 {text:?}: {detail:?}"
+            );
+        }
+    }
+}
