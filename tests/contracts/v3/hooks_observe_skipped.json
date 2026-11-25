@@ -1,0 +1,125 @@
+{
+  "schema_version": 3,
+  "name": "hooks_observe_skipped",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:7cd14efdca60831eca07422859e69901344dccfc"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_observe_skipped"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "post-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_observe_skipped/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {
+          "gobby_agent_run_id": "@run_id:seat@"
+        },
+        "tool_name": "Read",
+        "tool_input": {
+          "file_path": "README.md"
+        },
+        "tool_response": {
+          "content": "Synthetic."
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "continue": true,
+      "_gobby_delivery_receipt": {
+        "receipt_id": "@uuid:1@",
+        "original_envelope_id": "hooks_observe_skipped",
+        "delivery_generation": 1
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "0d5af3a3-8935-5696-9b70-c0e81beffa83"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-hook-seat"
+            },
+            "after": {
+              "project": {
+                "id": "5da2f651-8d9f-59dc-ac98-d587222f6485",
+                "name": "hooks_observe_skipped",
+                "path": "@mask@"
+              },
+              "_agent_type": "synthetic-hook-seat",
+              "_last_blocked_tool": "",
+              "tool_block_pending": false,
+              "_last_blocked_reason": "",
+              "_last_blocked_rule_name": "",
+              "consecutive_tool_blocks": 0,
+              "_variable_defaults_loaded": true,
+              "_last_blocked_batch_counted": false,
+              "_gobby_feedback_survey_active": false,
+              "context_compact_block_message": "",
+              "context_compact_guidance_kind": "",
+              "context_compact_guidance_message": "",
+              "_last_blocked_recovery_conditions": [],
+              "context_compact_mid_turn_pressure_band": "none"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/project/path"
+  ]
+}

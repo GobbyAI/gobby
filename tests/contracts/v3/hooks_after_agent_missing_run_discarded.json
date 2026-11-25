@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "hooks_after_agent_missing_run_discarded",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:7cd14efdca60831eca07422859e69901344dccfc"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_after_agent_missing_run_discarded"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "PostInvocation",
+      "source": "agy",
+      "input_data": {
+        "session_id": "hooks_after_agent_missing_run_discarded/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {}
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "source": "agy",
+        "fixed_session": true,
+        "variables": {
+          "synthetic_vector": "after_agent"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "_gobby_delivery_receipt": {
+        "receipt_id": "@uuid:1@",
+        "original_envelope_id": "hooks_after_agent_missing_run_discarded",
+        "delivery_generation": 1
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"
+  },
+  "mask": []
+}

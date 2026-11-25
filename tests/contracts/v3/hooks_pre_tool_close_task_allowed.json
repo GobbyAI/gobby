@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "name": "hooks_pre_tool_close_task_allowed",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:7cd14efdca60831eca07422859e69901344dccfc"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_pre_tool_close_task_allowed"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "pre-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_pre_tool_close_task_allowed/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {
+          "gobby_agent_run_id": "@run_id:seat@"
+        },
+        "tool_name": "mcp__gobby-tasks__close_task",
+        "tool_input": {
+          "task_id": "#1",
+          "reason": "done"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "hooks_pre_tool_close_task_allowed.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "continue": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}
