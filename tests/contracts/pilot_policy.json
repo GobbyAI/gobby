@@ -1172,10 +1172,75 @@
       "route": "POST /api/runtime/handshake/challenge",
       "pointer": "/body/proof",
       "kind": "challenge_proof"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/signature",
+      "kind": "grant_signature"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/payload_checksum",
+      "kind": "grant_payload_checksum"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/capabilities/postgres/dsn#password",
+      "kind": "grant_capabilities_postgres_dsn_password"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/capabilities/falkordb/password",
+      "kind": "grant_capabilities_falkordb_password"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/capabilities/qdrant/api_key",
+      "kind": "grant_capabilities_qdrant_api_key"
+    },
+    {
+      "route": "*",
+      "key": "managed_api_token",
+      "kind": "managed_api_token"
+    },
+    {
+      "route": "*",
+      "key": "managed_signing_key",
+      "kind": "managed_signing_key"
+    },
+    {
+      "route": "*",
+      "key": "grant_signing_secret",
+      "kind": "grant_signing_secret"
+    },
+    {
+      "route": "POST /api/pipelines/run",
+      "pointer": "/body/token",
+      "kind": "pipeline_token"
+    },
+    {
+      "route": "POST /api/pipelines/approve/{token}",
+      "pointer": "/body/token",
+      "kind": "pipeline_token"
+    },
+    {
+      "route": "POST /api/auth/keys",
+      "pointer": "/body/key",
+      "kind": "api_key"
+    },
+    {
+      "route": "POST /api/auth/keys/bootstrap",
+      "pointer": "/body/key",
+      "kind": "api_key"
     }
   ],
   "GRANT_FILE_SECRET_LEAVES": [
-    "managed_api_token"
+    "managed_api_token",
+    "signature",
+    "payload_checksum",
+    "capabilities.postgres.dsn#password",
+    "capabilities.falkordb.password",
+    "capabilities.qdrant.api_key"
   ],
   "CONFINED_FIELDS": [
     {
