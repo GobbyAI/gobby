@@ -559,6 +559,64 @@ def test_guard_refuses_any_pg_prefixed_variable_and_database_url(
     assert opened == [], "a connection was opened before the environment guard refused"
 
 
+# Runs the tool as its script under an audit hook that records every open of the disposition
+# table, then prints the exit code and those opens as one JSON line.
+_AUDITED_RUN = """
+import json, os, runpy, sys
+table, script, *tool_args = sys.argv[1:]
+opens = []
+def record(event, args):
+    if event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+        path = os.fsdecode(args[0])
+        if os.path.basename(path) == os.path.basename(table):
+            if os.path.realpath(path) == table:
+                opens.append(path)
+sys.addaudithook(record)
+sys.argv = [script, *tool_args]
+try:
+    runpy.run_path(script, run_name="__main__")
+    code = 0
+except SystemExit as exc:
+    code = exc.code
+print(json.dumps({"code": code, "opens": opens}))
+"""
+
+
+def test_guard_refuses_before_the_disposition_table_is_opened(tmp_path: Path) -> None:
+    absent = tmp_path / "absent-export"
+    variable = "PGOPTIONS"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            _AUDITED_RUN,
+            os.path.realpath(TABLE_PATH),
+            str(LOAD_PATH),
+            "--csv-dir",
+            str(absent),
+            "--suffix",
+            "0123456789ab",
+            "--gdaemon",
+            str(absent),
+        ],
+        cwd=tmp_path,
+        env={variable: "synthetic"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    lines = result.stdout.strip().splitlines()
+    assert result.returncode == 0 and lines, f"the audited run did not finish: {result.stderr}"
+    outcome = json.loads(lines[-1])
+    assert outcome["code"] not in (0, None), f"the tool ran with {variable} set"
+    assert variable in result.stderr, f"the refusal does not name {variable}: {result.stderr}"
+    assert outcome["opens"] == [], (
+        f"the disposition table was opened before the environment guard refused: {outcome}"
+    )
+
+
 def test_resolves_directory_to_real_path_and_refuses_symlinked_entry(
     tmp_path: Path, suffix: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -685,6 +743,66 @@ def test_identity_asserted_on_every_connection_and_before_drop(
     assert unchecked == [], f"connections used without the identity assertion: {unchecked}"
     assert len(asserted) == len(opened) + 1, (
         f"{len(asserted)} identity assertions for {len(opened)} connections and one drop"
+    )
+
+
+def _module_database_names() -> dict[str, str]:
+    """Each module-level ``*_DATABASE`` constant of the tool, with its value."""
+    tree = ast.parse(LOAD_PATH.read_text(encoding="utf-8"))
+    names: dict[str, str] = {}
+    for statement in tree.body:
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(statement, ast.AnnAssign):
+            target, value = statement.target, statement.value
+        elif isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target, value = statement.targets[0], statement.value
+        if (
+            isinstance(target, ast.Name)
+            and target.id.endswith("_DATABASE")
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+        ):
+            names[target.id] = value.value
+    return names
+
+
+def test_every_connection_names_the_base_or_the_target_database(
+    csv_dir: Path, suffix: str, gdaemon: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dbnames: list[str] = []
+    real_connect = psycopg.connect
+
+    def recording_connect(*args: Any, **kwargs: Any) -> psycopg.Connection[Any]:
+        connection = real_connect(*args, **kwargs)
+        dbnames.append(connection.info.dbname)
+        return connection
+
+    monkeypatch.setattr(psycopg, "connect", recording_connect)
+    try:
+        name = load.load(csv_dir, suffix, gdaemon)
+        load.drop(suffix)
+    finally:
+        monkeypatch.undo()
+        if _database_exists(_expected_name(suffix)):
+            load.drop(suffix)
+    assert name == _expected_name(suffix), "the loader created no database"
+    assert dbnames, "the loader opened no connection"
+    allowed = {"gobby_test", name}
+    assert set(dbnames) <= allowed, (
+        f"the tool opened connections to {sorted(set(dbnames) - allowed)}, not only the base"
+        f" database gobby_test or {name}"
+    )
+    assert _module_database_names() == {"BASE_DATABASE": "gobby_test"}, (
+        f"the module holds database names other than the one base name: {_module_database_names()}"
+    )
+    constants = {
+        node.value
+        for node in ast.walk(ast.parse(LOAD_PATH.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert constants.isdisjoint({"postgres", "template0", "template1"}), (
+        "the module names a maintenance database other than the base"
     )
 
 
