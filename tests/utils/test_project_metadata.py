@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner, Result
@@ -19,6 +19,7 @@ from gobby.config.validation_detection import (
     load_project_validation_detection,
     save_project_validation_detection,
 )
+from gobby.project_verification.evidence import MAX_FILE_BYTES
 from gobby.project_verification.refresh import ProjectVerificationReadError, _write_verification
 from gobby.servers.tool_approvals import (
     clear_project_approval_rules,
@@ -27,8 +28,15 @@ from gobby.servers.tool_approvals import (
     save_project_approval_rules,
 )
 from gobby.utils import project_metadata
+from gobby.utils.checkout_root import MarkerMismatchError
 from gobby.utils.durable_file import exclusive_file_lock
-from gobby.utils.project_init import update_project_json_fields
+from gobby.utils.project_init import (
+    VerificationCommands,
+    _read_marker_file,
+    _update_project_json_verification,
+    refresh_marker_expected_id,
+    update_project_json_fields,
+)
 from gobby.utils.project_metadata import (
     ProjectMetadataInvalidError,
     ProjectMetadataUnavailableError,
@@ -467,6 +475,110 @@ def test_lenient_reader_reads_undecodable_metadata_as_malformed(
 
     assert answer == read(str(malformed_root)), repr(answer)
     assert project_file.read_bytes() == content
+
+
+def _marker_read(root: Path) -> object:
+    return _read_marker_file(root / ".gobby" / "project.json")
+
+
+def _marker_refresh(root: Path) -> object:
+    refresh_marker_expected_id(root, "demo-project-id", "renamed")
+    return None
+
+
+def _fields_update(root: Path) -> object:
+    update_project_json_fields(root, hooks={"mode": "default"})
+    return None
+
+
+def _verification_update(root: Path) -> object:
+    _update_project_json_verification(root, VerificationCommands(unit_tests="uv run pytest"))
+    return None
+
+
+def _hooks_status(root: Path) -> object:
+    with (
+        patch("pathlib.Path.cwd", return_value=root),
+        patch.dict("os.environ", {"GOBBY_HOOKS_DIR": str(root / "hooks")}),
+        patch("gobby.utils.project_context.get_verification_config", return_value=None),
+        patch("gobby.utils.project_context.get_hooks_config", return_value=None),
+        patch("gobby.cli.runtime.get_cli_runtime", return_value=MagicMock()),
+        patch(
+            "gobby.cli.install_setup_rtk.get_rtk_status",
+            side_effect=RuntimeError("status unavailable"),
+        ),
+    ):
+        result = CliRunner().invoke(hooks, ["status", "--json"])
+    if result.exit_code != 0:
+        return (result.exit_code, repr(result.exception))
+    return (result.exit_code, json.loads(result.output))
+
+
+# Each project.json reader in the policy writers' modules, called the way its callers call it.
+READER_SITES: dict[str, Callable[[Path], object]] = {
+    "marker_read": _marker_read,
+    "marker_refresh": _marker_refresh,
+    "fields_update": _fields_update,
+    "verification_update": _verification_update,
+    "hooks_status": _hooks_status,
+}
+
+
+def _site_answer(site: Callable[[Path], object], root: Path) -> object:
+    """Return the site's answer, or the name of the error it raised."""
+    try:
+        return site(root)
+    except (MarkerMismatchError, UnicodeDecodeError, RecursionError) as exc:
+        return ("raised", type(exc).__name__)
+
+
+@pytest.mark.parametrize("content", UNDECODABLE_CONTENTS.values(), ids=UNDECODABLE_CONTENTS.keys())
+@pytest.mark.parametrize("site", sorted(READER_SITES))
+def test_reader_site_reads_undecodable_metadata_as_malformed(
+    site: str, content: bytes, tmp_path: Path
+) -> None:
+    """Non-UTF-8 or deeply nested metadata answers as malformed JSON does and keeps its bytes."""
+    read = READER_SITES[site]
+    malformed_root = tmp_path / "malformed"
+    _seed_bytes(malformed_root, b"{not json")
+    undecodable_root = tmp_path / "undecodable"
+    project_file = _seed_bytes(undecodable_root, content)
+    expected = _site_answer(read, malformed_root)
+
+    answer = _site_answer(read, undecodable_root)
+
+    assert answer == expected, f"{site}: {answer!r} != {expected!r}"
+    assert project_file.read_bytes() == content
+    assert _mode(project_file) == 0o755
+    assert _leftovers(project_file) == []
+
+
+# The deepest nesting the verification writer's size cap admits.
+CAPPED_NESTED_JSON = b"[" * (MAX_FILE_BYTES // 2) + b"]" * (MAX_FILE_BYTES // 2)
+
+
+def test_verification_write_repairs_metadata_its_decoder_refuses_as_too_deep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recursion refusal from the decoder is backed up and repaired as malformed JSON is."""
+    # Within the size cap the real decoder copes on this interpreter, so its refusal is simulated.
+    real_loads = json.loads
+
+    def _loads(text: str | bytes, *args: Any, **kwargs: Any) -> Any:
+        if text == CAPPED_NESTED_JSON:
+            raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", _loads)
+    root = tmp_path / "repo"
+    project_file = _seed_bytes(root, CAPPED_NESTED_JSON, mode=0o750)
+
+    escaped = _site_answer(_verification_write, root)
+
+    assert escaped is None, repr(escaped)
+    assert real_loads(project_file.read_bytes()) == {"verification": _VERIFICATION}
+    assert _mode(project_file) == 0o750
+    assert project_file.with_suffix(".json.bak").read_bytes() == CAPPED_NESTED_JSON
 
 
 def test_read_strict_reports_unreadable_metadata_as_unavailable(tmp_path: Path) -> None:

@@ -1443,3 +1443,36 @@ class TestProjectMetadataRefusals:
         persisted = project_manager.get(isolated.project.id)
         assert persisted is not None
         assert persisted.name == new_name
+
+    @pytest.mark.parametrize("content", sorted(_UNDECODABLE_METADATA))
+    def test_init_reads_an_undecodable_marker_as_malformed(
+        self,
+        refusal_client: TestClient,
+        tmp_path: Path,
+        content: str,
+    ) -> None:
+        """Init over a non-UTF-8 or deeply nested marker answers as over a malformed one."""
+        malformed = _seed_marker_bytes(tmp_path / "malformed-marker", b"{not json")
+        undecodable = _seed_marker_bytes(
+            tmp_path / "undecodable-marker", _UNDECODABLE_METADATA[content]
+        )
+        expected = refusal_client.post(
+            "/api/projects/init", json={"path": str(malformed.parent.parent)}
+        )
+
+        response = refusal_client.post(
+            "/api/projects/init", json={"path": str(undecodable.parent.parent)}
+        )
+
+        assert expected.status_code == 409, expected.text
+        assert _http_error(expected) == "MarkerMismatchError"
+        assert response.status_code == expected.status_code, response.text[:200]
+        assert _http_error(response) == _http_error(expected)
+        assert undecodable.read_bytes() == _UNDECODABLE_METADATA[content]
+
+
+def _seed_marker_bytes(root: Path, content: bytes) -> Path:
+    marker = root / ".gobby" / "project.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(content)
+    return marker
