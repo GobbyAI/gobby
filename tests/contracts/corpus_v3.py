@@ -33,6 +33,9 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
 CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
+# The run home directories a files_home_write capture may snapshot; a match without a root names
+# the first.
+HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
 FIELD_NORMALIZERS = frozenset(
     {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
 )
@@ -650,6 +653,13 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         named = isinstance(hosts, list) and all(isinstance(host, str) and host for host in hosts)
         if not named or not hosts:
             raise CorpusError(f"{file_name}: a provider_edge side effect needs a hosts list")
+    if effect["channel"] == "files_home_write":
+        root = effect["match"].get("root", HOME_CAPTURE_ROOTS[0])
+        if root not in HOME_CAPTURE_ROOTS:
+            raise CorpusError(f"{file_name}: a files_home_write capture names an unknown root")
+        glob = effect["match"].get("glob")
+        if not isinstance(glob, str) or not glob:
+            raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
 
 
 def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> None:

@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 FILES_ROOT = "files"
 BACKUP_ROOT = "backups"
 RUNTIME_ROOT = "runtime"
-HOME_ROOTS = frozenset({FILES_ROOT, BACKUP_ROOT})
+HOME_ROOTS = frozenset({FILES_ROOT, BACKUP_ROOT, RUNTIME_ROOT})
 
 
 def home_files_root(home: Path, match: Mapping[str, Any]) -> Path:
@@ -57,7 +57,11 @@ def home_captures(delta: Mapping[str, list[str]], match: Mapping[str, Any]) -> l
     A ``files`` or ``backups`` root keeps each changed path with its change. The ``runtime`` root
     holds files with minted material, so each changed path is kept with its presence only.
     """
-    return files_captures(delta)
+    if match.get("root", FILES_ROOT) != RUNTIME_ROOT:
+        return files_captures(delta)
+    removed = set(delta["removed"])
+    changed = sorted({path for paths in delta.values() for path in paths})
+    return [{"path": path, "present": path not in removed} for path in changed]
 
 
 def check_home_captures(
