@@ -15,8 +15,9 @@ const CLOSED: i32 = 700;
 /// A number above the listing's capacity, so a listing that scanned table slots would miss it.
 const ABOVE_CAPACITY: i32 = 5000;
 
-/// Serializes the tests that open descriptors and fork, so in a shared test process (plain
-/// `cargo test`) one test's child never inherits another test's descriptors.
+/// Serializes this module's tests that open descriptors and fork, so in a shared test process
+/// (plain `cargo test`) no test here forks while another test here holds its probes open. Forks
+/// elsewhere in the crate take no lock, so only nextest's process per test isolates them fully.
 static FORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn forking() -> std::sync::MutexGuard<'static, ()> {
