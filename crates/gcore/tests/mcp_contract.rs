@@ -291,13 +291,15 @@ struct LeakyRequest {
 #[tokio::test]
 async fn families_compose_into_one_server() {
     // Two families contribute disjoint tools under one server name and the
-    // same description; discovery lists family order, then tool order.
+    // same description; discovery lists family order, then each family's
+    // declared tool order. The first family declares its tools out of name
+    // order, so a name-sorted listing inside one family fails this test.
     let composed = registry(vec![
         || {
             ToolServer::new(
                 "fixture-composed",
                 "Composed.",
-                vec![noop("beta_one"), noop("gamma_two")],
+                vec![noop("gamma_two"), noop("beta_one")],
             )
         },
         || ToolServer::new("fixture-composed", "Composed.", vec![noop("alpha_three")]),
@@ -316,9 +318,9 @@ async fn families_compose_into_one_server() {
         .tools("fixture-composed")
         .map(|tool| tool.name())
         .collect();
-    assert_eq!(names, vec!["beta_one", "gamma_two", "alpha_three"]);
+    assert_eq!(names, vec!["gamma_two", "beta_one", "alpha_three"]);
 
-    for tool in ["beta_one", "gamma_two", "alpha_three"] {
+    for tool in ["gamma_two", "beta_one", "alpha_three"] {
         let answer = composed
             .call("fixture-composed", tool, ToolContext::default(), json!({}))
             .await;
