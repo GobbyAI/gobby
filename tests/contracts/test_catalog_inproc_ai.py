@@ -1,0 +1,60 @@
+"""In-process catalog_ai cases: provider collectors, capability refresh, quota and startup reasons.
+
+These effects have no daemon-visible answer (read-ai-providers.md section 4a), so each one is a
+call-log or vector case under tests/contracts/catalog/catalog_ai/, replayed in process.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.contracts.catalog import corpus
+
+FAMILY = "catalog_ai"
+CASES = {str(case["id"]): case for case in corpus.load_family(FAMILY)}
+# The one parameter while no case is recorded, so the replay test fails rather than skipping.
+NO_CASE = "no_recorded_case"
+
+COLLECTORS = ("agy", "claude", "codex", "droid", "grok")
+EXPECTED: tuple[str, ...] = (
+    *(
+        f"collector_{provider}_{edge}"
+        for provider in COLLECTORS
+        for edge in ("ok", "source_failure")
+    ),
+    "refresh_prepare_seed",
+    "refresh_all",
+    "refresh_provider_cooldown",
+    "refresh_failed_sources",
+    "refresh_coverage_audit",
+    "model_metadata_refresh",
+    "capacity_get_fresh",
+    "capacity_get_stale_refresh",
+    "capacity_get_no_reporter_persisted",
+    "capacity_get_no_reporter_empty",
+    "capacity_refresh_transient_stale",
+    "capacity_refresh_transient_unknown",
+    "capacity_single_flight",
+    "capacity_cas_retry",
+    "capacity_cas_contention",
+    "quota_alerts_after_commit",
+    "quota_alerts_sink_failure",
+    "embeddings_lmstudio_cli_missing_reason",
+)
+
+
+def test_inproc_has_cases() -> None:
+    assert CASES, "the catalog_ai family has no recorded in-process case"
+
+
+@pytest.mark.parametrize("case_id", EXPECTED)
+def test_named_case_is_recorded(case_id: str) -> None:
+    assert case_id in CASES, f"{case_id} is not recorded"
+    assert "expect" in CASES[case_id], f"{case_id} has no recorded expect block"
+
+
+@pytest.mark.parametrize("case_id", list(CASES) or [NO_CASE])
+def test_inproc_case(case_id: str) -> None:
+    assert case_id in CASES, "the catalog_ai family has no recorded in-process case"
+    case = CASES[case_id]
+    assert corpus.replay_case(case) == case["expect"], f"{case_id} replays a different answer"
