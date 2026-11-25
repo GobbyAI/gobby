@@ -1,8 +1,16 @@
 """Replay target for the skills family: the HTTP and MCP row cases and the paged delivery cursor.
 
-Each named case must be recorded under its ledger row and pinned. The hub, scanner, GitHub
-and ZIP cases, and the batch, project sync, caller scope and soft-deleted slot scenarios,
-join this family later; until then the hub and scan routes carry only refusal cases here.
+Each named case must be recorded under its ledger row and pinned. Every one of the 20 HTTP
+routes carries the full admission matrix (section 4 of the case source). The fault cases
+(companion-delete and source-fetch failures, unexpected faults, slow work) need an in-process
+fault seam and are named in test_catalog_inproc_skills.py.
+
+Deferred, with the plan commit that names them:
+- commit 13: the batch cursor (``b.``), project sync, project caller scope and soft-deleted
+  slot scenarios;
+- commit 15: the GitHub and ZIP imports, the hub-backed success and failure cases (configured
+  hub search, hub install, unreachable hub), the scanner cases of POST /api/skills/scan and
+  install_skill (rule hit, scanner missing, scan refusal) and the retention purge.
 """
 
 from __future__ import annotations
@@ -62,25 +70,17 @@ MCP_TOOLS = (
     "update_skill",
 )
 MCP_ROWS = {tool: f"MCP gobby-skills:{tool}" for tool in MCP_TOOLS}
-# Rows whose success and failure cases need the hub and scanner fixtures of a later commit.
-LATER_ROWS = frozenset(
-    {
-        HTTP_ROWS["scan"],
-        HTTP_ROWS["hubs_list"],
-        HTTP_ROWS["hubs_search"],
-        HTTP_ROWS["hubs_install"],
-        MCP_ROWS["list_hubs"],
-        MCP_ROWS["search_hub"],
-    }
-)
 
 HTTP_BEHAVIOUR = {
     "list": ("default", "filter_project", "filter_enabled", "include_deleted", "bad_limit"),
     "create": ("ok", "duplicate_name", "invalid_frontmatter", "missing_field"),
-    "search": ("keyword", "missing_query"),
+    "search": ("keyword", "missing_query", "bad_mode"),
     "stats": ("counts", "project"),
     "restore_defaults": ("ok",),
     "import": ("ok", "invalid_payload"),
+    # GET /api/skills/hubs is declared before GET /{skill_id}, so it is not read as an id.
+    "hubs_list": ("default",),
+    "hubs_search": ("unknown_hub",),
     "get": ("ok", "unknown", "soft_deleted"),
     "update": (
         "content",
@@ -101,23 +101,42 @@ HTTP_BEHAVIOUR = {
 }
 # Every route is refused without a credential and with a garbage bearer.
 REFUSALS = ("none", "invalid_bearer_garbage")
-# The admission classes recorded on one read route and one mutation route.
-ADMISSION = {
-    "list": ("cookie", "cookie_revoked", "browser", "agent_run", "preflight"),
-    "create": ("cookie", "browser", "agent_run", "cookie_foreign_origin", "preflight"),
-}
+# The admission classes recorded on every route: an unknown session cookie, an ordinary and a
+# revoked session cookie (a GET or a mutation by the route's method), the managed browser
+# cookie, an API key, the local loopback token, an agent token, a credentialed foreign-origin
+# request (CORS) and the preflight.
+ADMISSION_CLASSES = (
+    "invalid_cookie_unknown",
+    "cookie",
+    "cookie_revoked",
+    "browser",
+    "api_key",
+    "local_token",
+    "agent_run",
+    "cookie_foreign_origin",
+    "preflight",
+)
+ADMISSION = dict.fromkeys(HTTP_ROWS, ADMISSION_CLASSES)
 MCP_BEHAVIOUR = {
     "get_skill": ("brief", "full", "level_selected", "unknown", "invalid_level"),
     "get_skill_file": ("ok", "unknown_file"),
     "get_skill_files": ("manifest", "unknown_skill"),
     "install_skill": ("local_source", "invalid_source"),
+    "list_hubs": ("default",),
     "list_skills": ("default", "invalid_filter"),
-    "materialize_skill_scripts": ("no_scripts", "unknown"),
+    "materialize_skill_scripts": (
+        "generated",
+        "no_scripts",
+        "unknown",
+        "node_floor_not_met",
+        "subprocess_failure",
+    ),
     "move_skill_to_installed": ("ok", "collision"),
     "move_skill_to_project": ("ok", "collision"),
     "remove_skill": ("ok", "unknown"),
     "restore_skill": ("ok", "live_slot_conflict"),
-    "search_skills": ("keyword", "empty_query"),
+    "search_hub": ("unknown_hub",),
+    "search_skills": ("keyword", "embedding_fallback", "invalid_mode"),
     "update_skill": ("local_refresh", "unknown"),
 }
 # The paged delivery cursor cases: tool, case, and the argument the request must send.
@@ -138,9 +157,18 @@ CURSOR = {
     ("get_skill", "cursor_stale"): "cursor",
     ("get_skill", "cursor_tampered_offset"): "cursor",
     ("get_skill", "cursor_offset_at_end"): "cursor",
+    # decode_cursor's checks: length 1-4096, the exact key set, then each field in order.
+    ("get_skill", "cursor_empty"): "cursor",
+    ("get_skill", "cursor_over_length"): "cursor",
+    ("get_skill", "cursor_missing_key"): "cursor",
+    ("get_skill", "cursor_bad_view"): "cursor",
+    ("get_skill", "cursor_empty_skill_id"): "cursor",
+    ("get_skill", "cursor_skill_with_path"): "cursor",
+    ("get_skill", "cursor_bool_offset"): "cursor",
     ("get_skill_file", "cursor_first_page"): None,
     ("get_skill_file", "cursor_continuation"): "cursor",
     ("get_skill_file", "cursor_wrong_kind"): "cursor",
+    ("get_skill_file", "cursor_file_without_path"): "cursor",
     ("get_skill_file", "cursor_forged_path"): "cursor",
     ("get_skill_file", "cursor_skipped_prefix"): "cursor",
     ("get_skill_files", "path_prefix"): "path_prefix",
@@ -222,7 +250,7 @@ def test_cursor_case_sends_its_paging_argument(name: str) -> None:
 def test_every_row_in_scope_has_a_recorded_case() -> None:
     assert CASES, "the catalog_skills family has no recorded case"
     recorded = {str(case.get("ledger_key")) for case in CASES.values()}
-    rows = (set(HTTP_ROWS.values()) | set(MCP_ROWS.values())) - LATER_ROWS
+    rows = set(HTTP_ROWS.values()) | set(MCP_ROWS.values())
     missing = sorted(rows - recorded)
     assert not missing, f"rows with no recorded case: {missing}"
 
