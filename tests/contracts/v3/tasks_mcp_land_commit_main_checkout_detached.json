@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_land_commit_main_checkout_detached",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:lander",
+  "tags": [
+    "head:86e46fa3d63a38caa1b020599f9b7a4eb1b44aaa"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:land_commit",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "land_commit",
+    "arguments": {
+      "task_id": "#1",
+      "commit_sha": "427e27558468e475b080b5455c10a46e38c1733b"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "lander",
+        "agent": "synthetic-lander-in"
+      }
+    },
+    {
+      "git": "candidate",
+      "dirty": {
+        ".git/HEAD": "370f771a3f7ab6bab858639c83ba753c408b9a05\n"
+      }
+    },
+    {
+      "sql": "tasks_mcp_land_commit_main_checkout_detached.sql"
+    }
+  ],
+  "response": {
+    "landed": false,
+    "error": "main_checkout_detached",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "commits",
+        "is_escalated",
+        "escalation_reason",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

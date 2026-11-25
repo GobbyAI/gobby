@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,9 +23,10 @@ use rand::seq::SliceRandom;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
 
-use super::backend::{Backends, native_family, read_records, start_listener_task};
+use crate::common::close_read_client;
+
+use super::backend::{Backends, Leg, native_family, read_records, start_listener_task};
 use super::corpus::{Case, Kind, parse_case};
 use super::differential::recorded_target_task;
 
@@ -260,26 +261,16 @@ impl Soak<'_> {
         let Some(recorded) = case.response.as_ref() else {
             return Err(leg_error("the case has no recorded response".to_owned()));
         };
-        let (proxied, proxied_task) = recorded_target_task(recorded).await;
+        let proxied = recorded_target_task(recorded).await;
         let backends = Backends::new([(case.family.as_str(), RouteBackend::Compare)]);
         let (addr, listener_task) =
-            start_listener_task(self.families, &backends, proxied, home).await;
-        let _leg = Leg(vec![proxied_task, listener_task]);
-        send(addr, &method(case), &target(case))
+            start_listener_task(self.families, &backends, proxied.addr, home).await;
+        let leg = Leg(vec![listener_task]);
+        let sent = send(addr, &method(case), &target(case)).await;
+        leg.stop(Some(proxied))
             .await
-            .map(|_| ())
-            .map_err(leg_error)
-    }
-}
-
-/// The tasks of one leg. Dropping the leg stops them, so no listener outlives its request.
-struct Leg(Vec<JoinHandle<()>>);
-
-impl Drop for Leg {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
+            .map_err(|error| leg_error(format!("the recorded target: {error}")))?;
+        sent.map(|_| ()).map_err(leg_error)
     }
 }
 
@@ -357,12 +348,18 @@ fn check_counts(iteration: u64, scored: &[Case], records: &[Record]) -> Result<(
     Ok(())
 }
 
-/// Sends one request over a fresh connection and returns the status and the body text.
-async fn send(addr: SocketAddr, method: &str, target: &str) -> Result<(u16, String), String> {
+/// Sends one request over a fresh connection and returns the status, the body text and the
+/// client's own address.
+async fn send(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+) -> Result<(u16, String, SocketAddr), String> {
     let exchange = async {
         let mut stream = TcpStream::connect(addr)
             .await
             .map_err(|error| error.to_string())?;
+        let client = stream.local_addr().map_err(|error| error.to_string())?;
         let request =
             format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream
@@ -374,9 +371,12 @@ async fn send(addr: SocketAddr, method: &str, target: &str) -> Result<(u16, Stri
             .read_to_end(&mut raw)
             .await
             .map_err(|error| error.to_string())?;
-        Ok::<_, String>(String::from_utf8_lossy(&raw).into_owned())
+        // A budget-bound soak opens connections as fast as the host serves them, so no leg may
+        // leave a port in TIME_WAIT (see `close_read_client`).
+        close_read_client(&stream).map_err(|error| format!("reset the client: {error}"))?;
+        Ok::<_, String>((String::from_utf8_lossy(&raw).into_owned(), client))
     };
-    let text = tokio::time::timeout(TIMEOUT, exchange)
+    let (text, client) = tokio::time::timeout(TIMEOUT, exchange)
         .await
         .map_err(|_| "the request timed out".to_owned())??;
     let (head, body) = text
@@ -387,7 +387,7 @@ async fn send(addr: SocketAddr, method: &str, target: &str) -> Result<(u16, Stri
         .nth(1)
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| "the response has no status code".to_owned())?;
-    Ok((status, body.to_owned()))
+    Ok((status, body.to_owned(), client))
 }
 
 fn io_error(path: &Path, error: &std::io::Error) -> SoakError {
@@ -652,4 +652,96 @@ async fn runs_until_budget() {
     assert!(run.elapsed_seconds < budget + 60.0, "stops at the deadline");
     assert_eq!(run.hours, 0.001);
     assert_eq!(read_records(&run.home).len() as u64, 2 * run.iterations);
+}
+
+/// Whether `127.0.0.1:port` binds without `SO_REUSEADDR`. A socket in TIME_WAIT on the port
+/// refuses the bind, and the ephemeral allocator skips the port, for twice the MSL (30 s on
+/// macOS).
+fn port_is_free(port: u16) -> bool {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .is_ok()
+}
+
+/// The ports of `ports` still held after up to 2 s, far less than a TIME_WAIT lasts.
+async fn held_ports(ports: &[u16]) -> Vec<u16> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let held: Vec<u16> = ports
+            .iter()
+            .copied()
+            .filter(|&port| !port_is_free(port))
+            .collect();
+        if held.is_empty() || Instant::now() >= deadline {
+            return held;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_soak_case_leaves_no_loopback_port_in_time_wait() {
+    let home = tempfile::tempdir().expect("home");
+    let cases = corpus();
+    let (scored, _) = partition(&cases, FAMILIES);
+    let case = scored.first().expect("a scored case");
+    let recorded = case.response.as_ref().expect("a recorded response");
+    let recorded_target = recorded_target_task(recorded).await;
+    let proxied = recorded_target.addr;
+    let backends = Backends::new([(case.family.as_str(), RouteBackend::Compare)]);
+    let (front, front_task) = start_listener_task(FAMILIES, &backends, proxied, home.path()).await;
+    let leg = Leg(vec![front_task]);
+    let (_, _, client) = send(front, &method(case), &target(case))
+        .await
+        .expect("send the case");
+    leg.stop(Some(recorded_target))
+        .await
+        .expect("the recorded target closes its connections");
+    let held = held_ports(&[front.port(), proxied.port(), client.port()]).await;
+    assert!(
+        held.is_empty(),
+        "ports {held:?} were still held 2 s after the case (front {front}, target {proxied}, \
+         client {client})"
+    );
+}
+
+#[tokio::test]
+async fn the_recorded_target_resets_a_connection_its_client_hung_up_first() {
+    // The front door's proxy pool keeps its backend connection alive and hangs up first, which
+    // would leave the pool's own port in TIME_WAIT.
+    let recorded = json!({"status": 200, "headers": {"content-type": "text/plain"}, "body": "ok"});
+    let recorded_target = recorded_target_task(&recorded).await;
+    let mut stream = TcpStream::connect(recorded_target.addr)
+        .await
+        .expect("connect");
+    let client = stream.local_addr().expect("client addr");
+    stream
+        .write_all(b"GET /probe HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("send the request");
+    let mut raw = Vec::new();
+    let mut chunk = [0_u8; 512];
+    while !(raw.windows(4).any(|window| window == b"\r\n\r\n") && raw.ends_with(b"ok")) {
+        let read = tokio::time::timeout(TIMEOUT, stream.read(&mut chunk))
+            .await
+            .expect("the keep-alive answer in time")
+            .expect("read the answer");
+        assert_ne!(
+            read, 0,
+            "the target closed a keep-alive connection: {raw:?}"
+        );
+        raw.extend_from_slice(&chunk[..read]);
+    }
+    drop(stream);
+    let held = held_ports(&[client.port()]).await;
+    assert!(
+        held.is_empty(),
+        "the client's port {} was still held 2 s after it hung up",
+        client.port()
+    );
+    recorded_target
+        .stop()
+        .await
+        .expect("the recorded target closes the connection");
 }

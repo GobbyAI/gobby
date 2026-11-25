@@ -1,0 +1,95 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_close_task_invalid_session",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:visitor",
+  "tags": [
+    "head:70755e9091efaa8c47d3db3c89d4e7df6a513f3c"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5d31",
+      "reason": "done",
+      "preview": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "visitor",
+        "agent": "synthetic-plain",
+        "project": "peer"
+      }
+    },
+    {
+      "sql": "tasks_mcp_close_task_invalid_session.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5d31",
+    "preview": true,
+    "can_close": false,
+    "closed": false,
+    "blocking_reasons": [],
+    "policy_revision": null,
+    "snapshot_revision": null,
+    "commit_shas": [],
+    "candidate_commit_sha": null,
+    "error": "invalid_session",
+    "message": "Close requires a same-project session."
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

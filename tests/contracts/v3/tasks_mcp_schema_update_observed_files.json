@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_update_observed_files",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "update_observed_files",
+      "project_id": "00eb7240-55fd-5d8b-b297-dff08fc29747"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"update_observed_files\",\n    \"description\": \"Annotate a task's affected files from its linked commits. Runs git diff-tree on each commit to discover actually-changed files and stores them as 'observed' annotations for conflict detection.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N, path, or UUID\"\n        },\n        \"require_commits\": {\n          \"type\": \"boolean\",\n          \"description\": \"If true, fails if no linked commits are found\",\n          \"default\": false\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "update_observed_files",
+          "description": "Annotate a task's affected files from its linked commits. Runs git diff-tree on each commit to discover actually-changed files and stores them as 'observed' annotations for conflict detection.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N, path, or UUID"
+              },
+              "require_commits": {
+                "type": "boolean",
+                "description": "If true, fails if no linked commits are found",
+                "default": false
+              }
+            },
+            "required": [
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

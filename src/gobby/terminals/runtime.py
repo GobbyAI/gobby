@@ -15,6 +15,7 @@ NamedKey = Literal[
     "tab",
     "backspace",
     "delete",
+    "insert",
     "ctrl_c",
     "ctrl_k",
     "ctrl_l",

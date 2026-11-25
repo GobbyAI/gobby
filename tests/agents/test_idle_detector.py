@@ -594,6 +594,23 @@ class TestComposerRead:
             ComposerRead("draft", "half-typed reply")
         )
 
+    def test_codex_wrapped_status_area_fails_closed(self) -> None:
+        """A narrow pane wraps the status row, and the wrapped row reads as draft text.
+
+        No row shape tells a wrapped status area from draft text, so the read fails
+        closed rather than reporting an empty composer. Handoff delivery does not
+        depend on this read.
+        """
+        codex = IdleDetector(BundledDetectionRegistry(), "codex")
+        secondary = "\x1b[38;2;150;150;150m"
+        pane = (
+            "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n"
+            f"  {secondary}GPT-6.2-Sol medium · 0.9.0 · Context 63% used · 475K window ·\x1b[0m\n"
+            f"  {secondary}weekly 97% left · Main [default]\x1b[0m\n"
+            f"  {secondary}← for agents · ? for shortcuts\x1b[0m"
+        )
+        assert codex.composer_read(pane) == ComposerRead("draft")
+
     def test_codex_active_turn_marker_remains_visible(self) -> None:
         codex = IdleDetector(BundledDetectionRegistry(), "codex")
         footer = "  GPT-6-Sol xhigh · ~/Projects/gobby · 0.5.0\n  ← for agents · ? for shortcuts"

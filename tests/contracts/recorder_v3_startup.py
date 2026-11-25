@@ -20,6 +20,8 @@ PILOT_STARTUP_KEYS = frozenset(
     {"definitions", "mcp_servers", "break_glass", "git_histories", "sql"}
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
+# Startup keys applied as daemon environment variables, never as rows: key to (variable, value).
+DAEMON_VARIABLE_KEYS = {"keep_cors_origins": ("GOBBY_TEST_KEEP_CORS_ORIGINS", "1")}
 SYNTHETIC_TAG = "synthetic"
 _INVENTORY_TABLES = {
     "rules": "rule_definitions",
@@ -87,7 +89,7 @@ def _daemon_side_entries(definitions: Mapping[str, Any]) -> list[dict[str, Any]]
                     {"kind": "mcp_call", "server": effect.get("server"), "tool": effect.get("tool")}
                 )
             elif effect.get("type") == "run_command":
-                found.append({"kind": "run_command", "argv": list(effect.get("argv") or [])})
+                found.append({"kind": "run_command", "argv": list(effect.get("command") or [])})
     for entry in definitions.get("pipelines", []) or []:
         for step in (entry.get("definition") or {}).get("steps", []) or []:
             mcp = step.get("mcp")
@@ -198,7 +200,11 @@ def apply_family_startup(
     """Apply one daemon's whole startup entry: the landed keys, then the pilot keys."""
     from tests.contracts.recorder_v3_support import apply_startup
 
-    landed = {key: value for key, value in entry.items() if key not in PILOT_STARTUP_KEYS}
+    landed = {
+        key: value
+        for key, value in entry.items()
+        if key not in PILOT_STARTUP_KEYS and key not in DAEMON_VARIABLE_KEYS
+    }
     pilot = {key: value for key, value in entry.items() if key in PILOT_STARTUP_KEYS}
     apply_startup(landed, database=database, home=home, machine_id=machine_id)
     if pilot:
@@ -209,6 +215,15 @@ def apply_family_startup(
             project_root=project_root,
             machine_id=machine_id,
         )
+
+
+def daemon_variables(entry: Mapping[str, Any] | None) -> dict[str, str]:
+    """The child-map variables a startup entry adds to its daemon's environment."""
+    return dict(
+        DAEMON_VARIABLE_KEYS[key]
+        for key in sorted(DAEMON_VARIABLE_KEYS)
+        if (entry or {}).get(key) is True
+    )
 
 
 def definition_inventory(database: PostgresHubDatabase) -> dict[str, list[str]]:

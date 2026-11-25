@@ -1,0 +1,130 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_create_task_with_claim",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:plain",
+  "tags": [
+    "head:fd9e807404293dbaa27bcacca62e09f57176c837"
+  ],
+  "ledger_key": "MCP gobby-tasks:create_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "create_task",
+    "arguments": {
+      "title": "Synthetic claimed new task",
+      "category": "code",
+      "claim": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "plain",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "id": "@uuid:1@",
+      "seq_num": 1,
+      "ref": "#1"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "claimed_by_session_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "claimed_by_session_id": "uuid_ordinal"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "edf17d44-e126-517e-8886-23558daca01f",
+            "seq_num": 1,
+            "title": "Synthetic claimed new task",
+            "state_bucket": "in_progress",
+            "claimed_by_session_id": "@uuid:2@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal",
+        "task_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "@uuid:1@",
+            "task_id": "@uuid:2@",
+            "action": "claimed"
+          },
+          {
+            "session_id": "@uuid:1@",
+            "task_id": "@uuid:2@",
+            "action": "created"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/result/id": "uuid_ordinal"
+  },
+  "mask": []
+}

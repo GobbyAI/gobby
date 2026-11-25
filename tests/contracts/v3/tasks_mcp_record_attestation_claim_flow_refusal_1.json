@@ -1,0 +1,134 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_record_attestation_claim_flow_refusal_1",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:worker",
+  "tags": [
+    "head:fd931218238aa1fad7e73bb6033e92e4bb07806c"
+  ],
+  "ledger_key": "MCP gobby-tasks:record_attestation",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "record_attestation",
+    "arguments": {
+      "task_id": "#2",
+      "kind": "synthetic-implementation",
+      "result": "approved",
+      "summary": "Synthetic implementation recorded."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "team": {
+        "pipeline": "synthetic-claim-flow",
+        "seats": {
+          "synthetic-implement": {
+            "label": "worker",
+            "agent": "synthetic-worker"
+          },
+          "synthetic-review": {
+            "label": "reviewer",
+            "agent": "synthetic-reviewer"
+          }
+        },
+        "holder": "synthetic-implement"
+      }
+    },
+    {
+      "sql": "tasks_mcp_record_attestation_claim_flow_refusal_1.sql"
+    }
+  ],
+  "response": {
+    "error": "claim flow does not cover this task",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal",
+        "task_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_comments",
+      "key": [
+        "task_id",
+        "author_type"
+      ],
+      "columns": [
+        "task_id",
+        "author_type"
+      ],
+      "normalizers": {
+        "task_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
