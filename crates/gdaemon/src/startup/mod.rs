@@ -38,8 +38,11 @@
 //!
 //! # Steps that later work inserts
 //!
+//! The startup predecessor gate is not one of them: it runs in the supervisor's lifetime, on the
+//! held lease's own session after its entry heartbeat and before services are admitted, and in
+//! the Rust worker form the read-only schema verify runs before the readiness check.
+//!
 //! Each later step takes its place without moving the steps above:
-//! - the daemon's startup gate runs immediately before the readiness check;
 //! - the other pre-spawn steps run after the readiness check, and in the worker form before each
 //!   spawn in the supervisor;
 //! - the content phase, empty today, gains the native bundled template sync, the native import

@@ -6,7 +6,7 @@ use super::{
     worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode},
 };
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
-use crate::startup::gate::StartGate;
+use crate::startup::gate::{GateError, StartGate};
 use anyhow::{Context, Result, ensure};
 use gobby_terminals::write_api::TokenSlot;
 use std::{
@@ -256,6 +256,11 @@ impl BackendSupervisor {
     /// [`BackendSupervisor::run`], admitting `scoped` at the lifetime's start and ending it on
     /// the lifetime's exit (None for an error) while the lease is still held, so lease-scoped
     /// work ends before release.
+    ///
+    /// With a startup gate and a held lease, the gate runs after the entry heartbeat, on the
+    /// lease's own session, then a second heartbeat runs before `scoped` is admitted. A lease
+    /// lost in either is standby; a gate failure admits nothing and is the lifetime's error;
+    /// a stop during the gate is a stop.
     pub async fn run_ending(
         &mut self,
         mut shutdown: watch::Receiver<bool>,
@@ -267,6 +272,9 @@ impl BackendSupervisor {
         if self.pid_claim.is_none() {
             return Ok(SupervisorExit::Stopped);
         }
+        // A lifetime the gate ended before anything was admitted: its exit, which skips the
+        // supervision and the lease-scoped end and goes straight to the release below.
+        let mut gated: Option<Result<SupervisorExit>> = None;
         if let Some(lease) = &self.lease {
             let mut guard = self.lock_lease(lease, self.config.lease_lock_limit).await?;
             if let Err(error) = guard.heartbeat().await {
@@ -277,13 +285,47 @@ impl BackendSupervisor {
                 return Ok(SupervisorExit::Standby);
             }
             let loss = guard.loss();
-            scoped.admit()?;
+            if let Some(gate) = self.gate.clone() {
+                // A stop drops the gate, which ends its transaction and the lease session together.
+                let ran = tokio::select! { biased;
+                    _ = shutdown_signal(&mut shutdown) => None,
+                    ran = gate.run(&mut guard) => Some(ran),
+                };
+                match ran {
+                    None => gated = Some(Ok(SupervisorExit::Stopped)),
+                    Some(Err(GateError::LeaseLost(reason))) => {
+                        tracing::warn!(
+                            target: "gobby.lifecycle",
+                            "backend lease lost during the startup gate: {reason}"
+                        );
+                        return Ok(SupervisorExit::Standby);
+                    }
+                    Some(Err(GateError::Failed(reason))) => {
+                        gated = Some(Err(anyhow::Error::msg(reason)));
+                    }
+                    Some(Ok(())) => {
+                        // The lease must still be held after the gate commits, before admission.
+                        if let Err(error) = guard.heartbeat().await {
+                            tracing::warn!(
+                                target: "gobby.lifecycle",
+                                "backend lease lost after the startup gate: {error:#}"
+                            );
+                            return Ok(SupervisorExit::Standby);
+                        }
+                    }
+                }
+            }
+            if gated.is_none() {
+                scoped.admit()?;
+            }
             drop(guard);
             self.loss = Some(loss);
         } else {
             scoped.admit()?;
         }
-        let result = {
+        let result = if let Some(result) = gated {
+            result
+        } else {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
             // The lease keeps its heartbeat through the end, so a loss during the end is published.

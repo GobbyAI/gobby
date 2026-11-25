@@ -10,7 +10,13 @@ use gobby_core::family::StartupRecorder;
 use crate::family_start::{self, Disposition, PrepareInputs, ProcessFamilies, disposition};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::StartForm;
-use crate::startup::hub::{HubOutcome, HubRefusal, PgHubConnector, run_hub_step};
+use anyhow::Context;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::schema::SchemaRunner;
+
+use crate::startup::hub::{
+    HubOutcome, HubRefusal, PgHubConnector, VerifyRefusal, run_hub_step, verify_database_identity,
+};
 use crate::startup::progress::{StartupProgress, shared};
 use crate::startup::readiness::{
     ReadinessConfigReader, ReadinessFailure, ReadinessProbes, run_readiness,
@@ -63,9 +69,37 @@ impl HubStep for PgHubStep {
         )
     }
 
-    fn verify(&self) -> impl Future<Output = HubOutcome<(), HubRefusal>> + Send {
-        std::future::ready(HubOutcome::Ready(()))
+    async fn verify(&self) -> HubOutcome<(), HubRefusal> {
+        let url = self.connector.database_url().to_owned();
+        match tokio::task::spawn_blocking(move || verify_schema(&url)).await {
+            Ok(Ok(())) => HubOutcome::Ready(()),
+            Ok(Err(error)) => match error.downcast::<VerifyRefusal>() {
+                Ok(refusal) => HubOutcome::Refused(HubRefusal::Verify(refusal)),
+                Err(error) => HubOutcome::Exit(error.context("schema verify failed")),
+            },
+            Err(error) => HubOutcome::Exit(anyhow::anyhow!("schema verify failed: {error}")),
+        }
     }
+}
+
+/// The application name of the verify's own session, outside the startup gate's prefix.
+const VERIFY_APPLICATION: &str = "gobby-gdaemon-verify";
+
+/// Proves the hub's schema identity on one session of its own and changes nothing; an
+/// uninitialised hub is a refusal like any other mismatch.
+fn verify_schema(url: &str) -> anyhow::Result<()> {
+    let mut client = connect_readwrite_without_grant(url)?;
+    client.execute(
+        "SELECT set_config('application_name', $1, false)",
+        &[&VERIFY_APPLICATION],
+    )?;
+    let schema: Option<String> = client
+        .query_one("SELECT current_schema()", &[])?
+        .try_get(0)?;
+    let schema = schema.context("PostgreSQL connection has no current schema")?;
+    let mut runner = SchemaRunner::new(&mut client, &schema)?;
+    verify_database_identity(&mut runner, false)?;
+    Ok(())
 }
 
 /// The no-worker form's content phase.
@@ -115,8 +149,9 @@ pub enum StartOutcome {
 /// home; a start that cannot is a sticky refusal before anything else runs. Python mode writes
 /// none, because its worker writes its own.
 ///
-/// The worker form reads the configuration and runs readiness only in Rust mode, then runs the
-/// family start hooks. The no-worker form runs the hub step, the configuration read and
+/// The worker form, only in Rust mode, runs the read-only schema verify, then reads the
+/// configuration and runs readiness; a verify refusal is sticky and leaves every predecessor
+/// connected. It then runs the family start hooks. The no-worker form runs the hub step, the configuration read and
 /// readiness, the content phase and the family start hooks, then finishes the progress state. A
 /// hub refusal ends it before anything else runs.
 pub async fn before_bind<H, R, P, K>(
@@ -151,6 +186,13 @@ where
     match form {
         StartForm::Worker => {
             if mode == RunnerMode::Rust {
+                match hub.verify().await {
+                    HubOutcome::Ready(()) => {}
+                    HubOutcome::Refused(refusal) => {
+                        return Ok(StartOutcome::Refused(refusal.public_reason()));
+                    }
+                    HubOutcome::Exit(error) => return Err(error),
+                }
                 readiness(config, probes).await?;
             }
         }

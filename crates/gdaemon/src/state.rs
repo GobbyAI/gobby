@@ -11,6 +11,7 @@ use crate::{
         pid_file::{PidFileClaim, claim_from_environment},
         worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
+    startup::gate::PgStartGate,
 };
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
@@ -183,7 +184,15 @@ impl RuntimeState {
             .environment
             .insert("GOBBY_TERMINAL_ROUTE".into(), route.into());
         let write_token = config.write_token.clone();
-        let supervisor = BackendSupervisor::with_runner(lease.clone(), claim, config, runner);
+        let mut supervisor = BackendSupervisor::with_runner(lease.clone(), claim, config, runner);
+        // The Rust runner fences its predecessors on the held lease; Python's worker runs its
+        // own gate. A hub or standalone runtime always has a lease here.
+        if runner == RunnerMode::Rust && lease.is_some() {
+            // The fence key and hub prefix derive from Python's deployment token, byte for byte.
+            supervisor = supervisor.with_gate(Arc::new(PgStartGate {
+                token: gobby_core::deployment::deployment_token(home),
+            }));
+        }
         let state = Arc::new(Self {
             mode: bootstrap.mode,
             lease,
