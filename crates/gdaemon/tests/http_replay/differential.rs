@@ -179,9 +179,8 @@ pub async fn run_leg(
     let backends = Backends::new([(case.family.as_str(), backend)]);
     let (addr, listener) = start_listener_task(families, &backends, target, home).await;
     let _listener = Leg(vec![listener]);
-    let (status, headers, body) = send_request(addr, request, case.cors_headers).await?;
     Ok(Observation {
-        response: json!({"status": status, "headers": headers, "body": body}),
+        response: super::platform_http::send_case(addr, request, case).await?,
         db_delta: extras.db_delta,
         side_effects: extras.side_effects,
     })
@@ -305,11 +304,23 @@ where
 /// test, so it is real. The caller stops it, so a caller that starts many targets can stop each
 /// one, and a connection that fails to serve or close fails the caller's leg.
 pub async fn recorded_target_task(recorded: &Value) -> RecordedTarget {
+    let content_type = recorded["headers"]["content-type"].as_str();
+    let body: Vec<u8> = match &recorded["body"] {
+        Value::Null => Vec::new(),
+        Value::String(text) if !is_json(content_type) => text.clone().into_bytes(),
+        body => serde_json::to_vec(body).expect("serialize recorded body"),
+    };
+    serve_recorded(recorded, Vec::new(), body).await
+}
+
+/// Serve `body` with the status and headers of `recorded`, plus `extra` headers after them.
+pub(super) async fn serve_recorded(
+    recorded: &Value,
+    extra: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> RecordedTarget {
     let status = u16::try_from(recorded["status"].as_u64().expect("recorded status"))
         .expect("status fits u16");
-    let content_type = recorded["headers"]["content-type"]
-        .as_str()
-        .map(str::to_owned);
     let headers: Vec<(String, String)> = recorded["headers"]
         .as_object()
         .into_iter()
@@ -321,12 +332,8 @@ pub async fn recorded_target_task(recorded: &Value) -> RecordedTarget {
             )
         })
         .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .chain(extra)
         .collect();
-    let body: Vec<u8> = match &recorded["body"] {
-        Value::Null => Vec::new(),
-        Value::String(text) if !is_json(content_type.as_deref()) => text.clone().into_bytes(),
-        body => serde_json::to_vec(body).expect("serialize recorded body"),
-    };
     let listener = bind_loopback(0).await.expect("bind recorded target");
     spawn_target(listener, move |stream| {
         let headers = headers.clone();
@@ -374,6 +381,14 @@ pub(super) async fn send_request(
     request: &Value,
     cors_headers: bool,
 ) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
+    parse_response_for_case(&exchange(addr, request).await?, cors_headers)
+}
+
+/// Send one case request over a fresh connection and return the whole raw answer.
+pub(super) async fn exchange(
+    addr: SocketAddr,
+    request: &Value,
+) -> Result<Vec<u8>, DifferentialError> {
     let method = request["method"]
         .as_str()
         .ok_or_else(|| shape("request has no method"))?;
@@ -405,11 +420,10 @@ pub(super) async fn send_request(
         close_read_client(&stream)?;
         Ok::<Vec<u8>, std::io::Error>(raw)
     };
-    let raw = tokio::time::timeout(TIMEOUT, exchange)
+    tokio::time::timeout(TIMEOUT, exchange)
         .await
         .map_err(|_| shape("the leg did not answer in time"))?
-        .map_err(DifferentialError::Io)?;
-    parse_response_for_case(&raw, cors_headers)
+        .map_err(DifferentialError::Io)
 }
 
 #[cfg(test)]
@@ -424,12 +438,7 @@ pub(super) fn parse_response_for_case(
     raw: &[u8],
     cors_headers: bool,
 ) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
-    let split = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| shape("the response has no header end"))?;
-    let head =
-        std::str::from_utf8(&raw[..split]).map_err(|_| shape("the response head is not UTF-8"))?;
+    let (head, body) = answer_parts(raw)?;
     let status = head
         .split_whitespace()
         .nth(1)
@@ -450,13 +459,6 @@ pub(super) fn parse_response_for_case(
         (!values.is_empty()).then(|| values.join(", "))
     };
     let content_type = header("content-type");
-    let raw_body = &raw[split + 4..];
-    let body =
-        if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
-            dechunk(raw_body)?
-        } else {
-            raw_body.to_vec()
-        };
     let value = if body.is_empty() {
         Value::Null
     } else if is_json(content_type.as_deref()) {
@@ -483,6 +485,36 @@ pub(super) fn parse_response_for_case(
         }
     }
     Ok((status, headers, value))
+}
+
+/// Split one raw answer into its head (status line and header lines) and its body bytes, with a
+/// `chunked` body decoded.
+pub(super) fn answer_parts(raw: &[u8]) -> Result<(&str, Vec<u8>), DifferentialError> {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| shape("the response has no header end"))?;
+    let head =
+        std::str::from_utf8(&raw[..split]).map_err(|_| shape("the response head is not UTF-8"))?;
+    // A repeated header is one field whose values join with ", ", as httpx reports it.
+    let coding: Vec<&str> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("transfer-encoding")
+                .then(|| value.trim())
+        })
+        .collect();
+    let chunked = coding.join(", ").eq_ignore_ascii_case("chunked");
+    let raw_body = &raw[split + 4..];
+    let body = if chunked {
+        dechunk(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((head, body))
 }
 
 /// Decode a `chunked` transfer-coding body.
@@ -557,6 +589,7 @@ mod tests {
             db_delta: Vec::new(),
             side_effects: Vec::new(),
             cors_headers: false,
+            platform_http: false,
             normalizers: Map::new(),
             mask: json!([]),
             waiver: None,
@@ -581,6 +614,7 @@ mod tests {
             db_delta: Vec::new(),
             side_effects: Vec::new(),
             cors_headers: false,
+            platform_http: false,
             normalizers: Map::new(),
             mask: document["mask"].clone(),
             waiver: None,

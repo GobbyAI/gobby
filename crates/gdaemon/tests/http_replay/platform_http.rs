@@ -8,9 +8,30 @@
 //! keeps the seven headers, derives the cookie object and encodes a binary body. A case without
 //! the key replays as before.
 
-use serde_json::{Value, json};
+use std::net::SocketAddr;
 
-use super::differential::{DifferentialError, parse_response_for_case};
+use base64::Engine as _;
+use base64::alphabet::STANDARD;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use gobby_test_support::corpus_v2::is_json;
+use serde_json::{Map, Value, json};
+
+use super::corpus::Case;
+use super::differential::{
+    DifferentialError, RecordedTarget, answer_parts, exchange, parse_response_for_case,
+    recorded_target_task, serve_recorded,
+};
+
+/// Base64 as Python's `base64.b64decode(text, validate=True)` reads it: the standard alphabet
+/// with its padding required, and the unused bits of a last symbol not checked.
+pub const PYTHON_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+
+/// The media types besides `text/*`, `*+json` and `*+xml` that a platform case records as text
+/// (Python `platform_http._TEXT_TYPES`).
+const TEXT_TYPES: [&str; 2] = ["application/xml", "application/javascript"];
 
 /// The cookie a platform case records (Python `platform_http.SESSION_COOKIE`).
 pub const SESSION_COOKIE: &str = "gobby_session";
@@ -39,17 +60,173 @@ pub struct StubAnswer {
 }
 
 /// The cookie header and body bytes the stub answers the platform recording `recorded` with.
-pub fn stub_answer(_recorded: &Value) -> StubAnswer {
-    StubAnswer {
-        set_cookie: None,
-        body: Vec::new(),
-    }
+///
+/// A recorded `session_cookie` becomes one Set-Cookie value, with an empty value quoted as
+/// Starlette clears a cookie. A `{"base64": ...}` body off a JSON content type is served as its
+/// bytes. A JSON body is padded with trailing spaces up to the recorded `content-length`, which is
+/// the length Python sent before a secret in the body was redacted; the padding leaves the parsed
+/// value unchanged.
+pub fn stub_answer(recorded: &Value) -> StubAnswer {
+    let set_cookie = recorded.get(COOKIE_KEY).map(|cookie| {
+        let value = match cookie["value"].as_str().unwrap_or_default() {
+            "" => "\"\"",
+            value => value,
+        };
+        let mut parts = vec![format!(
+            "{}={value}",
+            cookie["name"].as_str().unwrap_or(SESSION_COOKIE)
+        )];
+        parts.extend(
+            cookie["attributes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+        parts.join("; ")
+    });
+    let content_type = recorded["headers"]["content-type"].as_str();
+    let body = match &recorded["body"] {
+        Value::Null => Vec::new(),
+        Value::String(text) if !is_json(content_type) => text.clone().into_bytes(),
+        Value::Object(map) if !is_json(content_type) && map.len() == 1 => {
+            let encoded = map
+                .get("base64")
+                .and_then(Value::as_str)
+                .expect("a recorded non-JSON object body is {\"base64\": <string>}");
+            PYTHON_BASE64
+                .decode(encoded)
+                .expect("a recorded base64 body decodes")
+        }
+        body => {
+            let mut bytes = serde_json::to_vec(body).expect("serialize recorded body");
+            let recorded_length = recorded["headers"]["content-length"]
+                .as_str()
+                .and_then(|length| length.parse::<usize>().ok());
+            if let Some(length) = recorded_length.filter(|length| *length > bytes.len()) {
+                bytes.resize(length, b' ');
+            }
+            bytes
+        }
+    };
+    StubAnswer { set_cookie, body }
 }
 
 /// Parse one raw answer in the platform form: `{status, headers, body}`, plus `session_cookie`
-/// when the answer sets the `gobby_session` cookie.
+/// when the answer sets the `gobby_session` cookie (Python `http_corpus.normalize_response` with
+/// `platform_http`). The headers are the allowlisted and CORS headers, then the seven platform
+/// headers in order; the body is JSON, text or base64 by its content type alone.
 pub fn parse_answer(raw: &[u8], cors_headers: bool) -> Result<Value, DifferentialError> {
-    let (status, headers, body) = parse_response_for_case(raw, cors_headers)?;
+    let (status, mut headers, _) = parse_response_for_case(raw, cors_headers)?;
+    let (head, body) = answer_parts(raw)?;
+    let lines: Vec<(&str, &str)> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim(), value.trim()))
+        })
+        .collect();
+    let values = |wanted: &str| -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| *value)
+            .collect()
+    };
+    for name in PLATFORM_RESPONSE_HEADERS {
+        let found = values(name);
+        if !found.is_empty() {
+            headers.insert(name.to_owned(), Value::String(found.join(", ")));
+        }
+    }
+    let content_type = values("content-type").join(", ");
+    let mut answer = Map::new();
+    answer.insert("status".to_owned(), json!(status));
+    answer.insert("headers".to_owned(), Value::Object(headers));
+    answer.insert("body".to_owned(), response_body(&content_type, &body)?);
+    let cookie = values("set-cookie")
+        .into_iter()
+        .filter_map(session_cookie)
+        .next_back();
+    if let Some(cookie) = cookie {
+        answer.insert(COOKIE_KEY.to_owned(), cookie);
+    }
+    Ok(Value::Object(answer))
+}
+
+/// Python `platform_http.response_body`: no body is null, a JSON content type is JSON, a text
+/// type is text, and anything else is `{"base64": ...}`.
+fn response_body(content_type: &str, body: &[u8]) -> Result<Value, DifferentialError> {
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    if is_json(Some(content_type)) {
+        return serde_json::from_slice(body)
+            .map_err(|error| DifferentialError::Shape(format!("the body is not JSON: {error}")));
+    }
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let text = media.starts_with("text/")
+        || TEXT_TYPES.contains(&media.as_str())
+        || media.ends_with("+json")
+        || media.ends_with("+xml");
+    Ok(if text {
+        Value::String(String::from_utf8_lossy(body).into_owned())
+    } else {
+        json!({"base64": PYTHON_BASE64.encode(body)})
+    })
+}
+
+/// The `gobby_session` cookie one Set-Cookie value sets, split on `;` only because an `expires`
+/// attribute holds a comma, with a quoted value unquoted (Python `platform_http.session_cookie`).
+fn session_cookie(header: &str) -> Option<Value> {
+    let mut parts = header.split(';').map(str::trim);
+    let (name, value) = parts.next()?.split_once('=')?;
+    if name.trim() != SESSION_COOKIE {
+        return None;
+    }
+    let value = value.trim();
+    let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    let attributes: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+    Some(json!({"name": SESSION_COOKIE, "value": value, "attributes": attributes}))
+}
+
+/// The stub target that answers `recorded` for `case`: a platform case's stub also re-sends its
+/// session cookie and serves its body by [`stub_answer`]; any other case's stub is
+/// [`recorded_target_task`], unchanged.
+pub async fn case_target(case: &Case, recorded: &Value) -> RecordedTarget {
+    if !case.platform_http {
+        return recorded_target_task(recorded).await;
+    }
+    let answer = stub_answer(recorded);
+    let cookie = answer
+        .set_cookie
+        .map(|value| ("set-cookie".to_owned(), value));
+    serve_recorded(recorded, cookie.into_iter().collect(), answer.body).await
+}
+
+/// Send the case's request to `addr` and observe the answer as `{status, headers, body}`, in the
+/// platform form ([`parse_answer`]) when the case opts in to it.
+pub async fn send_case(
+    addr: SocketAddr,
+    request: &Value,
+    case: &Case,
+) -> Result<Value, DifferentialError> {
+    let raw = exchange(addr, request).await?;
+    if case.platform_http {
+        return parse_answer(&raw, case.cors_headers);
+    }
+    let (status, headers, body) = parse_response_for_case(&raw, case.cors_headers)?;
     Ok(json!({"status": status, "headers": headers, "body": body}))
 }
 

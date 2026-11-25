@@ -1,9 +1,11 @@
 //! Pilot case shapes: credential names, the `target`, `daemon`, `group` and `tags` keys, and the
 //! per-case seed kinds, checked as the Python loader checks them.
 
+use base64::Engine as _;
 use serde_json::Value;
 
 use super::corpus::CorpusError;
+use super::platform_http::PYTHON_BASE64;
 
 /// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
 pub const V3_KEY_ORDER: [&str; 23] = [
@@ -305,11 +307,19 @@ fn check_platform_request(request: &Value) -> Result<(), &'static str> {
         && ["content_type", "base64"]
             .iter()
             .all(|key| content.get(*key).is_some_and(Value::is_string));
-    if shaped {
-        Ok(())
-    } else {
-        Err("content is an object of a content_type and a base64 string")
+    if !shaped {
+        return Err("content is an object of a content_type and a base64 string");
     }
+    if !is_base64(&content["base64"]) {
+        return Err("content's base64 is not valid base64");
+    }
+    Ok(())
+}
+
+/// Whether a declared base64 string decodes as the Python send path decodes it.
+fn is_base64(text: &Value) -> bool {
+    text.as_str()
+        .is_some_and(|text| PYTHON_BASE64.decode(text).is_ok())
 }
 
 fn check_part(part: &Value) -> Result<(), &'static str> {
@@ -336,7 +346,12 @@ fn check_part(part: &Value) -> Result<(), &'static str> {
         .filter_map(|key| part.get(*key))
         .collect();
     match payloads.as_slice() {
-        [payload] if payload.is_string() => Ok(()),
+        [payload] if payload.is_string() => match part.get("base64") {
+            Some(encoded) if !is_base64(encoded) => {
+                Err("a multipart part's base64 is not valid base64")
+            }
+            _ => Ok(()),
+        },
         [_] => Err("a multipart part's text or base64 is a string"),
         _ => Err("each multipart part holds exactly one of text or base64"),
     }

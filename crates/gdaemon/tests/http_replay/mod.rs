@@ -37,7 +37,7 @@ use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
 use compare::{comparison_document, first_difference, normalized_document};
 use corpus::{Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects};
 use db_delta::{DeltaError, Row, table_delta};
-use differential::{DifferentialError, Observation, Verdict, compare_legs, send_request};
+use differential::{DifferentialError, Observation, Verdict, compare_legs};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest, is_native_extension};
@@ -292,7 +292,7 @@ async fn observe_request(
     let (target, recorded) = if let Some(backend) = backend {
         (backend, None)
     } else if case.backend == "up" {
-        let recorded = differential::recorded_target_task(&expanded(recording, window)).await;
+        let recorded = platform_http::case_target(case, &expanded(recording, window)).await;
         (recorded.addr, Some(recorded))
     } else {
         (crate::common::refused_addr().await, None)
@@ -307,14 +307,14 @@ async fn observe_request(
         leg.0.push(task);
         addr
     };
-    let sent = send_request(addr, request, case.cors_headers).await;
+    let sent = platform_http::send_case(addr, request, case).await;
     leg.stop(recorded).await.map_err(DriverError::Io)?; // A target's serve error fails the leg.
-    let (status, headers, body) = sent.map_err(DriverError::Differential)?;
+    let mut answer = sent.map_err(DriverError::Differential)?;
     // An MCP recording is the JSON-RPC body alone, so its observation is that body; an HTTP
     // recording is the status, the allowlisted headers and the body.
     let response = match case.kind {
-        Kind::Mcp => body,
-        _ => json!({"status": status, "headers": headers, "body": body}),
+        Kind::Mcp => answer["body"].take(),
+        _ => answer,
     };
     Ok(Observation {
         response: large_body::contract(response, &lengths),
