@@ -330,11 +330,18 @@ def _seed_principal(
 
 
 _PLACEHOLDER = re.compile(r"@(run_id|session_id|user_id):([a-z][a-z0-9_]*)@|@fail_once_key@")
+# The run user's password, which the run generates and registers; a template commits only this.
+RUN_PASSWORD_PLACEHOLDER = "@test_user_password@"
 
 
-def resolve_placeholders(value: Any, *, seeded: SeededCase, case_name: str) -> Any:
+def resolve_placeholders(
+    value: Any, *, seeded: SeededCase, case_name: str, password: str | None = None
+) -> Any:
     """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@user_id:<label>@`` and
-    ``@fail_once_key@`` in a copy."""
+    ``@fail_once_key@`` in a copy.
+
+    ``password`` is the run user's password, which ``RUN_PASSWORD_PLACEHOLDER`` resolves to.
+    """
 
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":

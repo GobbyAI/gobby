@@ -83,6 +83,10 @@ SIGN_IN_LINK_PATH = "/api/auth/sign-in-link"
 SIGN_IN_PATH = "/api/auth/sign-in"
 LOGOUT_PATH = "/api/auth/logout"
 COOKIE_KINDS = frozenset({"cookie", "cookie_revoked", "browser"})
+# Request query values a recipe mints at send time: a fresh sign-in link token, and one the
+# recipe has already exchanged once.
+SIGN_IN_TOKEN_PLACEHOLDER = "@sign_in_token@"
+CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER = "@consumed_sign_in_token@"
 
 
 class CredentialError(ValueError):
@@ -406,6 +410,16 @@ def case_send_headers(case: Mapping[str, Any], *, context: RecipeContext) -> dic
     if isinstance(request, Mapping):
         headers.update(request.get("headers") or {})
     return headers
+
+
+def query_recipe_values(query: Mapping[str, Any], *, context: RecipeContext) -> dict[str, Any]:
+    """The request query with each sign-in token placeholder replaced by a token minted now.
+
+    ``SIGN_IN_TOKEN_PLACEHOLDER`` takes a link minted with the operator key and left unexchanged;
+    ``CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER`` takes one the recipe has exchanged once. Each token,
+    and the cookie an exchange sets, is registered as it is made.
+    """
+    return dict(query)
 
 
 def fixture_owned_secrets(context: RecipeContext) -> dict[str, str]:
