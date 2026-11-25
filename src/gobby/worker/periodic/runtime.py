@@ -109,13 +109,21 @@ class _Group:
         self.capture = None
 
 
+def _decimal(text: str) -> int | None:
+    """``text`` as a canonical ASCII decimal: no sign, no leading zero, no other digit set."""
+    if not text.isascii() or not text.isdigit() or (len(text) > 1 and text[0] == "0"):
+        return None
+    return int(text)
+
+
 def _parse_attempt(attempt: str) -> tuple[int, str, int] | None:
     """``<generation>:<group>:<seq>``, or ``None`` when it is not of that form."""
-    generation, _, rest = attempt.partition(":")
-    group, separator, seq = rest.rpartition(":")
-    if not separator or not generation.isdigit() or not seq.isdigit():
+    generation_text, _, rest = attempt.partition(":")
+    group, separator, seq_text = rest.rpartition(":")
+    generation, seq = _decimal(generation_text), _decimal(seq_text)
+    if not separator or generation is None or seq is None:
         return None
-    return int(generation), group, int(seq)
+    return generation, group, seq
 
 
 def _ms(seconds: float) -> int:
@@ -196,7 +204,8 @@ class AttemptRunner:
         seq = parsed[2]
         if seq < state.seq:
             return refused("stale_attempt")
-        if seq > state.seq:
+        if state.attempt is None or seq > state.seq:
+            # A group's first attempt begins at any seq, 0 included.
             if state.running is not None:
                 return refused("out_of_order")
             state.begin_attempt(attempt, seq)

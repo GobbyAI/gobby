@@ -405,6 +405,44 @@ async def test_stale_attempt_is_refused(runners: list[AttemptRunner]) -> None:
     assert effects.calls == ["a1"]
 
 
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        f"{GENERATION}:{ALPHA}:²",
+        f"٧:{ALPHA}:1",
+        f"{GENERATION}:{ALPHA}:١",
+        f"{GENERATION}:{ALPHA}:01",
+        f"{GENERATION}:{ALPHA}:+1",
+        f"{GENERATION}:{ALPHA}:",
+    ],
+)
+async def test_a_malformed_attempt_id_is_refused(
+    runners: list[AttemptRunner], malformed: str
+) -> None:
+    """Only ``<ASCII decimal>:<group>:<ASCII decimal>`` with no leading zero is an attempt."""
+    effects, clock = Effects(), FakeClock()
+    runner = build(runners, [group(effects, ALPHA, [step(effects, "a1")])], clock)
+    runner.schedule([])
+
+    assert await runner.start(ALPHA, malformed, 0, None) == refused("stale_attempt")
+    assert runner.poll(ALPHA, malformed, 0) == refused("stale_attempt")
+    assert effects.calls == []
+
+
+async def test_a_first_attempt_at_seq_zero_starts_and_polls(
+    runners: list[AttemptRunner],
+) -> None:
+    effects, clock = Effects(), FakeClock()
+    runner = build(runners, [group(effects, ALPHA, [step(effects, "a1")])], clock)
+    runner.schedule([])
+    zeroth = attempt(ALPHA, 0)
+
+    assert await runner.start(ALPHA, zeroth, 0, None) == {"status": "started", "start_wait_ms": 0}
+    assert await settle(runner, ALPHA, zeroth, 0) == finished(0)
+    assert effects.calls == ["a1"]
+    assert effects.captures == 1
+
+
 async def test_out_of_order_start_is_refused(runners: list[AttemptRunner]) -> None:
     effects, clock = Effects(), FakeClock()
     groups = [
