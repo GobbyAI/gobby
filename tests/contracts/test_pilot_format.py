@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 import pytest
 
+from gobby.agents.team_admission_records import team_binding
 from gobby.storage.agents import ACTIVE_AGENT_RUN_STATUSES
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.mcp import LocalMCPManager
@@ -228,6 +229,20 @@ def test_target_key_and_backend_twin_and_coverage_label(tmp_path: Path) -> None:
     assert pilot_scan.covered_ledger_keys([twin, backend]) == {"HTTP GET /api/auth/status"}
 
 
+def test_simulated_peer_backend_case_loads_without_a_twin(tmp_path: Path) -> None:
+    forwarded = {"X-Forwarded-For": "203.0.113.9"}
+    request = {"method": "GET", "path": "/api/auth/status", "query": {}, "headers": forwarded}
+    untagged = _case("pilot_probe_backend_peer", target="backend", tags=[HEAD_TAG])
+    untagged["request"] = {**request, "body": None}
+    _refused(tmp_path / "untagged", [untagged], "an untagged backend case without a twin")
+    other_scope = {**untagged, "tags": [HEAD_TAG, "scope:peer-resolvable"]}
+    _refused(tmp_path / "scope", [other_scope], "a backend case of another scope without a twin")
+    peer = {**untagged, "tags": [HEAD_TAG, "scope:simulated-peer"]}
+    loaded = _load(tmp_path / "peer", [peer])
+    assert isinstance(loaded, list), f"the simulated-peer backend case is refused: {loaded}"
+    assert [case["name"] for case in loaded] == [peer["name"]], "the peer case is not loaded"
+
+
 @contextmanager
 def _migrated(tmp_path: Path) -> Iterator[tuple[PostgresHubDatabase, str]]:
     """A per-run database with the checkout's schema applied; yields it and its run token."""
@@ -330,6 +345,50 @@ def test_startup_agents_and_pipelines_apply_and_inventory_lists_three_kinds(
         "agents": ["default", "synthetic-probe-seat"],
         "pipelines": ["synthetic-probe-flow"],
     }, f"the inventory after a three-kind startup is {inventory}"
+
+
+TEAM_FLOW = {
+    "name": "synthetic-team-flow",
+    "definition": {**FLOW_BODY, "name": "synthetic-team-flow"},
+}
+TEAM_SEED = {
+    "team": {
+        "pipeline": "synthetic-team-flow",
+        "seats": {"build": {"label": "builder", "agent": "synthetic-probe-seat"}},
+        "holder": "build",
+    }
+}
+
+
+def test_team_seed_records_a_treeless_single_task_binding(tmp_path: Path) -> None:
+    case = {"name": "pilot_probe_team", "seed": [{"project": {}}, TEAM_SEED]}
+    with _migrated(tmp_path) as (database, token):
+        recorder_v3_startup.apply_pilot_startup(
+            {"definitions": {"pipelines": [TEAM_FLOW]}},
+            database=database,
+            home=tmp_path / "home",
+            project_root=tmp_path / "project",
+            machine_id=str(uuid.uuid4()),
+        )
+        seeded = recorder_v3_seeds.apply_case_seeds(
+            case, database=database, run_root=tmp_path / "run", run_token=token
+        )
+        with database.transaction() as connection:
+            rows = connection.execute(
+                "SELECT id FROM pipeline_executions WHERE pipeline_name = %s",
+                (TEAM_FLOW["name"],),
+            ).fetchall()
+        binding = team_binding(database, str(rows[0]["id"])) if len(rows) == 1 else None
+    assert set(seeded.principals) == {"builder"}, "the team seed does not seat its one seat"
+    assert binding is not None, "the team seed leaves no readable admission binding"
+    recorded = {
+        "branch": binding.branch,
+        "base_branch": binding.base_branch,
+        "mode": binding.mode,
+        "worktree_id": binding.worktree_id,
+    }
+    expected = {"branch": "main", "base_branch": "main", "mode": "single", "worktree_id": None}
+    assert recorded == expected, f"the team seed's binding records {recorded}"
 
 
 def test_family_startup_sends_landed_and_pilot_keys_to_their_appliers(tmp_path: Path) -> None:

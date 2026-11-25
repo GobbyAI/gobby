@@ -717,6 +717,22 @@ def test_handshake_allowance_follows_a_grant_credential_on_the_case_or_a_seed_st
     )
 
 
+def test_grant_for_case_may_issue_the_agent_run_handshake_class() -> None:
+    plain = {"name": "synthetic_plain_status", "credential": "agent_run:holder"}
+    assert _issuer_outcome(plain, ("agent",)) == "refused", "a grantless run case issued roles"
+    operator_grant = {"name": "synthetic_grant_status", "credential": "grant"}
+    assert _issuer_outcome(operator_grant, ("agent",)) == "refused", (
+        "an operator grant case issued agent-run handshake roles"
+    )
+    principal_grant = {"name": "synthetic_grant_for_status", "credential": "grant_for:holder"}
+    assert _issuer_outcome(principal_grant, ("agent", "mnt")) == "refused", (
+        "a grant_for case issued a class no handshake of its principal issues"
+    )
+    assert _issuer_outcome(principal_grant, ("agent",)) == "admitted", (
+        "an unlisted grant_for case may not issue the class its principal's own handshake issues"
+    )
+
+
 def _record_role(run: Any, name: str) -> None:
     with run.connect() as connection:
         connection.execute(

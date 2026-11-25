@@ -4,7 +4,11 @@ A send-time secret value replaces its template placeholder and is registered bef
 leaves. The signed credential asks the run's own daemon for a nonce and signs with the run's
 temporary key; its invalid forms sign as the case's one seeded agent-run principal, so a reused
 nonce is one the daemon issued and spent, and a bad MAC rides a live payload and a real nonce.
-A malformed run token or nonce answer is a credential error. A grant file the daemon writes
+A malformed run token or nonce answer is a credential error, and a signature segment with a
+character outside the URL-safe alphabet is malformed. A grant_for credential presents a grant
+its principal's own handshake issued. After an activation-route case the recorder and the
+replay check that the daemon is the same live process and answers its auth status. A grant
+file the daemon writes
 during a case has its declared secret leaves registered before the answer is written or
 compared, and a case that captures the run home's runtime directory records that file as its
 path and presence only. A family recording and a family replay pass one provider edge to every
@@ -20,7 +24,10 @@ from __future__ import annotations
 import copy
 import hmac
 import json
+import os
 import secrets
+import subprocess
+import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -51,6 +58,7 @@ from tests.contracts import (
     recorder_v3,
     recorder_v3_credentials,
     recorder_v3_isolation,
+    recorder_v3_seeds,
 )
 from tests.contracts.recorder_v3_credentials import CredentialError, RecipeContext
 from tests.contracts.recorder_v3_redact import (
@@ -60,7 +68,7 @@ from tests.contracts.recorder_v3_redact import (
     grant_leaf_kind,
     placeholder,
 )
-from tests.contracts.recorder_v3_seeds import Principal
+from tests.contracts.recorder_v3_seeds import Principal, SeededCase
 from tests.contracts.recorder_v3_support import RecorderError
 
 pytestmark = pytest.mark.unit
@@ -421,6 +429,189 @@ def test_signed_recipe_reports_a_malformed_input_as_a_credential_error(
         except (ValueError, AttributeError) as error:
             raised = type(error).__name__
     assert raised == CredentialError.__name__, f"a malformed {broken} raises {raised}"
+
+
+# Characters outside the URL-safe alphabet that a lenient decoder drops or maps silently.
+OFF_ALPHABET_SIGNATURES = {"plus": "AAAA+AAA", "dollars": "AAAA$$$$AAAA"}
+
+
+@pytest.mark.parametrize("segment", list(OFF_ALPHABET_SIGNATURES))
+def test_signed_recipe_decodes_the_signature_segment_strictly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, segment: str
+) -> None:
+    run = _signed_run(tmp_path)
+    daemon = _SignedDaemon(key=run.key, run_id=run.seat.run_id or "")
+    token = f"gobby-agent-v1.e30.{OFF_ALPHABET_SIGNATURES[segment]}"
+    monkeypatch.setattr(local_token, "issue_agent_api_token", lambda *_a, **_k: token)
+    method, path = SIGNED_ROUTE
+    raised: str | None = None
+    with httpx.Client(
+        base_url=ORIGIN, transport=httpx.MockTransport(daemon.handle), trust_env=False
+    ) as client:
+        context = run.context(client, SecretRegistry())
+        try:
+            recorder_v3_credentials.signed_headers(
+                context, run.seat, {"method": method, "path": path}
+            )
+        except (ValueError, AttributeError) as error:
+            raised = type(error).__name__
+    asked = len(daemon.issued)
+    assert asked == 0, f"{asked} nonce(s) asked for a signature segment with {segment}"
+    assert raised == CredentialError.__name__, f"a signature segment with {segment} raises {raised}"
+
+
+# The grant a grant_for credential presents.
+
+HANDSHAKE_ROUTE = ("POST", "/api/runtime/handshake")
+GRANT_VECTOR = Path(__file__).resolve().parent / "v3" / "grant_encoding.json"
+
+
+def _agent_run_grant(seat: Principal) -> dict[str, Any]:
+    """The synthetic grant vector's body, issued to the seat's own agent run."""
+    grant: dict[str, Any] = json.loads(GRANT_VECTOR.read_text())["grant"]
+    grant["principal"] = {
+        **grant["principal"],
+        "kind": "agent_run",
+        "execution_id": seat.run_id,
+        "session_id": seat.session_id,
+        "project_id": seat.project_id,
+    }
+    return grant
+
+
+def test_grant_for_presents_a_grant_from_the_principal_s_own_handshake(tmp_path: Path) -> None:
+    run = _signed_run(tmp_path)
+    grant = _agent_run_grant(run.seat)
+    handshakes: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if (request.method, request.url.path) == HANDSHAKE_ROUTE:
+            handshakes.append(request)
+            return httpx.Response(200, json={"grant": grant})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    registry = SecretRegistry()
+    with httpx.Client(
+        base_url=ORIGIN, transport=httpx.MockTransport(handler), trust_env=False
+    ) as client:
+        headers = recorder_v3_credentials.credential_headers(
+            "grant_for:seat", context=run.context(client, registry)
+        )
+    sent = handshakes[0] if len(handshakes) == 1 else None
+    assert sent is not None, f"the recipe sent {len(handshakes)} handshakes, not one"
+    bearer = sent.headers.get("authorization", "")
+    operator_bearer = bearer == f"Bearer {run.operator}"
+    assert not operator_bearer, "the grant_for handshake is authenticated by the operator key"
+    run_bearer = bearer.startswith(f"Bearer {pilot_policy.AGENT_PREFIX}")
+    named_run = sent.headers.get("x-gobby-agent-run-id") == run.seat.run_id
+    assert run_bearer and named_run, "the handshake does not carry the seat's own run token"
+    body = json.loads(sent.content or b"{}")
+    assert body.get("project_id") == run.seat.project_id, "the handshake names another project"
+    presented = headers.get("X-Gobby-Runtime-Grant")
+    registered = presented is not None and presented in {e.value for e in registry.entries()}
+    assert registered, "the presented grant is not the registered answer of the handshake"
+
+
+# The liveness check after an activation case.
+
+ACTIVATION_ROUTE = ("POST", "/api/admin/restart")
+AUTH_STATUS_ROUTE = ("GET", "/api/auth/status")
+# The run database a seeded case names; the seeds are stubbed, so nothing connects to it.
+PROBE_RUN: Any = SimpleNamespace(
+    name="gobby_harness_1_0123456789ab", url="postgresql://probe@127.0.0.1:1/probe"
+)
+
+
+def _seeded_live_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seed the case's one session principal without a run database."""
+    project_id = str(uuid.uuid4())
+    live = Principal("live", "session", str(uuid.uuid4()), "#1", None, project_id)
+    seeded = SeededCase(project_id=project_id, principals={"live": live})
+    monkeypatch.setattr(recorder_v3_seeds, "apply_case_seeds", lambda *_a, **_k: seeded)
+
+
+def _session_case(name: str, method: str, path: str) -> dict[str, Any]:
+    return {
+        **_template(name, method, path),
+        "credential": "session:live",
+        "seed": [{"principal": {"kind": "session", "label": "live"}}],
+    }
+
+
+def _activation_daemon(seen: list[tuple[str, str]], auth_status: int) -> Any:
+    def handler(request: httpx.Request) -> httpx.Response:
+        route = (request.method, request.url.path)
+        seen.append(route)
+        if route == ACTIVATION_ROUTE:
+            return httpx.Response(403, json={"code": "managed_activation_refused"})
+        if route == AUTH_STATUS_ROUTE:
+            return httpx.Response(auth_status, json={"authenticated": False})
+        return httpx.Response(200, json={})
+
+    return handler
+
+
+def _observe_session_case(
+    tmp_path: Path, template: Mapping[str, Any], pid: int
+) -> tuple[str | None, str | None]:
+    """Record ``template`` on a scripted daemon of ``pid``; the liveness and any other refusal."""
+    home, operator = _run_home(tmp_path)
+    daemon = _RunDaemon(home, operator, pid=pid)
+    try:
+        recorder_v3.observe_template(
+            PROBE_RUN,
+            daemon,
+            template,
+            operator=daemon.operator_headers(),
+            scratch=tmp_path / "scratch",
+            registry=SecretRegistry(),
+        )
+    except pilot_policy.LivenessError as error:
+        return str(error), None
+    except (RecorderError, CredentialError) as error:
+        return None, type(error).__name__
+    return None, None
+
+
+def _ended_pid() -> int:
+    """The pid of a process that has exited and been reaped."""
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    return process.pid
+
+
+def test_activation_case_probes_the_daemon_after_its_send_on_record_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seeded_live_session(monkeypatch)
+    seen: list[tuple[str, str]] = []
+    _scripted_pool(monkeypatch, _activation_daemon(seen, 200))
+    other = _session_case("pilot_input_probe_status", "POST", "/api/runtime/probe-issue")
+    liveness, refusal = _observe_session_case(tmp_path / "other", other, os.getpid())
+    assert (liveness, refusal) == (None, None), f"a non-activation case is refused: {refusal}"
+    assert AUTH_STATUS_ROUTE not in seen, "a non-activation case probes the daemon's liveness"
+    seen.clear()
+    method, path = ACTIVATION_ROUTE
+    restart = _session_case("pilot_input_probe_restart", method, path)
+    liveness, refusal = _observe_session_case(tmp_path / "restart", restart, os.getpid())
+    assert (liveness, refusal) == (None, None), f"a live daemon fails its liveness: {refusal}"
+    assert seen == [ACTIVATION_ROUTE, AUTH_STATUS_ROUTE], f"the activation case sent {seen}"
+
+
+@pytest.mark.parametrize("failure", ["exited", "unhealthy"])
+def test_activation_case_refuses_a_daemon_that_is_not_the_same_live_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    _seeded_live_session(monkeypatch)
+    seen: list[tuple[str, str]] = []
+    status = 503 if failure == "unhealthy" else 200
+    _scripted_pool(monkeypatch, _activation_daemon(seen, status))
+    pid = _ended_pid() if failure == "exited" else os.getpid()
+    method, path = ACTIVATION_ROUTE
+    restart = _session_case(f"pilot_input_probe_{failure}", method, path)
+    liveness, refusal = _observe_session_case(tmp_path, restart, pid)
+    assert refusal is None, f"the activation case is refused before its liveness: {refusal}"
+    assert liveness is not None, f"an {failure} daemon passes the activation liveness check"
 
 
 # The grant file a case's daemon writes.
