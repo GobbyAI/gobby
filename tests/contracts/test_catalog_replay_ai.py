@@ -7,7 +7,9 @@ Every case replays on its group's daemon.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -17,10 +19,11 @@ FAMILY = "catalog_ai"
 FAMILIES = (FAMILY,)
 CASES = {str(case["name"]): case for case in pilot_family.family_cases(*FAMILIES)}
 POLICY = pilot_policy.load_policy()
+HTTP_CASES = Path(__file__).resolve().parent / "http"
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
 
-# Each surface's ledger key and its named behaviour cases (read-ai-providers.md sections 3-4).
+# Each surface's ledger key and its named behaviour cases.
 SURFACES: dict[str, str] = {
     "embeddings": "HTTP POST /api/embeddings",
     "embeddings_status": "HTTP GET /api/embeddings/status",
@@ -75,19 +78,46 @@ BEHAVIOUR: dict[str, tuple[str, ...]] = {
         "single_flight",
     ),
 }
-# Admission forms the recorder's credential kinds express, on every surface.
+# Admission forms every surface records. ``bootstrap_key`` is the operator bearer, ``session`` an
+# agent token whose session header matches its identity, ``session_mismatched`` the same token
+# with another session's header, the ``_unbound`` forms a token that names no caller project, and
+# ``agent_expired_bound`` and ``agent_expired_unbound`` an expired agent token with and without
+# its caller project.
 MATRIX = (
     "none",
-    "invalid_bearer_garbage",
+    "bootstrap_key",
     "cookie",
     "cookie_revoked",
     "browser",
-    "bootstrap_key",
+    "invalid_bearer_garbage",
+    "session",
+    "session_mismatched",
+    "session_unbound",
     "agent_run",
+    "agent_run_unbound",
+    "agent_expired_bound",
+    "agent_expired_unbound",
 )
-# The capability grant reads also record a session that holds no grant. POST /api/embeddings
-# already has its missing-grant and forged-identity answers in tests/contracts/http/.
-NO_GRANT_SURFACES = ("embeddings_status", "embeddings_doctor")
+# The runtime-grant surfaces also record each grant refusal: no grant header, a forged caller
+# identity, a grant minted before the current epoch, and a grant for another capability.
+GRANT_SURFACES = ("embeddings", "embeddings_status", "embeddings_doctor")
+GRANT_FORMS = ("missing_grant", "forged_identity", "stale_epoch", "insufficient_capability")
+# Grant refusals already recorded under tests/contracts/http/, referenced rather than duplicated:
+# (surface, grant form) -> (case file stem, method, path, refusal code).
+REFERENCED_GRANT_CASES: dict[tuple[str, str], tuple[str, str, str, str]] = {
+    ("embeddings", "missing_grant"): (
+        "auth_missing_grant",
+        "POST",
+        "/api/embeddings",
+        "missing_grant",
+    ),
+    ("embeddings", "forged_identity"): (
+        "auth_forged_identity",
+        "POST",
+        "/api/embeddings",
+        "forged_identity",
+    ),
+}
 EXPECTED: dict[str, str] = {
     **{
         f"{FAMILY}_{surface}_{case}": SURFACES[surface]
@@ -100,8 +130,10 @@ EXPECTED: dict[str, str] = {
         for form in MATRIX
     },
     **{
-        f"{FAMILY}_{surface}_auth_session_no_grant": SURFACES[surface]
-        for surface in NO_GRANT_SURFACES
+        f"{FAMILY}_{surface}_grant_{form}": SURFACES[surface]
+        for surface in GRANT_SURFACES
+        for form in GRANT_FORMS
+        if (surface, form) not in REFERENCED_GRANT_CASES
     },
 }
 
@@ -140,6 +172,20 @@ def test_named_case_is_recorded(name: str) -> None:
     assert CASES[name].get("ledger_key") == EXPECTED[name], (
         f"{name} records ledger key {CASES[name].get('ledger_key')!r}, not {EXPECTED[name]!r}"
     )
+
+
+@pytest.mark.parametrize("key", sorted(REFERENCED_GRANT_CASES))
+def test_referenced_grant_case_holds(key: tuple[str, str]) -> None:
+    stem, method, path, code = REFERENCED_GRANT_CASES[key]
+    case_file = HTTP_CASES / f"{stem}.json"
+    assert case_file.is_file(), f"{key} references {stem}.json, which is not recorded"
+    case = json.loads(case_file.read_text())
+    request, response = case["request"], case["response"]
+    assert (request["method"], request["path"]) == (method, path), (
+        f"{stem}.json does not send {method} {path}"
+    )
+    assert response["status"] == 401, f"{stem}.json answers {response['status']}, not 401"
+    assert response["body"].get("code") == code, f"{stem}.json does not refuse with {code}"
 
 
 @pytest.mark.parametrize("name", list(CASES) or [NO_CASE])

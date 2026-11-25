@@ -1,7 +1,7 @@
 """In-process catalog_ai cases: provider collectors, capability refresh, quota and startup reasons.
 
-These effects have no daemon-visible answer (read-ai-providers.md section 4a), so each one is a
-call-log or vector case under tests/contracts/catalog/catalog_ai/, replayed in process.
+These effects have no daemon-visible answer, so each one is a call-log or vector case under
+tests/contracts/catalog/catalog_ai/, replayed in process.
 """
 
 from __future__ import annotations
