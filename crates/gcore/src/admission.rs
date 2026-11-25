@@ -3,7 +3,7 @@
 //! An admission has exactly three outcomes: the caller was admitted with a class, no
 //! credential was presented on a path that allows that, or the request is refused. A
 //! family reads the per-request value with [`of`]. A missing value is a wiring bug and
-//! reads as a refusal, never as an operator, so an unclassified caller fails closed.
+//! reads as a refusal, never as an API key, so an unclassified caller fails closed.
 
 use std::borrow::Cow;
 
@@ -50,7 +50,7 @@ pub struct Refusal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Caller {
     /// A resolved API key, the bootstrap machine key included.
-    Operator {
+    ApiKey {
         /// The user the key belongs to.
         user_id: String,
         /// The machine the key was issued to.
@@ -58,8 +58,8 @@ pub enum Caller {
         /// The key's id.
         key_id: String,
     },
-    /// The loopback break-glass operator.
-    LocalOperator,
+    /// A loopback caller presenting the break-glass header.
+    BreakGlass,
     /// A `gobby_session` cookie backed by a live `auth_sessions` row.
     Browser {
         /// The signed-in user.
@@ -86,10 +86,10 @@ pub enum Caller {
 /// The class of a [`Caller`], one per variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CallerClass {
-    /// [`Caller::Operator`].
-    Operator,
-    /// [`Caller::LocalOperator`].
-    LocalOperator,
+    /// [`Caller::ApiKey`].
+    ApiKey,
+    /// [`Caller::BreakGlass`].
+    BreakGlass,
     /// [`Caller::Browser`].
     Browser,
     /// [`Caller::BrowserConfined`].
@@ -209,8 +209,8 @@ impl Caller {
     /// The caller's class. The match is exhaustive, so a new variant needs a class.
     pub fn class(&self) -> CallerClass {
         match self {
-            Self::Operator { .. } => CallerClass::Operator,
-            Self::LocalOperator => CallerClass::LocalOperator,
+            Self::ApiKey { .. } => CallerClass::ApiKey,
+            Self::BreakGlass => CallerClass::BreakGlass,
             Self::Browser { .. } => CallerClass::Browser,
             Self::BrowserConfined(_) => CallerClass::BrowserConfined,
             Self::Agent(_) => CallerClass::Agent,

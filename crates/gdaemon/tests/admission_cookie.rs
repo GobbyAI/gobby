@@ -146,9 +146,9 @@ fn a_bearer_decides_before_the_class_a_cookie() {
         Some("class-a-token")
     );
     for authorization in [
-        "Bearer rejected-operator-token",
-        "bearer rejected-operator-token",
-        "BEARER rejected-operator-token",
+        "Bearer rejected-api-key-token",
+        "bearer rejected-api-key-token",
+        "BEARER rejected-api-key-token",
         "Bearer",
         AGENT_BEARER,
         API_KEY_BEARER,

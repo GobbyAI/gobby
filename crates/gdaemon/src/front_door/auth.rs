@@ -1,4 +1,4 @@
-//! Operator API-key identity at the public HTTP and WebSocket boundary.
+//! API-key identity at the public HTTP and WebSocket boundary.
 
 use std::collections::HashMap;
 use std::future::Future;

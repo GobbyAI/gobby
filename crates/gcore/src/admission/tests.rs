@@ -19,8 +19,8 @@ fn parts_with(admission: Admission) -> Parts {
     parts
 }
 
-fn operator() -> Caller {
-    Caller::Operator {
+fn api_key() -> Caller {
+    Caller::ApiKey {
         user_id: "user-1".into(),
         machine_id: "machine-1".into(),
         key_id: "key-1".into(),
@@ -53,8 +53,8 @@ fn agent_claims() -> AgentClaims {
 /// One caller of every variant, paired with the class it must read as.
 fn every_caller() -> Vec<(Caller, CallerClass)> {
     vec![
-        (operator(), CallerClass::Operator),
-        (Caller::LocalOperator, CallerClass::LocalOperator),
+        (api_key(), CallerClass::ApiKey),
+        (Caller::BreakGlass, CallerClass::BreakGlass),
         (
             Caller::Browser {
                 user_id: "user-1".into(),
@@ -219,24 +219,24 @@ fn every_caller_variant_reads_as_its_own_distinct_class() {
 }
 
 #[test]
-fn no_caller_but_an_api_key_reads_as_operator() {
+fn no_caller_but_an_api_key_reads_as_the_api_key_class() {
     let mut others: Vec<Caller> = every_caller()
         .into_iter()
         .map(|(caller, _)| caller)
-        .filter(|caller| !matches!(caller, Caller::Operator { .. }))
+        .filter(|caller| !matches!(caller, Caller::ApiKey { .. }))
         .collect();
     others.push(Caller::Internal {
         family: "probe",
-        on_behalf: Some(Box::new(operator())),
+        on_behalf: Some(Box::new(api_key())),
     });
 
     for caller in &others {
-        assert_ne!(caller.class(), CallerClass::Operator, "{caller:?}");
+        assert_ne!(caller.class(), CallerClass::ApiKey, "{caller:?}");
     }
     assert_eq!(
         Caller::Internal {
             family: "probe",
-            on_behalf: Some(Box::new(operator())),
+            on_behalf: Some(Box::new(api_key())),
         }
         .class(),
         CallerClass::Internal
