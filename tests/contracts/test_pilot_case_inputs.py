@@ -516,6 +516,8 @@ def test_grant_for_presents_a_grant_from_the_principal_s_own_handshake(tmp_path:
 
 ACTIVATION_ROUTE = ("POST", "/api/admin/restart")
 AUTH_STATUS_ROUTE = ("GET", "/api/auth/status")
+# The owner value for a run home whose daemon wrote no pid file.
+NO_PID_FILE = -1
 # The run database a seeded case names; the seeds are stubbed, so nothing connects to it.
 PROBE_RUN: Any = SimpleNamespace(
     name="gobby_harness_1_0123456789ab", url="postgresql://probe@127.0.0.1:1/probe"
@@ -552,10 +554,17 @@ def _activation_daemon(seen: list[tuple[str, str]], auth_status: int) -> Any:
 
 
 def _observe_session_case(
-    tmp_path: Path, template: Mapping[str, Any], pid: int
+    tmp_path: Path, template: Mapping[str, Any], pid: int, owner: int | None = None
 ) -> tuple[str | None, str | None]:
-    """Record ``template`` on a scripted daemon of ``pid``; the liveness and any other refusal."""
+    """Record ``template`` on a scripted daemon started as ``pid``; its liveness and refusal.
+
+    ``owner`` is the pid the run home's pid file names, as the live daemon writes it: the started
+    pid by default, and ``NO_PID_FILE`` writes no pid file.
+    """
     home, operator = _run_home(tmp_path)
+    named = pid if owner is None else owner
+    if named >= 0:
+        (home / "gobby.pid").write_text(str(named))
     daemon = _RunDaemon(home, operator, pid=pid)
     try:
         recorder_v3.observe_template(
@@ -598,20 +607,33 @@ def test_activation_case_probes_the_daemon_after_its_send_on_record_and_replay(
     assert seen == [ACTIVATION_ROUTE, AUTH_STATUS_ROUTE], f"the activation case sent {seen}"
 
 
-@pytest.mark.parametrize("failure", ["exited", "unhealthy"])
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("exited", "not alive"),
+        ("unhealthy", "answered 503"),
+        ("replaced", "pid changed"),
+        ("unnamed", "names no daemon pid"),
+    ],
+)
 def test_activation_case_refuses_a_daemon_that_is_not_the_same_live_process(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, reason: str
 ) -> None:
     _seeded_live_session(monkeypatch)
     seen: list[tuple[str, str]] = []
     status = 503 if failure == "unhealthy" else 200
     _scripted_pool(monkeypatch, _activation_daemon(seen, status))
-    pid = _ended_pid() if failure == "exited" else os.getpid()
+    started = _ended_pid() if failure == "exited" else os.getpid()
+    if failure == "replaced":
+        # The started process still runs, but the pid file names another live process.
+        started = os.getppid()
+    owner = {"replaced": os.getpid(), "unnamed": NO_PID_FILE}.get(failure)
     method, path = ACTIVATION_ROUTE
     restart = _session_case(f"pilot_input_probe_{failure}", method, path)
-    liveness, refusal = _observe_session_case(tmp_path, restart, pid)
+    liveness, refusal = _observe_session_case(tmp_path, restart, started, owner)
     assert refusal is None, f"the activation case is refused before its liveness: {refusal}"
     assert liveness is not None, f"an {failure} daemon passes the activation liveness check"
+    assert reason in liveness, f"an {failure} daemon is refused for another reason: {liveness}"
 
 
 # The grant file a case's daemon writes.

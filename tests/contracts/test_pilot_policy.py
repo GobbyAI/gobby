@@ -671,17 +671,21 @@ def test_forged_front_door_recipe_sends_the_header_it_builds(tmp_path: Path, tar
     )
 
 
-def test_empty_bearer_recipe_builds_a_header_the_http_client_can_send() -> None:
-    import h11
+# An HTTP field value (RFC 9110): visible characters with inner spaces or tabs, and
+# no leading or trailing whitespace, which HTTP clients refuse to write.
+FIELD_VALUE = re.compile(r"(?:[!-~\x80-\xff](?:[\t !-~\x80-\xff]*[!-~\x80-\xff])?)?")
 
+
+def test_empty_bearer_recipe_builds_a_header_the_http_client_can_send() -> None:
+    assert FIELD_VALUE.fullmatch("Bearer ") is None, "a trailing space passes the field grammar"
+    assert FIELD_VALUE.fullmatch("Bearer") is not None, "the bare scheme fails the field grammar"
     # The empty bearer carries no value, so its recipe reads nothing from the run context.
     valueless: Any = None
     built = recorder_v3_credentials.credential_headers("invalid:bearer_empty", context=valueless)
     assert set(built) == {"Authorization"}, f"the empty bearer recipe builds {sorted(built)}"
-    try:
-        h11.Request(method="GET", target="/api/tasks", headers=[("Host", "x"), *built.items()])
-    except h11.LocalProtocolError as error:
-        raise AssertionError(f"the empty bearer recipe's header cannot be sent: {error}") from None
+    assert FIELD_VALUE.fullmatch(built["Authorization"]) is not None, (
+        "the empty bearer recipe's header is not a value an HTTP client sends"
+    )
 
 
 MCP_VARIANTS = (

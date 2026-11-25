@@ -41,6 +41,8 @@ E2E_PROJECT_ID = "00000000-0000-0000-0000-000000000e2e"
 HANDSHAKE_PATH = "/api/runtime/handshake"
 GRANT_HEADER = "X-Gobby-Runtime-Grant"
 AUTH_STATUS_PATH = "/api/auth/status"
+# The file in the run home where the daemon writes its own pid when it claims the home.
+PID_FILE_NAME = "gobby.pid"
 
 
 class RecorderError(RuntimeError):
@@ -157,21 +159,37 @@ def _process_alive(pid: int) -> bool:
         return False
 
 
+def _named_daemon_pid(home: Path) -> int | None:
+    """The pid the run home's pid file names: the daemon writes its own pid there at start."""
+    try:
+        pid = int((home / PID_FILE_NAME).read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pid > 0 else None
+
+
 def check_after_activation(method: str, path: str, client: httpx.Client, daemon: Any) -> None:
     """After a case on an activation route, refuse a daemon that is not the live one started.
 
-    The process the recorder started must still run under its pid and answer its auth status
-    with 200. A case on any other route is left alone.
+    The run home's pid file must still name the pid recorded at start, that process must run,
+    and the daemon must answer its auth status with 200. A case on any other route is left alone.
     """
-    from tests.contracts.pilot_policy import check_activation_liveness, is_activation_pair
+    from tests.contracts.pilot_policy import (
+        LivenessError,
+        check_activation_liveness,
+        is_activation_pair,
+    )
 
     if not is_activation_pair(method, path):
         return
     with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
         status = client.get(AUTH_STATUS_PATH).status_code
-    pid = int(daemon.pid)
+    started = int(daemon.pid)
+    named = _named_daemon_pid(Path(daemon.home))
+    if named is None:
+        raise LivenessError("the run home names no daemon pid")
     check_activation_liveness(
-        expected_pid=pid, pid=pid, alive=_process_alive(pid), auth_status=status
+        expected_pid=started, pid=named, alive=_process_alive(started), auth_status=status
     )
 
 
