@@ -2366,16 +2366,26 @@ async fn no_worker_door_dials_nothing_on_any_forwarding_path() {
         let door = if case.compare_door { &compare } else { &native };
         let (status, headers, body) =
             door_answer(door, forwarding_request(case.path, case.upgrade)).await;
+        // A routed health row names an absent backend and keeps the down 503; a path no row
+        // claims, and an upgrade, answer Python's 404 (R6 commit 14).
+        let (expected_status, expected_body) = if case.path == "/api/health" {
+            (StatusCode::SERVICE_UNAVAILABLE, down.clone())
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "Not Found"}),
+            )
+        };
         assert_eq!(
             status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{} (compare door: {}) answers the down 503 without dialing; it answered {:?}",
+            expected_status,
+            "{} (compare door: {}) answers without dialing; it answered {:?}",
             case.path,
             case.compare_door,
             String::from_utf8_lossy(&body)
         );
         let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
-        assert_eq!(body, down, "{}", case.path);
+        assert_eq!(body, expected_body, "{}", case.path);
         if !case.compare_door && case.path == "/api/health" {
             assert_eq!(headers["x-gobby-served-by"], "gdaemon");
         }
