@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_attachments_limits_configured",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "group": "small_limit",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/chat/attachments/limits",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/attachments/limits",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "max_file_bytes": 16
+    }
+  },
+  "mask": []
+}

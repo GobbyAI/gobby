@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_truncated",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "76b29979-85bc-59a1-996c-52b921fd52dd",
+      "path": "README.md",
+      "max_size": "5"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "size": 14,
+      "truncated": true,
+      "binary": false,
+      "image": false,
+      "mime_type": "text/markdown",
+      "extension": ".md",
+      "name": "README.md",
+      "content": "Files"
+    }
+  },
+  "mask": []
+}

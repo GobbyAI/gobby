@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_write_missing_parent",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP POST /api/files/write",
+  "request": {
+    "method": "POST",
+    "path": "/api/files/write",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "a80dfb55-648e-5eb4-a047-c3a7ad0443d0",
+      "path": "absent/new.txt",
+      "content": "x"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Parent directory does not exist"
+    }
+  },
+  "mask": []
+}

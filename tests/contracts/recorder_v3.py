@@ -188,7 +188,7 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
-        elif "git" in step or next(iter(step), "") in ("project", "principal", "team"):
+        elif "git" in step or next(iter(step), "") in ("project", "principal", "team", "files"):
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
         else:
@@ -519,6 +519,8 @@ def _run_case(
     timestamps the window ranks; its request then resolves against what they produced.
     """
     from tests.contracts.recorder_v3_case import prepare_case, resolve_step
+    from tests.contracts.recorder_v3_minted import attachment_ids_as_placeholders as minted_as
+    from tests.contracts.recorder_v3_minted import minted_attachment_ids
     from tests.contracts.recorder_v3_seeds import response_paths_as_placeholders
 
     kind = corpus_v3.case_kind(case)
@@ -532,6 +534,8 @@ def _run_case(
     pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent)
     run_registry = registry if registry is not None else SecretRegistry()
     window_start = datetime.now(UTC)
+    # The attachment ids an upload minted, which its answer and its captures write as placeholders.
+    minted: list[str] = []
     with closing(pool):
         client = pool.client(case)
         prepared = prepare_case(
@@ -602,6 +606,8 @@ def _run_case(
                     scratch=scratch,
                     context=context,
                 )
+                minted.extend(minted_attachment_ids(case, answer))
+                answer = minted_as(answer, minted=minted)
                 # Only a case with a seeded checkout writes the run's own paths as placeholders.
                 if prepared.seeded.checkout is None:
                     return answer
@@ -630,7 +636,7 @@ def _run_case(
         if effect["channel"] == "files_home_write":
             root = home_files_root(daemon.home, effect["match"])
             delta = files_delta(files_before[index], snapshot_files(root, effect["match"]["glob"]))
-            items: list[Any] = files_captures(delta)
+            items: list[Any] = minted_as(files_captures(delta), minted=minted)
             check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
         else:
             items = drained[index]

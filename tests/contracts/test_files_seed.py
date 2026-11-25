@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from tests.contracts import recorder_v3, recorder_v3_case, recorder_v3_seeds
+from tests.contracts.pilot_format_cases import FAMILY, _case, _load
 from tests.contracts.recorder_v3_files_seed import (
     FILES_SEED_KIND,
     FilesSeedError,
@@ -132,3 +133,22 @@ def test_the_seed_runner_leaves_a_files_step_to_the_per_case_seeds() -> None:
     except recorder_v3.RecorderError as error:
         refusal = str(error)
     assert refusal is None, f"the seed runner refuses a files step: {refusal}"
+
+
+def test_an_unborn_git_history_loads_and_an_unborn_one_listing_shas_does_not(
+    tmp_path: Path,
+) -> None:
+    case = _case("pilot_probe_unborn")
+    histories = {
+        "unborn": {"git_histories": {"unborn": {"commits": [], "expected_shas": []}}},
+        "unborn_with_sha": {
+            "git_histories": {"unborn": {"commits": [], "expected_shas": ["0" * 40]}}
+        },
+    }
+    found = {
+        label: isinstance(_load(tmp_path / label, [case], startup={FAMILY: startup}), list)
+        for label, startup in histories.items()
+    }
+    assert found == {"unborn": True, "unborn_with_sha": False}, (
+        f"the manifest loads (an unborn history, an unborn history listing a sha) {found}"
+    )

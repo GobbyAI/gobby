@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_image_svg",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/image",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/image",
+    "query": {
+      "project_id": "8c0afb50-3778-5987-a3eb-d191f357c978",
+      "path": "diagram.svg"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "image/svg+xml",
+      "etag": "@mask@",
+      "accept-ranges": "bytes",
+      "content-length": "70"
+    },
+    "body": "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>void 0</script></svg>\n"
+  },
+  "platform_http": true,
+  "mask": [
+    "/response/headers/etag"
+  ]
+}

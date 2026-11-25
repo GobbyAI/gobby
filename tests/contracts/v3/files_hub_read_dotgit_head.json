@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_dotgit_head",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "74524367-8cff-5845-b2e1-3a09964bdef9",
+      "path": ".git/HEAD"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "size": 22,
+      "truncated": false,
+      "binary": false,
+      "image": false,
+      "mime_type": "application/octet-stream",
+      "extension": "",
+      "name": "HEAD",
+      "content": "ref: refs/heads/trunk\n"
+    }
+  },
+  "mask": []
+}

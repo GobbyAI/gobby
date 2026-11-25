@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_dangling_symlink",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "7e5f1ff6-83bb-5613-ab49-ee5c43253bef"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    },
+    {
+      "files": {
+        "root": "checkout",
+        "entries": [
+          {
+            "path": "dangling.txt",
+            "symlink": "absent-target.txt"
+          }
+        ]
+      }
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "error",
+      "message": "Internal server error",
+      "error_logged": true
+    }
+  },
+  "mask": []
+}

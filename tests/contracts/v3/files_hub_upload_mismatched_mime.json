@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_upload_mismatched_mime",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP POST /api/chat/attachments",
+  "request": {
+    "method": "POST",
+    "path": "/api/chat/attachments",
+    "query": {},
+    "headers": {},
+    "body": null,
+    "multipart": [
+      {
+        "name": "file",
+        "filename": "pixel.png",
+        "content_type": "image/png",
+        "base64": "R0lGODlhAQABAA=="
+      },
+      {
+        "name": "project_id",
+        "text": "8e968856-edd9-5083-b621-c8b278a75584"
+      }
+    ]
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 415,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Uploaded file content appears to be image/gif, not image/png"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "chat_attachments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "filename",
+        "mime_type",
+        "size_bytes",
+        "published"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "glob": "_personal/attachments/8e968856-edd9-5083-b621-c8b278a75584/**/*"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

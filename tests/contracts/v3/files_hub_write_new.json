@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_write_new",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP POST /api/files/write",
+  "request": {
+    "method": "POST",
+    "path": "/api/files/write",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "b61188ee-dbcb-5ce1-a801-0bc22c976cd3",
+      "path": "new.txt",
+      "content": "x"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "size": 1,
+      "path": "new.txt"
+    }
+  },
+  "mask": []
+}

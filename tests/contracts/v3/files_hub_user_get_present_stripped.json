@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_user_get_present_stripped",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/user-md",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/user-md",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "files": {
+        "root": "files_home",
+        "entries": [
+          {
+            "path": "USER.md",
+            "text": "\n  Synthetic profile.  \n\n"
+          }
+        ]
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "content": "Synthetic profile."
+    }
+  },
+  "mask": []
+}

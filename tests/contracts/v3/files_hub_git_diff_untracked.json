@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_git_diff_untracked",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/git-diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/git-diff",
+    "query": {
+      "project_id": "ff4985de-ebdc-5420-a8fc-6c1bac3b8f6a",
+      "path": "fresh.txt"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files",
+      "dirty": {
+        "fresh.txt": "new\n"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "diff": "",
+      "path": "fresh.txt"
+    }
+  },
+  "mask": []
+}

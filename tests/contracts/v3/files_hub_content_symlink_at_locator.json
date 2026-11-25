@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_content_symlink_at_locator",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/attachments/ce362cca-534f-5035-8047-b0da99e263d4/content",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "files_hub_content_symlink_at_locator.sql"
+    },
+    {
+      "files": {
+        "root": "files_home",
+        "entries": [
+          {
+            "path": "symlink-target.txt",
+            "text": "target\n"
+          },
+          {
+            "path": "_personal/attachments/3146089a-8fa7-5a57-abdb-6bc461ea38f0/ce/ce362cca-534f-5035-8047-b0da99e263d4/notes.txt",
+            "symlink": "../../../../../symlink-target.txt"
+          }
+        ]
+      }
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "43"
+    },
+    "body": {
+      "detail": "Attachment storage unavailable"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

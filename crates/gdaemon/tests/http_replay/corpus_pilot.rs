@@ -87,7 +87,15 @@ pub const INVALID_FORMS: [&str; 12] = [
 ];
 
 /// The per-case seed step kinds (Python `SEED_KINDS`).
-pub const SEED_KINDS: [&str; 6] = ["http", "sql", "project", "principal", "git", "team"];
+pub const SEED_KINDS: [&str; 7] = [
+    "http",
+    "sql",
+    "project",
+    "principal",
+    "git",
+    "team",
+    "files",
+];
 
 const TARGETS: [&str; 2] = ["front_door", "backend"];
 const TAG_PREFIXES: [&str; 5] = [

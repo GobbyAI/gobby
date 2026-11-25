@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_upload_file_as_text_field",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP POST /api/chat/attachments",
+  "request": {
+    "method": "POST",
+    "path": "/api/chat/attachments",
+    "query": {},
+    "headers": {},
+    "body": null,
+    "multipart": [
+      {
+        "name": "file",
+        "text": "not a file"
+      },
+      {
+        "name": "project_id",
+        "text": "ee8cce55-8259-55c8-9d56-b31fbe6979f2"
+      }
+    ]
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "file is required"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "chat_attachments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "filename",
+        "mime_type",
+        "size_bytes",
+        "published"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "glob": "_personal/attachments/ee8cce55-8259-55c8-9d56-b31fbe6979f2/**/*"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -756,7 +756,10 @@ def _check_startup_mcp_servers(servers: Any, family: str, label: str) -> None:
 
 
 def _check_startup_git_histories(histories: Any, family: str, label: str) -> None:
-    """Startup git histories: named commit lists with the SHAs each history must produce."""
+    """Startup git histories: named commit lists with the SHAs each history must produce.
+
+    A history with no commits and no SHAs is an unborn repository: initialized, with no commit.
+    """
     if not isinstance(histories, dict):
         raise CorpusError(f"{label}: startup {family!r} git_histories must be an object")
     for name, history in histories.items():
@@ -764,6 +767,8 @@ def _check_startup_git_histories(histories: Any, family: str, label: str) -> Non
         if not isinstance(history, dict) or set(history) != GIT_HISTORY_KEYS:
             raise CorpusError(f"{where} needs exactly {sorted(GIT_HISTORY_KEYS)}")
         commits, shas = history["commits"], history["expected_shas"]
+        if commits == [] and shas == []:
+            continue
         if not isinstance(commits, list) or not commits:
             raise CorpusError(f"{where} needs a non-empty commits list")
         if not all(_git_commit_shaped(commit) for commit in commits):

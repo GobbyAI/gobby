@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_git_status_unknown_project",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/git-status",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/git-status",
+    "query": {
+      "project_id": "0b5f0000-0000-4000-8000-00000000f404"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Project not found: 0b5f0000-0000-4000-8000-00000000f404"
+    }
+  },
+  "mask": []
+}

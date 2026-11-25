@@ -20,11 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from tests.contracts.recorder_v3_files_seed import FILES_SEED_KIND, FilesSeedError, apply_files_seed
 from tests.contracts.recorder_v3_redact import RUN_PLACEHOLDER
 from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
-SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team"})
+SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team", FILES_SEED_KIND})
 PRINCIPAL_KINDS = frozenset({"session", "agent_run"})
 # A principal of this kind is one more user row, beside the machine owner, with no session.
 USER_KIND = "user"
@@ -114,7 +115,9 @@ def apply_case_seeds(
 ) -> SeededCase:
     """Apply the case's project, principal, git and team seeds in order, as the run's machine.
 
-    ``histories`` are the startup's named git histories, which a git seed builds by name.
+    ``histories`` are the startup's named git histories, which a git seed builds by name. Its
+    files steps are written last, in order, and a case whose only per-case seed is a files step
+    seeds no project.
     """
     with _bound_machine(machine_id):
         return _apply_case_seeds(
@@ -142,6 +145,7 @@ def _apply_case_seeds(
     principals: dict[str, Principal] = {}
     others: dict[str, str] = {}
     users: dict[str, str] = {}
+    file_steps: list[Any] = []
     for order, step in enumerate(case.get("seed", []) or []):
         if not isinstance(step, Mapping) or ("git" not in step and len(step) != 1):
             raise SeedError(f"{name}: seed step {order} is not one seed object")
@@ -149,6 +153,9 @@ def _apply_case_seeds(
         if kind not in SEED_KINDS:
             raise SeedError(f"{name}: unknown seed kind {kind!r}")
         if kind in ("http", "sql"):
+            continue
+        if kind == FILES_SEED_KIND:
+            file_steps.append(body)
             continue
         if kind == "project" and isinstance(body, Mapping) and body.get("as"):
             alias = str(body["as"])
@@ -194,6 +201,17 @@ def _apply_case_seeds(
                 name, body, database=database, project_id=project_id, run_token=run_token
             ):
                 principals[principal.label] = principal
+    for body in file_steps:
+        try:
+            apply_files_seed(
+                body,
+                files_home=run_root / HOME_NAME / "files",
+                checkout=checkout,
+                run_root=run_root,
+                case_name=name,
+            )
+        except FilesSeedError as error:
+            raise SeedError(str(error)) from error
     return SeededCase(
         project_id=project_id,
         checkout=checkout,

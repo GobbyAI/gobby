@@ -84,6 +84,139 @@
     "MCP stdio gobby:init_project": [
       "projects_stdio_init_project",
       "projects_stdio_init_project_named"
+    ],
+    "HTTP GET /api/files/projects": [
+      "files_hub_projects_list",
+      "files_hub_projects_none"
+    ],
+    "HTTP GET /api/files/tree": [
+      "files_hub_tree_absolute_path",
+      "files_hub_tree_dangling_symlink",
+      "files_hub_tree_dotgit",
+      "files_hub_tree_missing_path",
+      "files_hub_tree_no_checkout",
+      "files_hub_tree_none",
+      "files_hub_tree_not_directory",
+      "files_hub_tree_root",
+      "files_hub_tree_special_names",
+      "files_hub_tree_subdirectory",
+      "files_hub_tree_symlink_inside",
+      "files_hub_tree_symlink_outside",
+      "files_hub_tree_traversal",
+      "files_hub_tree_unknown_project"
+    ],
+    "HTTP GET /api/files/read": [
+      "files_hub_read_binary_extension",
+      "files_hub_read_directory",
+      "files_hub_read_dotgit_head",
+      "files_hub_read_gitignored",
+      "files_hub_read_image_extension",
+      "files_hub_read_json",
+      "files_hub_read_max_size_too_large",
+      "files_hub_read_max_size_zero",
+      "files_hub_read_missing",
+      "files_hub_read_none",
+      "files_hub_read_symlink_inside",
+      "files_hub_read_symlink_outside",
+      "files_hub_read_text",
+      "files_hub_read_traversal",
+      "files_hub_read_truncated",
+      "files_hub_read_unknown_project",
+      "files_hub_read_unreadable"
+    ],
+    "HTTP GET /api/files/image": [
+      "files_hub_image_missing",
+      "files_hub_image_none",
+      "files_hub_image_not_image",
+      "files_hub_image_png",
+      "files_hub_image_svg",
+      "files_hub_image_traversal"
+    ],
+    "HTTP POST /api/files/write": [
+      "files_hub_write_directory_target",
+      "files_hub_write_dotgit",
+      "files_hub_write_gitignore_allowed",
+      "files_hub_write_missing_parent",
+      "files_hub_write_new",
+      "files_hub_write_none",
+      "files_hub_write_overwrite",
+      "files_hub_write_symlink_to_dotgit",
+      "files_hub_write_traversal",
+      "files_hub_write_unicode_size",
+      "files_hub_write_unknown_project"
+    ],
+    "HTTP GET /api/files/git-status": [
+      "files_hub_git_status_clean",
+      "files_hub_git_status_mixed",
+      "files_hub_git_status_none",
+      "files_hub_git_status_unborn",
+      "files_hub_git_status_unknown_project"
+    ],
+    "HTTP GET /api/files/git-diff": [
+      "files_hub_git_diff_missing_path",
+      "files_hub_git_diff_modified",
+      "files_hub_git_diff_none",
+      "files_hub_git_diff_option_like_path",
+      "files_hub_git_diff_traversal",
+      "files_hub_git_diff_unborn",
+      "files_hub_git_diff_untracked"
+    ],
+    "HTTP GET /api/files/user-md": [
+      "files_hub_user_get_invalid_utf8",
+      "files_hub_user_get_missing",
+      "files_hub_user_get_none",
+      "files_hub_user_get_present_stripped"
+    ],
+    "HTTP PUT /api/files/user-md": [
+      "files_hub_user_put_content_not_string",
+      "files_hub_user_put_empty_clears",
+      "files_hub_user_put_extra_keys",
+      "files_hub_user_put_none",
+      "files_hub_user_put_not_json",
+      "files_hub_user_put_not_object",
+      "files_hub_user_put_over_decoded_ceiling",
+      "files_hub_user_put_roundtrip"
+    ],
+    "HTTP POST /api/chat/attachments": [
+      "files_hub_upload_file_as_text_field",
+      "files_hub_upload_invalid_utf8_text",
+      "files_hub_upload_late_invalid_utf8",
+      "files_hub_upload_mismatched_mime",
+      "files_hub_upload_no_file_field",
+      "files_hub_upload_none",
+      "files_hub_upload_nul_bytes_declared_png",
+      "files_hub_upload_over_limit",
+      "files_hub_upload_png",
+      "files_hub_upload_text",
+      "files_hub_upload_traversal_filename",
+      "files_hub_upload_unknown_project"
+    ],
+    "HTTP GET /api/chat/attachments/limits": [
+      "files_hub_attachments_limits_configured",
+      "files_hub_attachments_limits_default",
+      "files_hub_attachments_limits_none"
+    ],
+    "HTTP GET /api/chat/attachments/{attachment_id}/content": [
+      "files_hub_content_invalid_id",
+      "files_hub_content_missing_bytes",
+      "files_hub_content_none",
+      "files_hub_content_png_inline",
+      "files_hub_content_stored_host_path",
+      "files_hub_content_symlink_at_locator",
+      "files_hub_content_text_attachment",
+      "files_hub_content_unknown",
+      "files_hub_content_unpublished",
+      "files_hub_content_uuid_braced",
+      "files_hub_content_uuid_hyphenless",
+      "files_hub_content_uuid_urn"
+    ],
+    "HTTP DELETE /api/chat/attachments/{attachment_id}": [
+      "files_hub_delete_bound",
+      "files_hub_delete_invalid_id",
+      "files_hub_delete_missing_bytes",
+      "files_hub_delete_none",
+      "files_hub_delete_unbound",
+      "files_hub_delete_unknown"
     ]
   }
 }

@@ -179,6 +179,19 @@ fn r3_seed_kinds() {
     );
 }
 
+#[test]
+fn files_seed_step_is_a_seed_kind() {
+    let seeds = json!([
+        {"project": {}},
+        {"files": {"root": "checkout", "entries": [{"path": "a.txt", "text": "a\n"}]}}
+    ]);
+    let seeded = case("pilot_probe_files_seeded", "operator", &[]);
+    let mut object = seeded.as_object().expect("case").clone();
+    object.insert("seed".into(), seeds);
+    let parsed = parse_case(&reorder_seed(object));
+    assert!(parsed.is_ok(), "a files seed step is refused: {parsed:?}");
+}
+
 /// Put `seed` after `request`, where the key order holds it.
 fn reorder_seed(object: Map<String, Value>) -> Value {
     let mut ordered = Map::new();
