@@ -33,6 +33,10 @@ services:
       - min_wal_size=80MB
       - -c
       - checkpoint_timeout=1min
+      # Parallel recording lanes and six-worker replay runs exhausted the
+      # default 100 clients.
+      - -c
+      - max_connections=400
     environment:
       POSTGRES_DB: ${GOBBY_POSTGRES_TEST_DB:-gobby_test}
       POSTGRES_USER: ${GOBBY_POSTGRES_TEST_USER:-gobby_test}
