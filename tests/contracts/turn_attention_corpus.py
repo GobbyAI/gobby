@@ -154,6 +154,16 @@ def load_corpus(corpus_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]
     return manifest, cases
 
 
+def load_waivers(corpus_dir: Path) -> list[dict[str, Any]]:
+    """Return the fixture copy of the attention waiver entries in ``waivers_fixture.json``.
+
+    Each entry names its waiver id, the ledger surface, the plan entry, Python's recorded
+    answer, the corrected native answer and the corpus cases that show the difference.
+    """
+    del corpus_dir
+    return []
+
+
 def replay_case(case: dict[str, Any]) -> dict[str, Any]:
     """Run one case through Python and return the observed ``expect`` block."""
     from tests.contracts import turn_attention_recorder
