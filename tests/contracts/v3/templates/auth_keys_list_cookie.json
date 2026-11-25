@@ -5,6 +5,7 @@
   "family": "auth",
   "backend": "up",
   "credential": "cookie:holder",
+  "daemon": "own",
   "ledger_key": "HTTP GET /api/auth/keys",
   "request": {
     "method": "GET",

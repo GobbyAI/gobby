@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_mint_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP POST /api/auth/keys",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/keys",
+    "query": {},
+    "headers": {},
+    "body": {
+      "label": "Synthetic minted key"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "content-length": "228"
+    },
+    "body": {
+      "key": "@redacted:api_key@",
+      "key_id": "@uuid:1@",
+      "hint": "@mask@",
+      "user_id": "20000000-0000-4000-8000-000000000001",
+      "machine_id": "21000000-0000-4000-8000-000000000002"
+    }
+  },
+  "platform_http": true,
+  "normalizers": {
+    "/response/body/key_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/hint"
+  ]
+}

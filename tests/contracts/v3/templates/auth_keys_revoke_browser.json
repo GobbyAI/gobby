@@ -13,6 +13,9 @@
     "headers": {},
     "body": null
   },
+  "seed": [
+    {"principal": {"kind": "session", "label": "holder"}}
+  ],
   "platform_http": true,
   "mask": []
 }

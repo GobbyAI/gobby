@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "name": "auth_sign_in_forwarded_peer",
+  "name": "auth_sign_in_consumed_link",
   "kind": "http",
   "family": "auth",
   "backend": "up",
@@ -9,8 +9,8 @@
   "request": {
     "method": "GET",
     "path": "/api/auth/sign-in",
-    "query": {"token": "short"},
-    "headers": {"X-Forwarded-For": "203.0.113.7"},
+    "query": {"token": "@consumed_sign_in_token@"},
+    "headers": {},
     "body": null
   },
   "platform_http": true,

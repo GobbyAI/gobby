@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "auth_sign_in_link_exchange",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/auth/sign-in",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/sign-in",
+    "query": {"token": "@sign_in_token@"},
+    "headers": {},
+    "body": null
+  },
+  "platform_http": true,
+  "mask": []
+}

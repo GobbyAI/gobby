@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "auth_sign_in_link_browser",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "browser:holder",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP POST /api/auth/sign-in-link",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/sign-in-link",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "principal": {
+        "kind": "session",
+        "label": "holder"
+      }
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "63"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

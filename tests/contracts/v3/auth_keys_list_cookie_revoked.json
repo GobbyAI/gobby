@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_list_cookie_revoked",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP GET /api/auth/keys",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/keys",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "103"
+    },
+    "body": {
+      "error": "Authentication required. Use an API key through gdaemon or log in.",
+      "code": "session_invalid"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}
