@@ -50,10 +50,10 @@ EVIDENCE_TOOLS = (
     "apply_plan_review_repairs",
     "checkpoint_plan_review_lesson_mint",
 )
-# The identity-bound evidence tools and the sweep rows each one's note must name.
+# The identity-bound evidence tools and the sweep rows each one's note must name. The snapshot
+# read takes only an evidence id and returns no identity field, so it carries no note.
 SWEEP_ROWS: dict[str, tuple[int, ...]] = {
     "bind_static_review_seats": (45, 48),
-    "get_plan_review_snapshot": (48,),
     "append_plan_changelog_round": (46,),
     "apply_plan_review_repairs": (46,),
     "finalize_plan_review_evidence": (47,),
@@ -83,8 +83,15 @@ REGISTRY_CASES = (
     "validate_plan_contract_invalid",
     "validate_plan_with_warning",
 )
+# The round-preparing tool takes only its two path refusals (read-plans.md group A); every
+# other evidence tool takes one happy path and one refusal.
 EVIDENCE_CASES = (
-    *(f"{tool}_{outcome}" for tool in EVIDENCE_TOOLS for outcome in ("ok", "refused")),
+    *(
+        f"{tool}_{outcome}"
+        for tool in EVIDENCE_TOOLS
+        if tool != "prepare_plan_review_round"
+        for outcome in ("ok", "refused")
+    ),
     "prepare_plan_review_round_outside_root",
     "prepare_plan_review_round_symlinked_path",
 )
@@ -101,8 +108,22 @@ VALIDATION_CASES = (
     "validate_plan_file_routing_bridge_fixture",
     "validate_plan_file_missing_file",
 )
-NAMED_CASES = tuple(
-    f"{PREFIX}mcp_{case}" for case in (*REGISTRY_CASES, *EVIDENCE_CASES, *VALIDATION_CASES)
+# The render mechanism through a synthetic template: the override route stores the caller's
+# template, and an expansion run rendering it fails before any model call.
+RENDER_HTTP_CASES = (
+    "prompt_override_save_synthetic_template",
+    "prompt_override_empty_content_refused",
+)
+RENDER_MCP_CASES = (
+    "render_synthetic_template_missing_variable",
+    "render_synthetic_template_sandbox_refused",
+)
+NAMED_CASES = (
+    *(
+        f"{PREFIX}mcp_{case}"
+        for case in (*REGISTRY_CASES, *EVIDENCE_CASES, *VALIDATION_CASES, *RENDER_MCP_CASES)
+    ),
+    *(f"{PREFIX}http_{case}" for case in RENDER_HTTP_CASES),
 )
 
 
@@ -185,13 +206,19 @@ def test_identity_bound_tool_carries_its_sweep_note(tool: str) -> None:
     assert not missing, f"the {tool} note names no sweep row {missing}"
 
 
-def test_render_mechanism_is_a_cannot_record_row() -> None:
+def test_rendered_bytes_are_a_cannot_record_row() -> None:
+    # A successful render's bytes reach only the model, whose received arguments no case
+    # matches on (K19), so only those bytes are a cannot_record row; the refusals are cases.
     rows = [
         row
-        for row in _family_policy()["cannot_record"]
-        if "render" in str(row.get("item", "")) and "synthetic template" in str(row["item"])
+        for row in _family_policy().get("cannot_record", [])
+        if all(
+            word in str(row.get("item", "")) for word in ("rendered bytes", "synthetic template")
+        )
     ]
-    assert len(rows) == 1, f"the {FAMILY} policy holds {len(rows)} render mechanism rows"
+    assert len(rows) == 1, f"the {FAMILY} policy holds {len(rows)} rendered-bytes rows"
     row = rows[0]
-    assert str(row.get("reason", "")).strip(), "the render mechanism row gives no reason"
-    assert RENDER_OWNER in str(row["owner"]), f"the render mechanism row names no {RENDER_OWNER}"
+    assert str(row.get("reason", "")).strip(), "the rendered-bytes row gives no reason"
+    assert RENDER_OWNER in str(row.get("owner", "")), (
+        f"the rendered-bytes row names no {RENDER_OWNER}"
+    )
