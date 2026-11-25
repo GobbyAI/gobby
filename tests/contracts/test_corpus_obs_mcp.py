@@ -10,7 +10,6 @@ tables change with it. The two successes no recording daemon can reach are recor
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -20,14 +19,18 @@ FAMILY = "obs_mcp"
 FAMILIES = (FAMILY,)
 PREFIX = "obs_mcp_"
 PIN = ("obs_mcp", "OBS_MCP")
-POST_REVIEW = "HTTP POST /api/feedback/review"
+# The feedback batch route and its run reads, keyed as the product's router declares them; a
+# handler the router no longer has leaves its row empty, which the ledger-row test refuses.
+_ROUTE_KEYS = feedback_inprocess.feedback_route_keys()
+POST_REVIEW = _ROUTE_KEYS.get(feedback_inprocess.BATCH_HANDLER, "")
 ENTRIES = "HTTP GET /api/feedback/entries"
 RUNS = "HTTP GET /api/feedback/runs"
 STATUS = "HTTP GET /api/feedback/status"
-LATEST = "HTTP GET /api/feedback/review/latest"
-RUN = "HTTP GET /api/feedback/review/{run_id}"
-OBSERVATIONS = "HTTP GET /api/feedback/review/{run_id}/observations"
-RESULTS = "HTTP GET /api/feedback/review/{run_id}/results"
+LATEST = _ROUTE_KEYS.get(feedback_inprocess.LATEST_HANDLER, "")
+RUN = _ROUTE_KEYS.get(feedback_inprocess.RUN_HANDLER, "")
+OBSERVATIONS = _ROUTE_KEYS.get(feedback_inprocess.OBSERVATIONS_HANDLER, "")
+RESULTS = _ROUTE_KEYS.get(feedback_inprocess.RESULTS_HANDLER, "")
+FEEDBACK_ROUTES = (POST_REVIEW, ENTRIES, RUNS, STATUS, LATEST, RUN, OBSERVATIONS, RESULTS)
 FEEDBACK_TOOLS = ("get_review_observations", "get_review_results", "submit_review")
 METRICS_TOOLS = (
     "get_tool_metrics",
@@ -54,14 +57,7 @@ def tool(server: str, name: str) -> str:
 
 SUBMIT = tool("gobby-feedback", "submit_review")
 ROWS = (
-    POST_REVIEW,
-    ENTRIES,
-    RUNS,
-    STATUS,
-    LATEST,
-    RUN,
-    OBSERVATIONS,
-    RESULTS,
+    *FEEDBACK_ROUTES,
     *(tool("gobby-feedback", name) for name in FEEDBACK_TOOLS),
     *(tool("gobby-metrics", name) for name in METRICS_TOOLS),
 )
@@ -97,6 +93,8 @@ CASES: dict[str, tuple[str, int]] = {
     "obs_mcp_feedback_review_run_in_progress": (POST_REVIEW, 200),
     "obs_mcp_feedback_review_prompt_missing": (POST_REVIEW, 500),
     "obs_mcp_feedback_review_dry_run_prompt_missing": (POST_REVIEW, 500),
+    "obs_mcp_feedback_review_reviewer_unset": (POST_REVIEW, 500),
+    "obs_mcp_feedback_review_dry_run_reviewer_unset": (POST_REVIEW, 500),
     "obs_mcp_feedback_review_none": (POST_REVIEW, 401),
 }
 _FB = "gobby-feedback"
@@ -159,6 +157,8 @@ OWN_DAEMON = (
     "obs_mcp_feedback_review_run_in_progress",
     "obs_mcp_feedback_review_prompt_missing",
     "obs_mcp_feedback_review_dry_run_prompt_missing",
+    "obs_mcp_feedback_review_reviewer_unset",
+    "obs_mcp_feedback_review_dry_run_reviewer_unset",
     "obs_mcp_metrics_cleanup_old_metrics",
     "obs_mcp_metrics_retention_stats_seeded",
     "obs_mcp_metrics_retention_stats_empty",
@@ -195,12 +195,13 @@ SEEDED_RUNS = (
 )
 SEEDED_ROWS = 4
 SEEDED_BACKLOG = 3
-PROMPT_MISSING = "Prompt template not found: feedback/review"
+# The recording daemon syncs no bundled prompt, so the default prompt path does not load.
+PROMPT_MISSING = f"Prompt template not found: {feedback_inprocess.prompt_path()}"
+# With a prompt seeded, the batch reaches the reviewer launch, which no configured agent serves.
+LAUNCH_FAILED = "feedback reviewer launch failed: "
 ACTIVATION_ROUTES = ("/api/admin/restart", "/api/admin/shutdown")
 # The product's own route, prompt and config words, which name no bundled definition.
-PRODUCT_WORDS = re.compile(
-    r"/api/feedback/review|feedback/review|feedback review|session_feedback\.review\.", re.I
-)
+PRODUCT_WORDS = feedback_inprocess.product_words()
 
 
 def _cases() -> list[dict[str, Any]]:
@@ -284,6 +285,9 @@ def test_every_obs_mcp_ledger_row_has_success_and_refusal() -> None:
     cases = _cases()
     ledger = set(pilot_family.ledger_keys())
     assert set(ROWS) <= ledger, f"obs_mcp rows absent from the ledger: {sorted(set(ROWS) - ledger)}"
+    assert len(set(FEEDBACK_ROUTES)) == len(FEEDBACK_ROUTES) == 8, (
+        f"the feedback router declares {sorted(set(FEEDBACK_ROUTES))}, not eight distinct routes"
+    )
     inprocess = feedback_inprocess.recorded_cases()
     unrecordable = [str(row["item"]) for row in pilot_policy.cannot_record_index()]
     missing: list[str] = []
@@ -387,17 +391,22 @@ def test_partial_results_answer_flat_failure_over_rest_and_200_over_http() -> No
 def test_failed_review_records_a_failed_run_and_keeps_rows_unreviewed() -> None:
     by_name = _by_name()
     wrong: list[str] = []
-    for name in (
-        "obs_mcp_feedback_review_prompt_missing",
-        "obs_mcp_feedback_review_dry_run_prompt_missing",
+    for name, prompt_seeded in (
+        ("obs_mcp_feedback_review_prompt_missing", False),
+        ("obs_mcp_feedback_review_dry_run_prompt_missing", False),
+        ("obs_mcp_feedback_review_reviewer_unset", True),
+        ("obs_mcp_feedback_review_dry_run_reviewer_unset", True),
     ):
         case = by_name.get(name)
         added = _delta_rows(case, "feedback_review_runs", "added")
         changed = _delta_rows(case, "session_feedback", "changed")
         detail = _pointer(case, "/response/body/detail")
-        if detail != PROMPT_MISSING:
+        if prompt_seeded:
+            if not (isinstance(detail, str) and detail.startswith(LAUNCH_FAILED)):
+                wrong.append(f"{name}: detail {detail!r}")
+        elif detail != PROMPT_MISSING:
             wrong.append(f"{name}: detail {detail!r}")
-        if [row.get("status") for row in added] != ["failed"]:
+        if [(row.get("status"), row.get("error")) for row in added] != [("failed", detail)]:
             wrong.append(f"{name}: added runs {added}")
         if changed:
             wrong.append(f"{name}: changed feedback rows {changed}")

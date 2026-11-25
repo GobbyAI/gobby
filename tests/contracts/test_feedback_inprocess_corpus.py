@@ -6,7 +6,6 @@ recordings are absent, and none reaches the recorder before that check.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -15,9 +14,7 @@ from gobby.storage.hub.protocol import HubDatabase
 from tests.contracts import feedback_inprocess, pilot_family, pilot_scan, rules_corpus
 
 # The product's own route, prompt and config words, which name no bundled definition.
-PRODUCT_WORDS = re.compile(
-    r"/api/feedback/review|feedback/review|feedback review|session_feedback\.review\.", re.I
-)
+PRODUCT_WORDS = feedback_inprocess.product_words()
 
 
 def _recorded(name: str) -> dict[str, Any]:
@@ -58,7 +55,7 @@ def test_every_inprocess_case_is_recorded() -> None:
 def test_review_completed_rerecords_identically(temp_db: HubDatabase, tmp_path: Path) -> None:
     committed = _recorded(feedback_inprocess.REVIEW_COMPLETED)
     fresh = feedback_inprocess.record_review_completed(temp_db, tmp_path)
-    assert fresh == committed, "a fresh in-process review recording differs from the committed one"
+    assert fresh == committed, "a fresh in-process batch recording differs from the committed one"
 
 
 def test_submit_accepted_rerecords_identically(temp_db: HubDatabase, tmp_path: Path) -> None:
@@ -87,7 +84,7 @@ def test_review_completed_files_consumes_and_reports() -> None:
         "filed": True,
         "report": True,
     }
-    assert found == expected, f"the in-process completed review records {found}"
+    assert found == expected, f"the in-process completed batch records {found}"
 
 
 def test_submit_accepted_saves_findings_and_reports() -> None:

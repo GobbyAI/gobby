@@ -3,7 +3,7 @@
   "cannot_record": [
     {
       "item": "POST /api/feedback/review completing a feedback batch, and MCP gobby-feedback:submit_review accepting a reviewer's findings",
-      "reason": "A recording daemon has no reviewer to launch and no assigned reviewer session, so only the empty-backlog, run-in-progress and launch-failure answers reach the wire; both successes are recorded in-process with a fake reviewer",
+      "reason": "A recording daemon has no reviewer to launch and no assigned reviewer session, so only the empty-backlog, run-in-progress, missing-prompt and reviewer-launch-failure answers reach the wire; both successes are recorded in-process with a fake reviewer",
       "owner": "tests/contracts/test_feedback_inprocess_corpus.py"
     },
     {

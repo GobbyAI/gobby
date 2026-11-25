@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_review_reviewer_unset",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP POST /api/feedback/review",
+  "request": {
+    "method": "POST",
+    "path": "/api/feedback/review",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_feedback_review_reviewer_unset.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "feedback_review_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "dry_run",
+        "rows_considered",
+        "error"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    },
+    {
+      "table": "session_feedback",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "reviewed",
+        "review_run_id"
+      ],
+      "normalizers": {},
+      "order": "set"
+    }
+  ],
+  "mask": []
+}
