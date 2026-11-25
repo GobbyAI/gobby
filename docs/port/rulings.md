@@ -594,3 +594,70 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       cut.
     - This overrides nothing. It confirms chunk protocol step 5, ruling 35 and the map's
       recording chunks.
+39. Nothing bundled is hardcoded in Rust (Josh, 2026-11-24 ~13:50 to 16:30 CT, over Telegram to
+    the port session). On definitions: "The problem is I’ve had to repeatedly explain to agents
+    that 1) No agents, rules, workflows, pipelines, etc. should be hardcoded in python at all.
+    These change, users will change and make their own, and they won’t have tests for their
+    specific rules etc. 2) The only thing a test should do on these is validate that the yaml
+    syntax is correct and that the yaml passes a dry run through the engine." And:
+    "Rule/pipeline/agent/step workflows should only have synthetic tests and not use actual
+    production yaml". On scope: "We just need to make sure these don’t carry over into rust
+    rather than wasting time fixing the python we’re replacing."
+    On completion requirements: "For a generic task, we only require an implementation and
+    review attestation, and those can be done by the same agent. Code tasks we only require
+    test, implement, and review. Runbooks can add new attestation requirements, but those
+    should not be hardcoded. For example, our current runbooks require security-review
+    attestations for specific file paths, but that’s a requirement of the runbook and not the
+    code. The code just provides the customizable platform." And: "Test is only core for code
+    tasks. The idea is a customizable task system that expects a task to be implemented and
+    reviewed. That’s the idea: Any generic task, coding, baking, writing a novel, is going to
+    at minimum have an implementation step and a review step. Some tasks, like writing code,
+    we’re specifying a test step (either before or after or both, but that’s specific to the
+    user. Our runbooks require TDD, so two test attestations one before one after). Otherwise
+    everything is customizable by runbook."
+    On role concepts, answering four questions from the port session: "1. No operator concept
+    in code. 2. No team manager concept in code. 3. No plan-review or team-reviewer slots as
+    code. 4. Hold labels are fine as project config, but again, that shouldn’t be hardcoded."
+    On the exceptions: "The only exceptions are the default agent (which doesn’t get a runbook
+    tag and has the least restrictions right now) and the core attestations." Then: "Expand-task
+    is the only system pipeline, the rest are runbook specific. Expansion-qa is a system
+    agent." Then: "You don’t have to delete them now, but you do need to make sure they aren’t
+    hardcoded in code or tests. expand-task and expansion-qa should be black boxes. Any test
+    related to them should be “do tasks expand” and not reliant on specific prose in the agent
+    prompts." Then: "I think it’s fair to keep only task expand-task and expansion-qa as system
+    (like default). The others don’t need tests or hardcoding." And last: "The delivery
+    pipelines and feedback review should still work after the port. I was only saying they like
+    all the runbook pipelines shouldn’t have code or tests hardcoded to them."
+    The port session's reading, which Josh corrects where it is wrong.
+    - No file under crates/ names a bundled agent definition, rule, step workflow or pipeline:
+      not in logic, constants, comments, strings, log or error messages, or tests. The three
+      system definitions are the exceptions: the `default` agent, the expand-task pipeline and
+      the expansion-qa agent. Code may name and invoke those three.
+    - No role concept is code. Rust has no operator, coordinator, team manager, plan-review
+      seat or team-reviewer slot. Authority comes from grants a definition declares, and a seat
+      slot is declared by runbook or definition data. The `default` definition's grants are
+      data like any other's.
+    - The completion floor in code is an implementation record and a review record for every
+      task, which one agent may author, plus one test step for a code task. The test-before and
+      test-after pair, security review, path-triggered requirements and every other
+      attestation kind are declared by definition or runbook data.
+    - Hold labels are project config. Josh did not rule on protected labels or landing paths;
+      the port session applies the same principle to them, so no label or path literal decides
+      authority in code.
+    - Tests use synthetic definitions for behavior. Bundled YAML is read by one generic
+      enumerator that checks syntax and an engine dry run over every bundled file. A test of
+      expand-task or expansion-qa asserts the outcome, that a task expands, and never prompt
+      text.
+    - No feature is cut and no bundled file is deleted. Every bundled pipeline and agent,
+      including the delivery pipelines and the feedback reviewer, keeps working after the port
+      through the generic engine.
+    - Python is not swept or fixed for this. Where Python hardcodes one of these, the parity
+      recording keeps Python's answer and the Rust chunk implements the generic model as a
+      declared divergence in its rulings file.
+    - A gate over crates/ fails a bundled definition name outside the three exceptions, and a
+      test that loads bundled YAML outside the generic enumerator. Reviewers treat either as
+      blocking.
+    - This extends AGENTS.md rule 16, whose only exception was `default`, with the two system
+      definitions, and applies it to role concepts and completion requirements. It overrides
+      any chunk goal in docs/port/map-v2.md that ports a Python role check, label literal or
+      attestation list as code.
