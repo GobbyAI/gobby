@@ -1300,7 +1300,12 @@
     ],
     "gobby_ix_": [
       "a1_runtime_handshake_operator_ok",
-      "tasks_mcp_land_commit_ok"
+      "tasks_mcp_land_commit_ok",
+      "closure_integration_branch_allowed",
+      "closure_integration_base_allowed",
+      "closure_candidate_contains_integration_base_allowed",
+      "closure_integration_path_grant_allowed",
+      "closure_land_candidate_paths_allowed"
     ],
     "gobby_mnt_": [
       "a1_runtime_handshake_maintenance_ok"
@@ -1592,7 +1597,12 @@
         "a1_runtime_handshake_tool_ok",
         "a1_runtime_principal_issuance_ok",
         "a1_runtime_principal_rotation_ok",
-        "tasks_mcp_land_commit_ok"
+        "tasks_mcp_land_commit_ok",
+        "closure_integration_branch_allowed",
+        "closure_integration_base_allowed",
+        "closure_candidate_contains_integration_base_allowed",
+        "closure_integration_path_grant_allowed",
+        "closure_land_candidate_paths_allowed"
       ],
       "handling": "scope",
       "scope": "run"

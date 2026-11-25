@@ -1,0 +1,88 @@
+{
+  "schema_version": 3,
+  "name": "closure_land_candidate_paths_allowed",
+  "kind": "mcp",
+  "family": "closure",
+  "backend": "up",
+  "credential": "session:closer",
+  "ledger_key": "MCP gobby-tasks-ops:land_commit",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "land_commit",
+    "arguments": {
+      "task_id": "#1",
+      "commit_sha": "86885e8bc2871ac8ca38878789ba7b1220bbf5d0"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "closer",
+        "agent": "synthetic-closer"
+      }
+    },
+    {
+      "git": "outside"
+    },
+    {
+      "sql": "closure_land_candidate_paths_allowed.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "commits",
+        "is_escalated",
+        "escalation_reason",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    },
+    {
+      "table": "task_comments",
+      "key": [
+        "task_id",
+        "author_type"
+      ],
+      "columns": [
+        "task_id",
+        "author_type"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/admission_policy_revision": "alias",
+    "/response/result/admission_snapshot_revision": "alias",
+    "/response/result/receipt_id": "uuid_ordinal",
+    "/response/result/landed_by_session_id": "uuid_ordinal"
+  },
+  "mask": []
+}
