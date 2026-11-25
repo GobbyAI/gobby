@@ -37,9 +37,12 @@ SECRET_TEMPLATE_VALUE = "@secret_value@"
 SECRET_KIND = "secret_value"
 HANDSHAKE_PREFIX = "a1_runtime_handshake_"
 PRINCIPAL_TABLE = "principal_bindings"
+# The owner kind of the principal the recorder's own grant mint issues: its operator handshake
+# is an interactive principal.
+GRANT_MINT_OWNER_KIND = "interactive"
 CONFINED_KIND = "deployment_token"
-# The handshake answer's grant secrets (E-17 (2b)): each recorded value is exactly one
-# placeholder, and for the DSN its password component is.
+# The handshake answer's grant secrets: each recorded value is exactly one placeholder, and
+# for the capability DSN its password component is.
 SIGNATURE_POINTER = "/body/grant/signature"
 CHECKSUM_POINTER = "/body/grant/payload_checksum"
 DSN_POINTER = "/body/grant/capabilities/postgres/dsn"
@@ -51,7 +54,8 @@ GRANT_SECRET_POINTERS = (
     FALKOR_PASSWORD_POINTER,
     QDRANT_KEY_POINTER,
 )
-# Leaves that carry key material wherever an answer holds them (fact 27).
+# Leaves that carry key material: no route returns them today, and any answer that holds one
+# must hold a placeholder there.
 KEY_MATERIAL_LEAVES = frozenset(
     {"managed_api_token", "managed_signing_key", "grant_signing_secret"}
 )
@@ -134,8 +138,40 @@ def _leaves(node: Any, key: str = "") -> Iterator[tuple[str, Any]]:
         yield key, node
 
 
+def _is_principal_table(table: Any) -> bool:
+    return str(table).rpartition(".")[2] == PRINCIPAL_TABLE
+
+
+def _selects_principal(case: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(entry, Mapping) and _is_principal_table(entry.get("table"))
+        for entry in case.get("db_delta", []) or []
+    )
+
+
+def _added_principals(case: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [
+        row
+        for table, row in pilot_family.recorded_rows(case, "added")
+        if _is_principal_table(table)
+    ]
+
+
 def _adds_principal(case: Mapping[str, Any]) -> bool:
-    return any(table == PRINCIPAL_TABLE for table, _ in pilot_family.recorded_rows(case, "added"))
+    return bool(_added_principals(case))
+
+
+def _issues_grant_mint_role(case: Mapping[str, Any]) -> bool:
+    """Whether a case presents a grant and every principal it adds is of the grant mint's kind.
+
+    The recorded role name is an alias, so the role is read from the row's owner kind.
+    """
+    rows = _added_principals(case)
+    return (
+        presents_grant(case)
+        and bool(rows)
+        and all(row.get("owner_kind") == GRANT_MINT_OWNER_KIND for row in rows)
+    )
 
 
 def _is_placeholder(value: Any) -> bool:
@@ -143,7 +179,7 @@ def _is_placeholder(value: Any) -> bool:
 
 
 def _carries_secret(value: Any) -> bool:
-    """An absent, null or empty field carries no secret (E-17 (2a))."""
+    """An absent, null or empty field carries no secret, so it needs no placeholder."""
     return value is not None and value != ""
 
 
@@ -310,13 +346,14 @@ def test_role_issuers_match_recorded_cases() -> None:
     cases = {str(c["name"]): c for c in every}
     absent = sorted(set(issuers) - set(cases))
     assert not absent, f"listed role issuers that are not case files: {absent}"
-    issuing = {name for name, case in cases.items() if _adds_principal(case)}
-    silent = sorted(set(issuers) - issuing)
-    # Ruling N1: an unlisted case may issue the grant mint's role when it presents a grant.
-    unlisted = sorted(n for n in issuing - set(issuers) if not presents_grant(cases[n]))
+    # A listed case whose db_delta does not select the table is checked at record time only.
+    selecting = {name for name, case in cases.items() if _selects_principal(case)}
+    issuing = {name for name in selecting if _adds_principal(cases[name])}
+    silent = sorted((set(issuers) & selecting) - issuing)
+    unlisted = sorted(n for n in issuing - set(issuers) if not _issues_grant_mint_role(cases[n]))
     assert not silent and not unlisted, (
         f"listed cases whose db_delta adds no {PRINCIPAL_TABLE} row: {silent}; "
-        f"unlisted cases that add one: {unlisted}"
+        f"unlisted cases that add one outside the grant mint's role: {unlisted}"
     )
 
 
