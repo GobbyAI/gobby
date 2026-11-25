@@ -8,8 +8,10 @@ The script is JSON:
 
 ``{"server": {"name": str, "version": str}, "refuse_start": bool, "tools": [tool, ...]}``
 
-Each tool is ``{"name": str, "description": str, "input_schema": object, "reply": reply}``, and
-a reply names exactly one kind:
+Each tool is ``{"name": str, "description": str, "input_schema": object, "reply": reply}``. The
+``input_schema`` is required on every tool and must be a JSON Schema object of ``"type":
+"object"``; the server lists it unchanged as that tool's input schema. A reply names exactly one
+kind:
 
 - ``{"echo": "<argument>"}`` answers with that argument's value as text;
 - ``{"text": str}`` answers with fixed text;

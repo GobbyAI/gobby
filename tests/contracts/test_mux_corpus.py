@@ -4,8 +4,8 @@ Two parts. The fixture servers under ``tests/contracts/fixtures/mcp/`` are check
 each runs by path under ``python -I`` and is driven through the pool's own transport
 connections, so what the daemon will launch is what is tested. The corpus checks read the
 committed mux family and first require its cases to exist, so none passes on an absent corpus.
-They cover the MUX-1 and MUX-2 ledger rows (the registry routes and tools, status, refresh, the
-bridge routes and the WS tool call), the pool over both transports, the lazy first connect and
+They cover the external MCP pool's ledger rows (the registry routes and tools, status, refresh,
+the bridge routes and the WS tool call), the pool over both transports, the lazy first connect and
 the open circuit breaker. Output repair has its own checks. The pilot's proxied gateway rows on
 its own fixture server stay the pilot's; this family names none of its servers.
 """
@@ -48,7 +48,7 @@ REFUSING_FIXTURE = "mux-stdio-refusing"
 FIXTURES = (STDIO_FIXTURE, HTTP_FIXTURE, REFUSING_FIXTURE)
 # The pilot's own fixture server, whose proxied rows this family never records again.
 PILOT_FIXTURE = "corpus-stdio"
-# The ledger selectors of MUX-1 and MUX-2 (docs/port/map-v2.md, the two entries).
+# The ledger selectors of the external MCP pool entries in docs/port/map-v2.md.
 MUX_SELECTORS = (
     r"^HTTP GET /api/mcp/status$",
     r"^HTTP POST /api/mcp/refresh$",
@@ -83,7 +83,7 @@ CALL_ROWS = frozenset(
     }
 )
 STATUS_ROW = "HTTP GET /api/mcp/status"
-SCRIPT = {
+SCRIPT: dict[str, Any] = {
     "server": {"name": "probe-fixture", "version": "1.0.0"},
     "tools": [
         {
@@ -96,11 +96,27 @@ SCRIPT = {
             },
             "reply": {"echo": "text"},
         },
-        {"name": "fixed", "description": "Fixed text.", "reply": {"text": "fixed-reply"}},
-        {"name": "shaped", "description": "Structured.", "reply": {"structured": {"n": 1}}},
-        {"name": "broken", "description": "An error result.", "reply": {"error": "scripted"}},
+        {
+            "name": "fixed",
+            "description": "Fixed text.",
+            "input_schema": {"type": "object", "properties": {}},
+            "reply": {"text": "fixed-reply"},
+        },
+        {
+            "name": "shaped",
+            "description": "Structured.",
+            "input_schema": {"type": "object", "properties": {}},
+            "reply": {"structured": {"n": 1}},
+        },
+        {
+            "name": "broken",
+            "description": "An error result.",
+            "input_schema": {"type": "object", "properties": {"why": {"type": "string"}}},
+            "reply": {"error": "scripted"},
+        },
     ],
 }
+SCRIPTED_SCHEMAS = {str(tool["name"]): tool["input_schema"] for tool in SCRIPT["tools"]}
 CALL_TIMEOUT_SECONDS = 30.0
 READY_CAP_SECONDS = 20.0
 
@@ -133,6 +149,7 @@ async def _drive(connection: Any) -> dict[str, Any]:
             await connection.disconnect()
     return {
         "tools": [tool.name for tool in listed.tools],
+        "schemas": {tool.name: tool.input_schema for tool in listed.tools},
         "echo": [item.text for item in echo.content],
         "fixed": [item.text for item in fixed.content],
         "shaped": shaped.structured_content,
@@ -150,6 +167,9 @@ async def _outcome(connection: Any) -> dict[str, Any] | str:
 def _assert_scripted(observed: dict[str, Any] | str, transport: str) -> None:
     assert isinstance(observed, dict), f"the {transport} fixture server did not serve: {observed}"
     assert observed["tools"] == ["echo", "fixed", "shaped", "broken"], observed["tools"]
+    assert observed["schemas"] == SCRIPTED_SCHEMAS, (
+        f"the {transport} fixture lists input schemas {observed['schemas']}, not the scripted ones"
+    )
     assert observed["echo"] == ["hello"], f"echo answered {observed['echo']}"
     assert observed["fixed"] == ["fixed-reply"], f"fixed answered {observed['fixed']}"
     assert observed["shaped"] == {"n": 1}, f"shaped answered {observed['shaped']}"
@@ -173,6 +193,20 @@ def test_script_problems_name_each_malformed_field(tmp_path: Path) -> None:
         assert named in problems, f"{named!r} not named in {problems!r}"
     with pytest.raises(module.ScriptError, match="server.name"):
         module.load_script(_write_script(tmp_path, malformed))
+
+
+def test_script_problems_name_each_tool_without_an_object_input_schema(tmp_path: Path) -> None:
+    module = _load(STDIO_SERVER)
+    tools = [dict(tool) for tool in SCRIPT["tools"]]
+    del tools[1]["input_schema"]
+    tools[2]["input_schema"] = "object"
+    tools[3]["input_schema"] = {"type": "array", "items": {"type": "string"}}
+    problems = " ".join(module.script_problems({**SCRIPT, "tools": tools}))
+    for named in ("tools[1].input_schema", "tools[2].input_schema", "tools[3].input_schema"):
+        assert named in problems, f"{named!r} not named in {problems!r}"
+    assert "tools[0]" not in problems, f"the well-formed echo tool is named in {problems!r}"
+    with pytest.raises(module.ScriptError, match=r"tools\[1\]\.input_schema"):
+        module.load_script(_write_script(tmp_path, {**SCRIPT, "tools": tools}))
 
 
 async def test_stdio_fixture_serves_its_script_through_the_pool_connection(tmp_path: Path) -> None:
@@ -288,7 +322,13 @@ def _succeeded(case: Mapping[str, Any]) -> bool:
     if case.get("kind") == "ws":
         frames = _frames(case)
         results = [frame for frame in frames if frame.get("type") == "tool_result"]
-        return bool(results) and not any(frame.get("type") == "error" for frame in frames)
+        refused = [
+            frame
+            for frame in results
+            if isinstance(answer := frame.get("result"), Mapping) and answer.get("success") is False
+        ]
+        errors = [frame for frame in frames if frame.get("type") == "error"]
+        return bool(results) and not refused and not errors
     body = _body(case)
     if isinstance(body, Mapping) and body.get("success") is False:
         return False
@@ -330,10 +370,10 @@ def test_family_file_declares_its_rows_and_cannot_record_index() -> None:
     assert rows and shaped == rows, (
         f"cannot_record rows need an item, a reason and an owner: {rows}"
     )
-    imports = [r for r in rows if str(r["owner"]).startswith("MUX-2")]
+    imports = [str(r["item"]).lower() for r in rows if "import" in str(r["item"]).lower()]
     for source in ("github", "query"):
-        assert any(source in str(r["item"]).lower() for r in imports), (
-            f"the network-bound {source} import has no MUX-2 cannot_record row"
+        assert any(source in item for item in imports), (
+            f"the network-bound {source} import has no cannot_record row"
         )
     servers = {
         str(entry.get("server"))
@@ -346,7 +386,7 @@ def test_family_file_declares_its_rows_and_cannot_record_index() -> None:
 
 def test_every_mux_row_has_its_cases_or_a_cannot_record_row() -> None:
     rows = _mux_rows()
-    assert len(rows) == 20, f"the MUX selectors match {len(rows)} ledger rows: {rows}"
+    assert len(rows) == 20, f"the pool selectors match {len(rows)} ledger rows: {rows}"
     cases = _cases()
     indexed = {str(row["item"]) for row in _family_policy().get("cannot_record") or []}
     missing: list[str] = []
@@ -358,7 +398,7 @@ def test_every_mux_row_has_its_cases_or_a_cannot_record_row() -> None:
             missing.append(f"{key}: success")
         if key in FAILURE_ROWS and all(_succeeded(case) for case in mine):
             missing.append(f"{key}: failure")
-    assert not missing, f"MUX rows without their cases: {missing}"
+    assert not missing, f"{FAMILY} rows without their cases: {missing}"
 
 
 @pytest.mark.parametrize(
