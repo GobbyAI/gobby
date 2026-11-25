@@ -254,10 +254,7 @@ def test_key_material_leaves_are_captured_on_any_route() -> None:
 def test_pipeline_token_and_minted_api_key_are_declared_response_fields() -> None:
     answers = {
         "pipeline run token": ("POST /api/pipelines/run", "token"),
-        "pipeline approval token": (
-            f"POST /api/pipelines/approve/{secrets.token_urlsafe(24)}",
-            "token",
-        ),
+        "pipeline approval token": ("POST /api/pipelines/approve/{token}", "token"),
         "created api key": ("POST /api/auth/keys", "key"),
         "bootstrap api key": ("POST /api/auth/keys/bootstrap", "key"),
     }
