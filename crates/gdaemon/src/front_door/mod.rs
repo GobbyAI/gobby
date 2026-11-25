@@ -209,26 +209,29 @@ impl FrontDoor {
             .extensions_mut()
             .insert(browser_testing::ObservedPeer(peer));
         let upgrade = ws::is_upgrade(request.headers());
-        // A preflight a native family owns is answered before the claim phases, the
-        // refusal gate and authentication, as Python's outermost CORS layer answers it.
-        if cors::is_preflight(request.method(), request.headers())
-            && cors::requested_method(request.headers()).is_some_and(|method| {
-                table.preflight_owned(backend_state, &method, request.uri().path(), upgrade)
-            })
+        // A preflight is decided before the claim phases and authentication, as Python's
+        // outermost CORS layer decides it. One a native family owns is answered here, also
+        // before the refusal gate; any other is forwarded to Python unauthenticated.
+        let preflight = cors::is_preflight(request.method(), request.headers());
+        if preflight
+            && table.preflight_owned(
+                backend_state,
+                cors::requested_method(request.headers()).as_ref(),
+                request.uri().path(),
+                upgrade,
+            )
         {
             return backend_state.cors.preflight(request.headers());
         }
-        // CORS skips WebSocket upgrades, as Starlette's does.
-        let origin = if upgrade {
-            None
+        let origin = request.headers().get(ORIGIN).cloned();
+        let mut response = if preflight && !upgrade {
+            claims::forward_preflight(backend_state, request).await
         } else {
-            request.headers().get(ORIGIN).cloned()
+            serve_backend(backend_state, table, peer, request).await
         };
-        let mut response = serve_backend(backend_state, table, peer, request).await;
-        if let Some(origin) = origin
-            && response.extensions().get::<proxy::FromBackend>().is_none()
-        {
-            backend_state.cors.decorate(&origin, &mut response);
+        // CORS skips WebSocket upgrades, as Starlette's does.
+        if !upgrade && response.extensions().get::<proxy::FromBackend>().is_none() {
+            backend_state.cors.decorate(origin.as_ref(), &mut response);
         }
         response
     }

@@ -149,7 +149,8 @@ impl RouteTable {
             return proxy::forward(state, request).await;
         };
         // A preflight the front door did not answer itself is Python's to answer, never
-        // the native router's.
+        // the native router's. The door forwards those before dispatch, and this keeps
+        // the rule for any other caller of `dispatch`.
         if entry.backend == RouteBackend::Proxy
             || (entry.backend == RouteBackend::Native
                 && cors::is_preflight(request.method(), request.headers()))
@@ -204,13 +205,27 @@ impl RouteTable {
     /// Whether the front door answers a CORS preflight for `method` on `path` itself: a
     /// claim would serve that method in one of the four claim phases, or the path's
     /// Native or Compare route-table family declares the preflight its own.
+    ///
+    /// `None` is a requested method that is no HTTP method. Only a row that answers every
+    /// method could serve it, so such a row owns the preflight; no route-table family can
+    /// be asked about it, so Python answers the rest.
     pub fn preflight_owned(
         &self,
         state: &FrontDoorState,
-        method: &Method,
+        method: Option<&Method>,
         path: &str,
         upgrade: bool,
     ) -> bool {
+        let Some(method) = method else {
+            // The row names no method, so the method `matches` is given is never compared.
+            return self
+                .best_claim(|family, claim| {
+                    claim.method.is_none()
+                        && claim.matches(&Method::OPTIONS, path, upgrade)
+                        && family.claim_enabled(state)
+                })
+                .is_some();
+        };
         claims::PHASES.into_iter().any(|(gate, credential)| {
             self.claimant(state, method, path, upgrade, gate, credential)
                 .is_some()

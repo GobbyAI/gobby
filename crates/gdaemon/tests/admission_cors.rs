@@ -6,18 +6,21 @@
 //! front door only where real dispatch would serve the requested method natively: the claim
 //! that would win in one of the four claim phases, or a Native route-table entry whose family
 //! declares `preflight_owned`. It is answered before the claim phases, the refusal gate and
-//! authentication, with Starlette's bytes. Every other preflight reaches Python unchanged.
+//! authentication, with Starlette's bytes. Every other preflight reaches Python unchanged
+//! and unauthenticated.
 //!
-//! The responses the front door makes itself, for a request carrying `Origin`, carry
-//! Starlette's simple-response headers: native handler responses, admission refusals,
-//! `authenticate`'s 401 and 503 and the refusal gate's 503. Responses the backend produced
-//! are passed through untouched, because Python already decorated them.
+//! The responses the front door makes itself carry Starlette's simple-response headers:
+//! native handler responses, admission refusals, `authenticate`'s 401 and 503, the refusal
+//! gate's 503 and the proxy's own 503. Every one of them gets `Origin` appended to `Vary`;
+//! a request carrying `Origin` also gets credentials and, when allowed, the echoed origin.
+//! Responses the backend produced are passed through untouched, because Python already
+//! decorated them.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
@@ -311,6 +314,45 @@ async fn counting_backend() -> (SocketAddr, Arc<AtomicUsize>) {
         }
     });
     (addr, seen)
+}
+
+/// A backend that answers every request with the body `backend` and records the headers
+/// of each request it saw.
+async fn recording_backend() -> (SocketAddr, Arc<Mutex<Vec<HeaderMap>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("stub backend");
+    let addr = listener.local_addr().expect("stub backend address");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let record = Arc::clone(&record);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    record
+                        .lock()
+                        .expect("recorded requests")
+                        .push(request.headers().clone());
+                    async {
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                            b"backend",
+                        ))))
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// An address nothing listens on, so forwarding to it fails with the proxy's own 503.
+async fn unreachable_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+    listener.local_addr().expect("the free port's address")
 }
 
 /// Lets every capability count as live; a forged cookie never reaches it.
@@ -629,7 +671,7 @@ async fn preflight_ownership_is_the_decision_dispatch_makes() {
     let door = door(backend, &[claims, disabled, table, owned]);
     let native = || (200, "OK".to_owned(), 0);
     let proxied = || (200, "backend".to_owned(), 1);
-    let cases: [OwnershipRow; 7] = [
+    let cases: [OwnershipRow; 9] = [
         ("claimed method", "/cors/after-unchecked", "POST", native()),
         (
             "python sibling method",
@@ -657,6 +699,20 @@ async fn preflight_ownership_is_the_decision_dispatch_makes() {
             native(),
         ),
         ("python path", "/api/tasks", "GET", proxied()),
+        // No method-specific row and no route-table family can be asked about a requested
+        // method that is no HTTP method, so Python answers it.
+        (
+            "unparsable method, method-specific claim",
+            "/cors/after-unchecked",
+            "GE T",
+            proxied(),
+        ),
+        (
+            "unparsable method, route-table owned",
+            "/api/cors-owned/item",
+            "GE T",
+            proxied(),
+        ),
     ];
     let mut observed = Vec::new();
     for (label, path, requested, _) in &cases {
@@ -690,7 +746,7 @@ async fn a_disallowed_preflight_gets_starlettes_400_on_an_owned_path() {
         body: body.to_owned(),
         headers: preflight_headers(origin, mirrored),
     };
-    let cases: [(&str, Request<Body>, Answer); 6] = [
+    let cases: [(&str, Request<Body>, Answer); 8] = [
         (
             "foreign origin",
             preflight(
@@ -730,6 +786,23 @@ async fn a_disallowed_preflight_gets_starlettes_400_on_an_owned_path() {
             preflight("/cors/any-method", "QUERY", ORIGIN, &[]),
             allowed_preflight(ORIGIN, None),
         ),
+        // A requested method that is no HTTP method can only be served by a row that
+        // answers every method, so that row's path owns the preflight.
+        (
+            "unparsable method",
+            preflight("/cors/any-method", "GE T", ORIGIN, &[]),
+            failure("Disallowed CORS method", Some(ORIGIN), None),
+        ),
+        (
+            "empty method",
+            preflight(
+                "/cors/any-method",
+                "",
+                ORIGIN,
+                &[("authorization", MALFORMED)],
+            ),
+            failure("Disallowed CORS method", Some(ORIGIN), None),
+        ),
     ];
     let mut observed = Vec::new();
     let mut expected = Vec::new();
@@ -740,6 +813,11 @@ async fn a_disallowed_preflight_gets_starlettes_400_on_an_owned_path() {
         expected.push((label, want, 0));
     }
     assert_eq!(observed, expected);
+    assert_eq!(
+        claims.runs(),
+        0,
+        "a preflight never runs the claim's handler"
+    );
 }
 
 #[tokio::test]
@@ -857,6 +935,13 @@ async fn the_refusal_gate_503_carries_cors_headers_and_an_owned_preflight_passes
         state
     });
     let refused = answer(&door, request("GET", "/api/tasks", &[("origin", ORIGIN)])).await;
+    // A preflight the front door does not own skips authentication, not the refusal gate:
+    // a refused backend has no Python to answer it.
+    let unowned = answer(
+        &door,
+        preflight("/api/tasks", "GET", ORIGIN, &[("authorization", MALFORMED)]),
+    )
+    .await;
     let owned = answer(
         &door,
         preflight("/cors/after-unchecked", "POST", ORIGIN, &[]),
@@ -873,6 +958,14 @@ async fn the_refusal_gate_503_carries_cors_headers_and_an_owned_preflight_passes
                 refused.cors(),
             ),
             (
+                "unowned preflight",
+                unowned.status,
+                serde_json::from_str::<Value>(&unowned.body)
+                    .ok()
+                    .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned)),
+                unowned.cors(),
+            ),
+            (
                 "owned preflight",
                 owned.status,
                 Some(owned.body.clone()),
@@ -882,6 +975,12 @@ async fn the_refusal_gate_503_carries_cors_headers_and_an_owned_preflight_passes
         [
             (
                 "refusal gate",
+                503,
+                Some("backend_refused".to_owned()),
+                simple_cors(Some(ORIGIN), "Origin"),
+            ),
+            (
+                "unowned preflight",
                 503,
                 Some("backend_refused".to_owned()),
                 simple_cors(Some(ORIGIN), "Origin"),
@@ -1022,4 +1121,185 @@ async fn test_mode_echoes_every_origin_with_credentials() {
         "test mode echoes the origin and never answers `*`"
     );
     assert_eq!(seen.load(Ordering::SeqCst), 0);
+}
+
+/// What the backend saw of one forwarded request: its Authorization, and whether it
+/// carried the front-door proof.
+type Forwarded = (Option<String>, bool);
+/// A `Vary` row: label, door, request, and (status, CORS headers).
+type VaryRow<'a> = (&'static str, &'a FrontDoor, Request<Body>, (u16, Pairs));
+
+#[tokio::test]
+async fn a_preflight_the_front_door_does_not_own_reaches_python_unauthenticated() {
+    let (backend, seen) = recording_backend().await;
+    let claims = ClaimFamily::leak("cors_claims", CLAIMS, true);
+    let table = table_family();
+    let door = door(backend, &[claims, table]);
+    let key = format!("Bearer {}", api_key_format::generate());
+    let forged_proof = ("x-gobby-front-door", "forged-proof");
+    // Python's CORS layer answers every preflight before authentication, so a credential
+    // the front door would refuse reaches Python as it was sent.
+    let cases: [(&str, Request<Body>, &str); 6] = [
+        (
+            "malformed bearer, python path",
+            preflight("/api/tasks", "GET", ORIGIN, &[("authorization", MALFORMED)]),
+            MALFORMED,
+        ),
+        (
+            "unresolvable key, python path",
+            preflight(
+                "/api/tasks",
+                "GET",
+                ORIGIN,
+                &[("authorization", key.as_str())],
+            ),
+            key.as_str(),
+        ),
+        (
+            "malformed bearer, sibling of a claimed method",
+            preflight(
+                "/cors/after-unchecked",
+                "GET",
+                ORIGIN,
+                &[("authorization", MALFORMED)],
+            ),
+            MALFORMED,
+        ),
+        (
+            "malformed bearer, route-table default",
+            preflight(
+                "/api/cors-table/item",
+                "GET",
+                ORIGIN,
+                &[("authorization", MALFORMED)],
+            ),
+            MALFORMED,
+        ),
+        (
+            "malformed bearer, unparsable method",
+            preflight(
+                "/api/tasks",
+                "GE T",
+                ORIGIN,
+                &[("authorization", MALFORMED)],
+            ),
+            MALFORMED,
+        ),
+        (
+            "forged front-door proof",
+            preflight(
+                "/api/tasks",
+                "GET",
+                ORIGIN,
+                &[("authorization", MALFORMED), forged_proof],
+            ),
+            MALFORMED,
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, request, authorization) in cases {
+        let before = seen.lock().expect("recorded requests").len();
+        let got = answer(&door, request).await;
+        let forwarded: Vec<Forwarded> = seen.lock().expect("recorded requests")[before..]
+            .iter()
+            .map(|headers| {
+                (
+                    headers
+                        .get("authorization")
+                        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
+                    headers.contains_key("x-gobby-front-door"),
+                )
+            })
+            .collect();
+        observed.push((label, got.status, got.body, forwarded));
+        expected.push((
+            label,
+            200,
+            "backend".to_owned(),
+            vec![(Some(authorization.to_owned()), false)],
+        ));
+    }
+    assert_eq!(observed, expected);
+    assert_eq!(
+        (claims.runs(), table.hits()),
+        (0, 0),
+        "no native handler runs for a preflight"
+    );
+}
+
+#[tokio::test]
+async fn front_door_responses_vary_on_origin_as_starlettes_do() {
+    let (backend, seen) = counting_backend().await;
+    let table = table_family();
+    let door = door(backend, &[table]);
+    let unreachable = door_with(unreachable_backend().await, &[table], |state| state);
+    let vary_only = |vary: &str| pairs(&[("vary", vary)]);
+    // Starlette appends `Origin` to `Vary` on every response, with or without an
+    // `Origin`; credentials and the echoed origin come only with an `Origin`.
+    let cases: [VaryRow<'_>; 8] = [
+        (
+            "authenticate 401, no origin",
+            &door,
+            request("GET", "/api/tasks", &[("authorization", MALFORMED)]),
+            (401, vary_only("Origin")),
+        ),
+        (
+            "native handler, no origin",
+            &door,
+            request("GET", "/api/cors-table/item", &[]),
+            (200, vary_only("Origin")),
+        ),
+        (
+            "handler vary, no origin",
+            &door,
+            request("GET", "/api/cors-table/vary", &[]),
+            (200, vary_only("Accept-Encoding, Origin")),
+        ),
+        (
+            "native handler, foreign origin",
+            &door,
+            request("GET", "/api/cors-table/item", &[("origin", FOREIGN)]),
+            (200, simple_cors(None, "Origin")),
+        ),
+        // Python produced this response, so it passes through as the backend sent it.
+        (
+            "proxied response, no origin",
+            &door,
+            request("GET", "/api/tasks", &[]),
+            (200, backend_cors()),
+        ),
+        // With no backend to answer, the front door makes the response itself.
+        (
+            "unreachable backend, no origin",
+            &unreachable,
+            request("GET", "/api/tasks", &[]),
+            (503, vary_only("Origin")),
+        ),
+        (
+            "unreachable backend, allowed origin",
+            &unreachable,
+            request("GET", "/api/tasks", &[("origin", ORIGIN)]),
+            (503, simple_cors(Some(ORIGIN), "Origin")),
+        ),
+        (
+            "unreachable backend, foreign origin",
+            &unreachable,
+            request("GET", "/api/tasks", &[("origin", FOREIGN)]),
+            (503, simple_cors(None, "Origin")),
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, door, request, (status, cors)) in cases {
+        let got = answer(door, request).await;
+        observed.push((label, (got.status, got.cors())));
+        expected.push((label, (status, cors)));
+    }
+    assert_eq!(observed, expected);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "only the proxied row reaches Python"
+    );
 }

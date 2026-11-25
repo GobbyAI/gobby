@@ -1,10 +1,12 @@
 //! CORS for the requests the front door answers itself.
 //!
 //! Python's outermost `CORSMiddleware` (Starlette) answers preflights and decorates every
-//! response the Python app produces. The front door answers a preflight itself only where
-//! a native family owns the path for the requested method, and decorates only the
-//! responses it makes itself: native handler responses and its own refusals. Responses the
-//! backend produced already carry Python's headers and pass through untouched.
+//! response the Python app produces. The front door decides every preflight before
+//! authentication: it answers one itself only where a native family owns the path for the
+//! requested method, and forwards the rest to Python unauthenticated. It decorates only the
+//! responses it makes itself: native handler responses, its own refusals and the proxy's
+//! own 502 and 503. Responses the backend produced already carry Python's headers and pass
+//! through untouched.
 //!
 //! The origin list and test mode are read once when the front door starts, because both are
 //! restart-bound settings in Python.
@@ -158,17 +160,19 @@ impl CorsPolicy {
         response
     }
 
-    /// Adds Starlette's simple-response headers for a request from `origin`: credentials
-    /// always, the origin echoed when it is allowed, and `Origin` appended to `Vary`.
-    pub fn decorate(&self, origin: &HeaderValue, response: &mut Response<Body>) {
-        let allowed = self.allows(origin);
+    /// Adds Starlette's simple-response headers. A request with an `origin` gets
+    /// credentials, and the origin echoed when it is allowed. Every response gets `Origin`
+    /// appended to `Vary`, with or without an `origin`, as Starlette appends it.
+    pub fn decorate(&self, origin: Option<&HeaderValue>, response: &mut Response<Body>) {
         let headers = response.headers_mut();
-        headers.insert(
-            ACCESS_CONTROL_ALLOW_CREDENTIALS,
-            HeaderValue::from_static("true"),
-        );
-        if allowed {
-            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+        if let Some(origin) = origin {
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                HeaderValue::from_static("true"),
+            );
+            if self.allows(origin) {
+                headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+            }
         }
         let mut vary: Vec<u8> = Vec::new();
         for value in headers.get_all(VARY) {
@@ -271,7 +275,7 @@ mod tests {
         let policy = CorsPolicy::from_config(&["http://caf\u{e9}.example".to_owned()], false);
         let origin = HeaderValue::from_bytes(b"http://caf\xe9.example").expect("an obs-text value");
         let mut response = Response::new(Body::empty());
-        policy.decorate(&origin, &mut response);
+        policy.decorate(Some(&origin), &mut response);
         assert_eq!(
             response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN),
             Some(&origin)

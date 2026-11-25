@@ -176,6 +176,117 @@ async fn class_b_host_falls_back_to_the_connection_local_address() -> Result<()>
     Ok(())
 }
 
+/// A configuration epoch whose `cors_origins` lists only `origin`.
+fn cors_epoch(revision: i64, origin: &str) -> gobby_core::family::ConfigEpoch {
+    let serde_json::Value::Object(values) = serde_json::json!({ "cors_origins": [origin] }) else {
+        unreachable!("the literal is an object");
+    };
+    gobby_core::family::ConfigEpoch {
+        revision,
+        active_values: Arc::new(values),
+    }
+}
+
+/// The `Access-Control-Allow-Origin` a served door answers a refused request from `origin`
+/// with, if any.
+async fn echoed_origin(addr: SocketAddr, origin: &str) -> Result<Option<String>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let request = format!(
+        "GET /api/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\n\
+         Authorization: Bearer\r\nConnection: close\r\n\r\n"
+    );
+    let mut client = TcpStream::connect(addr).await?;
+    client.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    client.read_to_string(&mut response).await?;
+    anyhow::ensure!(
+        response.starts_with("HTTP/1.1 401 "),
+        "the malformed bearer is refused: {response}"
+    );
+    Ok(response.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("access-control-allow-origin")
+            .then(|| value.trim().to_owned())
+    }))
+}
+
+/// The CORS policy is restart-bound: each door reads it once, from the configuration epoch
+/// current when the door starts, and a later epoch changes nothing. A start whose families
+/// failed passes no family context, and its doors keep Python's default origins.
+#[tokio::test]
+async fn doors_read_cors_origins_from_the_start_epoch_and_default_without_a_context() -> Result<()>
+{
+    const CONFIGURED: &str = "https://app.example.test";
+    const LOCALHOST: &str = "http://localhost:5173";
+
+    let context = Arc::new(FamilyContext::unconfigured());
+    context
+        .config_publisher()
+        .reload(|| async { anyhow::Ok(cors_epoch(1, CONFIGURED)) })
+        .await?;
+    let mut observed = Vec::new();
+    for (revision, label, door_context) in [
+        (2, "start epoch", Some(Arc::clone(&context))),
+        (3, "no context", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let auth = Arc::new(AuthState::new(
+            "test-secret".into(),
+            None,
+            Default::default(),
+        )?);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let listeners = vec![PublicListener {
+                listener,
+                backend: "127.0.0.1:1".parse()?,
+                ws_listener: false,
+            }];
+            let shared = ListenerShared {
+                context: door_context,
+                ..ListenerShared::default()
+            };
+            let shutdown = async {
+                let _ = stopped.await;
+            };
+            serve_with_runtime(listeners, &BTreeMap::new(), None, auth, shared, shutdown).await
+        });
+        let rows = tokio::time::timeout(Duration::from_secs(10), async {
+            let at_start = [
+                echoed_origin(addr, CONFIGURED).await?,
+                echoed_origin(addr, LOCALHOST).await?,
+            ];
+            // A later epoch that lists only localhost, published after the door started.
+            let published = context
+                .config_publisher()
+                .reload(|| async { anyhow::Ok(cors_epoch(revision, LOCALHOST)) })
+                .await?;
+            anyhow::ensure!(published, "the later epoch is published");
+            let after_publish = [
+                echoed_origin(addr, CONFIGURED).await?,
+                echoed_origin(addr, LOCALHOST).await?,
+            ];
+            anyhow::Ok((at_start, after_publish))
+        })
+        .await??;
+        let _ = stop.send(());
+        server.await??;
+        observed.push((label, rows));
+    }
+    let configured = [Some(CONFIGURED.to_owned()), None];
+    let default = [None, Some(LOCALHOST.to_owned())];
+    assert_eq!(
+        observed,
+        [
+            ("start epoch", (configured.clone(), configured)),
+            ("no context", (default.clone(), default)),
+        ]
+    );
+    Ok(())
+}
+
 /// Set only in the child process of a routed activation test, to the parent's temporary
 /// directory: its `logs` subdirectory for the unreadable-start test, and the directory
 /// itself (also the child's Gobby home) for the tests that use [`run_child`].

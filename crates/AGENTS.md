@@ -162,7 +162,8 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
 - CORS. The front door answers a CORS preflight itself, before authentication, when
   a claim would serve the requested method, or when the path's route-table family
   returns true from `preflight_owned` (false by default, since `claims` may depend
-  on a caller a preflight does not carry). Every other preflight reaches Python. The
+  on a caller a preflight does not carry). Every other preflight reaches Python
+  unauthenticated. The
   front door adds Python's CORS headers to the responses it makes itself and leaves
   the backend's responses untouched, so no family writes its own CORS handling.
 - Compare. The caller always receives the proxied response, and every outcome goes

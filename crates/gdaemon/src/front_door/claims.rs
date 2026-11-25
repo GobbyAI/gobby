@@ -23,7 +23,7 @@ use super::browser_testing::{self, Step};
 use super::health::{self, BackendState};
 use super::routes::RouteTable;
 use super::ws;
-use super::{FrontDoorState, auth};
+use super::{FrontDoorState, auth, proxy};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendStatus;
 use crate::nodes::internal_api;
@@ -185,6 +185,27 @@ async fn authenticate_once(
         *authenticated = true;
     }
     Ok(request)
+}
+
+/// Forwards a CORS preflight the front door does not own. Python's CORS layer answers every
+/// preflight before routing and authentication, so no claim phase runs and nothing is
+/// authenticated: only the identity and proof headers a client sent are removed, and
+/// Authorization reaches Python unchanged. The refusal gate still runs, because a refused
+/// backend has no Python to answer, and the upgrade-only listener still names the upgrade
+/// it needs.
+pub async fn forward_preflight(
+    state: &FrontDoorState,
+    mut request: Request<Body>,
+) -> Response<Body> {
+    let mut state = state.clone();
+    if let Some(response) = refusal_gate(&mut state) {
+        return response;
+    }
+    if state.ws_listener {
+        return super::upgrade_required();
+    }
+    auth::strip_authenticated(request.headers_mut());
+    proxy::forward(&state, request).await
 }
 
 /// The refusal and standby gate. While the runtime is present it records the backend
