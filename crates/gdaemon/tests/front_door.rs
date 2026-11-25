@@ -2504,3 +2504,311 @@ fn no_worker_transport_gets_no_backend_token() {
         "the transport holds the backend token only in the worker form: NativeWs::new{arguments}"
     );
 }
+
+/// The two internal-call headers only gdaemon's own outbound client may present. Inbound,
+/// authentication removes both and writes neither.
+const INTERNAL_CALL_HEADERS: [&str; 2] = ["x-gobby-internal-call", "x-gobby-caller-class"];
+
+fn synthetic_identity() -> KeyIdentity {
+    KeyIdentity {
+        user_id: "synthetic-user".into(),
+        machine_id: "synthetic-machine".into(),
+        key_id: "synthetic-key".into(),
+    }
+}
+
+fn synthetic_resolver() -> Arc<FixedResolver> {
+    Arc::new(FixedResolver {
+        calls: Mutex::new(Vec::new()),
+        identity: Some(synthetic_identity()),
+    })
+}
+
+fn with_internal_call_headers(headers: &mut hyper::HeaderMap) {
+    headers.insert(
+        "x-gobby-internal-call",
+        "forged-proof".parse().expect("value"),
+    );
+    headers.insert(
+        "x-gobby-caller-class",
+        "daemon_owned".parse().expect("value"),
+    );
+}
+
+fn internal_call_survivors(headers: &hyper::HeaderMap) -> Vec<&'static str> {
+    INTERNAL_CALL_HEADERS
+        .into_iter()
+        .filter(|name| headers.contains_key(*name))
+        .collect()
+}
+
+#[tokio::test]
+async fn internal_compat_headers_are_stripped_and_never_inserted() {
+    let auth = AuthState::new(
+        "boot-secret".into(),
+        Some(synthetic_resolver()),
+        Default::default(),
+    )
+    .expect("auth state");
+    // Every authorization shape authentication can see, each of which returns at a
+    // different point: none, a non-bearer scheme, an agent bearer and a resolved API key.
+    let bearer = format!("Bearer {TEST_API_KEY}");
+    let mut survivors = Vec::new();
+    for authorization in [
+        None,
+        Some("Basic abc"),
+        Some("Bearer gobby-agent-v1.x"),
+        Some(bearer.as_str()),
+    ] {
+        let mut headers = hyper::HeaderMap::new();
+        with_internal_call_headers(&mut headers);
+        if let Some(authorization) = authorization {
+            headers.insert("authorization", authorization.parse().expect("value"));
+        }
+        auth.authenticate(&mut headers)
+            .await
+            .expect("authenticated");
+        survivors.push((
+            authorization.map(str::to_owned),
+            internal_call_survivors(&headers),
+        ));
+        if authorization == Some(bearer.as_str()) {
+            // The four headers authentication writes are unchanged.
+            let written: Vec<Option<&str>> = IDENTITY_AND_PROOF
+                .iter()
+                .map(|name| headers.get(*name).and_then(|value| value.to_str().ok()))
+                .collect();
+            assert_eq!(
+                written,
+                [
+                    Some("synthetic-user"),
+                    Some("synthetic-machine"),
+                    Some("synthetic-key"),
+                    Some("boot-secret"),
+                ]
+            );
+        }
+    }
+    let expected: Vec<(Option<String>, Vec<&str>)> = [
+        None,
+        Some("Basic abc"),
+        Some("Bearer gobby-agent-v1.x"),
+        Some(bearer.as_str()),
+    ]
+    .into_iter()
+    .map(|authorization| (authorization.map(str::to_owned), Vec::new()))
+    .collect();
+    assert_eq!(
+        survivors, expected,
+        "internal-call headers survived authentication"
+    );
+    assert_eq!(
+        gobby_daemon::front_door::auth::authenticated_headers().collect::<Vec<_>>(),
+        IDENTITY_AND_PROOF
+    );
+
+    // Through the front door's proxy path, anonymous and with a resolved key.
+    let (backend, mut seen) = header_backend().await;
+    let front_door = authenticated_front_door(backend, synthetic_resolver());
+    let peer: SocketAddr = "127.0.0.1:1234".parse().expect("peer");
+    let mut forwarded = Vec::new();
+    for authorization in [None, Some(bearer.as_str())] {
+        let mut request = Request::builder().uri("/api/mcp/servers");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let mut request = request.body(Body::empty()).expect("request");
+        with_internal_call_headers(request.headers_mut());
+        let response = front_door.handle(request, peer, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, headers) = tokio::time::timeout(TIMEOUT, seen.recv())
+            .await
+            .expect("backend request")
+            .expect("headers");
+        forwarded.push(internal_call_survivors(&headers));
+    }
+    assert_eq!(forwarded, vec![Vec::<&str>::new(), Vec::new()]);
+}
+
+#[tokio::test]
+async fn internal_compat_connection_nomination_is_ignored() {
+    let (backend, capture) = ws_backend(0, Vec::new()).await;
+    let auth = Arc::new(
+        AuthState::new(
+            "boot-secret".into(),
+            Some(synthetic_resolver()),
+            Default::default(),
+        )
+        .expect("auth"),
+    );
+    let address = start_authenticated_front_door(backend, auth).await;
+    let mut client = TcpStream::connect(address).await.expect("client");
+    let extra = format!(
+        "authorization: Bearer {TEST_API_KEY}\r\n\
+         x-gobby-internal-call: forged-proof\r\n\
+         x-gobby-caller-class: daemon_owned\r\n\
+         connection: X-Gobby-Internal-Call, keep-alive\r\n\
+         connection: x-gobby-CALLER-class\r\n"
+    );
+    let (response, _) = tokio::time::timeout(
+        TIMEOUT,
+        ws_upgrade(&mut client, address, "/__vite_hmr", &extra),
+    )
+    .await
+    .expect("upgrade");
+    assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+    let capture = tokio::time::timeout(TIMEOUT, capture)
+        .await
+        .expect("capture")
+        .expect("backend");
+    let head = capture.request_head.to_ascii_lowercase();
+    let header_lines: Vec<&str> = head
+        .lines()
+        .filter(|line| {
+            INTERNAL_CALL_HEADERS
+                .iter()
+                .any(|name| line.starts_with(&format!("{name}:")))
+        })
+        .collect();
+    let nominated: Vec<&str> = head
+        .lines()
+        .filter_map(|line| line.strip_prefix("connection:"))
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|token| INTERNAL_CALL_HEADERS.contains(token))
+        .collect();
+    assert_eq!(
+        (header_lines, nominated),
+        (Vec::<&str>::new(), Vec::<&str>::new()),
+        "{head}"
+    );
+    for line in [
+        "x-gobby-user-id: synthetic-user",
+        "x-gobby-machine-id: synthetic-machine",
+        "x-gobby-key-id: synthetic-key",
+        "x-gobby-front-door: boot-secret",
+    ] {
+        assert!(head_has(&head, line), "{line}: {head}");
+    }
+}
+
+/// Spellings of a path under the compat prefix, each of which decodes and normalizes to it.
+const COMPAT_PATH_VARIANTS: [(&str, &str); 7] = [
+    ("POST", "/api/internal/mcp-compat/tools/call"),
+    ("POST", "/api/internal/mcp-compat/tools/list"),
+    ("POST", "/api/internal/%6dcp-compat/tools/call"),
+    ("POST", "/api/internal/%6Dcp%2Dcompat/tools/schema"),
+    ("POST", "/api/internal/other/../mcp-compat/tools/call"),
+    ("POST", "/api/./internal/mcp-compat/tools/context"),
+    ("POST", "/api/internal/other/%2e%2e/mcp-compat/tools/call"),
+];
+
+/// One request for a variant, with a JSON body (the node door's fake hub parses it) and the
+/// given extra headers: none, a browser cookie, or (backend door) a resolved key.
+fn compat_variant_request(method: &str, path: &str, extra: &[(&str, &str)]) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    for (name, value) in extra {
+        request = request.header(*name, *value);
+    }
+    request.body(Body::from("{}")).expect("request")
+}
+
+async fn status_and_body(response: Response<Body>) -> (u16, String) {
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn internal_compat_prefix_answers_404_on_the_backend_door() {
+    let (backend, mut seen) = header_backend().await;
+    let front_door = authenticated_front_door(backend, synthetic_resolver());
+    let peer: SocketAddr = "127.0.0.1:1234".parse().expect("peer");
+    let bearer = format!("Bearer {TEST_API_KEY}");
+    let header_sets: [Vec<(&str, &str)>; 3] = [
+        Vec::new(),
+        vec![("cookie", "gobby_session=synthetic-session")],
+        vec![("authorization", bearer.as_str())],
+    ];
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for extra in &header_sets {
+        for (method, path) in COMPAT_PATH_VARIANTS {
+            let response = front_door
+                .handle(compat_variant_request(method, path, extra), peer, false)
+                .await;
+            let (status, body) = status_and_body(response).await;
+            let reached_backend = seen.try_recv().is_ok();
+            outcomes.push((
+                format!("{method} {path} {extra:?}"),
+                status,
+                body,
+                reached_backend,
+            ));
+            expected.push((
+                format!("{method} {path} {extra:?}"),
+                404,
+                String::new(),
+                false,
+            ));
+        }
+    }
+    // A near miss outside the prefix is still proxied.
+    let response = front_door
+        .handle(
+            compat_variant_request("POST", "/api/internal/mcp-compatible/tools/call", &[]),
+            peer,
+            false,
+        )
+        .await;
+    let (status, body) = status_and_body(response).await;
+    let near_miss = "POST /api/internal/mcp-compatible/tools/call []".to_owned();
+    outcomes.push((near_miss.clone(), status, body, seen.try_recv().is_ok()));
+    expected.push((near_miss, 200, "ok".to_owned(), true));
+    assert_eq!(outcomes, expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn internal_compat_prefix_answers_404_on_the_node_door() {
+    use super::node_support::{NodeHome, fake_hub::FakeHub};
+
+    let hub = FakeHub::start().await.expect("fake hub");
+    for (_, path) in COMPAT_PATH_VARIANTS {
+        hub.script(
+            path,
+            vec![
+                (StatusCode::OK, serde_json::json!({})),
+                (StatusCode::OK, serde_json::json!({})),
+            ],
+        );
+    }
+    let node = NodeHome::new(&hub).expect("node home");
+    let front_door = FrontDoor::node(node.node.clone(), false);
+    let peer: SocketAddr = "127.0.0.1:12345".parse().expect("peer");
+    let header_sets: [Vec<(&str, &str)>; 2] = [
+        Vec::new(),
+        vec![("cookie", "gobby_session=synthetic-session")],
+    ];
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for extra in &header_sets {
+        for (method, path) in COMPAT_PATH_VARIANTS {
+            let before = hub.requests().len();
+            let response = front_door
+                .handle(compat_variant_request(method, path, extra), peer, false)
+                .await;
+            let (status, body) = status_and_body(response).await;
+            let relayed = hub.requests().len() - before;
+            outcomes.push((format!("{method} {path} {extra:?}"), status, body, relayed));
+            expected.push((format!("{method} {path} {extra:?}"), 404, String::new(), 0));
+        }
+    }
+    assert_eq!(outcomes, expected);
+    hub.shutdown().await;
+}
