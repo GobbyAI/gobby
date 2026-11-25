@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_auto_link_commits_without_claim_authority",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:plain",
+  "ledger_key": "MCP gobby-tasks:auto_link_commits",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "auto_link_commits",
+    "arguments": {"task_id": "#1"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "plain", "agent": "synthetic-plain"}},
+    {"git": "autolink"},
+    {"sql": "tasks_mcp_auto_link_commits_without_claim_authority.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "claimed_by_session_id", "commits"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

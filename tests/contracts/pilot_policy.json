@@ -1370,7 +1370,8 @@
       "closure_integration_base_allowed",
       "closure_candidate_contains_integration_base_allowed",
       "closure_integration_path_grant_allowed",
-      "closure_land_candidate_paths_allowed"
+      "closure_land_candidate_paths_allowed",
+      "tasks_mcp_authority_land_scope_in_land"
     ],
     "gobby_mnt_": [
       "a1_runtime_handshake_maintenance_ok"
@@ -1667,7 +1668,8 @@
         "closure_integration_base_allowed",
         "closure_candidate_contains_integration_base_allowed",
         "closure_integration_path_grant_allowed",
-        "closure_land_candidate_paths_allowed"
+        "closure_land_candidate_paths_allowed",
+        "tasks_mcp_authority_land_scope_in_land"
       ],
       "handling": "scope",
       "scope": "run"

@@ -557,6 +557,11 @@
     "tasks_mcp_land_commit_ok.json",
     "tasks_mcp_land_commit_session_required.json",
     "tasks_mcp_close_task_remote_session_ownership.json",
+    "tasks_mcp_auto_link_commits_ok.json",
+    "tasks_mcp_auto_link_commits_without_claim_authority.json",
+    "tasks_mcp_create_task_parent_not_found.json",
+    "tasks_mcp_get_team_ok.json",
+    "tasks_mcp_authority_land_scope_in_land.json",
     "hooks_fence_operator_unpinned.json",
     "hooks_fence_operator_mismatch.json",
     "hooks_fence_agent_run_unfenced.json",
@@ -808,7 +813,8 @@
         "candidate": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b"]},
         "unlinked": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-unlinked", "message": "synthetic-unlinked", "files": {"synthetic/unlinked.txt": "Synthetic unlinked change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "9b398ac7fd45019839046ff86c062de1c22f188b"]},
         "diverged": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/change.txt": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "527d658c5b45519cd202a99f9a9fdce5ba5a8ca0"]},
-        "conflict": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/conflict/inner.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/conflict": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "260befe4a6d593e8469544b51b78f3a147277ab7", "7276a1070947523eb1b33d9c4392453df0afdbf6"]}
+        "conflict": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/conflict/inner.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/conflict": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "260befe4a6d593e8469544b51b78f3a147277ab7", "7276a1070947523eb1b33d9c4392453df0afdbf6"]},
+        "autolink": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "trunk", "message": "[tasks_mcp_auto_link_commits_ok-#1] synthetic-autolink", "files": {"synthetic/autolink.txt": "Synthetic auto-linked change.\n"}}, {"branch": "trunk", "message": "[tasks_mcp_auto_link_commits_without_claim_authority-#1] synthetic-autolink-unclaimed", "files": {"synthetic/unclaimed.txt": "Synthetic unclaimed change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "7457a78350ca672d1030da28a64fcd4383faa649", "a079413dfde267776d1b60ae62743c612bf4c6e3"]}
       }
     },
     "hooks": {
