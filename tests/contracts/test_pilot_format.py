@@ -642,6 +642,18 @@ def test_alias_vectors(vector: dict[str, Any]) -> None:
     assert _vector_problem(vector) is None, "an alias vector does not hold"
 
 
+PATTERN_VECTORS: dict[str, Any] = json.loads(
+    (CONTRACTS / "pattern_normalizer_vectors.json").read_text()
+)
+
+
+@pytest.mark.parametrize("vector", PATTERN_VECTORS["vectors"], ids=lambda vector: vector["id"])
+def test_pattern_normalizer_vectors(vector: dict[str, Any]) -> None:
+    assert PATTERN_VECTORS["window"] == VECTORS["window"], "the two vector files differ in window"
+    problem = _vector_problem(vector)
+    assert problem is None, f"a pattern vector does not hold: {problem}"
+
+
 def test_tags_key_vocabulary(tmp_path: Path) -> None:
     good = [
         HEAD_TAG,

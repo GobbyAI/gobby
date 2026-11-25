@@ -221,6 +221,164 @@ fn an_http_seed_step_may_expect_a_tool_failure_on_the_rest_tool_route() {
     );
 }
 
+/// A case keyed `key` whose request sends `method` to `/probe/stream`.
+fn keyed(method: &str, key: &str) -> Value {
+    let mut object = case("pilot_probe_any", "operator", &[])
+        .as_object()
+        .expect("case object")
+        .clone();
+    object.insert("ledger_key".into(), json!(key));
+    object.insert(
+        "request".into(),
+        json!({"method": method, "path": "/probe/stream", "query": {}, "headers": {}, "body": null}),
+    );
+    Value::Object(object)
+}
+
+#[test]
+fn an_any_method_ledger_key_admits_every_request_method() {
+    let refused: Vec<String> = ["GET", "POST", "DELETE"]
+        .into_iter()
+        .filter_map(|method| {
+            parse_case(&keyed(method, "HTTP * /probe/stream"))
+                .err()
+                .map(|error| format!("{method}: {error}"))
+        })
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "an any-method key refused a request method: {refused:?}"
+    );
+    let exact = parse_case(&keyed("GET", "HTTP POST /probe/stream"));
+    assert!(
+        exact
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("method")),
+        "a POST key admitted a GET: {exact:?}"
+    );
+    for key in ["HTTP ** /probe/stream", "HTTP G* /probe/stream"] {
+        assert!(
+            parse_case(&keyed("GET", key)).is_err(),
+            "the method key {key:?} was admitted"
+        );
+    }
+}
+
+#[test]
+fn a_seed_step_captures_a_header_into_a_placeholder() {
+    let step = |capture: Value| {
+        json!({
+            "method": "POST",
+            "path": "/probe/stream",
+            "credential": "none",
+            "body": {"open": true},
+            "capture_header": capture
+        })
+    };
+    let malformed = [
+        ("not_a_mapping", json!(["Probe-Session"])),
+        ("empty", json!({})),
+        ("bare_value", json!({"Probe-Session": "probe_session"})),
+        ("upper_placeholder", json!({"Probe-Session": "@Probe@"})),
+        ("non_string", json!({"Probe-Session": 7})),
+        (
+            "shared_placeholder",
+            json!({"Probe-Session": "@probe@", "Probe-Other": "@probe@"}),
+        ),
+    ];
+    let admitted: Vec<&str> = malformed
+        .iter()
+        .filter(|(_, capture)| parse_case(&http_seeded(step(capture.clone()))).is_ok())
+        .map(|(label, _)| *label)
+        .collect();
+    assert!(
+        admitted.is_empty(),
+        "the loader admitted these capture_header shapes: {admitted:?}"
+    );
+    let good = parse_case(&http_seeded(step(
+        json!({"Probe-Session": "@probe_session@"}),
+    )));
+    assert!(
+        good.is_ok(),
+        "the loader refused a capture_header: {good:?}"
+    );
+}
+
+fn pattern_vector_file() -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/contracts/pattern_normalizer_vectors.json");
+    serde_json::from_slice(&std::fs::read(&path).expect("read vectors")).expect("json")
+}
+
+#[test]
+fn pattern_normalizer_vectors_replay() {
+    let file = pattern_vector_file();
+    assert_eq!(
+        file["window"],
+        vector_file()["window"],
+        "the two vector files differ in window"
+    );
+    let window = window_of(&file);
+    let mut problems = Vec::new();
+    for vector in file["vectors"].as_array().expect("vectors") {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        match (vector["expect"].as_str(), run_vector(vector, &window)) {
+            (Some("pass"), Ok(normalized)) if normalized == vector["normalized"] => {}
+            (Some("fail"), Err(error))
+                if error
+                    .to_string()
+                    .contains(vector["error"].as_str().unwrap_or("\u{0}")) => {}
+            (_, result) => problems.push(format!("{id}: {result:?}")),
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "pattern vectors do not hold: {problems:?}"
+    );
+}
+
+#[test]
+fn the_loader_takes_a_pattern_normalizer() {
+    let with = |spec: Value| {
+        let mut object = case("pilot_probe_pattern", "operator", &[])
+            .as_object()
+            .expect("case object")
+            .clone();
+        let mask = object.remove("mask").expect("mask");
+        object.insert("normalizers".into(), json!({"/body/text": spec}));
+        object.insert("mask".into(), mask);
+        Value::Object(object)
+    };
+    let uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+    let parsed = parse_case(&with(json!({"name": "pattern", "pattern": uuid})));
+    assert!(
+        parsed.is_ok(),
+        "the loader refused a pattern normalizer: {parsed:?}"
+    );
+    let malformed = [
+        ("no_pattern", json!({"name": "pattern"})),
+        ("bare_name", json!("pattern")),
+        (
+            "extra_key",
+            json!({"name": "pattern", "pattern": uuid, "after": "x"}),
+        ),
+        (
+            "does_not_compile",
+            json!({"name": "pattern", "pattern": "[0-9"}),
+        ),
+        ("matches_empty", json!({"name": "pattern", "pattern": "a*"})),
+    ];
+    let admitted: Vec<&str> = malformed
+        .iter()
+        .filter(|(_, spec)| parse_case(&with(spec.clone())).is_ok())
+        .map(|(label, _)| *label)
+        .collect();
+    assert!(
+        admitted.is_empty(),
+        "the loader admitted these pattern normalizer shapes: {admitted:?}"
+    );
+}
+
 /// Put `seed` after `request`, where the key order holds it.
 fn reorder_seed(object: Map<String, Value>) -> Value {
     let mut ordered = Map::new();

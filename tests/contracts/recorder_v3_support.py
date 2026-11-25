@@ -151,8 +151,9 @@ def send_seed_http(
     *,
     operator: Mapping[str, str],
     context: Any = None,
-) -> None:
-    """Send one seed step and refuse a failed answer.
+    registry: Any = None,
+) -> dict[str, str]:
+    """Send one seed step, refuse a failed answer and return the header values it captures.
 
     Every seed answers HTTP 200, or 201 for a create. A seed on the REST tool route must also
     answer a JSON body whose ``success`` is true, because that route answers a tool-level failure
@@ -182,8 +183,9 @@ def send_seed_http(
         )
     if response.status_code not in (200, 201):
         raise RecorderError(f"seed {path} answered {response.status_code}")
+    del registry
     if not path.startswith(REST_TOOL_PREFIX):
-        return
+        return {}
     try:
         body = response.json()
     except ValueError as error:
@@ -193,6 +195,7 @@ def send_seed_http(
         raise RecorderError(f"seed {path} expected a tool failure and answered: {body!r}")
     if not expects_failure and reported is not True:
         raise RecorderError(f"seed {path} did not report success: {body!r}")
+    return {}
 
 
 def _expects_tool_failure(step: Mapping[str, Any]) -> bool:

@@ -1072,3 +1072,124 @@ def test_mcp_jsonrpc_transports_still_require_an_envelope(tmp_path: Path) -> Non
     bare = {**_mcp(), "response": []}
     with pytest.raises(CorpusError, match="wrong shape"):
         corpus_v3.load_cases(_write_corpus(tmp_path / "bare", version=3, cases=[bare]))
+
+
+def _with_config(value: Any) -> dict[str, Any]:
+    config = {**COMMUNICATIONS_STARTUP["config"], "communications.synthetic_list": value}
+    return {"communications": {**COMMUNICATIONS_STARTUP, "config": config}}
+
+
+@pytest.mark.unit
+def test_startup_config_value_may_be_a_list_of_strings(tmp_path: Path) -> None:
+    listed = _with_config(["corpus-stdio/one", "corpus-stdio/two"])
+    refusal = _refusal(_startup_corpus(tmp_path / "listed", listed))
+    assert refusal is None, f"the loader refused a list of strings as a config value: {refusal}"
+    empty = _refusal(_startup_corpus(tmp_path / "empty", _with_config([])))
+    assert empty is None, f"the loader refused an empty list as a config value: {empty}"
+    others = {
+        "numbers": [1, 2],
+        "null_member": ["corpus-stdio/one", None],
+        "nested_list": [["nested"]],
+        "mapping": {"nested": "map"},
+    }
+    admitted = [
+        label
+        for label, value in others.items()
+        if _refusal(_startup_corpus(tmp_path / label, _with_config(value))) is None
+    ]
+    assert admitted == [], f"the loader admitted these config value shapes: {admitted}"
+
+
+def _any_method(method: str, key: str = "HTTP * /probe/stream") -> dict[str, Any]:
+    request: dict[str, Any] = {
+        "method": method,
+        "path": "/probe/stream",
+        "query": {},
+        "headers": {},
+        "body": None,
+    }
+    return _v3_http(name=f"probe_any_{method.lower()}", ledger_key=key, request=request)
+
+
+@pytest.mark.unit
+def test_an_any_method_ledger_key_admits_every_request_method(tmp_path: Path) -> None:
+    refused = {
+        method: _refusal(_write_corpus(tmp_path / method, version=3, cases=[_any_method(method)]))
+        for method in ("GET", "POST", "DELETE")
+    }
+    assert refused == dict.fromkeys(refused), f"an any-method key refused a method: {refused}"
+    exact = _refusal(
+        _write_corpus(
+            tmp_path / "exact", version=3, cases=[_any_method("GET", "HTTP POST /probe/stream")]
+        )
+    )
+    assert exact is not None and "method" in exact, f"a POST key admitted a GET: {exact}"
+    for label, key in (("doubled", "HTTP ** /probe/stream"), ("mixed", "HTTP G* /probe/stream")):
+        text = _refusal(_write_corpus(tmp_path / label, version=3, cases=[_any_method("GET", key)]))
+        assert text is not None, f"the {label} method key {key!r} was admitted"
+    other = _any_method("GET", "HTTP * /probe/other")
+    text = _refusal(_write_corpus(tmp_path / "path", version=3, cases=[other]))
+    assert text is not None and "route" in text, f"an any-method key ignored the path: {text}"
+
+
+def _captured_seed(capture: Any) -> dict[str, Any]:
+    step = {
+        "method": "POST",
+        "path": "/probe/stream",
+        "credential": "none",
+        "body": {"open": True},
+        "capture_header": capture,
+    }
+    return _v3_http(name="probe_capture", seed=[{"http": step}])
+
+
+@pytest.mark.unit
+def test_a_seed_step_captures_a_header_into_a_placeholder(tmp_path: Path) -> None:
+    malformed = {
+        "not_a_mapping": ["Probe-Session"],
+        "empty": {},
+        "bare_value": {"Probe-Session": "probe_session"},
+        "upper_placeholder": {"Probe-Session": "@Probe@"},
+        "non_string": {"Probe-Session": 7},
+        "shared_placeholder": {"Probe-Session": "@probe@", "Probe-Other": "@probe@"},
+    }
+    admitted = [
+        label
+        for label, capture in malformed.items()
+        if _refusal(_write_corpus(tmp_path / label, version=3, cases=[_captured_seed(capture)]))
+        is None
+    ]
+    assert admitted == [], f"the loader admitted these capture_header shapes: {admitted}"
+    good = _captured_seed({"Probe-Session": "@probe_session@"})
+    refusal = _refusal(_write_corpus(tmp_path / "good", version=3, cases=[good]))
+    assert refusal is None, f"the loader refused a capture_header: {refusal}"
+
+
+UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+@pytest.mark.unit
+def test_the_loader_takes_a_pattern_normalizer(tmp_path: Path) -> None:
+    declared = {"/body/text": {"name": "pattern", "pattern": UUID_PATTERN}}
+    refusal = _refusal(
+        _write_corpus(tmp_path / "ok", version=3, cases=[_v3_http(normalizers=declared)])
+    )
+    assert refusal is None, f"the loader refused a pattern normalizer: {refusal}"
+    malformed = {
+        "no_pattern": {"name": "pattern"},
+        "bare_name": "pattern",
+        "extra_key": {"name": "pattern", "pattern": UUID_PATTERN, "after": "x"},
+        "does_not_compile": {"name": "pattern", "pattern": "[0-9"},
+        "matches_empty": {"name": "pattern", "pattern": "a*"},
+    }
+    admitted = [
+        label
+        for label, spec in malformed.items()
+        if _refusal(
+            _write_corpus(
+                tmp_path / label, version=3, cases=[_v3_http(normalizers={"/body/text": spec})]
+            )
+        )
+        is None
+    ]
+    assert admitted == [], f"the loader admitted these pattern normalizer shapes: {admitted}"

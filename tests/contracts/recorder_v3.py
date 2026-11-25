@@ -769,6 +769,8 @@ def record_template(
     registry: SecretRegistry | None = None,
     seed_registry: bool = False,
     role_issuers: Mapping[str, Sequence[str]] | None = None,
+    after_pass_observation: Mapping[str, Any] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one raw template and return the recorded case, keys in the frozen order.
 
@@ -776,6 +778,7 @@ def record_template(
     ``seed_registry`` the registry first takes the run's secrets. With ``role_issuers`` the
     roles the case newly records in the run database must match that block.
     """
+    del after_pass_observation, response_secret_fields
     if seed_registry and registry is not None:
         pilot_replay._seed_registry(registry, daemon, run)
     case, _tags = observe_template(
