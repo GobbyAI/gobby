@@ -7,6 +7,8 @@ pub mod shutdown_intent;
 
 pub mod worker_channel;
 
+pub mod worker_exchange;
+
 pub mod worker_handshake;
 
 #[cfg(test)]
