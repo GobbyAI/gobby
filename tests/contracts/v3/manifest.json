@@ -663,7 +663,21 @@
     "closure_dirty_checkouts_blocked.json",
     "closure_dirty_checkouts_allowed.json",
     "closure_unavailable_checkouts_blocked.json",
-    "closure_unavailable_checkouts_allowed.json"
+    "closure_unavailable_checkouts_allowed.json",
+    "closure_integration_ancestry_blocked.json",
+    "closure_integration_ancestry_allowed.json",
+    "closure_candidate_paths_blocked.json",
+    "closure_candidate_paths_allowed.json",
+    "closure_candidate_paths_available_blocked.json",
+    "closure_candidate_paths_available_allowed.json",
+    "closure_root_event_blocked.json",
+    "closure_root_event_allowed.json",
+    "closure_root_task_blocked.json",
+    "closure_root_task_allowed.json",
+    "closure_root_reason_blocked.json",
+    "closure_root_reason_allowed.json",
+    "closure_root_caller_blocked.json",
+    "closure_root_caller_allowed.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
