@@ -458,6 +458,7 @@ def record_family(
                             scratch=scratch,
                             registry=registry,
                             role_issuers=issuers,
+                            response_secret_fields=response_secret_fields,
                         )
                         entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
                         recorded.append(entry)
@@ -511,6 +512,7 @@ def record_family_to(
         reverse=reverse,
         hooks=RecordHooks(on_started=started, on_case=write),
         cases=cases,
+        response_secret_fields=response_secret_fields,
     )
 
 

@@ -794,6 +794,7 @@ def record_template(
         edge=edge,
         registry=registry,
         role_issuers=role_issuers,
+        response_secret_fields=response_secret_fields,
     )
     return case
 
