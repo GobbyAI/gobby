@@ -38,40 +38,5 @@
         "tool": "check_runbook_seats"
       }
     ]
-  },
-  "synthetic_definitions": [
-    {
-      "name": "synthetic-open-recipient",
-      "capabilities": [],
-      "message_sender_capabilities": []
-    },
-    {
-      "name": "synthetic-restricted-recipient",
-      "capabilities": [],
-      "message_sender_capabilities": [
-        "synthetic_message_sender"
-      ]
-    },
-    {
-      "name": "synthetic-capable-sender",
-      "capabilities": [
-        "synthetic_message_sender"
-      ],
-      "message_sender_capabilities": []
-    },
-    {
-      "name": "synthetic-wildcard-sender",
-      "capabilities": [
-        "*"
-      ],
-      "message_sender_capabilities": []
-    },
-    {
-      "name": "synthetic-uncapable-sender",
-      "capabilities": [
-        "synthetic_other_capability"
-      ],
-      "message_sender_capabilities": []
-    }
-  ]
+  }
 }
