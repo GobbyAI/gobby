@@ -24,6 +24,10 @@ from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
 SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team"})
 PRINCIPAL_KINDS = frozenset({"session", "agent_run"})
+# An agent-run principal's status that completes its run and leaves its session live.
+RUN_COMPLETED = "completed"
+# The stored status of a run that completed.
+RUN_COMPLETED_STATUS = "success"
 HOME_NAME = ".gobby-home"
 
 
@@ -305,7 +309,18 @@ def _seed_principal(
         if body.get("reverse_link", True):
             sessions.update_terminal_pickup_metadata(session.id, agent_run_id=run_id)
     status = body.get("status")
-    if status and status != "active":
+    if run_id is not None and status == RUN_COMPLETED:
+        # One UPDATE ends the run and nothing else: the product's completion would also expire
+        # the session, and a case on a finished run wants the run's refusal, not the session's.
+        with database.transaction() as connection:
+            ended = connection.execute(
+                "UPDATE agent_runs SET status = %s, completed_at = now(), updated_at = now()"
+                " WHERE id = %s RETURNING id",
+                (RUN_COMPLETED_STATUS, run_id),
+            ).fetchone()
+        if ended is None:
+            raise SeedError(f"{name}: the agent run of principal {label!r} was not completed")
+    elif status and status != "active":
         with database.transaction() as connection:
             connection.execute(
                 "UPDATE sessions SET status = %s WHERE id = %s", (status, session.id)

@@ -9,6 +9,7 @@ run home, never from ``Path.home()``. Template ``request.headers`` still apply l
 from __future__ import annotations
 
 import base64
+import binascii
 import re
 import secrets
 import uuid
@@ -89,6 +90,10 @@ SIGN_IN_LINK_PATH = "/api/auth/sign-in-link"
 SIGN_IN_PATH = "/api/auth/sign-in"
 LOGOUT_PATH = "/api/auth/logout"
 COOKIE_KINDS = frozenset({"cookie", "cookie_revoked", "browser"})
+# ``machine:bootstrap`` sends the bootstrap key's bearer, the one the operator recipe sends.
+BOOTSTRAP_LABEL = "bootstrap"
+# Kinds whose label names a key minted in the run database rather than a seeded principal.
+MINTED_KEY_KINDS = frozenset({"api_key", "machine"})
 
 
 class CredentialError(ValueError):
@@ -314,7 +319,71 @@ def _cookie_headers(context: RecipeContext, credential: Credential) -> dict[str,
     return {"Cookie": f"{COOKIE_NAME}={cookie}", ORIGIN_HEADER: ALLOWED_ORIGIN}
 
 
-def _invalid(context: RecipeContext, form: str) -> dict[str, str]:
+def _minted_key(context: RecipeContext, label: str) -> str:
+    """The key minted for ``label`` in the run database, minted once and registered.
+
+    The key is minted through the product's key manager for the run's sole user and the run
+    machine, in the database the run home's bootstrap names. ``api_key:<label>`` and
+    ``machine:<label>`` send the same key.
+    """
+    name = f"minted:{label}"
+    value = context.owned.get(name)
+    if value is not None:
+        return value
+    from gobby.config.bootstrap_io import read_bootstrap_yaml
+    from gobby.storage.api_keys import ApiKeyManager
+    from gobby.storage.hub.postgres import PostgresHubDatabase
+    from gobby.storage.users import LocalUserManager
+
+    url = read_bootstrap_yaml(context.run_home / "bootstrap.yaml").get("database_url")
+    if not isinstance(url, str) or not url.startswith("postgresql://"):
+        raise CredentialError("the run home's bootstrap names no run database to mint a key in")
+    database = PostgresHubDatabase(url)
+    try:
+        user = LocalUserManager(database).require_sole_user()
+        value, _key = ApiKeyManager(database).mint(user.id, _machine_id(context), label)
+    finally:
+        database.close()
+    context.registry.register(value, "api_key")
+    context.owned[name] = value
+    return value
+
+
+def _signing_seat(context: RecipeContext) -> Principal:
+    """The case's one seeded agent-run principal, which a signed invalid form signs as."""
+    seats = [principal for principal in context.principals.values() if principal.run_id]
+    if len(seats) != 1:
+        raise CredentialError(
+            f"a signed invalid form signs as one seeded agent-run principal; the case has {len(seats)}"
+        )
+    return seats[0]
+
+
+def _reused_nonce(context: RecipeContext, request: Mapping[str, Any] | None) -> dict[str, str]:
+    """A signed request whose nonce the daemon has already spent on the same request.
+
+    The seat's signed request is sent once here, as the case sends it, and must be admitted;
+    the case then sends the same headers again, so the daemon sees its own nonce reused.
+    """
+    headers = signed_headers(context, _signing_seat(context), request)
+    sent = request or {}
+    answer = context.client.request(
+        str(sent.get("method", "GET")).upper(),
+        str(sent.get("path", "")),
+        params=sent.get("query") or {},
+        headers={**headers, **dict(sent.get("headers") or {})},
+        json=sent.get("body"),
+    )
+    if answer.status_code >= 400:
+        raise CredentialError(
+            f"the first send of the reused nonce answered HTTP {answer.status_code}"
+        )
+    return headers
+
+
+def _invalid(
+    context: RecipeContext, form: str, request: Mapping[str, Any] | None = None
+) -> dict[str, str]:
     name = f"invalid:{form}"
     if form == "bearer_empty":
         return {AUTHORIZATION: "Bearer "}
@@ -338,8 +407,14 @@ def _invalid(context: RecipeContext, form: str) -> dict[str, str]:
         return {BREAK_GLASS_HEADER: _owned(context, name)}
     if form == "grant_foreign":
         return {GRANT_HEADER: _owned(context, name, lambda: secrets.token_urlsafe(48))}
-    values = [_owned(context, f"{name}:{part}") for part in ("payload", "nonce", "mac")]
-    return dict(zip(SIGNED_HEADERS, values, strict=True))
+    if form == "signed_bad_mac":
+        headers = signed_headers(context, _signing_seat(context), request)
+        # A MAC of the real one's shape (64 hex characters) under no key the daemon holds.
+        headers[SIGNED_HEADERS[2]] = _owned(context, f"{name}:mac", lambda: secrets.token_hex(32))
+        return headers
+    if form == "signed_reused_nonce":
+        return _reused_nonce(context, request)
+    raise CredentialError(f"the invalid form {form!r} has no recipe")
 
 
 def signed_headers(
@@ -373,11 +448,18 @@ def signed_headers(
     payload, _, signature_text = rest.partition(".")
     if f"{version}." != AGENT_PREFIX or not payload or not signature_text:
         raise CredentialError("the run token is not a managed token")
-    signature = base64.urlsafe_b64decode(signature_text + "=" * (-len(signature_text) % 4))
+    try:
+        signature = base64.urlsafe_b64decode(signature_text + "=" * (-len(signature_text) % 4))
+    except (binascii.Error, ValueError) as error:
+        raise CredentialError("the run token's signature segment is not base64") from error
     client = context.client
     with _declared(client, "POST", SIGNED_NONCE_PATH, "none"):
         answer = client.post(SIGNED_NONCE_PATH, json={"payload": payload})
-    nonce = answer.json().get("nonce") if answer.status_code == 200 else None
+    try:
+        body = answer.json() if answer.status_code == 200 else None
+    except ValueError as error:
+        raise CredentialError("the signed-request nonce answer is not JSON") from error
+    nonce = body.get("nonce") if isinstance(body, Mapping) else None
     if not isinstance(nonce, str) or not nonce:
         raise CredentialError(f"the signed-request nonce answered HTTP {answer.status_code}")
     context.registry.register(nonce, "signed_nonce")
@@ -422,9 +504,13 @@ def credential_headers(
         context.registry.register(value, "break_glass")
         return {BREAK_GLASS_HEADER: value}
     if kind == "invalid":
-        return _invalid(context, parsed.form or "")
+        return _invalid(context, parsed.form or "", request)
     if kind in COOKIE_KINDS:
         return _cookie_headers(context, parsed)
+    if kind == "machine" and parsed.label == BOOTSTRAP_LABEL:
+        return _bearer(context.operator)
+    if kind in MINTED_KEY_KINDS:
+        return _bearer(_minted_key(context, parsed.label or ""))
     principal = _principal(context, parsed)
     # A bound credential names its caller project, as the hook and CLI clients send it: an
     # identity-binding route refuses a token whose caller project or session is not named.

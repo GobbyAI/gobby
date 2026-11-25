@@ -78,6 +78,8 @@ DECLARED_CLASS = {
     "signed": "signed",
     "grant_for": "grant_for",
 }
+# The one machine credential that presents the bootstrap bearer, admitted on the backend leg only.
+BOOTSTRAP_MACHINE = "machine:bootstrap"
 _SEGMENT = re.compile(r"\{[a-z_]+\}|\*")
 
 
@@ -531,6 +533,9 @@ def _check_credential(declared: str, effective: str, case: Mapping[str, Any]) ->
     expected = DECLARED_CLASS.get(kind)
     if expected is None:
         raise _refuse(case, f"the credential {declared} is not a known kind")
+    if declared == BOOTSTRAP_MACHINE and case.get("target") == "backend":
+        # The bootstrap key is the operator's key: on the backend leg it is presented as such.
+        expected = DECLARED_CLASS["operator"]
     if effective != expected:
         raise _refuse(case, f"the headers present {effective}, the case declares {declared}")
 
