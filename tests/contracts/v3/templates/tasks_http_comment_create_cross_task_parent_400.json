@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_create_cross_task_parent_400",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0901/comments",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "2fa7de65-ce09-5522-aac3-2e1f98b4829a"},
+    "body": {
+      "body": "Synthetic misplaced reply.",
+      "author": "synthetic-author-two",
+      "parent_comment_id": "2ad7fb03-8a6e-4b12-93e5-7a9b1c3d0901"
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_comment_create_cross_task_parent_400.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": ["id"],
+      "columns": ["id", "task_id", "parent_comment_id", "author", "author_type", "body"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

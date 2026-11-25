@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_append_description_section_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "append_description_section",
+      "project_id": "09855b6e-361f-52ca-89bf-2160dce789f0"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"append_description_section\",\n    \"description\": \"Append an idempotent markdown section to tasks.description for authorized callers.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N, path, or UUID\"\n        },\n        \"heading\": {\n          \"type\": \"string\",\n          \"description\": \"Markdown heading text\"\n        },\n        \"body\": {\n          \"type\": \"string\",\n          \"description\": \"Section body\"\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"heading\",\n        \"body\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "append_description_section",
+          "description": "Append an idempotent markdown section to tasks.description for authorized callers.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N, path, or UUID"
+              },
+              "heading": {
+                "type": "string",
+                "description": "Markdown heading text"
+              },
+              "body": {
+                "type": "string",
+                "description": "Section body"
+              }
+            },
+            "required": [
+              "task_id",
+              "heading",
+              "body"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_preflight_disallowed_origin",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "group": "configured_origins",
+  "tags": [
+    "head:29451839f3460ea1d6e8742007a07de7798f698d"
+  ],
+  "ledger_key": "HTTP OPTIONS /api/tasks",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "f3a97c5f-f584-5b61-8cdf-428a616261f9"
+    },
+    "headers": {
+      "Origin": "http://foreign.corpus.test",
+      "Access-Control-Request-Method": "GET"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY",
+      "access-control-max-age": "600"
+    },
+    "body": "Disallowed CORS origin"
+  },
+  "cors_headers": true,
+  "mask": []
+}

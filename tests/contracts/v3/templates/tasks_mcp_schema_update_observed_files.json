@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_update_observed_files",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {"server_name": "gobby-tasks", "tool_name": "update_observed_files", "project_id": "00eb7240-55fd-5d8b-b297-dff08fc29747"}
+  },
+  "mask": []
+}

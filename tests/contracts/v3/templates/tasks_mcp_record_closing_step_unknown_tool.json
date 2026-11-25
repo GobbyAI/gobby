@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_record_closing_step_unknown_tool",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-tasks:record_closing_step",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "record_closing_step",
+    "arguments": {}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller", "agent": "synthetic-plain"}}
+  ],
+  "mask": []
+}

@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_null_affected_files",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1101",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "a91d798b-7ea4-50ea-82fa-a7c5512e93ec"},
+    "body": {"affected_files": null}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_update_null_affected_files.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "task_affected_files",
+      "key": ["task_id", "file_path"],
+      "columns": ["task_id", "file_path", "annotation_source"],
+      "order": "as_recorded",
+      "order_by": ["task_id", "file_path"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

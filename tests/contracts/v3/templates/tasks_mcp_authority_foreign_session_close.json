@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_foreign_session_close",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:visitor",
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {"task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4d01", "reason": "done"}
+  },
+  "seed": [
+    {"project": {}},
+    {"project": {"as": "peer"}},
+    {"principal": {"kind": "session", "label": "visitor", "agent": "synthetic-plain", "project": "peer"}},
+    {"sql": "tasks_mcp_authority_foreign_session_close.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "closed_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

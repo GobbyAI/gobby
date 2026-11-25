@@ -1,0 +1,151 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_delete_cascade",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d461b1f5fa62ebd1cb0cefac8aabab9dc38b010a"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0301",
+    "query": {
+      "cascade": "true"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "0445d882-3d40-5b0a-9603-9509ce971f9c"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_delete_cascade.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": true,
+      "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0301"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "parent_task_id",
+        "path_cache",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0301",
+            "project_id": "0445d882-3d40-5b0a-9603-9509ce971f9c",
+            "seq_num": 1,
+            "parent_task_id": null,
+            "path_cache": "1",
+            "state_bucket": "open"
+          },
+          {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0302",
+            "project_id": "0445d882-3d40-5b0a-9603-9509ce971f9c",
+            "seq_num": 2,
+            "parent_task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0301",
+            "path_cache": "1.2",
+            "state_bucket": "open"
+          },
+          {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0303",
+            "project_id": "0445d882-3d40-5b0a-9603-9509ce971f9c",
+            "seq_num": 3,
+            "parent_task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0302",
+            "path_cache": "1.2.3",
+            "state_bucket": "open"
+          },
+          {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0304",
+            "project_id": "0445d882-3d40-5b0a-9603-9509ce971f9c",
+            "seq_num": 4,
+            "parent_task_id": null,
+            "path_cache": "4",
+            "state_bucket": "open"
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0304",
+            "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0301",
+            "dep_type": "blocks"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_deleted",
+          "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0301",
+          "timestamp": "@ts:1@",
+          "task": {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0301",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

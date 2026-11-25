@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_reopen_preflight",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/tasks/{task_id}/reopen",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6d31/reopen",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST",
+      "X-Gobby-Project-Id": "4fe985ee-955a-53d2-bee4-33a0689fda78"
+    },
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "cors_headers": true,
+  "mask": []
+}

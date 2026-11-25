@@ -167,6 +167,41 @@ async def test_close_evaluation_storage_stays_off_the_event_loop(
 
 
 @pytest.mark.asyncio
+async def test_close_from_a_foreign_machine_session_is_an_ownership_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gobby.mcp_proxy.tools.internal import InternalToolRegistry
+    from gobby.mcp_proxy.tools.tasks._lifecycle_close_tool import register_close_task
+    from gobby.utils.machine_id import require_machine_id
+
+    task = _task()
+    ctx = _ctx(task)
+    foreign_machine = "00000000-0000-4000-8000-0000000009f1"
+    session = SimpleNamespace(id="caller", project_id=task.project_id, machine_id=foreign_machine)
+    monkeypatch.setattr(ctx, "resolve_session_id", lambda _ref: "caller", raising=False)
+    cast(MagicMock, ctx.session_manager).get.return_value = session
+    monkeypatch.setattr(lifecycle, "resolve_task_id_for_mcp", lambda _manager, task_id: task_id)
+    monkeypatch.setattr(lifecycle, "get_current_session_id", lambda: "caller")
+    registry = InternalToolRegistry("gobby-tasks")
+    register_close_task(registry, ctx)
+
+    result = await registry.call(
+        "close_task", {"task_id": task.id, "reason": "done", "changes_summary": "Done"}
+    )
+
+    assert result["error"] == "remote_session_ownership", result
+    assert result["success"] is False
+    assert result["closed"] is False
+    assert result["message"] == (
+        f"Session caller belongs to remote machine {foreign_machine}; "
+        f"local machine is {require_machine_id()}"
+    )
+    manager = cast(MagicMock, ctx.task_manager)
+    manager.close_task.assert_not_called()
+    manager.close_task_with_commit.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["task", "commits", "dirty", "already_closed"])
 async def test_finalization_rechecks_state_before_writing(
     monkeypatch: pytest.MonkeyPatch, change: str

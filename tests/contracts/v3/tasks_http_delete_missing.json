@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_delete_missing",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d461b1f5fa62ebd1cb0cefac8aabab9dc38b010a",
+    "intent_review:TASK-404-400"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2cff05",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "011d13d4-16dd-54a6-bf7e-e7e4ac82136b"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task 19c6eaf2-7f5d-4a01-82d4-6f8a0b2cff05 not found"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

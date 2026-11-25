@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_filter_search",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "2d5ceccf-bf9a-5335-b8a0-5fa1d6b9b323", "search": "gamma"},
+    "headers": {"X-Gobby-Project-Id": "2d5ceccf-bf9a-5335-b8a0-5fa1d6b9b323"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_list_filter_search.sql"}
+  ],
+  "mask": []
+}

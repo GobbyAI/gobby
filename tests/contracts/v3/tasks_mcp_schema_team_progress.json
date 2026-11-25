@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_team_progress",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "team_progress",
+      "project_id": "3b798d7d-a73d-5033-b862-65c649d0b65b"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"team_progress\",\n    \"description\": \"Report a team's task progress: each stage's span in seconds, claim-to-close time, and flags (handoff_unacknowledged, handoff_pending, holder_not_live, idle_on_open_work).\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"team_id\": {\n          \"type\": \"string\",\n          \"description\": \"Team to read; omit to read the calling seat's team\"\n        }\n      }\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "team_progress",
+          "description": "Report a team's task progress: each stage's span in seconds, claim-to-close time, and flags (handoff_unacknowledged, handoff_pending, holder_not_live, idle_on_open_work).",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "team_id": {
+                "type": "string",
+                "description": "Team to read; omit to read the calling seat's team"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

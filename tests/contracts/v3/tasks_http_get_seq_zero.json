@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_seq_zero",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/%230",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "2c1e2c88-097a-51fc-ab4f-72d44ed49486"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Invalid seq_num: #0 (must be positive)"
+    }
+  },
+  "mask": []
+}

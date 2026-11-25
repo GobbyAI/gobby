@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_list_missing",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0",
+    "intent_review:TASK-404-400"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff23/dependencies",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "4c6c2831-2bec-50d3-8a3e-6a593c1e3881"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff23 not found"
+    }
+  },
+  "mask": []
+}

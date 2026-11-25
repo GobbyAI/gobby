@@ -1,0 +1,149 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_record_attestation",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "record_attestation",
+      "project_id": "85161038-42fc-5031-b530-94f5d6a13669"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"record_attestation\",\n    \"description\": \"Append authenticated task evidence.\",\n    \"inputSchema\": {\n      \"$defs\": {\n        \"EvidenceReference\": {\n          \"additionalProperties\": false,\n          \"properties\": {\n            \"scheme\": {\n              \"maxLength\": 128,\n              \"minLength\": 1,\n              \"title\": \"Scheme\",\n              \"type\": \"string\"\n            },\n            \"value\": {\n              \"maxLength\": 8192,\n              \"minLength\": 1,\n              \"title\": \"Value\",\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"scheme\",\n            \"value\"\n          ],\n          \"title\": \"EvidenceReference\",\n          \"type\": \"object\"\n        },\n        \"JsonValue\": {}\n      },\n      \"additionalProperties\": false,\n      \"description\": \"Bound new requests without imposing new size limits on historical evidence.\",\n      \"properties\": {\n        \"kind\": {\n          \"maxLength\": 128,\n          \"minLength\": 1,\n          \"title\": \"Kind\",\n          \"type\": \"string\"\n        },\n        \"result\": {\n          \"maxLength\": 128,\n          \"minLength\": 1,\n          \"title\": \"Result\",\n          \"type\": \"string\"\n        },\n        \"summary\": {\n          \"maxLength\": 65536,\n          \"minLength\": 1,\n          \"title\": \"Summary\",\n          \"type\": \"string\"\n        },\n        \"evidence\": {\n          \"additionalProperties\": {\n            \"$ref\": \"#/$defs/JsonValue\"\n          },\n          \"title\": \"Evidence\",\n          \"type\": \"object\"\n        },\n        \"reference\": {\n          \"anyOf\": [\n            {\n              \"$ref\": \"#/$defs/EvidenceReference\"\n            },\n            {\n              \"type\": \"null\"\n            }\n          ],\n          \"default\": null\n        },\n        \"supersedes_id\": {\n          \"anyOf\": [\n            {\n              \"type\": \"string\"\n            },\n            {\n              \"type\": \"null\"\n            }\n          ],\n          \"default\": null,\n          \"title\": \"Supersedes Id\"\n        },\n        \"idempotency_key\": {\n          \"anyOf\": [\n            {\n              \"maxLength\": 128,\n              \"minLength\": 1,\n              \"type\": \"string\"\n            },\n            {\n              \"type\": \"null\"\n            }\n          ],\n          \"default\": null,\n          \"title\": \"Idempotency Key\"\n        },\n        \"task_id\": {\n          \"type\": \"string\",\n          \"minLength\": 1\n        }\n      },\n      \"required\": [\n        \"kind\",\n        \"result\",\n        \"summary\",\n        \"task_id\"\n      ],\n      \"title\": \"AttestationSubmission\",\n      \"type\": \"object\"\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "record_attestation",
+          "description": "Append authenticated task evidence.",
+          "inputSchema": {
+            "$defs": {
+              "EvidenceReference": {
+                "additionalProperties": false,
+                "properties": {
+                  "scheme": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "title": "Scheme",
+                    "type": "string"
+                  },
+                  "value": {
+                    "maxLength": 8192,
+                    "minLength": 1,
+                    "title": "Value",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "scheme",
+                  "value"
+                ],
+                "title": "EvidenceReference",
+                "type": "object"
+              },
+              "JsonValue": {}
+            },
+            "additionalProperties": false,
+            "description": "Bound new requests without imposing new size limits on historical evidence.",
+            "properties": {
+              "kind": {
+                "maxLength": 128,
+                "minLength": 1,
+                "title": "Kind",
+                "type": "string"
+              },
+              "result": {
+                "maxLength": 128,
+                "minLength": 1,
+                "title": "Result",
+                "type": "string"
+              },
+              "summary": {
+                "maxLength": 65536,
+                "minLength": 1,
+                "title": "Summary",
+                "type": "string"
+              },
+              "evidence": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/JsonValue"
+                },
+                "title": "Evidence",
+                "type": "object"
+              },
+              "reference": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EvidenceReference"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "supersedes_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Supersedes Id"
+              },
+              "idempotency_key": {
+                "anyOf": [
+                  {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Idempotency Key"
+              },
+              "task_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "kind",
+              "result",
+              "summary",
+              "task_id"
+            ],
+            "title": "AttestationSubmission",
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

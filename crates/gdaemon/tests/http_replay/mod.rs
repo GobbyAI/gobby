@@ -14,11 +14,15 @@ mod adapters;
 mod backend;
 mod compare;
 mod corpus;
+mod corpus_pilot;
 mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
+mod large_body;
 mod normalize;
+#[cfg(test)]
+mod pilot_format_tests;
 mod side_effects;
 mod soak;
 mod summary;
@@ -28,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use backend::{Backends, WsHop, start_listener, start_ws_hop};
+use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
 use compare::{comparison_document, first_difference, normalized_document};
 use corpus::{Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects};
 use db_delta::{DeltaError, Row, table_delta};
@@ -45,9 +49,6 @@ use crate::common::{TIMEOUT, frame, read_exact_into, start_front_door, ws_backen
 
 /// A final, unmasked text frame: the frame header of one text payload.
 const TEXT_FIN: u8 = 0x81;
-
-/// How long a WS observation waits for more bytes after the expected reply before it stops.
-const QUIET: Duration = Duration::from_millis(200);
 
 /// The classification of one replay: the Rust names of `passed`, `diff`, `waived`
 /// and `native-extension`.
@@ -98,6 +99,11 @@ pub struct Transports {
     /// Bytes the WS client sends on the same connection after the stub's reply. Empty for the
     /// recording.
     pub ws_after_reply: Vec<u8>,
+    /// The wait between reading the stub's reply and writing `ws_after_reply`. Zero for the
+    /// recording.
+    pub ws_after_reply_delay: Duration,
+    /// The backend an HTTP or MCP case is proxied to in place of the recording's stub, when set.
+    pub http_backend: Option<std::net::SocketAddr>,
 }
 
 impl Transports {
@@ -108,6 +114,8 @@ impl Transports {
             ws_reply: None,
             ws_hop: None,
             ws_after_reply: Vec::new(),
+            ws_after_reply_delay: Duration::ZERO,
+            http_backend: None,
         }
     }
 }
@@ -120,6 +128,7 @@ pub async fn observe(
     window: &Window,
     transports: &Transports,
 ) -> Result<Observation, DriverError> {
+    let backend = transports.http_backend;
     match case.kind {
         Kind::Http => {
             let request = case
@@ -127,7 +136,7 @@ pub async fn observe(
                 .clone()
                 .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
             let recording = recorded_response(case)?;
-            observe_request(case, &request, recording, home, window).await
+            observe_request(case, &request, recording, home, window, backend).await
         }
         Kind::Mcp => {
             let request = mcp_request(case)?;
@@ -137,7 +146,7 @@ pub async fn observe(
                 "headers": {"content-type": "application/json"},
                 "body": recorded_response(case)?,
             });
-            observe_request(case, &request, recording, home, window).await
+            observe_request(case, &request, recording, home, window, backend).await
         }
         Kind::Ws => observe_ws(case, window, transports).await,
         Kind::Cli => observe_cli(case, home, &transports.gobby),
@@ -266,24 +275,40 @@ fn masked_recording(
 }
 
 /// An HTTP-shaped observation: the request goes through a listener whose family is proxied to a
-/// stub that answers the recording (or to a refused address for a `down` case).
+/// stub that answers the recording (or to a refused address for a `down` case), or to `backend`
+/// when one is given.
 async fn observe_request(
     case: &Case,
     request: &Value,
     recording: Value,
     home: &Path,
     window: &Window,
+    backend: Option<std::net::SocketAddr>,
 ) -> Result<Observation, DriverError> {
-    let target = if case.backend == "up" {
-        differential::recorded_target(&expanded(recording, window)).await
+    let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
+    let request = &request;
+    let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
+    let (target, recorded) = if let Some(backend) = backend {
+        (backend, None)
+    } else if case.backend == "up" {
+        let recorded = differential::recorded_target_task(&expanded(recording, window)).await;
+        (recorded.addr, Some(recorded))
     } else {
-        crate::common::refused_addr().await
+        (crate::common::refused_addr().await, None)
     };
-    let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
-    let addr = start_listener(FAMILIES, &backends, target, home).await;
-    let (status, headers, body) = send_request(addr, request)
-        .await
-        .map_err(DriverError::Differential)?;
+    // A backend case is sent to the backend listener itself; every other case enters through
+    // the front door, which proxies its family to the backend.
+    let addr = if case.target == "backend" {
+        target
+    } else {
+        let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
+        let (addr, task) = start_listener_task(FAMILIES, &backends, target, home).await;
+        leg.0.push(task);
+        addr
+    };
+    let sent = send_request(addr, request, case.cors_headers).await;
+    leg.stop(recorded).await.map_err(DriverError::Io)?; // A target's accept or serve error fails the leg.
+    let (status, headers, body) = sent.map_err(DriverError::Differential)?;
     // An MCP recording is the JSON-RPC body alone, so its observation is that body; an HTTP
     // recording is the status, the allowlisted headers and the body.
     let response = match case.kind {
@@ -291,7 +316,7 @@ async fn observe_request(
         _ => json!({"status": status, "headers": headers, "body": body}),
     };
     Ok(Observation {
-        response,
+        response: large_body::contract(response, &lengths),
         db_delta: self_db_delta(case, window)?,
         side_effects: self_side_effects(case, window)?,
     })
@@ -358,6 +383,7 @@ async fn observe_ws(
     .await
     .map_err(|_| shape("the WS reply timed out"))?;
     if !transports.ws_after_reply.is_empty() {
+        tokio::time::sleep(transports.ws_after_reply_delay).await;
         tokio::time::timeout(
             TIMEOUT,
             tokio::io::AsyncWriteExt::write_all(&mut stream, &transports.ws_after_reply),
@@ -366,14 +392,22 @@ async fn observe_ws(
         .map_err(|_| shape("the client frame after the reply timed out"))?
         .map_err(DriverError::Io)?;
     }
-    read_until_quiet(&mut stream, &mut received).await?;
+    read_until_close(&mut stream, &mut received).await?;
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(stream);
+    // Neither bound's error may read as the refusal below: each names its bound instead.
+    let unfinished = format!("the WS backend's capture did not end within {TIMEOUT:?}");
+    let dropped = format!(
+        "the WS backend dropped its capture: the client's stream stayed open past {TIMEOUT:?} \
+         or the read failed"
+    );
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
-        .map_err(|_| shape("the WS backend did not report its client leg"))?
-        .map_err(|_| shape("the WS backend's capture was dropped"))?;
-    // The backend's capture holds the client bytes it read up to the end of the client leg or its
-    // quiet window. A rewritten invocation, or a frame the client sent after the reply that arrived
-    // inside that window, is a failed replay.
+        .map_err(|_| shape(unfinished))?
+        .map_err(|_| shape(dropped))?;
+    // The backend's capture holds every client byte it read up to the end of the client leg. A
+    // rewritten invocation, or a frame the client sent after the reply however late, is a failed
+    // replay.
     if capture.received != client {
         return Err(shape("client leg changed the invocation frames"));
     }
@@ -384,28 +418,26 @@ async fn observe_ws(
     })
 }
 
-/// Reads what else arrives on `stream` after the expected bytes: until the peer closes, or until it
-/// stays quiet for [`QUIET`], bounded by [`TIMEOUT`]. A surplus frame is then observed,
-/// not dropped.
-async fn read_until_quiet<S: tokio::io::AsyncRead + Unpin>(
+/// Reads what else arrives on `stream` after the expected bytes, until the peer closes. A surplus
+/// frame the peer sends before its close is observed however late it comes, never dropped for a
+/// silence before it. A peer that has not closed within [`TIMEOUT`] fails the observation.
+async fn read_until_close<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut Vec<u8>,
 ) -> Result<(), DriverError> {
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let read_all = async {
         let mut chunk = [0_u8; 4096];
-        let read = tokio::time::timeout(
-            QUIET.min(remaining),
-            tokio::io::AsyncReadExt::read(stream, &mut chunk),
-        )
-        .await;
-        match read {
-            Err(_) | Ok(Ok(0)) => return Ok(()),
-            Ok(Ok(read)) => buffer.extend_from_slice(&chunk[..read]),
-            Ok(Err(error)) => return Err(DriverError::Io(error)),
+        loop {
+            match tokio::io::AsyncReadExt::read(stream, &mut chunk).await {
+                Ok(0) => return Ok(()),
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(error) => return Err(DriverError::Io(error)),
+            }
         }
-    }
+    };
+    tokio::time::timeout(TIMEOUT, read_all)
+        .await
+        .map_err(|_| shape(format!("the peer did not close within {TIMEOUT:?}")))?
 }
 
 fn text_list(value: &Value, case: &str) -> Result<Vec<String>, DriverError> {
@@ -550,8 +582,15 @@ fn rows_of_recording(recorded: &Value) -> Result<(Vec<Row>, Vec<Row>), DriverErr
         let (left, right) = pairs
             .entry(identity)
             .or_insert_with(|| (key.clone(), key.clone()));
-        left.insert(column.to_owned(), change["before"].clone());
-        right.insert(column.to_owned(), change["after"].clone());
+        // A denied column's change carries no values: two distinct stand-ins re-derive it.
+        let changed_only = change.get("change").is_some();
+        let side = |name: &str| match change.get(name) {
+            Some(value) => value.clone(),
+            None if changed_only => json!(format!("@denied:{name}@")),
+            None => Value::Null,
+        };
+        left.insert(column.to_owned(), side("before"));
+        right.insert(column.to_owned(), side("after"));
     }
     for (left, right) in pairs.into_values() {
         before.push(left);
@@ -571,7 +610,8 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 
 /// The recording with each normalized token re-expanded to a raw value that the case's normalizers
 /// map back to the same token: `@uuid:N@` to a canonical UUID, `@seq@` to the next integer text in
-/// the value's order, and `@ts@` to the window start. Every other value, masks included, is kept.
+/// the value's order, `@seq:N@` to the integer text N, `@ts@` to the window start, and `@ts:N@` to
+/// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
 fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
@@ -605,6 +645,22 @@ fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
             .start
             .format(&Rfc3339)
             .expect("the window start formats as RFC 3339");
+    }
+    let rank = text
+        .strip_prefix("@ts:")
+        .and_then(|rest| rest.strip_suffix('@'))
+        .and_then(|digits| digits.parse::<i64>().ok());
+    if let Some(rank) = rank {
+        return (window.start + time::Duration::seconds(rank))
+            .format(&Rfc3339)
+            .expect("a ranked instant formats as RFC 3339");
+    }
+    let seq_rank = text
+        .strip_prefix("@seq:")
+        .and_then(|rest| rest.strip_suffix('@'))
+        .and_then(|digits| digits.parse::<u64>().ok());
+    if let Some(seq_rank) = seq_rank {
+        return seq_rank.to_string();
     }
     let number = text
         .strip_prefix("@uuid:")
@@ -702,6 +758,31 @@ async fn v2_proxy_driver_replay() {
         }
         assert_eq!(replay, Replay::Match, "{} (proxy mode)", case.name);
     }
+}
+
+#[tokio::test]
+async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
+    let (mut value, _) = v3_case("comms_channel_status.json");
+    value["target"] = json!("backend");
+    let ordered: serde_json::Map<String, Value> = corpus_pilot::V3_KEY_ORDER
+        .iter()
+        .filter_map(|key| {
+            value
+                .get(*key)
+                .map(|item| ((*key).to_owned(), item.clone()))
+        })
+        .collect();
+    let case = parse_case(&Value::Object(ordered)).expect("a backend case loads");
+    assert_eq!(case.target, "backend");
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let observed = observe(&case, home.path(), &window, &Transports::recorded())
+        .await
+        .expect("observe");
+    assert_eq!(
+        classify(&case, &no_waivers(), &observed, &window).expect("classify"),
+        Replay::Match
+    );
 }
 
 #[tokio::test]

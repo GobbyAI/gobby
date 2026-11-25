@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comments_list_missing_task",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0",
+    "intent_review:TASK-404-400"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff17/comments",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "6dd9551b-537f-51cb-8773-60c96cc85667"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff17 not found"
+    }
+  },
+  "mask": []
+}

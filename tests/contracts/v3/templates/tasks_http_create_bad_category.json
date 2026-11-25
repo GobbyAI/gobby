@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_bad_category",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "e461d466-2e24-5f15-9fe4-4c9c9931c174"},
+    "body": {"title": "Synthetic badly categorized task", "category": "synthetic-bogus", "project_id": "e461d466-2e24-5f15-9fe4-4c9c9931c174"}
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

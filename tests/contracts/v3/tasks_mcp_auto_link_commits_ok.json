@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_auto_link_commits_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:worker",
+  "tags": [
+    "head:9e29a23875013b33ec38e0f4ce81663a9930453c"
+  ],
+  "ledger_key": "MCP gobby-tasks:auto_link_commits",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "auto_link_commits",
+    "arguments": {
+      "task_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "worker",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "git": "autolink"
+    },
+    {
+      "sql": "tasks_mcp_auto_link_commits_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "linked_tasks": {
+        "#1": [
+          "7457a78350ca"
+        ]
+      },
+      "total_linked": 1,
+      "skipped": 0,
+      "skipped_refs": {}
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "commits"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bfa11"
+            },
+            "column": "commits",
+            "before": null,
+            "after": [
+              "7457a78350ca"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

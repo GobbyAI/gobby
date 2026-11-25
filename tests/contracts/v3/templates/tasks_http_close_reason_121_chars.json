@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_close_reason_121_chars",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/close",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e900a/close",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "c4c8accb-5d5c-53f2-9e23-7d3aa419d4d2"},
+    "body": {"reason": "Synthetic reason text that runs past the close reason limit of one hundred and twenty characters by exactly one more char"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_close_reason_121_chars.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "updated_at", "state_bucket", "closed_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

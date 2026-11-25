@@ -1,0 +1,109 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_unlink_commit_claim_authority_required",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:worker",
+  "tags": [
+    "head:5810b3335fb31b0ce76f09a0ea95b34a2385e62a"
+  ],
+  "ledger_key": "MCP gobby-tasks:unlink_commit",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "unlink_commit",
+    "arguments": {
+      "task_id": "#1",
+      "commit_sha": "427e27558468e475b080b5455c10a46e38c1733b",
+      "reason": "Synthetic commit belongs to another task"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "worker",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "git": "candidate"
+    },
+    {
+      "sql": "tasks_mcp_unlink_commit_claim_authority_required.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "status": "error",
+    "error": "Cannot unlink_commit: task #1 is claimed by session '7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b7f02'.",
+    "error_code": "TASK_CLAIM_CONFLICT",
+    "claimed_by": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b7f02",
+    "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale."
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "commits"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": [
+        "task_id",
+        "from_state",
+        "to_state"
+      ],
+      "columns": [
+        "task_id",
+        "from_state",
+        "to_state",
+        "reason",
+        "by_actor"
+      ],
+      "normalizers": {
+        "by_actor": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

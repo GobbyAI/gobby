@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_create_reply",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0801/comments",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "fe1f8b52-228f-5da0-b0da-c5954a2b6a31"},
+    "body": {
+      "body": "Synthetic reply.",
+      "author": "synthetic-author-two",
+      "parent_comment_id": "2ad7fb03-8a6e-4b12-93e5-7a9b1c3d0801"
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_comment_create_reply.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": ["id"],
+      "columns": ["id", "task_id", "parent_comment_id", "author", "author_type", "body"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task_id": "uuid_ordinal",
+        "/task/id": "uuid_ordinal",
+        "/task/created_at": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

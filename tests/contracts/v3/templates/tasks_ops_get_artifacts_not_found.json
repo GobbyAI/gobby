@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_get_artifacts_not_found",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "ledger_key": "MCP gobby-tasks-ops:get_artifacts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "get_artifacts",
+    "arguments": {"task_id": "#9090"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}}
+  ],
+  "mask": []
+}

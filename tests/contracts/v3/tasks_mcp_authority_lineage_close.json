@@ -1,0 +1,161 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_lineage_close",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:child",
+  "tags": [
+    "head:83c5caf6a30b9f889070e0c98d01e77efcb87b42"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "#1",
+      "reason": "done",
+      "changes_summary": "Synthetic delegated close"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "owner",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "child",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "sql": "tasks_mcp_authority_lineage_close.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be401",
+      "preview": false,
+      "can_close": true,
+      "closed": true,
+      "blocking_reasons": [],
+      "policy_revision": "@alias:1@",
+      "snapshot_revision": "@alias:2@",
+      "commit_shas": [],
+      "candidate_commit_sha": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be401"
+            },
+            "column": "closed_reason",
+            "before": null,
+            "after": "done"
+          },
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be401"
+            },
+            "column": "state_bucket",
+            "before": "in_progress",
+            "after": "closed"
+          }
+        ]
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "@uuid:1@",
+            "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be401",
+            "action": "closed"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/parent_session_id": "uuid_ordinal",
+        "/run_id": "uuid_ordinal"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_progress",
+          "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be401",
+          "timestamp": "@ts:1@",
+          "state": "closed",
+          "ref": "#1",
+          "parent_session_id": "@uuid:1@",
+          "run_id": "@uuid:2@"
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/result/policy_revision": "alias",
+    "/response/result/snapshot_revision": "alias"
+  },
+  "mask": []
+}

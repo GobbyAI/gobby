@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_bad_task_type",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "5a2cf1e4-b48e-54f7-9794-69a61e4b9999",
+      "task_type": "synthetic-kind"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "5a2cf1e4-b48e-54f7-9794-69a61e4b9999"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Invalid task_type 'synthetic-kind'. Expected one of: task, bug, feature, epic, chore, refactor, simple_fix, research_spike, architecture_doc, prd_doc."
+    }
+  },
+  "mask": []
+}

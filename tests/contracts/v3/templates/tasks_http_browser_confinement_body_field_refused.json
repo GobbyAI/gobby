@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_browser_confinement_body_field_refused",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "bc1ffb7c-889c-5aac-9425-6e244b250887"},
+    "headers": {},
+    "body": {"filter": {"project_id": "c0c0e514-4a1b-4c2d-8e3f-000000005101"}}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller"}}
+  ],
+  "mask": []
+}

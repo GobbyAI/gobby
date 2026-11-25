@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_delete_protected_task_attestation",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/comments/{comment_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d0301/comments/2ad7fb03-8a6e-4b12-93e5-7a9b1c3e0301",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "9948552e-db85-55e9-bd6b-2c999f6e6616"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_comment_delete_protected_task_attestation.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": ["id"],
+      "columns": ["id", "task_id", "parent_comment_id", "author", "author_type", "body"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}
