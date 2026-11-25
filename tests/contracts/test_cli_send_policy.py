@@ -228,9 +228,12 @@ def test_a_symlink_under_the_home_that_leaves_it_is_refused(tmp_path: Path) -> N
 def test_a_test_hub_case_may_name_only_the_runs_own_database(tmp_path: Path) -> None:
     other = f"{HUB}/{harness_database_name(4242, '0123456789ab')}"
     with pytest.raises(CliSendRefusedError, match="database"):
-        _check(tmp_path, _case(["postgres", "restore", other], mode="test_hub"))
+        _check(tmp_path / "other", _case(["postgres", "restore", other], mode="test_hub"))
     with pytest.raises(CliSendRefusedError, match="database"):
-        _check(tmp_path, _case(["postgres", "restore", f"{HUB}/gobby_test"], mode="test_hub"))
+        _check(
+            tmp_path / "shared",
+            _case(["postgres", "restore", f"{HUB}/gobby_test"], mode="test_hub"),
+        )
 
 
 @pytest.mark.parametrize(

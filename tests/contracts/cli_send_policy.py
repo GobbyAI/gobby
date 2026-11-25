@@ -4,10 +4,12 @@ Every cli case is checked before its child starts. The check expands the run pla
 case's argv (``@root:home@`` and ``@root:cwd@`` to the family sandbox's home and cwd, and
 ``@run:database_url@`` to the run's own database URL), then refuses the case unless:
 
-- every path-like argument (one that starts with ``/``, ``~`` or ``.``, or holds a ``/``, and the
-  value of a ``--option=value`` argument) resolves, symlinks followed, under the sandbox's home or
-  cwd, with no ``..`` segment and no ``~`` prefix; a relative path resolves against the cwd;
-- every URL argument uses a scheme the policy lists: an ``http`` or ``https`` URL names a
+- every path-like argument (one that is not a URL argument and starts with ``/``, ``~`` or ``.``,
+  or holds a ``/``, and the value of a ``--option=value`` argument) resolves, symlinks followed,
+  under the sandbox's home or cwd, with no ``..`` segment and no ``~`` prefix; a relative path
+  resolves against the cwd;
+- every URL argument (one that holds ``://``; the URL rule alone checks it, never the path rule)
+  uses a scheme the policy lists: an ``http`` or ``https`` URL names a
   loopback host on no reserved port, and a ``postgres`` or ``postgresql`` URL is exactly the
   run's own database URL, admitted only in a mode whose ``database_url_argv`` is true;
 - the case's declared mode (``invocation.sandbox``, else the policy's ``default_mode``) is one
