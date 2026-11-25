@@ -11,11 +11,13 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
+import psutil
 
 from gobby.communications.models import ChannelConfig
 from gobby.runtime_grants.handshake import encode_grant_header
@@ -38,6 +40,7 @@ E2E_MACHINE_ID = "21000000-0000-4000-8000-000000000002"
 E2E_PROJECT_ID = "00000000-0000-0000-0000-000000000e2e"
 HANDSHAKE_PATH = "/api/runtime/handshake"
 GRANT_HEADER = "X-Gobby-Runtime-Grant"
+AUTH_STATUS_PATH = "/api/auth/status"
 
 
 class RecorderError(RuntimeError):
@@ -113,22 +116,63 @@ def declared_step(client: httpx.Client, method: str, path: str, credential: str)
         yield
 
 
-def mint_runtime_grant(client: httpx.Client, *, operator: Mapping[str, str]) -> str:
+@dataclass(frozen=True)
+class HandshakeCaller:
+    """A principal's own handshake: its declared credential, its headers and the body's ids."""
+
+    credential: str
+    headers: Mapping[str, str]
+    machine_id: str
+    project_id: str
+
+
+def mint_runtime_grant(
+    client: httpx.Client,
+    *,
+    operator: Mapping[str, str],
+    caller: HandshakeCaller | None = None,
+) -> str:
     """Ask the daemon's handshake for a runtime grant and return its presentation header value.
 
-    The operator bearer authenticates the request. The daemon issues the grant for the recording
-    machine and project, and the header is the grant's canonical encoding.
+    The operator bearer authenticates the request, and the daemon issues the grant for the
+    recording machine and project. With ``caller`` the principal's own credential authenticates
+    it instead, naming its machine and project. The header is the grant's canonical encoding.
     """
-    with declared_step(client, "POST", HANDSHAKE_PATH, "operator"):
-        response = client.post(
-            HANDSHAKE_PATH,
-            json={"machine_id": E2E_MACHINE_ID, "project_id": E2E_PROJECT_ID},
-            headers=dict(operator),
-        )
+    if caller is None:
+        caller = HandshakeCaller("operator", operator, E2E_MACHINE_ID, E2E_PROJECT_ID)
+    body = {"machine_id": caller.machine_id, "project_id": caller.project_id}
+    with declared_step(client, "POST", HANDSHAKE_PATH, caller.credential):
+        response = client.post(HANDSHAKE_PATH, json=body, headers=dict(caller.headers))
     if response.status_code != 200:
         raise RecorderError(f"the runtime handshake answered HTTP {response.status_code}")
     grant = GrantBundle.model_validate(response.json()["grant"])
     return encode_grant_header(grant)
+
+
+def _process_alive(pid: int) -> bool:
+    """Whether ``pid`` names a running process; an exited or zombie process is not alive."""
+    try:
+        return bool(psutil.Process(pid).status() != psutil.STATUS_ZOMBIE)
+    except psutil.Error:
+        return False
+
+
+def check_after_activation(method: str, path: str, client: httpx.Client, daemon: Any) -> None:
+    """After a case on an activation route, refuse a daemon that is not the live one started.
+
+    The process the recorder started must still run under its pid and answer its auth status
+    with 200. A case on any other route is left alone.
+    """
+    from tests.contracts.pilot_policy import check_activation_liveness, is_activation_pair
+
+    if not is_activation_pair(method, path):
+        return
+    with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
+        status = client.get(AUTH_STATUS_PATH).status_code
+    pid = int(daemon.pid)
+    check_activation_liveness(
+        expected_pid=pid, pid=pid, alive=_process_alive(pid), auth_status=status
+    )
 
 
 def recorder_credential_headers(

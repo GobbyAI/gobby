@@ -79,6 +79,7 @@ from tests.contracts.recorder_v3_support import (
     CAPTURE_QUIET_SECONDS,
     ProviderEdgeCapture,
     ProviderEdgeLog,
+    check_after_activation,
     recorded_db_delta,
     recorder_credential_headers,
     refuse_pending_captures,
@@ -613,6 +614,10 @@ def _run_case(
         assert collected.window is not None
         window = Window(start=collected.window.start, end=finished)
         after = [snapshot_table(run, entry) for entry in entries]
+        # Outside the case's window and snapshots, so the probe is never part of its answer.
+        if kind == "http":
+            request = case["request"]
+            check_after_activation(request["method"], request["path"], client, daemon)
     observed_db = [
         table_delta(b, a, e, window=window) for b, a, e in zip(before, after, entries, strict=True)
     ]

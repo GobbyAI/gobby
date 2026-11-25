@@ -57,6 +57,9 @@ ROLE_PATTERN = re.compile(
 # The operator-handshake class: the role class the recorder's own runtime grant mint issues.
 GRANT_MINT_ROLE_CLASS = "gobby_ix_"
 GRANT_CREDENTIAL_KINDS = frozenset({"grant", "grant_for"})
+# The agent-run handshake class: a grant_for credential mints through its principal's handshake.
+AGENT_RUN_HANDSHAKE_ROLE_CLASS = "gobby_agent_"
+PRINCIPAL_GRANT_KIND = "grant_for"
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 AUDIT_PATH_MARKER = ": ~/.gobby/"
 # The daemon's startup notice outcomes (sessions/daemon_notices.py); one of them ends startup.
@@ -555,20 +558,26 @@ def check_role_issuers(
 
     ``issuers`` maps a role class prefix to the cases that issue it (the policy's
     ``role_issuers`` block by default). ``case`` is the case as sent: when it or one of its seed
-    steps presents a grant credential, the class its grant mint issues is allowed. A case
-    outside the block may issue only allowed classes; a listed case must issue its listed class
-    and nothing outside the listed and allowed classes. Returns the classes issued. A refusal
-    names the case and the classes, never a role name.
+    steps presents a grant credential, the class its grant mint issues is allowed, and for a
+    grant_for credential also the class its principal's own handshake issues. A case outside
+    the block may issue only allowed classes; a listed case must issue its listed class and
+    nothing outside the listed and allowed classes. Returns the classes issued. A refusal names
+    the case and the classes, never a role name.
     """
     if issuers is None:
         issuers = role_issuer_block()
     listed = {name: prefix for prefix, names in issuers.items() for name in names}
-    prefixes = tuple(dict.fromkeys((*issuers, GRANT_MINT_ROLE_CLASS)))
+    prefixes = tuple(
+        dict.fromkeys((*issuers, GRANT_MINT_ROLE_CLASS, AGENT_RUN_HANDSHAKE_ROLE_CLASS))
+    )
     names = list(issued)
     classes = tuple(
         sorted({next((p for p in prefixes if n.startswith(p)), "unclassified") for n in names})
     )
-    allowed = {GRANT_MINT_ROLE_CLASS} if case is not None and presents_grant(case) else set()
+    kinds = grant_kinds(case) if case is not None else set()
+    allowed = {GRANT_MINT_ROLE_CLASS} if kinds else set()
+    if PRINCIPAL_GRANT_KIND in kinds:
+        allowed.add(AGENT_RUN_HANDSHAKE_ROLE_CLASS)
     expected = listed.get(case_name)
     if expected is None:
         if set(classes) - allowed:
@@ -583,17 +592,20 @@ def check_role_issuers(
     return classes
 
 
-def presents_grant(case: Mapping[str, Any]) -> bool:
-    """Whether ``case`` or one of its http seed steps sends a grant or grant_for credential."""
+def grant_kinds(case: Mapping[str, Any]) -> set[str]:
+    """The grant credential kinds ``case`` and its http seed steps send."""
     credentials = [case.get("credential")]
     for step in case.get("seed", []) or []:
         http = step.get("http") if isinstance(step, Mapping) else None
         if isinstance(http, Mapping):
             credentials.append(http.get("credential"))
-    return any(
-        isinstance(credential, str) and credential.partition(":")[0] in GRANT_CREDENTIAL_KINDS
-        for credential in credentials
-    )
+    kinds = {str(c).partition(":")[0] for c in credentials if isinstance(c, str)}
+    return kinds & GRANT_CREDENTIAL_KINDS
+
+
+def presents_grant(case: Mapping[str, Any]) -> bool:
+    """Whether ``case`` or one of its http seed steps sends a grant or grant_for credential."""
+    return bool(grant_kinds(case))
 
 
 @contextmanager

@@ -57,6 +57,14 @@ REFUSING_KINDS = frozenset(
     {"none", "invalid", "session_unbound", "agent_run_unbound", "cookie_revoked"}
 )
 SESSION_KINDS = frozenset({"session"})
+# Kinds that carry no grant header. A grant route refuses them, so a refusal-only row sends them.
+GRANTLESS_KINDS = frozenset({"session", "agent_run"})
+# The effective classes that present a grant header: on a refusal-only row only a refusing form
+# may present one.
+GRANT_FORMS = frozenset({"grant", "grant_for", "grant_only"})
+# The header an invalid form's recipe builds as its credential: only a case declaring that form
+# may send it.
+FORM_HEADERS = {"invalid:front_door_forged": "x-gobby-front-door"}
 # The effective class each declared kind's recipe produces on the wire.
 DECLARED_CLASS = {
     "none": "none",
@@ -513,9 +521,12 @@ def _check_headers(
     for name in template:
         if str(name).lower() not in allowed:
             raise _refuse(case, f"the template header {name} is not a listed override")
+    form_header = FORM_HEADERS.get(str(case.get("credential", "none")))
     for name in request.headers:
         lower = name.lower()
         if lower in CLIENT_HEADERS or lower in CREDENTIAL_HEADERS or lower in allowed:
+            continue
+        if lower == form_header:
             continue
         if lower.startswith(SIGNED_PREFIX) or lower in SELECTOR_HEADERS or lower == "content-type":
             continue
@@ -632,7 +643,9 @@ def check_send(
         _grant_status(policy, method, path) == "refusal_only"
     )
     if refusal_only and kind not in REFUSING_KINDS and not admitted:
-        raise _refuse(case, "a refusal-only row admits refusing credentials only")
+        # The grant layer decides these rows: a grantless session or run kind is refused there.
+        if kind not in GRANTLESS_KINDS or effective in GRANT_FORMS:
+            raise _refuse(case, "a refusal-only row admits refusing or grantless credentials only")
     if path in policy.get("mcp_credentials", {}).get("paths", []):
         _check_mcp(request, case, policy, declared)
     route = route_shape(path)
@@ -651,6 +664,13 @@ def check_send(
         _check_tool(policy, server, tool, case)
         if isinstance(arguments, Mapping):
             _check_paths(arguments, run_root, case)
+
+
+def is_activation_pair(method: str, path: str, policy: Mapping[str, Any] | None = None) -> bool:
+    """Whether ``method path`` is a pair of the activation block."""
+    policy = policy if policy is not None else load_policy()
+    pairs = policy.get("routes", {}).get("activation", [])
+    return any(_pair_matches(pair, method.upper(), path) for pair in pairs)
 
 
 def check_activation_liveness(

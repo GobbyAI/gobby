@@ -70,6 +70,7 @@ INVALID_FORMS = frozenset(
 )
 VALUELESS = frozenset({"none", "invalid:bearer_empty"})
 LABEL = re.compile(r"[a-z][a-z0-9_]*")
+URLSAFE_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
 AUTHORIZATION = "Authorization"
 SESSION_HEADER = "X-Gobby-Session-Id"
 # The project header an identity-binding route reads as the caller's project.
@@ -235,6 +236,27 @@ def _grant(context: RecipeContext) -> str:
     return header
 
 
+def _principal_grant(
+    context: RecipeContext, principal: Principal, run: Mapping[str, str], label: str | None
+) -> str:
+    """A grant the principal's own handshake issues, authenticated by its bound run token.
+
+    The daemon binds an agent-run bearer only to a grant issued to that run, so the operator's
+    handshake grant is never presented with it.
+    """
+    from tests.contracts.recorder_v3_support import HandshakeCaller, mint_runtime_grant
+
+    caller = HandshakeCaller(
+        credential=f"agent_run:{label}",
+        headers=run,
+        machine_id=_machine_id(context),
+        project_id=principal.project_id or context.project_id,
+    )
+    header = mint_runtime_grant(context.client, operator=_bearer(context.operator), caller=caller)
+    context.registry.register(header, "runtime_grant")
+    return header
+
+
 def _declared(
     client: httpx.Client, method: str, path: str, credential: str
 ) -> AbstractContextManager[None]:
@@ -386,7 +408,8 @@ def _invalid(
 ) -> dict[str, str]:
     name = f"invalid:{form}"
     if form == "bearer_empty":
-        return {AUTHORIZATION: "Bearer "}
+        # The scheme with no value: HTTP clients refuse a header value with trailing whitespace.
+        return {AUTHORIZATION: "Bearer"}
     if form == "bearer_garbage":
         return _bearer(_owned(context, name))
     if form == "basic":
@@ -448,6 +471,9 @@ def signed_headers(
     payload, _, signature_text = rest.partition(".")
     if f"{version}." != AGENT_PREFIX or not payload or not signature_text:
         raise CredentialError("the run token is not a managed token")
+    # The decoder drops or maps characters outside the URL-safe alphabet, so they are refused here.
+    if URLSAFE_SEGMENT.fullmatch(signature_text) is None:
+        raise CredentialError("the run token's signature segment is not URL-safe base64")
     try:
         signature = base64.urlsafe_b64decode(signature_text + "=" * (-len(signature_text) % 4))
     except (binascii.Error, ValueError) as error:
@@ -537,13 +563,13 @@ def credential_headers(
             **bound,
         }
     if kind == "grant_for":
-        return {
+        run = {
             **_bearer(_run_token(context, principal)),
             RUN_HEADER: principal.run_id or "",
             SESSION_HEADER: principal.session_id,
-            GRANT_HEADER: _grant(context),
             **bound,
         }
+        return {**run, GRANT_HEADER: _principal_grant(context, principal, run, parsed.label)}
     if kind == "tool":
         return {
             **_bearer(_tool_token(context, principal)),

@@ -48,6 +48,8 @@ GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
 # The REST tool route, the one path on which an http seed step may expect a tool failure.
 REST_TOOL_SEED_PREFIX = "/api/mcp/"
 TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded", "debt", "scope"})
+# The one backend case with no front-door twin: a loopback request posing as a remote peer.
+SIMULATED_PEER_TAG = "scope:simulated-peer"
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
@@ -398,14 +400,18 @@ def _check_tags(tags: Any, file_name: str) -> None:
 
 
 def _check_backend_twins(cases: list[dict[str, Any]]) -> None:
-    """Every backend-target case has a front-door twin with its ledger key and request."""
+    """Every backend-target case has a front-door twin with its ledger key and request.
+
+    A case tagged as a simulated peer has none by construction: the front door overwrites the
+    forwarding header it sends.
+    """
     front = [
         (case.get("ledger_key"), json.dumps(case.get("request"), sort_keys=True))
         for case in cases
         if case.get("target", "front_door") != "backend"
     ]
     for case in cases:
-        if case.get("target") != "backend":
+        if case.get("target") != "backend" or SIMULATED_PEER_TAG in case.get("tags", []):
             continue
         pair = (case.get("ledger_key"), json.dumps(case.get("request"), sort_keys=True))
         if pair not in front:
