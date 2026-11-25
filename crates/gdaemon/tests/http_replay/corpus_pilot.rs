@@ -130,6 +130,26 @@ pub fn is_seed_step(step: &Value) -> bool {
     })
 }
 
+/// The REST tool route, the one path on which an `http` seed step may expect a tool failure.
+const REST_TOOL_SEED_PREFIX: &str = "/api/mcp/";
+
+/// Refuse an `http` seed step's `expect` unless it is `tool_failure` on the REST tool route.
+pub fn check_seed_expect(step: &Value) -> Result<(), String> {
+    let Some(expect) = step.get("http").and_then(|http| http.get("expect")) else {
+        return Ok(());
+    };
+    if expect.as_str() != Some("tool_failure") {
+        return Err("a seed step's expect must be 'tool_failure'".to_owned());
+    }
+    let path = step["http"].get("path").and_then(Value::as_str);
+    if !path.is_some_and(|path| path.starts_with(REST_TOOL_SEED_PREFIX)) {
+        return Err(format!(
+            "a seed step's expect applies only under {REST_TOOL_SEED_PREFIX}"
+        ));
+    }
+    Ok(())
+}
+
 /// The case's `target`, `front_door` when the key is omitted.
 pub fn target_of(case: &Value) -> String {
     case.get("target")
