@@ -1,0 +1,576 @@
+"""Harness contracts for what a recorded case sends and what the recorder captures around it.
+
+A send-time secret value replaces its template placeholder and is registered before the request
+leaves. The signed credential asks the run's own daemon for a nonce and signs with the run's
+temporary key. A grant file the daemon writes during a case has its declared secret leaves
+registered before the answer is written or compared. A family recording and a family replay pass
+one provider edge to every group daemon and every case.
+
+No daemon starts here: a scripted transport stands in for the run's daemon, and the family
+driver runs on fakes that keep what they were given. Every comparison that touches a
+run-generated value is computed before its assert, so a failure prints labels and no value.
+"""
+
+from __future__ import annotations
+
+import copy
+import hmac
+import json
+import secrets
+import tempfile
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+
+from gobby.runtime_grants.signed_request import (
+    SIGNED_MAC_HEADER,
+    SIGNED_NONCE_HEADER,
+    SIGNED_PAYLOAD_HEADER,
+    derive_signed_request_key,
+    signed_request_mac,
+    signed_route_operation,
+)
+from gobby.utils import local_token
+from tests.contracts import (
+    corpus_v3,
+    pilot_policy,
+    pilot_replay,
+    pilot_send,
+    pilot_writer,
+    recorder_v3,
+    recorder_v3_isolation,
+)
+from tests.contracts.recorder_v3_credentials import CredentialError, RecipeContext
+from tests.contracts.recorder_v3_redact import (
+    MIN_SECRET_CHARS,
+    SecretRegistry,
+    capture_grant_file,
+    grant_leaf_kind,
+    placeholder,
+)
+from tests.contracts.recorder_v3_seeds import Principal
+
+pytestmark = pytest.mark.unit
+
+ORIGIN = "http://127.0.0.1:47331"
+FAMILY = "pilot_input_probe"
+SECRET_PLACEHOLDER = "@secret_value@"
+SECRET_KIND = "secret_value"
+NONCE_ROUTE = ("POST", "/api/runtime/signed-request/nonce")
+SIGNED_ROUTE = ("GET", "/api/admin/cron/protected-runs")
+GRANT_ROUTE = ("POST", "/api/runtime/probe-issue")
+EXECUTION_ID = "6f0c2a8e-1d4b-4c7a-9e35-0b8d2f6a1c49"
+GRANT_FILE = Path("runtime") / "managed-executions" / EXECUTION_ID / "grant.json"
+HEAD = "1" * 40
+# A case with no seed and no db_delta reads no run database.
+NO_RUN_DATABASE: Any = None
+
+
+def _run_home(tmp_path: Path) -> tuple[Path, str]:
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    operator = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    return home, operator
+
+
+@dataclass
+class _RunDaemon:
+    """The part of a recorder daemon the case sequence reads: its address, home and operator."""
+
+    home: Path
+    operator: str
+    http_url: str = ORIGIN
+    ws_port: int = 0
+    pid: int = 4343
+
+    def operator_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.operator}"}
+
+
+def _scripted_pool(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """Make the recorder's client pool reach ``handler`` instead of a listening daemon."""
+
+    class _Pool:
+        def __init__(self, origin: str, **_: Any) -> None:
+            transport = httpx.MockTransport(handler)
+            self._client = httpx.Client(base_url=origin, transport=transport, trust_env=False)
+
+        def client(self, case: Mapping[str, Any]) -> httpx.Client:
+            return self._client
+
+        def close(self) -> None:
+            self._client.close()
+
+    monkeypatch.setattr(pilot_send, "ClientPool", _Pool)
+
+
+def _template(name: str, method: str, path: str, body: Any = None) -> dict[str, Any]:
+    return {
+        "schema_version": 3,
+        "name": name,
+        "kind": "http",
+        "family": FAMILY,
+        "credential": "operator",
+        "request": {"method": method, "path": path, "query": {}, "headers": {}, "body": body},
+    }
+
+
+def _observe(
+    daemon: _RunDaemon, template: Mapping[str, Any], registry: SecretRegistry, scratch: Path
+) -> dict[str, Any]:
+    case, _tags = recorder_v3.observe_template(
+        NO_RUN_DATABASE,
+        daemon,
+        template,
+        operator=daemon.operator_headers(),
+        scratch=scratch,
+        registry=registry,
+    )
+    return case
+
+
+def _written(case: Mapping[str, Any], registry: SecretRegistry, out: Path) -> str:
+    target = out / f"{case['name']}.json"
+    pilot_writer.write_committed(target, case, registry=registry, scratch_root=out)
+    return target.read_text()
+
+
+# The send-time secret value.
+
+
+def test_secret_value_template_round_trip_sends_a_registered_run_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = SecretRegistry()
+    received: list[str] = []
+    registered_at_send: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        value = str(json.loads(request.content or b"{}").get("value", ""))
+        received.append(value)
+        registered_at_send.append(
+            any(entry.kind == SECRET_KIND and entry.value == value for entry in registry.entries())
+        )
+        return httpx.Response(201, json={"name": "corpus_probe", "echo": value})
+
+    _scripted_pool(monkeypatch, handler)
+    home, operator = _run_home(tmp_path)
+    body = {"name": "corpus_probe", "value": SECRET_PLACEHOLDER}
+    template = _template("pilot_input_probe_secret", "POST", "/api/config/secrets", body)
+    pristine = copy.deepcopy(template)
+    case = _observe(_RunDaemon(home, operator), template, registry, tmp_path / "scratch")
+    written = _written(case, registry, tmp_path / "out")
+    sent = received[0] if len(received) == 1 else SECRET_PLACEHOLDER
+    generated = sent != SECRET_PLACEHOLDER and len(sent) >= MIN_SECRET_CHARS
+    assert generated, "the placeholder is not sent as a run-generated value of the minimum length"
+    registered = registered_at_send == [True]
+    assert registered, "the run value is not registered as secret_value before the request leaves"
+    leaked = sent in written
+    assert not leaked, "the written case holds the run-generated secret value"
+    kept = case["request"]["body"]["value"] == SECRET_PLACEHOLDER and template == pristine
+    assert kept, "the recorded request or the template no longer holds the placeholder"
+    echoed = placeholder(SECRET_KIND) in written
+    assert echoed, "the echoed run value is not the secret_value placeholder in the written case"
+
+
+# The signed credential.
+
+
+def _verifies(request: httpx.Request, key: bytes, issued: Mapping[str, str], run_id: str) -> bool:
+    """Whether the request carries a payload, a daemon-issued nonce and a MAC the daemon accepts."""
+    payload = request.headers.get(SIGNED_PAYLOAD_HEADER, "")
+    nonce = request.headers.get(SIGNED_NONCE_HEADER, "")
+    mac = request.headers.get(SIGNED_MAC_HEADER, "")
+    verified = local_token.verify_managed_payload(payload, key) if payload else None
+    if verified is None or not nonce or issued.get(nonce) != payload:
+        return False
+    claims, signature = verified
+    expected = signed_request_mac(
+        derive_signed_request_key(signature),
+        operation=signed_route_operation(request.method, request.url.path) or "",
+        method=request.method,
+        path=request.url.path,
+        query=tuple(request.url.params.multi_items()),
+        body=request.content,
+        nonce=nonce,
+        encoded_payload=payload,
+    )
+    return hmac.compare_digest(expected, mac) and claims.agent_run_id == run_id
+
+
+@dataclass
+class _SignedDaemon:
+    """Issues nonces bound to a payload and verifies signed requests as the daemon does."""
+
+    key: bytes
+    run_id: str
+    issued: dict[str, str] = field(default_factory=dict)
+    verdicts: list[bool] = field(default_factory=list)
+    macs: list[str] = field(default_factory=list)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        route = (request.method, request.url.path)
+        if route == NONCE_ROUTE:
+            payload = str(json.loads(request.content or b"{}").get("payload", ""))
+            nonce = secrets.token_urlsafe(32)
+            self.issued[nonce] = payload
+            return httpx.Response(200, json={"nonce": nonce})
+        if route == SIGNED_ROUTE:
+            self.verdicts.append(_verifies(request, self.key, self.issued, self.run_id))
+            self.macs.append(request.headers.get(SIGNED_MAC_HEADER, ""))
+            return httpx.Response(200, json={"protected_runs": []})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+
+def test_signed_credential_is_signed_with_a_daemon_nonce_and_the_run_key(tmp_path: Path) -> None:
+    home, operator = _run_home(tmp_path)
+    key = local_token.read_managed_signing_key(home / "bootstrap.yaml")
+    assert key, "the run home holds no managed signing key"
+    run_id, project_id = str(uuid.uuid4()), str(uuid.uuid4())
+    seat = Principal("seat", "agent_run", str(uuid.uuid4()), "#1", run_id, project_id)
+    daemon = _SignedDaemon(key=key, run_id=run_id)
+    registry = SecretRegistry()
+    with httpx.Client(
+        base_url=ORIGIN, transport=httpx.MockTransport(daemon.handle), trust_env=False
+    ) as client:
+        context = RecipeContext(
+            run_home=home,
+            client=client,
+            operator=operator,
+            registry=registry,
+            principals={"seat": seat},
+            project_id=project_id,
+        )
+        method, path = SIGNED_ROUTE
+        case = {
+            **_template("pilot_input_probe_signed", method, path),
+            "credential": "signed:seat",
+        }
+        refusal: str | None = None
+        try:
+            recorder_v3._send(
+                "http",
+                case,
+                client,
+                SimpleNamespace(home=home),
+                operator={"Authorization": f"Bearer {operator}"},
+                scratch=tmp_path / "scratch",
+                context=context,
+            )
+        except CredentialError as error:
+            refusal = type(error).__name__
+    assert refusal is None, f"the signed recipe refuses to build its headers: {refusal}"
+    verified = daemon.verdicts == [True]
+    assert verified, "the daemon does not accept the signed request the recorder sent"
+    values = {entry.value for entry in registry.entries()}
+    nonce_registered = bool(daemon.issued) and set(daemon.issued) <= values
+    assert nonce_registered, "the daemon-issued nonce is not registered"
+    mac_registered = bool(daemon.macs) and set(daemon.macs) <= values
+    assert mac_registered, "the MAC the recipe built is not registered"
+
+
+# The grant file a case's daemon writes.
+
+
+def _leaves() -> list[str]:
+    return [str(leaf) for leaf in pilot_policy.load_policy()["GRANT_FILE_SECRET_LEAVES"]]
+
+
+def _grant_writer(
+    home: Path, written: list[dict[str, str]]
+) -> Callable[[httpx.Request], httpx.Response]:
+    """A daemon that writes a fresh grant file on each request and echoes three of its secrets."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        values = {
+            "managed_api_token": secrets.token_hex(32),
+            "signature": secrets.token_hex(32),
+            "postgres_password": secrets.token_hex(16),
+        }
+        grant = {
+            "managed_api_token": values["managed_api_token"],
+            "signature": values["signature"],
+            "payload_checksum": secrets.token_hex(32),
+            "capabilities": {
+                "postgres": {
+                    "dsn": f"postgresql://role_probe:{values['postgres_password']}@127.0.0.1/run",
+                    "mode": "rw",
+                    "host": "127.0.0.1",
+                }
+            },
+        }
+        path = home / GRANT_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(grant))
+        written.append(values)
+        echoed = {f"echo_{label}": value for label, value in values.items()}
+        return httpx.Response(200, json={"issued": True, **echoed})
+
+    return handler
+
+
+def test_grant_file_leaves_do_not_appear_in_a_written_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, operator = _run_home(tmp_path)
+    written: list[dict[str, str]] = []
+    _scripted_pool(monkeypatch, _grant_writer(home, written))
+    registry = SecretRegistry()
+    method, path = GRANT_ROUTE
+    template = _template("pilot_input_probe_grant", method, path, {"probe": True})
+    case = _observe(_RunDaemon(home, operator), template, registry, tmp_path / "scratch")
+    text = _written(case, registry, tmp_path / "out")
+    values = written[0] if len(written) == 1 else {}
+    leaked = sorted(label for label, value in values.items() if value in text)
+    clean = bool(values) and not leaked
+    assert clean, f"grant file leaves appear in the written case: {leaked}"
+    token_kind = grant_leaf_kind("managed_api_token")
+    placed = placeholder(token_kind) in text
+    assert placed, f"the echoed grant token is not the {token_kind} placeholder"
+
+
+def _fake_run(monkeypatch: pytest.MonkeyPatch, daemon: Any, edges: list[Any]) -> None:
+    """Replace the run database and the isolated daemon; keep the edge each daemon was given."""
+
+    @contextmanager
+    def fake_database() -> Iterator[Any]:
+        yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
+
+    @contextmanager
+    def fake_daemon(run: object, *, run_root: Path, **options: Any) -> Iterator[Any]:
+        edges.append(options.get("edge"))
+        yield daemon
+
+    monkeypatch.setattr(recorder_v3, "open_run_database", fake_database)
+    monkeypatch.setattr(recorder_v3_isolation, "isolated_recorder_daemon", fake_daemon)
+    monkeypatch.setattr(pilot_replay, "_seed_registry", lambda registry, daemon, run: None)
+
+
+def test_grant_file_leaves_are_registered_before_a_replay_compares(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, operator = _run_home(tmp_path)
+    written: list[dict[str, str]] = []
+    _scripted_pool(monkeypatch, _grant_writer(home, written))
+    daemon = _RunDaemon(home, operator)
+    method, path = GRANT_ROUTE
+    template = _template("pilot_input_probe_grant_replay", method, path, {"probe": True})
+    recording = SecretRegistry()
+    case = _observe(daemon, template, recording, tmp_path / "scratch")
+    capture_grant_file(recording, home / GRANT_FILE, leaves=_leaves())
+    committed = {**case, "response": recording.redact(case["response"])}
+    _fake_run(monkeypatch, daemon, [])
+    group = pilot_replay.GroupDaemon(FAMILY, FAMILY, {"startup": {}}, tmp_path / "group")
+    refusal: str | None = None
+    try:
+        pilot_replay.replay_case(committed, daemon=group)
+    except pilot_replay.ReplayMismatchError as error:
+        refusal = type(error).__name__
+    finally:
+        group.close()
+    fresh = len(written) == 2 and written[0] != written[1]
+    assert fresh, "the scripted daemon did not write a fresh grant file for the replay"
+    assert refusal is None, f"the replay does not register the fresh grant file leaves: {refusal}"
+
+
+# The provider edge in family mode.
+
+
+@dataclass
+class _Edge:
+    """A provider edge that counts its lifecycle; it serves no host."""
+
+    root: Path
+    started: int = 0
+    stopped: int = 0
+
+    def start(self) -> None:
+        self.started += 1
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+    def clear(self) -> None:
+        return None
+
+    def hits(self) -> list[dict[str, Any]]:
+        return []
+
+
+def _edge_factory(created: list[_Edge]) -> Callable[[Path], _Edge]:
+    def build(root: Path) -> _Edge:
+        edge = _Edge(root)
+        created.append(edge)
+        return edge
+
+    return build
+
+
+FIRST, SECOND = (f"{FAMILY}_{part}" for part in ("first", "second"))
+MANIFEST: dict[str, Any] = {
+    "schema_version": 3,
+    "cases": [f"{FIRST}.json", f"{SECOND}.json"],
+    "families": {FAMILY: {"parity": "proxy", "origin": "python"}},
+    "shared_families": [FAMILY],
+    "groups": {FAMILY: {"second": {}}},
+}
+
+
+def _probe_templates() -> list[dict[str, Any]]:
+    first = _template(FIRST, "GET", "/api/auth/status")
+    second = {**_template(SECOND, "GET", "/api/auth/status"), "group": "second"}
+    return [first, second]
+
+
+def _write_corpus(root: Path) -> Path:
+    (root / "templates").mkdir(parents=True)
+    for template in _probe_templates():
+        (root / "templates" / f"{template['name']}.json").write_text(json.dumps(template))
+    (root / "manifest.json").write_text(json.dumps(MANIFEST))
+    return root
+
+
+def test_family_recorder_passes_its_edge_to_each_group_daemon_and_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edge = _Edge(tmp_path / "edge")
+    daemons: list[Any] = []
+    cases: list[Any] = []
+    _fake_run(monkeypatch, _RunDaemon(tmp_path / "home", "unused"), daemons)
+
+    @contextmanager
+    def no_audit(home: Path, log: Path) -> Iterator[None]:
+        yield None
+
+    def fake_record(
+        run: object, daemon: object, template: Mapping[str, Any], **options: Any
+    ) -> Any:
+        cases.append(options.get("edge"))
+        return dict(template)
+
+    monkeypatch.setattr(recorder_v3_isolation, "observed_writes", no_audit)
+    monkeypatch.setattr(recorder_v3, "record_template", fake_record)
+    monkeypatch.setattr(pilot_replay, "_recording_head", lambda: HEAD)
+    pilot_replay.record_family(
+        FAMILY,
+        corpus_dir=_write_corpus(tmp_path / "corpus"),
+        scratch=tmp_path / "scratch",
+        real_home=tmp_path / "home",
+        edge=edge,
+    )
+    to_daemons = daemons == [edge, edge]
+    assert to_daemons, "a group daemon of the family recording is started without the edge"
+    to_cases = cases == [edge, edge]
+    assert to_cases, "a case of the family recording is recorded without the edge"
+
+
+def test_family_writer_forwards_its_edge_to_the_family_recorder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edge = _Edge(tmp_path / "edge")
+    given: list[Any] = []
+
+    def fake(family: str, **options: Any) -> pilot_replay.FamilyRecording:
+        given.append(options.get("edge"))
+        return pilot_replay.FamilyRecording()
+
+    monkeypatch.setattr(pilot_replay, "record_family", fake)
+    pilot_replay.record_family_to(
+        FAMILY,
+        out=tmp_path / "out",
+        corpus_dir=tmp_path / "corpus",
+        scratch=tmp_path / "scratch",
+        edge=edge,
+    )
+    forwarded = given == [edge]
+    assert forwarded, "the family writer does not pass its edge to the family recorder"
+
+
+def test_family_mode_records_through_a_started_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[_Edge] = []
+    live: list[bool] = []
+
+    def fake(family: str, **options: Any) -> pilot_replay.FamilyRecording:
+        edge = options.get("edge")
+        live.append(isinstance(edge, _Edge) and edge.started == 1 and edge.stopped == 0)
+        return pilot_replay.FamilyRecording()
+
+    monkeypatch.setattr(recorder_v3, "FakeEdge", _edge_factory(created))
+    monkeypatch.setattr(pilot_replay, "record_family_to", fake)
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **_: str(tmp_path / "scratch"))
+    assert recorder_v3.main(["--family", FAMILY, "--out", str(tmp_path / "out")]) == 0
+    started = live == [True]
+    assert started, "family mode does not record through a started provider edge"
+    stopped = len(created) == 1 and created[0].stopped == 1
+    assert stopped, "family mode does not stop the provider edge it started"
+
+
+def test_group_daemon_passes_its_edge_to_the_daemon_and_each_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edge = _Edge(tmp_path / "edge")
+    daemons: list[Any] = []
+    cases: list[Any] = []
+    _fake_run(monkeypatch, _RunDaemon(tmp_path / "home", "unused"), daemons)
+
+    def fake_observe(
+        run: object, daemon: object, case: Mapping[str, Any], **options: Any
+    ) -> tuple[dict[str, Any], tuple[str, ...]]:
+        cases.append(options.get("edge"))
+        return dict(case), ()
+
+    monkeypatch.setattr(recorder_v3, "observe_template", fake_observe)
+    group = pilot_replay.GroupDaemon(FAMILY, FAMILY, MANIFEST, tmp_path / "group", edge=edge)
+    try:
+        group.run_case(_probe_templates()[0])
+    finally:
+        group.close()
+    to_daemon = daemons == [edge]
+    assert to_daemon, "the replay group daemon is started without its edge"
+    to_case = cases == [edge]
+    assert to_case, "a replayed case runs without the group daemon's edge"
+
+
+def test_replay_groups_start_one_edge_for_every_group_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[_Edge] = []
+    given: list[Any] = []
+
+    class _Group:
+        def __init__(
+            self,
+            group: str,
+            family: str,
+            manifest: Mapping[str, Any],
+            run_root: Path,
+            **options: Any,
+        ) -> None:
+            given.append(options.get("edge"))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(pilot_replay, "FakeEdge", _edge_factory(created))
+    monkeypatch.setattr(pilot_replay, "GroupDaemon", _Group)
+    monkeypatch.setattr(corpus_v3, "load_manifest", lambda directory: MANIFEST)
+    groups = pilot_replay.ReplayGroups((FAMILY,), scratch=tmp_path / "replay")
+    for template in _probe_templates():
+        groups.daemon_for(template)
+    groups.close()
+    one_edge = len(created) == 1 and given == [created[0], created[0]]
+    assert one_edge, "the replay groups do not give one provider edge to every group daemon"
+    lifecycle = created[0].started == 1 and created[0].stopped == 1
+    assert lifecycle, "the replay groups do not start the edge once and stop it at close"

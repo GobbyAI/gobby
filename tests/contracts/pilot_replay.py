@@ -19,12 +19,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from tests.contracts import pilot_large_body
+from tests.contracts import pilot_large_body, pilot_policy
+from tests.contracts.comms.fake_edge import FakeEdge as FakeEdge
 from tests.contracts.normalizers_v3 import Window
-from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets
+from tests.contracts.recorder_v3_redact import (
+    SecretRegistry,
+    capture_grant_files,
+    capture_response_secrets,
+)
 
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
+    from tests.contracts.recorder_v3_support import ProviderEdgeLog
 
 MCP_LOG_NAME = "mcp.log"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -222,6 +228,10 @@ def _route(case: Mapping[str, Any]) -> str:
     return f"POST /api/mcp/{invocation.get('server')}/tools/{invocation.get('tool')}"
 
 
+def _grant_file_leaves() -> list[str]:
+    return [str(leaf) for leaf in pilot_policy.load_policy()["GRANT_FILE_SECRET_LEAVES"]]
+
+
 def collect_redact_normalize(
     case: Mapping[str, Any],
     *,
@@ -271,6 +281,9 @@ def collect_redact_normalize(
     else:
         raw = daemon.send(case)
     window = Window(start=started, end=datetime.now(UTC))
+    # A grant file the send made or rewrote holds secrets the answer may echo; its declared
+    # leaves are registered before anything is redacted, compared or written.
+    capture_grant_files(daemon.registry, daemon.run_home, leaves=_grant_file_leaves())
     # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
     raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
     capture_response_secrets(
@@ -409,11 +422,12 @@ def record_family(
     real_home: Path | None = None,
     hooks: RecordHooks | None = None,
     cases: Sequence[str] | None = None,
+    edge: ProviderEdgeLog | None = None,
 ) -> FamilyRecording:
     """Record every template of one family, group by group, in manifest or reverse order.
 
     With ``cases`` only the named cases are recorded, and no daemon starts for a group none of
-    whose cases is named.
+    whose cases is named. ``edge`` is the provider edge the group daemons route through.
 
     The roles each case newly records in the run database must match the role issuer block.
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
@@ -439,7 +453,10 @@ def record_family(
         with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
             with recorder_v3.open_run_database() as run:
                 with recorder_v3_isolation.isolated_recorder_daemon(
-                    run, run_root=run_root, startup=group_startup(group, family, manifest)
+                    run,
+                    run_root=run_root,
+                    startup=group_startup(group, family, manifest),
+                    edge=edge,
                 ) as daemon:
                     assert daemon is not None
                     registry = SecretRegistry()
@@ -454,6 +471,7 @@ def record_family(
                             templates[name],
                             operator=daemon.operator_headers(),
                             scratch=scratch,
+                            edge=edge,
                             registry=registry,
                             role_issuers=issuers,
                         )
@@ -484,6 +502,7 @@ def record_family_to(
     scratch: Path,
     reverse: bool = False,
     cases: Sequence[str] | None = None,
+    edge: ProviderEdgeLog | None = None,
 ) -> FamilyRecording:
     """Record one family and write each case into ``out`` through the one writer.
 
@@ -508,6 +527,7 @@ def record_family_to(
         reverse=reverse,
         hooks=RecordHooks(on_started=started, on_case=write),
         cases=cases,
+        edge=edge,
     )
 
 
@@ -543,7 +563,15 @@ class GroupDaemon:
     one pipeline around its send, and returns the response and the recorded deltas it observed.
     """
 
-    def __init__(self, group: str, family: str, manifest: Mapping[str, Any], run_root: Path):
+    def __init__(
+        self,
+        group: str,
+        family: str,
+        manifest: Mapping[str, Any],
+        run_root: Path,
+        *,
+        edge: ProviderEdgeLog | None = None,
+    ):
         from contextlib import ExitStack
 
         from tests.contracts import recorder_v3, recorder_v3_isolation
@@ -551,11 +579,12 @@ class GroupDaemon:
         self._stack = ExitStack()
         self.startup = group_startup(group, family, manifest)
         self.scratch = run_root
+        self.edge = edge
         try:
             self.run = self._stack.enter_context(recorder_v3.open_run_database())
             daemon = self._stack.enter_context(
                 recorder_v3_isolation.isolated_recorder_daemon(
-                    self.run, run_root=run_root, startup=self.startup
+                    self.run, run_root=run_root, startup=self.startup, edge=edge
                 )
             )
             assert daemon is not None
@@ -586,6 +615,7 @@ class GroupDaemon:
             case,
             operator=self.daemon.operator_headers(),
             scratch=self.scratch,
+            edge=self.edge,
             registry=self.registry,
             after_pass_observation=after_pass_observation,
             response_secret_fields=response_secret_fields,
@@ -607,13 +637,24 @@ class ReplayGroups:
     """A module-scoped cache of group daemons for one replay target.
 
     The first case of a daemon group starts that group's run database and daemon from
-    ``group_startup``; ``close`` stops every daemon it started.
+    ``group_startup``; ``close`` stops every daemon it started. One provider edge, started with
+    the first daemon, serves every group daemon and is stopped after the last one.
     """
 
     def __init__(self, families: Sequence[str], *, scratch: Path) -> None:
         self.families = tuple(families)
         self.scratch = scratch
         self._daemons: dict[str, GroupDaemon] = {}
+        self._edge: FakeEdge | None = None
+
+    def _started_edge(self) -> FakeEdge:
+        if self._edge is None:
+            root = self.scratch / "edge"
+            root.mkdir(parents=True, exist_ok=True)
+            edge = FakeEdge(root)
+            edge.start()
+            self._edge = edge
+        return self._edge
 
     def daemon_for(self, case: Mapping[str, Any]) -> CaseDaemon:
         """The running daemon of the case's group, started on first use."""
@@ -627,12 +668,17 @@ class ReplayGroups:
         daemon = self._daemons.get(group)
         if daemon is None:
             run_root = self.scratch / f"group-{len(self._daemons)}"
-            daemon = GroupDaemon(group, family, manifest, run_root)
+            daemon = GroupDaemon(group, family, manifest, run_root, edge=self._started_edge())
             self._daemons[group] = daemon
         return daemon
 
     def close(self) -> None:
-        """Stop every group daemon this cache started."""
+        """Stop every group daemon this cache started, then the provider edge."""
         daemons, self._daemons = list(self._daemons.values()), {}
-        for daemon in daemons:
-            daemon.close()
+        edge, self._edge = self._edge, None
+        try:
+            for daemon in daemons:
+                daemon.close()
+        finally:
+            if edge is not None:
+                edge.stop()

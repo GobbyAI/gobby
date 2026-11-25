@@ -21,6 +21,12 @@ from typing import Any
 
 import httpx
 
+from gobby.runtime_grants.signed_request import NONCE_PATH as SIGNED_NONCE_PATH
+from gobby.runtime_grants.signed_request import (
+    derive_signed_request_key,
+    signed_request_mac,
+    signed_route_operation,
+)
 from gobby.utils import local_token
 from gobby.utils.break_glass import break_glass_path
 from tests.contracts.recorder_v3_redact import SecretRegistry
@@ -336,8 +342,73 @@ def _invalid(context: RecipeContext, form: str) -> dict[str, str]:
     return dict(zip(SIGNED_HEADERS, values, strict=True))
 
 
-def credential_headers(credential: str, *, context: RecipeContext) -> dict[str, str]:
-    """The headers the credential's recipe sends; built values are registered as they are made."""
+def signed_headers(
+    context: RecipeContext,
+    principal: Principal,
+    request: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """A seat's signed request: a nonce the run's daemon issues and a MAC under the run's key.
+
+    The payload and signature come from the principal's run token, minted with the run home's
+    managed signing key. The nonce is asked of the run's own daemon on the recipe's client, as
+    the seat asks it, and the MAC covers the method, path, query and body bytes the case sends.
+    No bearer is sent. The nonce and the MAC are registered when they are made.
+    """
+    if request is None:
+        raise CredentialError("the signed recipe needs the request it signs")
+    method = str(request.get("method", "GET")).upper()
+    built = context.client.build_request(
+        method,
+        str(request.get("path", "")),
+        params=request.get("query") or {},
+        json=request.get("body"),
+    )
+    path = built.url.path
+    operation = signed_route_operation(method, path)
+    if operation is None:
+        raise CredentialError(f"{method} {path} is not a signed route")
+    if not principal.run_id:
+        raise CredentialError(f"principal {principal.label!r} has no agent run to sign for")
+    version, _, rest = _run_token(context, principal).partition(".")
+    payload, _, signature_text = rest.partition(".")
+    if f"{version}." != AGENT_PREFIX or not payload or not signature_text:
+        raise CredentialError("the run token is not a managed token")
+    signature = base64.urlsafe_b64decode(signature_text + "=" * (-len(signature_text) % 4))
+    client = context.client
+    with _declared(client, "POST", SIGNED_NONCE_PATH, "none"):
+        answer = client.post(SIGNED_NONCE_PATH, json={"payload": payload})
+    nonce = answer.json().get("nonce") if answer.status_code == 200 else None
+    if not isinstance(nonce, str) or not nonce:
+        raise CredentialError(f"the signed-request nonce answered HTTP {answer.status_code}")
+    context.registry.register(nonce, "signed_nonce")
+    mac = signed_request_mac(
+        derive_signed_request_key(signature),
+        operation=operation,
+        method=method,
+        path=path,
+        query=tuple(built.url.params.multi_items()),
+        body=built.read(),
+        nonce=nonce,
+        encoded_payload=payload,
+    )
+    context.registry.register(mac, "signed_mac")
+    return {
+        **dict(zip(SIGNED_HEADERS, (payload, nonce, mac), strict=True)),
+        SESSION_HEADER: principal.session_id,
+        CALLER_PROJECT_HEADER: principal.project_id or context.project_id,
+    }
+
+
+def credential_headers(
+    credential: str,
+    *,
+    context: RecipeContext,
+    request: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """The headers the credential's recipe sends; built values are registered as they are made.
+
+    ``request`` is the case request a recipe signs: its method, path, query and body.
+    """
     parsed = parse_credential(credential)
     kind = parsed.kind
     if kind == "none":
@@ -396,13 +467,19 @@ def credential_headers(credential: str, *, context: RecipeContext) -> dict[str, 
         }
     if kind == "maintenance":
         return _bearer(_maintenance_token(context, principal))
+    if kind == "signed":
+        return signed_headers(context, principal, request)
     raise CredentialError(f"the {kind} recipe mints through the daemon and is not built here")
 
 
 def case_send_headers(case: Mapping[str, Any], *, context: RecipeContext) -> dict[str, str]:
     """The headers a case sends: its recipe's headers, then its template headers."""
-    headers = credential_headers(str(case.get("credential", "none")), context=context)
     request = case.get("request")
+    headers = credential_headers(
+        str(case.get("credential", "none")),
+        context=context,
+        request=request if isinstance(request, Mapping) else None,
+    )
     if isinstance(request, Mapping):
         headers.update(request.get("headers") or {})
     return headers

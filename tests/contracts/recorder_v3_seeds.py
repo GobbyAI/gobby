@@ -78,12 +78,15 @@ class SeededCase:
     """What a case's seeds produced: its project, its checkout and its principals by label.
 
     ``projects`` holds the further projects a case seeds under an alias (``{"as": <alias>}``).
+    ``secret_value`` is the value the case's ``@secret_value@`` placeholders send, generated
+    for the run and registered before anything is sent.
     """
 
     project_id: str | None = None
     checkout: Path | None = None
     principals: Mapping[str, Principal] = field(default_factory=dict)
     projects: Mapping[str, str] = field(default_factory=dict)
+    secret_value: str | None = field(default=None, repr=False)
 
 
 def case_project_id(case_name: str) -> str:
@@ -317,16 +320,24 @@ def _seed_principal(
     )
 
 
-_PLACEHOLDER = re.compile(r"@(run_id|session_id):([a-z][a-z0-9_]*)@|@fail_once_key@|@checkout@")
+SECRET_VALUE_PLACEHOLDER = "@secret_value@"
+_PLACEHOLDER = re.compile(
+    r"@(run_id|session_id):([a-z][a-z0-9_]*)@|@fail_once_key@|@checkout@|@secret_value@"
+)
 
 
 def resolve_placeholders(value: Any, *, seeded: SeededCase, case_name: str) -> Any:
-    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@fail_once_key@`` and
-    ``@checkout@`` (the case's seeded checkout) in a copy."""
+    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@fail_once_key@``,
+    ``@checkout@`` (the case's seeded checkout) and ``@secret_value@`` (the case's run-generated
+    secret value) in a copy."""
 
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":
             return case_name
+        if match.group(0) == SECRET_VALUE_PLACEHOLDER:
+            if seeded.secret_value is None:
+                raise SeedError(f"{case_name}: @secret_value@ has no run-generated value")
+            return seeded.secret_value
         if match.group(0) == "@checkout@":
             if seeded.checkout is None:
                 raise SeedError(f"{case_name}: @checkout@ needs a project seed for its checkout")
