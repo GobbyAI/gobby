@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_remove_label_not_found",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-tasks:remove_label",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "remove_label",
+    "arguments": {
+      "task_id": "#9090",
+      "label": "synthetic-label"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "error": "Task #9090 not found in project",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

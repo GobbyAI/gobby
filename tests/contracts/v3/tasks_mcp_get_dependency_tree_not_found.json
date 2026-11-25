@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_get_dependency_tree_not_found",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-tasks:get_dependency_tree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_dependency_tree",
+    "arguments": {
+      "task_id": "#9090"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "error": "Invalid task_id: Task #9090 not found in project",
+    "success": false
+  },
+  "mask": []
+}

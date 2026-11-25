@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_search_tasks_bad_query",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "ledger_key": "MCP gobby-tasks:search_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "search_tasks",
+    "arguments": {"query": "   "}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}}
+  ],
+  "mask": []
+}

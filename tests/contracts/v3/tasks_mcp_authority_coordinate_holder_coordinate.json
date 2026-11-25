@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_coordinate_holder_coordinate",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:coordinator",
+  "tags": [
+    "head:636dfbe853ecc458ec8a9fc6526540dda481e738"
+  ],
+  "ledger_key": "MCP gobby-tasks:list_attestations",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "list_attestations",
+    "arguments": {
+      "task_id": "tasks_mcp_authority_coordinate_holder_coordinate-peer#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "coordinator",
+        "agent": "synthetic-coordinator"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "resident",
+        "agent": "synthetic-plain",
+        "project": "peer"
+      }
+    },
+    {
+      "sql": "tasks_mcp_authority_coordinate_holder_coordinate.sql"
+    }
+  ],
+  "response": {
+    "error": "task evidence access requires a session in the task project",
+    "success": false
+  },
+  "mask": []
+}

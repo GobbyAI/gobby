@@ -1,0 +1,105 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_coordinator_release_foreign",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:coordinator",
+  "tags": [
+    "head:83c5caf6a30b9f889070e0c98d01e77efcb87b42"
+  ],
+  "ledger_key": "MCP gobby-tasks:release_task_claim",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "release_task_claim",
+    "arguments": {
+      "task_id": "#1",
+      "holder_session_ref": "#2",
+      "reason": "Synthetic foreign release"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "coordinator",
+        "agent": "synthetic-coordinator"
+      }
+    },
+    {
+      "sql": "tasks_mcp_authority_coordinator_release_foreign.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be601",
+      "released_from_session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be6f1",
+      "released_by_session_id": "@uuid:1@",
+      "reason": "Synthetic foreign release",
+      "event_id": 914001
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "claimed_by_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be601"
+            },
+            "column": "claimed_by_session_id",
+            "before": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be6f1",
+            "after": null
+          },
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3be601"
+            },
+            "column": "state_bucket",
+            "before": "in_progress",
+            "after": "open"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/result/released_by_session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

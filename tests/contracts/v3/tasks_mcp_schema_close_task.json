@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_close_task",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "close_task",
+      "project_id": "4597cd67-e766-5ca6-a8ff-2448a838157b"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"close_task\",\n    \"description\": \"Close a task when its active definition's selected task_close rules allow it. Rules evaluate authenticated attestations and task facts. commit_sha optionally links a commit atomically with closure. preview=true evaluates the same policy without changing task state and returns policy and snapshot revisions.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference (#N, path, or UUID).\"\n        },\n        \"reason\": {\n          \"type\": \"string\",\n          \"minLength\": 1,\n          \"maxLength\": 120,\n          \"default\": \"done\"\n        },\n        \"changes_summary\": {\n          \"type\": \"string\"\n        },\n        \"superseded_by\": {\n          \"type\": \"string\",\n          \"minLength\": 1,\n          \"description\": \"Optional related task ref or commit SHA, exposed to closure policy.\"\n        },\n        \"commit_sha\": {\n          \"type\": \"string\",\n          \"minLength\": 1\n        },\n        \"project_path\": {\n          \"type\": \"string\"\n        },\n        \"preview\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"expected_closure_revision\": {\n          \"type\": \"string\",\n          \"description\": \"Require this snapshot_revision from an earlier preview.\"\n        },\n        \"response_detail\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"concise\",\n            \"diagnostic\"\n          ],\n          \"default\": \"concise\"\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ],\n      \"additionalProperties\": false\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "close_task",
+          "description": "Close a task when its active definition's selected task_close rules allow it. Rules evaluate authenticated attestations and task facts. commit_sha optionally links a commit atomically with closure. preview=true evaluates the same policy without changing task state and returns policy and snapshot revisions.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference (#N, path, or UUID)."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "default": "done"
+              },
+              "changes_summary": {
+                "type": "string"
+              },
+              "superseded_by": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional related task ref or commit SHA, exposed to closure policy."
+              },
+              "commit_sha": {
+                "type": "string",
+                "minLength": 1
+              },
+              "project_path": {
+                "type": "string"
+              },
+              "preview": {
+                "type": "boolean",
+                "default": false
+              },
+              "expected_closure_revision": {
+                "type": "string",
+                "description": "Require this snapshot_revision from an earlier preview."
+              },
+              "response_detail": {
+                "type": "string",
+                "enum": [
+                  "concise",
+                  "diagnostic"
+                ],
+                "default": "concise"
+              }
+            },
+            "required": [
+              "task_id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

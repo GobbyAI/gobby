@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_owner_update",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:owner",
+  "ledger_key": "MCP gobby-tasks:update_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "update_task",
+    "arguments": {"task_id": "#1", "labels": ["synthetic-owner-label"]}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "owner", "agent": "synthetic-worker"}},
+    {"sql": "tasks_mcp_authority_owner_update.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "labels"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

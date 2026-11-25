@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_release_task_claim",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "release_task_claim",
+      "project_id": "b213c903-1c46-51fc-bc1c-5bd96f473b48"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"release_task_claim\",\n    \"description\": \"Authorized coordinator or holder: release a named seat's claim on an open task. Refuses uncommitted task-attributed files, records the actor and reason, and preserves unrelated task bindings.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\"\n        },\n        \"holder_session_ref\": {\n          \"type\": \"string\"\n        },\n        \"reason\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"holder_session_ref\",\n        \"reason\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "release_task_claim",
+          "description": "Authorized coordinator or holder: release a named seat's claim on an open task. Refuses uncommitted task-attributed files, records the actor and reason, and preserves unrelated task bindings.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "holder_session_ref": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "task_id",
+              "holder_session_ref",
+              "reason"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

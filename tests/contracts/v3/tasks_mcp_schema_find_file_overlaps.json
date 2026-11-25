@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_find_file_overlaps",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "find_file_overlaps",
+      "project_id": "4641acd0-34a9-5ea3-bc51-0ee5d8517d6f"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"find_file_overlaps\",\n    \"description\": \"Detect file contention between tasks. Returns pairs of tasks that share affected files.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_ids\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\"\n          },\n          \"description\": \"List of task references to check for overlaps\"\n        }\n      },\n      \"required\": [\n        \"task_ids\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "find_file_overlaps",
+          "description": "Detect file contention between tasks. Returns pairs of tasks that share affected files.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "List of task references to check for overlaps"
+              }
+            },
+            "required": [
+              "task_ids"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

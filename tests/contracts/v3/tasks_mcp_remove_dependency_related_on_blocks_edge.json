@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_remove_dependency_related_on_blocks_edge",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:5d1d8fd166dce6df75d6d8c84ac66bc26eef7ce2"
+  ],
+  "ledger_key": "MCP gobby-tasks:remove_dependency",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "remove_dependency",
+    "arguments": {
+      "task_id": "#2",
+      "depends_on": "#1",
+      "dep_type": "related"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_remove_dependency_related_on_blocks_edge.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'dep_type'. Valid parameters: ['task_id', 'depends_on']\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'dep_type'. Valid parameters: ['task_id', 'depends_on']"
+    ],
+    "server_name": "gobby-tasks",
+    "tool_name": "remove_dependency",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "description": "The dependent task: #N, N (seq_num), path (1.2.3), or UUID"
+        },
+        "depends_on": {
+          "type": "string",
+          "description": "The blocker task to unlink: #N, N (seq_num), path (1.2.3), or UUID"
+        }
+      },
+      "required": [
+        "task_id",
+        "depends_on"
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

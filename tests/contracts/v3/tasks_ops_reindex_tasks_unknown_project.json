@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_reindex_tasks_unknown_project",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:reindex_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "reindex_tasks",
+    "arguments": {
+      "project": "synthetic-missing-project"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "error": "Project not found: synthetic-missing-project",
+    "success": false
+  },
+  "mask": []
+}

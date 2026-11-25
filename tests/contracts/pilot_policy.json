@@ -1225,7 +1225,8 @@
     "X-Gobby-Managed-Execution-Id",
     "X-Gobby-Terminal-Context",
     "X-Gobby-Project-Id",
-    "X-Forwarded-For"
+    "X-Forwarded-For",
+    "X-Gobby-Envelope-Id"
   ],
   "mcp_credentials": {
     "paths": [
@@ -1270,10 +1271,75 @@
       "route": "POST /api/runtime/handshake/challenge",
       "pointer": "/body/proof",
       "kind": "challenge_proof"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/signature",
+      "kind": "grant_signature"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/payload_checksum",
+      "kind": "grant_payload_checksum"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/capabilities/postgres/dsn#password",
+      "kind": "grant_capabilities_postgres_dsn_password"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/capabilities/falkordb/password",
+      "kind": "grant_capabilities_falkordb_password"
+    },
+    {
+      "route": "POST /api/runtime/handshake",
+      "pointer": "/body/grant/capabilities/qdrant/api_key",
+      "kind": "grant_capabilities_qdrant_api_key"
+    },
+    {
+      "route": "*",
+      "key": "managed_api_token",
+      "kind": "managed_api_token"
+    },
+    {
+      "route": "*",
+      "key": "managed_signing_key",
+      "kind": "managed_signing_key"
+    },
+    {
+      "route": "*",
+      "key": "grant_signing_secret",
+      "kind": "grant_signing_secret"
+    },
+    {
+      "route": "POST /api/pipelines/run",
+      "pointer": "/body/token",
+      "kind": "pipeline_token"
+    },
+    {
+      "route": "POST /api/pipelines/approve/{token}",
+      "pointer": "/body/token",
+      "kind": "pipeline_token"
+    },
+    {
+      "route": "POST /api/auth/keys",
+      "pointer": "/body/key",
+      "kind": "api_key"
+    },
+    {
+      "route": "POST /api/auth/keys/bootstrap",
+      "pointer": "/body/key",
+      "kind": "api_key"
     }
   ],
   "GRANT_FILE_SECRET_LEAVES": [
-    "managed_api_token"
+    "managed_api_token",
+    "signature",
+    "payload_checksum",
+    "capabilities.postgres.dsn#password",
+    "capabilities.falkordb.password",
+    "capabilities.qdrant.api_key"
   ],
   "CONFINED_FIELDS": [
     {
@@ -1397,7 +1463,14 @@
       "a1_runtime_handshake_renewal_ok"
     ],
     "gobby_ix_": [
-      "a1_runtime_handshake_operator_ok"
+      "a1_runtime_handshake_operator_ok",
+      "tasks_mcp_land_commit_ok",
+      "closure_integration_branch_allowed",
+      "closure_integration_base_allowed",
+      "closure_candidate_contains_integration_base_allowed",
+      "closure_integration_path_grant_allowed",
+      "closure_land_candidate_paths_allowed",
+      "tasks_mcp_authority_land_scope_in_land"
     ],
     "gobby_mnt_": [
       "a1_runtime_handshake_maintenance_ok"
@@ -1688,7 +1761,14 @@
         "a1_runtime_handshake_renewal_ok",
         "a1_runtime_handshake_tool_ok",
         "a1_runtime_principal_issuance_ok",
-        "a1_runtime_principal_rotation_ok"
+        "a1_runtime_principal_rotation_ok",
+        "tasks_mcp_land_commit_ok",
+        "closure_integration_branch_allowed",
+        "closure_integration_base_allowed",
+        "closure_candidate_contains_integration_base_allowed",
+        "closure_integration_path_grant_allowed",
+        "closure_land_candidate_paths_allowed",
+        "tasks_mcp_authority_land_scope_in_land"
       ],
       "handling": "scope",
       "scope": "run"
@@ -1719,7 +1799,8 @@
         "tasks_*_foreign_project*",
         "tasks_*_cross_project*",
         "tasks_mcp_list_cross_project_tasks_ok",
-        "tasks_ops_reindex_tasks_all_projects"
+        "tasks_ops_reindex_tasks_all_projects",
+        "tasks_mcp_land_commit_session_required"
       ],
       "handling": "case_project_exempt"
     }

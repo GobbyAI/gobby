@@ -1,0 +1,154 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_list_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "list_tasks",
+      "project_id": "f54179fc-0a46-553f-a9b9-391bb2304e84"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"list_tasks\",\n    \"description\": \"List tasks with optional filters.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"priority\": {\n          \"type\": \"integer\",\n          \"description\": \"Filter by priority\",\n          \"default\": null\n        },\n        \"task_type\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by task type\",\n          \"default\": null\n        },\n        \"label\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by label presence\",\n          \"default\": null\n        },\n        \"labels\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\"\n          },\n          \"description\": \"Match any exact label; empty matches none. Combined with label using AND.\"\n        },\n        \"closed\": {\n          \"type\": \"boolean\",\n          \"description\": \"true = closed only, false = open only, omitted = both\"\n        },\n        \"parent_task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by parent task: #N, N (seq_num), path (1.2.3), or UUID\",\n          \"default\": null\n        },\n        \"title_like\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by title (fuzzy match)\",\n          \"default\": null\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"description\": \"Max number of tasks to return\",\n          \"default\": 50\n        },\n        \"offset\": {\n          \"type\": \"integer\",\n          \"description\": \"Number of tasks to skip for pagination\",\n          \"default\": 0\n        },\n        \"sort_by\": {\n          \"type\": \"string\",\n          \"description\": \"Task sort field; omitted uses hierarchy order\",\n          \"default\": null\n        },\n        \"all_projects\": {\n          \"type\": \"boolean\",\n          \"description\": \"If true, list tasks from all projects instead of just the current project\",\n          \"default\": false\n        },\n        \"project\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by project name or UUID (e.g., '_personal')\",\n          \"default\": null\n        },\n        \"state\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"blocked\",\n            \"closed\",\n            \"deferred\",\n            \"escalated\",\n            \"in_progress\",\n            \"needs_human\",\n            \"open\"\n          ],\n          \"description\": \"Filter by task state\"\n        },\n        \"claimed\": {\n          \"type\": \"boolean\",\n          \"description\": \"Filter by current ownership\"\n        },\n        \"candidate\": {\n          \"type\": \"boolean\",\n          \"description\": \"Explicit CANDIDATE event sent\"\n        },\n        \"escalated\": {\n          \"type\": \"boolean\",\n          \"description\": \"Filter by escalation state\"\n        },\n        \"updated_since\": {\n          \"type\": \"string\",\n          \"description\": \"ISO timestamp with timezone\"\n        },\n        \"refs\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\"\n          },\n          \"description\": \"Resolve up to 100 refs in supplied order instead of filters\"\n        },\n        \"view\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"default\",\n            \"compact\"\n          ],\n          \"default\": \"default\",\n          \"description\": \"Compact columns/rows pages include ownership and timestamps\"\n        }\n      }\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "list_tasks",
+          "description": "List tasks with optional filters.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "priority": {
+                "type": "integer",
+                "description": "Filter by priority",
+                "default": null
+              },
+              "task_type": {
+                "type": "string",
+                "description": "Filter by task type",
+                "default": null
+              },
+              "label": {
+                "type": "string",
+                "description": "Filter by label presence",
+                "default": null
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Match any exact label; empty matches none. Combined with label using AND."
+              },
+              "closed": {
+                "type": "boolean",
+                "description": "true = closed only, false = open only, omitted = both"
+              },
+              "parent_task_id": {
+                "type": "string",
+                "description": "Filter by parent task: #N, N (seq_num), path (1.2.3), or UUID",
+                "default": null
+              },
+              "title_like": {
+                "type": "string",
+                "description": "Filter by title (fuzzy match)",
+                "default": null
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max number of tasks to return",
+                "default": 50
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Number of tasks to skip for pagination",
+                "default": 0
+              },
+              "sort_by": {
+                "type": "string",
+                "description": "Task sort field; omitted uses hierarchy order",
+                "default": null
+              },
+              "all_projects": {
+                "type": "boolean",
+                "description": "If true, list tasks from all projects instead of just the current project",
+                "default": false
+              },
+              "project": {
+                "type": "string",
+                "description": "Filter by project name or UUID (e.g., '_personal')",
+                "default": null
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "blocked",
+                  "closed",
+                  "deferred",
+                  "escalated",
+                  "in_progress",
+                  "needs_human",
+                  "open"
+                ],
+                "description": "Filter by task state"
+              },
+              "claimed": {
+                "type": "boolean",
+                "description": "Filter by current ownership"
+              },
+              "candidate": {
+                "type": "boolean",
+                "description": "Explicit CANDIDATE event sent"
+              },
+              "escalated": {
+                "type": "boolean",
+                "description": "Filter by escalation state"
+              },
+              "updated_since": {
+                "type": "string",
+                "description": "ISO timestamp with timezone"
+              },
+              "refs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Resolve up to 100 refs in supplied order instead of filters"
+              },
+              "view": {
+                "type": "string",
+                "enum": [
+                  "default",
+                  "compact"
+                ],
+                "default": "default",
+                "description": "Compact columns/rows pages include ownership and timestamps"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

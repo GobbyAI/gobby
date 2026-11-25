@@ -1,0 +1,121 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_get_task_diff",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "get_task_diff",
+      "project_id": "73001e3f-f0b0-5a29-b7d8-49c88f0394c7"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_task_diff\",\n    \"description\": \"Get one byte-oriented page of linked task changes. Follow byte_end and both cursor_end values; pass snapshot_hash and view_hash on every later page.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N, N (seq_num), path (1.2.3), or UUID\"\n        },\n        \"include_uncommitted\": {\n          \"type\": \"boolean\",\n          \"description\": \"Include uncommitted changes in the diff\",\n          \"default\": false\n        },\n        \"project_path\": {\n          \"type\": \"string\",\n          \"description\": \"Repository path that contains the linked commits. Optional; defaults to the task project repository.\",\n          \"default\": null\n        },\n        \"commit\": {\n          \"type\": \"string\",\n          \"description\": \"Optional linked commit SHA selecting one commit view\",\n          \"default\": null\n        },\n        \"path_selector\": {\n          \"type\": \"string\",\n          \"description\": \"Opaque selector returned by a manifest item\",\n          \"default\": null\n        },\n        \"offset_bytes\": {\n          \"type\": \"integer\",\n          \"minimum\": 0,\n          \"maximum\": 9223372036854775807,\n          \"default\": 0\n        },\n        \"limit_bytes\": {\n          \"type\": \"integer\",\n          \"minimum\": 4,\n          \"maximum\": 30000,\n          \"default\": 30000\n        },\n        \"commits_offset\": {\n          \"type\": \"integer\",\n          \"minimum\": 0,\n          \"maximum\": 9223372036854775807,\n          \"default\": 0\n        },\n        \"commits_limit\": {\n          \"type\": \"integer\",\n          \"minimum\": 0,\n          \"maximum\": 100,\n          \"default\": 100\n        },\n        \"manifest_offset\": {\n          \"type\": \"integer\",\n          \"minimum\": 0,\n          \"maximum\": 9223372036854775807,\n          \"default\": 0\n        },\n        \"manifest_limit\": {\n          \"type\": \"integer\",\n          \"minimum\": 0,\n          \"maximum\": 200,\n          \"default\": 200\n        },\n        \"snapshot_hash\": {\n          \"type\": \"string\",\n          \"description\": \"Snapshot token from the first page\",\n          \"default\": null\n        },\n        \"view_hash\": {\n          \"type\": \"string\",\n          \"description\": \"View token from the first page\",\n          \"default\": null\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_task_diff",
+          "description": "Get one byte-oriented page of linked task changes. Follow byte_end and both cursor_end values; pass snapshot_hash and view_hash on every later page.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N, N (seq_num), path (1.2.3), or UUID"
+              },
+              "include_uncommitted": {
+                "type": "boolean",
+                "description": "Include uncommitted changes in the diff",
+                "default": false
+              },
+              "project_path": {
+                "type": "string",
+                "description": "Repository path that contains the linked commits. Optional; defaults to the task project repository.",
+                "default": null
+              },
+              "commit": {
+                "type": "string",
+                "description": "Optional linked commit SHA selecting one commit view",
+                "default": null
+              },
+              "path_selector": {
+                "type": "string",
+                "description": "Opaque selector returned by a manifest item",
+                "default": null
+              },
+              "offset_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9223372036854775807,
+                "default": 0
+              },
+              "limit_bytes": {
+                "type": "integer",
+                "minimum": 4,
+                "maximum": 30000,
+                "default": 30000
+              },
+              "commits_offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9223372036854775807,
+                "default": 0
+              },
+              "commits_limit": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 100
+              },
+              "manifest_offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9223372036854775807,
+                "default": 0
+              },
+              "manifest_limit": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 200,
+                "default": 200
+              },
+              "snapshot_hash": {
+                "type": "string",
+                "description": "Snapshot token from the first page",
+                "default": null
+              },
+              "view_hash": {
+                "type": "string",
+                "description": "View token from the first page",
+                "default": null
+              }
+            },
+            "required": [
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

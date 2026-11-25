@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_update_observed_files_not_found",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:worker",
+  "tags": [
+    "head:519cea2818d88846e22d89d4692a8ae8b5df1b9b"
+  ],
+  "ledger_key": "MCP gobby-tasks:update_observed_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "update_observed_files",
+    "arguments": {
+      "task_id": "#9090"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "worker",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "git": "candidate"
+    }
+  ],
+  "response": {
+    "error": "Invalid task_id: Task #9090 not found in project",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "task_affected_files",
+      "key": [
+        "task_id",
+        "file_path"
+      ],
+      "columns": [
+        "task_id",
+        "file_path",
+        "annotation_source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

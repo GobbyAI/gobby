@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_force_claim",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:claimer",
+  "ledger_key": "MCP gobby-tasks:claim_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "claim_task",
+    "arguments": {"task_id": "#1", "force": true}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "claimer", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_authority_force_claim.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "claimed_by_session_id"],
+      "normalizers": {"claimed_by_session_id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action"],
+      "normalizers": {"session_id": "uuid_ordinal"},
+      "order": "set"
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": ["task_id", "from_state", "to_state"],
+      "columns": ["task_id", "from_state", "to_state", "reason", "by_actor"],
+      "normalizers": {"by_actor": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

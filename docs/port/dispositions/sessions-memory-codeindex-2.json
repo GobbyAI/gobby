@@ -239,7 +239,7 @@
    "ref": "#24707",
    "disposition": "superseded",
    "target": "CP-WAVE3-CUT",
-   "rationale": "Override of chunk CIX-2: verify refutes the audit's edge-fix and asks for a new brief, because 9.1.1 asserts node-family routing (1.9, Stage 4) and the leaf still cuts code_index over as it lands, with Orchestrator #15977 having the operator set front_door.routes.code_index: compare on the live hub. D37 bars that key on the live daemon and makes the default flip a checkpoint's activation commit, and CP-WAVE3-REVIEW's activation list for CP-WAVE3-CUT names 'the memory, code index ... family defaults Native', so the cut supersedes it, as D31 moves #24474 ('runtime defaults to native') to CP-TEMPLATE-READS-CUT. CIX-2's goal lists #24707 (dropping 9.1.1's node assertion), but CIX-2 can land only the dormant family, so the map should list #24707 under CP-WAVE3-CUT.",
+   "rationale": "Override of chunk CIX-2: verify refutes the audit's edge-fix and asks for a new brief, because 9.1.1 asserts node-family routing (1.9, Stage 4) and the leaf still cuts code_index over as it lands, with Orchestrator #15977 having the operator set front_door.routes.code_index: compare on the live hub. D37 bars that key on the live daemon and makes the default flip a checkpoint's activation commit, and CP-WAVE3-REVIEW's activation list for CP-WAVE3-CUT names 'the memory, code index ... family defaults Native', so the cut supersedes it, as D31 moves #24474 ('runtime defaults to native') to CP-TEMPLATE-CLOSE-CUT. CIX-2's goal lists #24707 (dropping 9.1.1's node assertion), but CIX-2 can land only the dormant family, so the map should list #24707 under CP-WAVE3-CUT.",
    "prefill_disposition": "chunk",
    "prefill_target": "CIX-2",
    "changed": true

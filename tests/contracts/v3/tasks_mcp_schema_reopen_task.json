@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_reopen_task",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "reopen_task",
+      "project_id": "9e032f04-dd04-5b44-aafb-6e2f03630820"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"reopen_task\",\n    \"description\": \"Reopen a closed or escalated task. Clears ownership and closure/escalation fields. Optionally appends a reopen reason to the description.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference to reopen: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID\"\n        },\n        \"reason\": {\n          \"type\": \"string\",\n          \"description\": \"Optional reason for reopening the task\",\n          \"default\": null\n        }\n      },\n      \"required\": [\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "reopen_task",
+          "description": "Reopen a closed or escalated task. Clears ownership and closure/escalation fields. Optionally appends a reopen reason to the description.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference to reopen: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"
+              },
+              "reason": {
+                "type": "string",
+                "description": "Optional reason for reopening the task",
+                "default": null
+              }
+            },
+            "required": [
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

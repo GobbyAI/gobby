@@ -27,6 +27,7 @@ from tests.contracts import v3_pins
 
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
+FAMILY_POLICY_DIR = Path(__file__).resolve().parent / "family_policy"
 HOME_NAME = ".gobby-home"
 AGENT_PREFIX = "gobby-agent-v1."
 BROWSER_PREFIX = "browser-testing."
@@ -94,6 +95,199 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
     if not isinstance(document, dict):
         raise SendRefusedError(f"{path.name} must be a JSON object")
     return document
+
+
+class FamilyPolicyError(ValueError):
+    """A family policy file is malformed, or it admits a route the pilot does not restrict."""
+
+
+FAMILY_REQUIRED_KEYS = frozenset({"family", "cannot_record", "admits"})
+FAMILY_OPTIONAL_KEYS = frozenset({"routes", "tools"})
+_ADMITS_ENTRY = re.compile(r"([A-Z]+) (/\S*)")
+
+
+def _admits_pair(entry: Any, name: str) -> tuple[str, str]:
+    match = _ADMITS_ENTRY.fullmatch(entry) if isinstance(entry, str) else None
+    if match is None:
+        raise FamilyPolicyError(
+            f"{name}: malformed admits entry {entry!r}; expected 'METHOD /route'"
+        )
+    return match.group(1), match.group(2)
+
+
+def _pair_matches(pair: Mapping[str, Any], method: str, route: str) -> bool:
+    template = str(pair.get("route"))
+    return pair.get("method") == method and (template == route or route_matches(template, route))
+
+
+def _routes_overlap(left: str, right: str) -> bool:
+    """Whether some path matches both routes: each segment is equal or a placeholder."""
+    first, second = left.split("/"), right.split("/")
+    return len(first) == len(second) and all(
+        a == b or _SEGMENT.fullmatch(a) is not None or _SEGMENT.fullmatch(b) is not None
+        for a, b in zip(first, second, strict=True)
+    )
+
+
+def _covers_activation(policy: Mapping[str, Any], route: str) -> bool:
+    """Whether ``route``, literally or as a template, reaches a route of the activation block,
+    whatever the method: a family admit never applies there."""
+    pairs = policy.get("routes", {}).get("activation", [])
+    return any(_routes_overlap(str(pair.get("route")), route) for pair in pairs)
+
+
+def _never_sent(policy: Mapping[str, Any], method: str, route: str) -> bool:
+    return any(row.get("item") == f"{method} {route}" for row in policy.get("cannot_record", []))
+
+
+def _check_admits(policy: Mapping[str, Any], admits: Any, name: str) -> None:
+    """Refuse an admits list unless each entry names a route the pilot restricts."""
+    if not isinstance(admits, list):
+        raise FamilyPolicyError(f"{name}: admits must be a list")
+    routes = policy.get("routes", {})
+    for entry in admits:
+        method, route = _admits_pair(entry, name)
+        if _covers_activation(policy, route):
+            raise FamilyPolicyError(
+                f"{name}: {entry} names or covers an activation route, which the pilot restricts"
+                " to a session credential; a family cannot admit it"
+            )
+        restricted = (
+            any(_pair_matches(p, method, route) for p in routes.get("matrix_post_refusal_only", []))
+            or _grant_status(policy, method, route) == "refusal_only"
+            or _never_sent(policy, method, route)
+        )
+        if not restricted:
+            raise FamilyPolicyError(
+                f"{name}: the pilot does not restrict {entry}; nothing to admit"
+            )
+
+
+def _check_rows(rows: Any, name: str) -> None:
+    if not isinstance(rows, list) or not all(
+        isinstance(row, Mapping) and all(isinstance(row.get(k), str) for k in ("item", "owner"))
+        for row in rows
+    ):
+        raise FamilyPolicyError(f"{name}: cannot_record must be a list of rows with item and owner")
+
+
+def _family_blocks(document: Mapping[str, Any], section: str) -> dict[str, list[Any]]:
+    """The family's ``section`` blocks under their effective names, ``<family>.<block>``."""
+    family = str(document["family"])
+    blocks = document.get(section, {})
+    return {f"{family}.{block}": list(entries) for block, entries in blocks.items()}
+
+
+def _check_inventory(
+    seen: dict[str, set[Any]], document: Mapping[str, Any], name: str, policy: Mapping[str, Any]
+) -> None:
+    """Refuse a family block name, route pair or tool entry the inventory already holds."""
+    fields = {"routes": ("method", "route"), "tools": ("server", "tool")}
+    for section, (first, second) in fields.items():
+        blocks = document.get(section, {})
+        if not isinstance(blocks, Mapping) or not all(
+            isinstance(entries, list)
+            and all(isinstance(e, Mapping) and e.get(first) and e.get(second) for e in entries)
+            for entries in blocks.values()
+        ):
+            raise FamilyPolicyError(f"{name}: {section} must map block names to {first} rows")
+        for block, entries in _family_blocks(document, section).items():
+            if block in policy.get(section, {}) or block in seen[f"{section}.blocks"]:
+                raise FamilyPolicyError(f"{name}: the {section} block {block} already exists")
+            seen[f"{section}.blocks"].add(block)
+            for entry in entries:
+                key = (str(entry[first]), str(entry[second]))
+                label = f"{key[0]} {key[1]}" if section == "routes" else f"{key[0]}:{key[1]}"
+                if section == "routes" and _covers_activation(policy, key[1]):
+                    raise FamilyPolicyError(
+                        f"{name}: {label} names or covers an activation route; only the pilot's"
+                        " activation block can list one"
+                    )
+                if key in seen[section]:
+                    raise FamilyPolicyError(f"{name}: {label} is already in the inventory")
+                seen[section].add(key)
+
+
+def load_family_policies(
+    directory: Path | None = None, *, policy: Mapping[str, Any] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Every ``<family>.json`` in ``directory`` (the family policy directory by default),
+    validated against the pilot policy and keyed by family."""
+    directory = directory if directory is not None else FAMILY_POLICY_DIR
+    policy = policy if policy is not None else load_policy()
+    seen: dict[str, set[Any]] = {
+        "routes": {(str(p["method"]), str(p["route"])) for _block, p in _pairs(policy)},
+        "tools": set(_tool_entries(policy)),
+        "routes.blocks": set(),
+        "tools.blocks": set(),
+    }
+    families: dict[str, dict[str, Any]] = {}
+    paths = sorted(directory.glob("*.json")) if directory.is_dir() else []
+    for path in paths:
+        name = path.name
+        try:
+            document = json.loads(path.read_text())
+        except ValueError as error:
+            raise FamilyPolicyError(f"{name}: not valid JSON") from error
+        if not isinstance(document, dict):
+            raise FamilyPolicyError(f"{name}: a family policy file must be a JSON object")
+        unknown = set(document) - FAMILY_REQUIRED_KEYS - FAMILY_OPTIONAL_KEYS
+        if unknown:
+            raise FamilyPolicyError(f"{name}: unknown key {sorted(unknown)}")
+        missing = FAMILY_REQUIRED_KEYS - set(document)
+        if missing:
+            raise FamilyPolicyError(f"{name}: missing key {sorted(missing)}")
+        family = document["family"]
+        if family != path.stem:
+            raise FamilyPolicyError(f"{name}: family {family!r} differs from the file stem")
+        _check_rows(document["cannot_record"], name)
+        _check_admits(policy, document["admits"], name)
+        _check_inventory(seen, document, name, policy)
+        families[family] = document
+    return families
+
+
+def effective_policy(
+    policy: Mapping[str, Any], families: Mapping[str, Mapping[str, Any]]
+) -> Mapping[str, Any]:
+    """The pilot policy with every family's routes and tools blocks merged in, under their
+    family-prefixed names; the pilot policy itself is left as it is."""
+    if not any(document.get("routes") or document.get("tools") for document in families.values()):
+        return policy
+    merged = dict(policy)
+    for section in ("routes", "tools"):
+        blocks = dict(policy.get(section, {}))
+        for document in families.values():
+            blocks.update(_family_blocks(document, section))
+        merged[section] = blocks
+    return merged
+
+
+def _family_admits(
+    families: Mapping[str, Mapping[str, Any]], case: Mapping[str, Any], method: str, path: str
+) -> bool:
+    """Whether the case's own family lists ``method path`` in its admits."""
+    document = families.get(str(case.get("family"))) if case.get("family") is not None else None
+    if document is None:
+        return False
+    for entry in document.get("admits", []):
+        entry_method, route = _admits_pair(entry, str(case.get("family")))
+        if entry_method == method and route_matches(route, path):
+            return True
+    return False
+
+
+def cannot_record_index(
+    policy: Mapping[str, Any] | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """The pilot's cannot-record rows, then each family's rows tagged with its family."""
+    policy = policy if policy is not None else load_policy()
+    families = families if families is not None else load_family_policies(policy=policy)
+    index = [dict(row) for row in policy.get("cannot_record", [])]
+    for family, document in families.items():
+        index.extend({**row, "family": family} for row in document.get("cannot_record", []))
+    return index
 
 
 def _refuse(case: Mapping[str, Any], why: str) -> SendRefusedError:
@@ -387,9 +581,19 @@ def check_send(
     run_root: Path,
     origin: str,
     policy: Mapping[str, Any] | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
-    """Refuse ``request`` with SendRefusedError unless the policy admits it for ``case``."""
+    """Refuse ``request`` with SendRefusedError unless the policy admits it for ``case``.
+
+    ``families`` are the loaded family policy files (read from the family policy directory when
+    None). Their routes and tools join the inventory; a family's admits entry lets a success
+    through a route the pilot restricts, for a case of that family only. On a path the
+    activation block covers, only that block's pairs count: no family admit or other block
+    reaches it.
+    """
     policy = policy if policy is not None else load_policy()
+    families = families if families is not None else load_family_policies(policy=policy)
+    policy = effective_policy(policy, families)
     method = request.method.upper()
     path = canonical_path(request, origin=origin)
     declared_request = case.get("request") or {}
@@ -408,8 +612,12 @@ def check_send(
             if (server, tool) not in tools:
                 raise _refuse(case, f"the landed tool {server}:{tool} is not in the landed block")
         return
+    on_activation = _covers_activation(policy, path)
+    admitted = _family_admits(families, case, method, path) and not on_activation
     matches = _matching_pairs(policy, method, path)
-    if not matches:
+    if on_activation:
+        matches = [(block, pair) for block, pair in matches if block == "activation"]
+    if not matches and not admitted:
         raise _refuse(case, f"{method} {path} is not in the inventory")
     blocks = {block for block, _pair in matches}
     kind = _declared_kind(declared)
@@ -418,7 +626,7 @@ def check_send(
     refusal_only = "matrix_post_refusal_only" in blocks or (
         _grant_status(policy, method, path) == "refusal_only"
     )
-    if refusal_only and kind not in REFUSING_KINDS:
+    if refusal_only and kind not in REFUSING_KINDS and not admitted:
         raise _refuse(case, "a refusal-only row admits refusing credentials only")
     if path in policy.get("mcp_credentials", {}).get("paths", []):
         _check_mcp(request, case, policy, declared)

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "hooks_v2_notification_ok",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {"X-Gobby-Envelope-Id": "hooks_v2_notification_ok"},
+    "body": {
+      "schema_version": 1,
+      "hook_type": "Notification",
+      "input_data": {
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "message": "HTTP contract probe"
+      },
+      "source": "claude",
+      "critical": false,
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "response_capability": "hook-response.v1"
+    }
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "db_delta": [],
+  "mask": []
+}
