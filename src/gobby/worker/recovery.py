@@ -7,10 +7,13 @@ importing this module loads no other gobby module.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from gobby.hooks.inbox import HookInboxBarrierResult
     from gobby.runner_hook_replay import HookReplayBarrierOutcome
 
@@ -125,3 +128,87 @@ def _set_restart_recovery_ready(runner: Any, failed_steps: tuple[str, ...]) -> b
         marked = True
     logger.info("Restart recovery complete")
     return marked
+
+
+async def restart_session_reconciliation(
+    *,
+    restart_horizon_ms: int,
+    excluded_session_ids: tuple[str, ...],
+    recovery_safe: bool,
+) -> list[str]:
+    """Idle restart-stale active sessions; return the ids the dispatcher idled."""
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    idled = await runner.wake_dispatcher.reconcile_restart_active_sessions(
+        restart_horizon_ms=restart_horizon_ms,
+        excluded_session_ids=frozenset(excluded_session_ids),
+        recovery_safe=recovery_safe,
+    )
+    if idled:
+        logger.info("Reconciled %d restart-stale active session(s)", len(idled))
+    return list(idled)
+
+
+async def dead_handoff_resume(*, barrier_complete: bool, held_session_ids: tuple[str, ...]) -> None:
+    """Redeliver staged handoffs whose dispatch died, only after a complete barrier."""
+    from gobby import runner_lifecycle_subsystems
+    from gobby.worker.gate import current_owner
+
+    if not barrier_complete:
+        logger.info("Dead handoff resume skipped: the hook replay barrier is incomplete")
+        return
+    runner = current_owner()
+    if held_session_ids:
+        _hold_turn_end_idle(runner, frozenset(held_session_ids))
+    await runner_lifecycle_subsystems._resume_dead_handoff_dispatches(runner)
+
+
+async def wake_replay_open(*, held_session_ids: tuple[str, ...]) -> None:
+    """Hold the queued children, bind the replay coordinator to this loop and open it."""
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    if held_session_ids:
+        _hold_turn_end_idle(runner, frozenset(held_session_ids))
+    coordinator = getattr(runner, "wake_replay_coordinator", None)
+    if coordinator is None:
+        return
+    coordinator.bind_owner_loop(asyncio.get_running_loop())
+    await coordinator.open()
+
+
+class _TurnEndIdleHold:
+    """Stands in for one dispatcher's turn-end idle reconcile for the worker's life (H3, I3).
+
+    ``held`` names the child sessions of runs a complete barrier left unresolved and
+    unfenced (the queued set); any other session goes to the dispatcher's own reconcile.
+    """
+
+    def __init__(self, original: Callable[[str], Awaitable[str]], held: frozenset[str]) -> None:
+        self._original = original
+        self._held = held
+
+    def widen(self, held: frozenset[str]) -> None:
+        self._held = self._held | held
+
+    async def __call__(self, session_id: str) -> str:
+        if session_id in self._held:
+            logger.info(
+                "Turn-end idle held for session %s: its agent run is unresolved", session_id
+            )
+            return "held"
+        return await self._original(session_id)
+
+
+def _hold_turn_end_idle(runner: Any, held: frozenset[str]) -> bool:
+    """Hold turn-end idling of ``held`` on the worker's dispatcher; True when one is held."""
+    dispatcher = getattr(runner, "wake_dispatcher", None)
+    if dispatcher is None or not held:
+        return False
+    current = dispatcher._reconcile_idle_prompt
+    if isinstance(current, _TurnEndIdleHold):
+        current.widen(held)
+    else:
+        dispatcher._reconcile_idle_prompt = _TurnEndIdleHold(current, held)
+    return True
