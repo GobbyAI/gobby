@@ -105,7 +105,11 @@ ASSETS = "/assets/{path:path}"
 
 @dataclass(frozen=True)
 class HttpCase:
-    """One HTTP request of the web UI corpus and the route that answers it."""
+    """One HTTP request of the web UI corpus and the route that answers it.
+
+    A ``production_no_dist`` request is answered by no route, because the missing ``dist``
+    leaves the UI unmounted. Its ``route`` names the absent catch-all instead.
+    """
 
     mode: Mode
     method: str
@@ -188,8 +192,8 @@ HTTP_CASES: dict[str, HttpCase] = {
     "traversal_asset_encoded": _production("GET", "/assets/%2e%2e/app.js", ASSETS),
     "traversal_asset_encoded_twice": _production("GET", "/assets/%2e%2e/%2e%2e/secret.txt", ASSETS),
     "raw_dotdot": _production("GET", "/../secret.txt", raw=True),
-    "raw_asset_dotdot": _production("GET", "/assets/../app.js", raw=True),
-    "raw_asset_dotdot_twice": _production("GET", "/assets/../../secret.txt", raw=True),
+    "raw_asset_dotdot": _production("GET", "/assets/../app.js", ASSETS, raw=True),
+    "raw_asset_dotdot_twice": _production("GET", "/assets/../../secret.txt", ASSETS, raw=True),
     "raw_dotdot_twice": _production("GET", "/../../web/secret.txt", raw=True),
     "production_no_dist": HttpCase("production_no_dist", "GET", "/"),
     "dev_root": _dev("GET", "/", "/"),
