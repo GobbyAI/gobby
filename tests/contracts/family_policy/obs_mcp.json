@@ -1,0 +1,62 @@
+{
+  "family": "obs_mcp",
+  "cannot_record": [
+    {
+      "item": "POST /api/feedback/review completing a feedback batch, and MCP gobby-feedback:submit_review accepting a reviewer's findings",
+      "reason": "A recording daemon has no reviewer to launch and no assigned reviewer session, so only the empty-backlog, run-in-progress and launch-failure answers reach the wire; both successes are recorded in-process with a fake reviewer",
+      "owner": "tests/contracts/test_feedback_inprocess_corpus.py"
+    },
+    {
+      "item": "MCP gobby-metrics tools answering that their event store, usage tracker or ledger session storage is not configured",
+      "reason": "A running daemon always builds the metrics registry with its event store and session storage, so those branches cannot be reached over the wire",
+      "owner": "tests/mcp_proxy/tools/test_metrics_tool.py"
+    },
+    {
+      "item": "MCP gobby-metrics:get_provider_capacity answering a resolved provider capacity snapshot",
+      "reason": "A resolved snapshot reads a live provider reporter and the service clock, so only the unresolved provider answer is recordable",
+      "owner": "the native provider capacity service's own tests"
+    },
+    {
+      "item": "HTTP /api/feedback routes answering 503 when the feedback review service is unavailable",
+      "reason": "A running daemon always builds the feedback review service, so the unavailable answer cannot be reached over the wire",
+      "owner": "tests/servers/routes/test_feedback_routes.py"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "feedback": [
+      {"method": "POST", "route": "/api/feedback/review"},
+      {"method": "GET", "route": "/api/feedback/entries"},
+      {"method": "GET", "route": "/api/feedback/runs"},
+      {"method": "GET", "route": "/api/feedback/status"},
+      {"method": "GET", "route": "/api/feedback/review/latest"},
+      {"method": "GET", "route": "/api/feedback/review/{run_id}"},
+      {"method": "GET", "route": "/api/feedback/review/{run_id}/observations"},
+      {"method": "GET", "route": "/api/feedback/review/{run_id}/results"}
+    ]
+  },
+  "tools": {
+    "feedback_tools": [
+      {"server": "gobby-feedback", "tool": "get_review_observations"},
+      {"server": "gobby-feedback", "tool": "get_review_results"},
+      {"server": "gobby-feedback", "tool": "submit_review"}
+    ],
+    "metrics": [
+      {"server": "gobby-metrics", "tool": "get_tool_metrics"},
+      {"server": "gobby-metrics", "tool": "get_provider_capacity"},
+      {"server": "gobby-metrics", "tool": "get_top_tools"},
+      {"server": "gobby-metrics", "tool": "get_failing_tools"},
+      {"server": "gobby-metrics", "tool": "get_tool_success_rate"},
+      {"server": "gobby-metrics", "tool": "reset_metrics"},
+      {"server": "gobby-metrics", "tool": "reset_tool_metrics"},
+      {"server": "gobby-metrics", "tool": "cleanup_old_metrics"},
+      {"server": "gobby-metrics", "tool": "get_retention_stats"},
+      {"server": "gobby-metrics", "tool": "get_usage_report"},
+      {"server": "gobby-metrics", "tool": "get_usage_ledger"},
+      {"server": "gobby-metrics", "tool": "get_session_tools"},
+      {"server": "gobby-metrics", "tool": "get_rule_metrics"},
+      {"server": "gobby-metrics", "tool": "get_skill_metrics"},
+      {"server": "gobby-metrics", "tool": "get_metrics_timeseries"}
+    ]
+  }
+}

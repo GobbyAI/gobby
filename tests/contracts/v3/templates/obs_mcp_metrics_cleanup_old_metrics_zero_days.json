@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_cleanup_old_metrics_zero_days",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:cleanup_old_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "cleanup_old_metrics",
+    "arguments": {
+      "retention_days": 0
+    }
+  },
+  "mask": []
+}

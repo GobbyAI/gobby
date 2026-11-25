@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_retention_stats_empty",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "MCP gobby-metrics:get_retention_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_retention_stats",
+    "arguments": {}
+  },
+  "mask": []
+}

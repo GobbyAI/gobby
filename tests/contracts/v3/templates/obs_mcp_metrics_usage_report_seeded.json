@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_usage_report_seeded",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "MCP gobby-metrics:get_usage_report",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_usage_report",
+    "arguments": {
+      "days": 30
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_metrics_usage_report_seeded.sql"
+    }
+  ],
+  "mask": []
+}

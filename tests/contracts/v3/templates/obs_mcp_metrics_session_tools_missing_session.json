@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_session_tools_missing_session",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_session_tools",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_session_tools",
+    "arguments": {}
+  },
+  "mask": []
+}

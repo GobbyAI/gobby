@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_timeseries_bad_argument",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_metrics_timeseries",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_metrics_timeseries",
+    "arguments": {
+      "synthetic_unknown": 1
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_runs_none",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/feedback/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

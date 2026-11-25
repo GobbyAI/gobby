@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_timeseries_rule_blocks",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_metrics_timeseries",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_metrics_timeseries",
+    "arguments": {
+      "event_type": "rule_eval",
+      "time_range": "24h",
+      "session_id": "0b5f0000-0000-4000-8000-000000000a92"
+    }
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_metrics_timeseries_rule_blocks.sql"
+    }
+  ],
+  "mask": [
+    "/response/result/buckets/0/bucket"
+  ]
+}

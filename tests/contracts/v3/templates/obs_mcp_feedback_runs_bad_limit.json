@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_runs_bad_limit",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/feedback/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/runs",
+    "query": {
+      "limit": "101"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

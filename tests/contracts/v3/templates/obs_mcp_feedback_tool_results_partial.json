@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_tool_results_partial",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "group": "feedback",
+  "ledger_key": "MCP gobby-feedback:get_review_results",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-feedback",
+    "tool": "get_review_results",
+    "arguments": {
+      "run_id": "0b5f0000-0000-4000-8000-000000000fb1"
+    }
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_feedback_runs.sql"
+    }
+  ],
+  "mask": []
+}

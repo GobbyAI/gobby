@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_results_unknown_run",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/feedback/review/{run_id}/results",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/review/0b5f0000-0000-4000-8000-000000000fff/results",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

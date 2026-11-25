@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_top_tools_by_success",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_top_tools",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_top_tools",
+    "arguments": {
+      "project_id": "038692f5-fb91-58e7-9b28-d518a61fc40b",
+      "limit": 2,
+      "order_by": "success_count"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_metrics_top_tools_by_success.sql"
+    }
+  ],
+  "mask": []
+}

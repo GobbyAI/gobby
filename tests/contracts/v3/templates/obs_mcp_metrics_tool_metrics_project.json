@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_tool_metrics_project",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_tool_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_tool_metrics",
+    "arguments": {
+      "project_id": "806b883d-0be2-5d71-9909-c454c003329d"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_metrics_tool_metrics_project.sql"
+    }
+  ],
+  "mask": []
+}

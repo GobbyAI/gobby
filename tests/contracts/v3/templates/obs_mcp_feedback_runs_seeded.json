@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_runs_seeded",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "group": "feedback",
+  "ledger_key": "HTTP GET /api/feedback/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_feedback_runs.sql"
+    }
+  ],
+  "mask": []
+}

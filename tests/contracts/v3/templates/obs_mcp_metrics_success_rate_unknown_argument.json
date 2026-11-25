@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_success_rate_unknown_argument",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_tool_success_rate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_tool_success_rate",
+    "arguments": {
+      "server_name": "synthetic-server-alpha",
+      "tool_name": "synthetic_tool_alpha",
+      "synthetic_unknown": 1
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_usage_report_unknown_argument",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_usage_report",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_usage_report",
+    "arguments": {
+      "synthetic_unknown": 1
+    }
+  },
+  "mask": []
+}
