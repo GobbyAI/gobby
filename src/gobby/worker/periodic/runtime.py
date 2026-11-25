@@ -16,16 +16,21 @@ reads them with ``as_u64``.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from gobby.worker.periodic.schedule import FirstRun
+from gobby.worker.periodic.schedule import FirstRun, PlanSegment, first_run_ms, segment_plan
+from gobby.worker.protocol import MAX_MESSAGE_CHARS
 
-ERROR_CAP = 2048
+# A step's error is capped as every worker message is.
+ERROR_CAP = MAX_MESSAGE_CHARS
 
 Clock = Callable[[], float]
 Reply = dict[str, object]
+
+TIMED_OUT = "segment exceeded its iteration deadline"
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +69,63 @@ class GroupDef:
     next_delay_ms: Callable[[object], int]
 
 
+def refused(reason: str) -> Reply:
+    """A call the runner does not serve. The driver disables the group with ``reason``."""
+    return {"status": "refused", "reason": reason}
+
+
+RUNNING: Reply = {"status": "running"}
+
+
+@dataclass(slots=True)
+class _Group:
+    """One group's attempt state for this generation."""
+
+    definition: GroupDef
+    plan: tuple[PlanSegment, ...]
+    seq: int = 0
+    attempt: str | None = None
+    next: int | None = None
+    running: int | None = None
+    retained: tuple[int, Reply] | None = None
+    task: asyncio.Task[None] | None = None
+    captured: bool = False
+    capture: object = None
+    steps: dict[str, StepDef] = field(default_factory=dict)
+
+    def python_from(self, index: int) -> int | None:
+        """The first Python segment at or after ``index``."""
+        for segment in self.plan[index:]:
+            if segment.kind == "python":
+                return segment.segment
+        return None
+
+    def begin_attempt(self, attempt: str, seq: int) -> None:
+        self.seq = seq
+        self.attempt = attempt
+        self.next = self.python_from(0)
+        self.retained = None
+        self.captured = False
+        self.capture = None
+
+
+def _parse_attempt(attempt: str) -> tuple[int, str, int] | None:
+    """``<generation>:<group>:<seq>``, or ``None`` when it is not of that form."""
+    generation, _, rest = attempt.partition(":")
+    group, separator, seq = rest.rpartition(":")
+    if not separator or not generation.isdigit() or not seq.isdigit():
+        return None
+    return int(generation), group, int(seq)
+
+
+def _ms(seconds: float) -> int:
+    return max(0, round(seconds * 1000))
+
+
+def _message(exc: BaseException) -> str:
+    return str(exc) or type(exc).__name__
+
+
 class AttemptRunner:
     """The attempt state of every group for one worker generation."""
 
@@ -74,38 +136,238 @@ class AttemptRunner:
         *,
         clock: Clock = time.monotonic,
     ) -> None:
+        names = [definition.name for definition in groups]
+        if len(set(names)) != len(names):
+            raise ValueError(f"duplicate periodic group names: {names}")
+        for definition in groups:
+            step_names = [step.name for step in definition.steps]
+            if not step_names or len(set(step_names)) != len(step_names):
+                raise ValueError(f"group {definition.name!r} needs unique steps: {step_names}")
         self.generation = generation
         self._groups = tuple(groups)
         self._clock = clock
+        self._states: dict[str, _Group] | None = None
 
     def schedule(self, bound_natives: Sequence[str]) -> Reply:
         """Each group's first run and segment plan for this generation."""
-        return {}
+        states: dict[str, _Group] = {}
+        wire: list[object] = []
+        for definition in self._groups:
+            plan = segment_plan([step.name for step in definition.steps], set(bound_natives))
+            state = _Group(
+                definition=definition,
+                plan=plan,
+                steps={step.name: step for step in definition.steps},
+            )
+            state.next = state.python_from(0)
+            states[definition.name] = state
+            wire.append(
+                {
+                    "group": definition.name,
+                    "first_run_ms": first_run_ms(definition.first_run),
+                    "segments": [segment.to_json() for segment in plan],
+                }
+            )
+        self._states = states
+        return {"groups": wire}
+
+    def _current(self, group: str, attempt: str) -> _Group | Reply:
+        """The group's state when ``attempt`` is its current attempt, else the refusal."""
+        if self._states is None:
+            return refused("not_scheduled")
+        state = self._states.get(group)
+        if state is None:
+            return refused("unknown_group")
+        if state.attempt != attempt:
+            return refused("stale_attempt")
+        return state
 
     async def start(self, group: str, attempt: str, segment: int, deadline_ms: int | None) -> Reply:
         """Start ``segment`` of ``attempt`` under the remaining budget ``deadline_ms``."""
-        return {}
+        received = self._clock()
+        if self._states is None:
+            return refused("not_scheduled")
+        state = self._states.get(group)
+        if state is None:
+            return refused("unknown_group")
+        parsed = _parse_attempt(attempt)
+        if parsed is None or parsed[0] != self.generation or parsed[1] != group:
+            return refused("stale_attempt")
+        seq = parsed[2]
+        if seq < state.seq:
+            return refused("stale_attempt")
+        if seq > state.seq:
+            if state.running is not None:
+                return refused("out_of_order")
+            state.begin_attempt(attempt, seq)
+        if segment == state.running:
+            return dict(RUNNING)
+        if state.retained is not None and state.retained[0] == segment:
+            return state.retained[1]
+        if state.running is not None or segment != state.next:
+            return refused("out_of_order")
+        state.retained = None
+        state.running = segment
+        state.next = state.python_from(segment + 1)
+        began: asyncio.Future[Reply] = asyncio.get_running_loop().create_future()
+        state.task = asyncio.create_task(
+            self._run(state, segment, received, deadline_ms, began),
+            name=f"periodic:{group}:{segment}",
+        )
+        return await began
 
     def poll(self, group: str, attempt: str, segment: int) -> Reply:
         """The state of ``segment`` of ``attempt``: running, or its retained result."""
-        return {}
+        state = self._current(group, attempt)
+        if not isinstance(state, _Group):
+            return state
+        if segment == state.running:
+            return dict(RUNNING)
+        if state.retained is not None and state.retained[0] == segment:
+            return state.retained[1]
+        return refused("stale_segment")
 
     async def close(self) -> None:
         """Cancel every running segment task and wait for it to end."""
+        if self._states is None:
+            return
+        tasks = [state.task for state in self._states.values() if state.task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _run(
+        self,
+        state: _Group,
+        segment: int,
+        received: float,
+        deadline_ms: int | None,
+        began: asyncio.Future[Reply],
+    ) -> None:
+        """One segment's task: the start wait, the budget, the capture and the steps."""
+        begun = self._clock()
+        start_wait_ms = _ms(begun - received)
+        try:
+            budget_ms = None if deadline_ms is None else deadline_ms - start_wait_ms
+            if budget_ms is not None and budget_ms <= 0:
+                # The wait used the whole budget: the segment times out without running.
+                reply = self._finished(state, segment, begun, TIMED_OUT, True, True)
+                self._retain(state, segment, reply)
+                began.set_result(reply)
+                return
+            began.set_result({"status": "started", "start_wait_ms": start_wait_ms})
+            timeout = None if budget_ms is None else budget_ms / 1000
+            try:
+                errors, skip_rest = await asyncio.wait_for(self._steps(state, segment), timeout)
+            except TimeoutError:
+                reply = self._finished(state, segment, begun, TIMED_OUT, True, True)
+            else:
+                error = "; ".join(errors) if errors else None
+                reply = self._finished(state, segment, begun, error, skip_rest, False)
+            self._retain(state, segment, reply)
+        finally:
+            if not began.done():
+                began.cancel()
+            state.task = None
+
+    async def _steps(self, state: _Group, segment: int) -> tuple[list[str], bool]:
+        """Run the segment's steps in order: each failure's message, and whether to skip."""
+        definition = state.definition
+        if not state.captured:
+            try:
+                state.capture = await definition.capture()
+            except Exception as exc:
+                # The iteration has no config, so none of its steps can run.
+                return [_message(exc)], True
+            state.captured = True
+        context = StepContext(
+            group=definition.name, attempt=state.attempt or "", capture=state.capture
+        )
+        errors: list[str] = []
+        for name in state.plan[segment].steps:
+            step = state.steps[name]
+            try:
+                await step.body(context)
+            except Exception as exc:
+                errors.append(_message(exc))
+                if step.skip_rest_on_error:
+                    return errors, True
+        return errors, False
+
+    def _finished(
+        self,
+        state: _Group,
+        segment: int,
+        begun: float,
+        error: str | None,
+        skip_rest: bool,
+        timed_out: bool,
+    ) -> Reply:
+        next_delay_ms: int | None = None
+        if state.captured:
+            try:
+                next_delay_ms = round(state.definition.next_delay_ms(state.capture))
+            except Exception as exc:
+                error = _message(exc) if error is None else f"{error}; {_message(exc)}"
+        return {
+            "status": "finished",
+            "segment": segment,
+            "ok": error is None,
+            "error": None if error is None else error[:ERROR_CAP],
+            "elapsed_ms": _ms(self._clock() - begun),
+            "next_delay_ms": next_delay_ms,
+            "skip_rest": skip_rest,
+            "timed_out": timed_out,
+        }
+
+    @staticmethod
+    def _retain(state: _Group, segment: int, reply: Reply) -> None:
+        state.running = None
+        state.retained = (segment, reply)
+
+
+class _Current:
+    """The runner of this worker process's generation, built by ``periodic.schedule``."""
+
+    runner: AttemptRunner | None = None
+
+
+_CURRENT = _Current()
+
+
+async def close_current() -> None:
+    """Close and forget the current generation's runner."""
+    runner, _CURRENT.runner = _CURRENT.runner, None
+    if runner is not None:
+        await runner.close()
 
 
 async def periodic_schedule(*, generation: int, bound_natives: tuple[str, ...]) -> Reply:
     """The ``periodic.schedule`` op: build this generation's runner and return its plans."""
-    return {}
+    # Imported here: the group modules import this module for its step types.
+    from gobby.worker.gate import current_owner
+    from gobby.worker.periodic import steps
+
+    await close_current()
+    runner = AttemptRunner(generation, steps.build_groups(current_owner()))
+    reply = runner.schedule(bound_natives)
+    _CURRENT.runner = runner
+    return reply
 
 
 async def periodic_start(
     *, group: str, attempt: str, segment: int, deadline_ms: int | None
 ) -> Reply:
     """The ``periodic.start`` op on the current generation's runner."""
-    return {}
+    runner = _CURRENT.runner
+    if runner is None:
+        return refused("not_scheduled")
+    return await runner.start(group, attempt, segment, deadline_ms)
 
 
 async def periodic_poll(*, group: str, attempt: str, segment: int) -> Reply:
     """The ``periodic.poll`` op on the current generation's runner."""
-    return {}
+    runner = _CURRENT.runner
+    if runner is None:
+        return refused("not_scheduled")
+    return runner.poll(group, attempt, segment)

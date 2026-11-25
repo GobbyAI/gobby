@@ -24,7 +24,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Spec, StrArray
+from gobby.worker.decode import Bool, Int, Optional, Spec, Str, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -73,6 +73,21 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="recovery.restart_recovery_ready",
         func="gobby.worker.recovery:restart_recovery_ready",
         params={"failed_steps": StrArray()},
+    ),
+    DomainOp(
+        name="periodic.schedule",
+        func="gobby.worker.periodic.runtime:periodic_schedule",
+        params={"generation": Int(), "bound_natives": StrArray()},
+    ),
+    DomainOp(
+        name="periodic.start",
+        func="gobby.worker.periodic.runtime:periodic_start",
+        params={"group": Str(), "attempt": Str(), "segment": Int(), "deadline_ms": Optional(Int())},
+    ),
+    DomainOp(
+        name="periodic.poll",
+        func="gobby.worker.periodic.runtime:periodic_poll",
+        params={"group": Str(), "attempt": Str(), "segment": Int()},
     ),
 )
 
