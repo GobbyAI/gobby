@@ -124,7 +124,7 @@ impl AuthState {
     }
 
     pub async fn authenticate(&self, headers: &mut HeaderMap) -> Result<(), Box<Response<Body>>> {
-        for name in authenticated_headers() {
+        for name in authenticated_headers().chain(INBOUND_STRIPPED_ONLY) {
             headers.remove(name);
         }
         let Some(authorization) = headers.get("authorization") else {
@@ -168,6 +168,10 @@ impl AuthState {
 /// passed the front door. Checks that run before authentication read it; authentication
 /// removes a client's value and writes its own only for a resolved API key.
 pub const FRONT_DOOR_PROOF_HEADER: &str = "x-gobby-front-door";
+
+/// The internal-call headers only gdaemon's own outbound client presents to the backend.
+/// Authentication removes them from every inbound request and never writes them.
+pub const INBOUND_STRIPPED_ONLY: [&str; 2] = ["x-gobby-internal-call", "x-gobby-caller-class"];
 
 /// The headers authentication writes, in order: the caller identity, then the proof.
 pub fn authenticated_headers() -> impl Iterator<Item = &'static str> {
