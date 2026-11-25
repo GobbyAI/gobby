@@ -2,12 +2,19 @@
 
 This directory holds the committed contract for Python's turn lifecycle reducer
 (`src/gobby/sessions/turn_lifecycle.py`), the row lock it takes, and the terminal turn observer
-(`src/gobby/sessions/terminal_turn_observer.py`). The attention store, event, roster, respond
-and pane-fingerprint vectors join this family in later slices.
+(`src/gobby/sessions/terminal_turn_observer.py`), and the attention vectors: the attention
+store's transitions, sweep and snapshot (`src/gobby/storage/attention.py`), the events it and
+the metadata store (`src/gobby/agents/attention_metadata.py`) publish, the attention router's
+roster and respond endpoints (`src/gobby/servers/routes/attention.py`,
+`src/gobby/servers/routes/attention_roster.py`) and the prompt detector's pane fingerprint
+(`src/gobby/agents/prompt_detector.py`).
 
 - `manifest.json` names the schema version, the case kinds (`reducer`, `lock_order`,
-  `observer`), the step ops per kind, the collaborators a case may fail, what is deliberately
-  not recorded, and the platform record.
+  `observer`, `transition`, `event`, `roster`, `respond`, `fingerprint`), the step ops per kind,
+  the collaborators a case may log or fail, what is deliberately not recorded, and the platform
+  record.
+- `waivers_fixture.json` is the fixture copy of the two attention roster waivers (see
+  "Waiver fixture" below).
 - `cases/*.json` each hold `{"cases": [...]}`. The loader (`tests/contracts/turn_attention_corpus.py`)
   reads every file; a missing `cases/` directory loads as no cases.
 
@@ -67,11 +74,69 @@ and pane-fingerprint vectors join this family in later slices.
   reducer call was seen waiting on the holder's transaction, the holder committed, the contender
   returned. The contender's result builds on the holder's committed row.
 
+## Attention cases
+
+`cases/transition.json`, `cases/event.json`, `cases/roster.json`, `cases/respond.json` and
+`cases/fingerprint.json` hold the attention cases (`tests/contracts/turn_attention_vectors.py`
+and `tests/contracts/turn_attention_routes.py` record them).
+
+- Their steps are `attention` ops (`transition`, `snapshot`, `set_metadata`, `clear_metadata`,
+  `read_roster`, `respond`, `pane_fingerprint`) and `attention_seed` steps (`seed_row`,
+  `open_prompt`, `seed_metadata`, `advance_clock`, `restart_manager`, `seed_seat`, `seed_run`,
+  `seed_terminal`, `seed_task`, `set_variables`, `bind_caller`). The final step is always an
+  attention op, and a seed step records only its op.
+- Every case except a `fingerprint` case seeds its main session (`session`). Seeded seats, runs,
+  terminals and tasks are named (`name`, starting with `synthetic-`) and referred to by name.
+  An `entry` is `session` (the main session's entry), `session:<name>`, `run:<name>` or a
+  literal `synthetic-` entry id.
+- Each id of the main session and the named rows comes from one pool of UUIDs, sorted before
+  the case runs; the n-th smallest is written `@id-<nn>@` and the sorted names take them in
+  order, so the main session is `@id-00@` and every list Python sorts by id keeps its order.
+  Generated attention ids are `@uuid:<n>@` ordinals; the case's machines, project and users are
+  `@machine@`, `@remote-machine@`, `@unknown-machine@`, `@project@`, `@user@` and
+  `@other-user@`.
+- Each recorded attention op carries its `op`, its return as `result` (an HTTP refusal as
+  `raised` with its `status_code` and `detail`, any other error with its type and message),
+  and its collaborator calls in order (`calls`: attention events and notifications, metadata
+  events, terminal write requests, pane captures, capability catalog reads and the node frames
+  a remote write sends). An op on an `entry` also records that entry's row afterwards
+  (`attention_row`); `transition` and `snapshot` record every `attention_states` entry id left
+  (`rows`); store ops record the attention and metadata stores' log lines (`logs`).
+- `seed_row` writes a row directly; its `age` is the frozen instant (default), `old` (two hours
+  before it) or `future` (a fixed far-future timestamp). The database clock is real and the
+  frozen instant lies before it, so only a `future` empty row outlives the empty-row sweep.
+- A `transition` step with `"outer": "rollback"` runs inside an outer transaction that rolls
+  back after the call returns. `"current"` as an expected identity, or as a respond step's
+  `attention_id` or `fingerprint`, reads the entry's stored value first.
+- A `respond` step's `pane` (or the case's) is `null` for an unresolved pane, or names the
+  pane's `machine` (`local`, `remote` or `unknown`), its `target` and the texts its captures
+  return in order (the last repeats; `null` is a capture that returns nothing). Its `write`
+  scripts the local write's outcome: `delivered`, `indeterminate`, `suppressed`,
+  `unknown_terminal` or `{"stage": "none" | "partial"}` for a write error at that stage. A
+  remote pane's write goes through the hub's remote terminal path to the node double, which
+  answers from the case's `node` list in order.
+- A roster case's `catalog` maps provider to model to display name; without one the router has
+  no capability catalog. The roster cache window follows the frozen clock.
+- The prompt detector has no provider manifest, so the only prompt it detects is a numbered
+  menu with a selection marker on one option.
+
+## Waiver fixture
+
+`waivers_fixture.json` holds `{"waivers": [...]}` with the two roster waivers,
+`attention.get-roster.no-response-cache` and `attention.get-roster.publish-after-commit`. Each
+entry names its ledger `surface`, the hub attention plan's debt entry (`plan_entry`), Python's
+recorded answer, the corrected native answer and the `cases` whose recording shows the
+difference. It is a fixture copy only: `docs/contracts/parity-waivers.json` is not changed.
+
 ## Not recorded
 
 The observer's async wrappers order an input before later output with an asyncio lock and
 worker threads. Only their outcomes are checkable, and the synchronous methods record those.
-Compare-on-payload attention transitions have no Python emitter, so no case records them.
+Compare-on-payload attention transitions have no Python emitter, so no case records them. The
+insert's `ON CONFLICT DO NOTHING` race needs two writers on one absent row; only single-order
+outcomes are recorded. The agent event the daemon publishes for each attention event is a
+closure inside its orchestration wiring. The seen and metadata routes, the project-cookie
+roster filter and the unavailable-service answers belong to the attention HTTP route cases.
 
 ## Replay
 
@@ -81,8 +146,9 @@ DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test \
 ```
 
 Besides the replay, each case is replayed with its path broken (the reducer method its final
-step calls, the observer method behind its final observer call, or the reducer's locked apply
-path for the lock-order case); the outcome must change.
+step calls, the observer method behind its final observer call, the reducer's locked apply
+path for the lock-order case, or the production attribute behind an attention case's final
+op); the outcome must change. The sweep case is also replayed with a sweep that does nothing.
 
 ## Re-record
 
@@ -90,7 +156,11 @@ A deliberate behaviour change is re-recorded, not hand-edited:
 
 ```bash
 GOBBY_CORPUS_RECORD=1 DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test \
-  GOBBY_TEST_PROTECT=1 uv run pytest tests/contracts/test_turn_attention_corpus.py -k rerecord_committed_corpus
+  GOBBY_TEST_PROTECT=1 uv run pytest tests/contracts/test_turn_attention_corpus.py -k rerecord_committed_corpus \
+  --timeout=1800
 ```
+
+Re-recording replays every case in one test, which takes longer than the default per-test
+timeout of 300 s.
 
 Review the diff before committing.

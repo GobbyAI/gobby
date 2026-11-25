@@ -102,6 +102,8 @@ _SEED_OPS = frozenset(
         "advance_clock",
     }
 )
+# Case kinds ``turn_attention_vectors`` records.
+_ATTENTION_KINDS = frozenset({"transition", "event", "roster", "respond", "fingerprint"})
 _WAITER_SQL = (
     "SELECT count(*) AS n FROM pg_stat_activity "
     "WHERE application_name = %s AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
@@ -689,6 +691,10 @@ def _normalized(run: _Run, expect: dict[str, Any]) -> dict[str, Any]:
 
 def replay_case(case: dict[str, Any]) -> dict[str, Any]:
     """Run one case's steps and return the observed ``expect`` block."""
+    if case["kind"] in _ATTENTION_KINDS:
+        from tests.contracts.turn_attention_vectors import replay_attention_case
+
+        return replay_attention_case(case)
     with contextlib.ExitStack() as stack:
         db = stack.enter_context(isolated_hub_database(SCHEMA_LABEL))
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="synthetic-home-")))

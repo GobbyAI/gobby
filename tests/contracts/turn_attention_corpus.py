@@ -1,8 +1,8 @@
 """Loader and public API for the turn and attention vector family.
 
-Each case runs a sequence of steps against Python's ``TurnLifecycleReducer`` or
-``TerminalTurnObserver`` on an isolated test-hub schema, with a frozen clock and synthetic
-sessions. Seed steps (``set_session_status``, ``arm_coordination_wait``,
+Each reducer, lock-order or observer case runs a sequence of steps against Python's
+``TurnLifecycleReducer`` or ``TerminalTurnObserver`` on an isolated test-hub schema, with a
+frozen clock and synthetic sessions. Seed steps (``set_session_status``, ``arm_coordination_wait``,
 ``write_queued_prompt``, ``seed_attention_row``, ``advance_clock``) bring the state a case
 needs. Every other step is a reducer or observer method call; its ``expect`` entry holds the
 return (or the raised error), the ``attention_states`` row and the ``sessions`` status columns
@@ -10,6 +10,12 @@ after the call, the collaborator calls it made and its log lines, all recorded f
 rather than written by hand. A ``lock_order`` case holds the session's attention row on a
 second connection and records the order in which the holder and the contending reducer call
 finish.
+
+The attention kinds (``transition``, ``event``, ``roster``, ``respond``, ``fingerprint``) run
+the attention store, the metadata store, the attention router's roster and respond endpoints
+and the prompt detector's pane fingerprint; ``turn_attention_vectors`` records them. Their
+seed steps come from the manifest's ``attention_seed`` group and their final step is always
+an ``attention`` op.
 
 ``load_corpus`` validates the manifest and every case; ``replay_case`` and ``record_corpus``
 delegate to ``turn_attention_recorder``.
@@ -31,7 +37,14 @@ _KIND_OP_GROUPS = {
     "reducer": ("reducer", "seed"),
     "observer": ("observer", "seed"),
     "lock_order": ("seed",),
+    "transition": ("attention", "attention_seed"),
+    "event": ("attention", "attention_seed"),
+    "roster": ("attention", "attention_seed"),
+    "respond": ("attention", "attention_seed"),
+    "fingerprint": ("attention",),
 }
+ATTENTION_KINDS = ("transition", "event", "roster", "respond", "fingerprint")
+WAIVERS_FILE = "waivers_fixture.json"
 
 
 def _read_json(path: Path) -> Any:
@@ -88,6 +101,25 @@ def _check_steps(case_id: str, kind: str, steps: object, manifest: Mapping[str, 
         _check_evidence(case_id, f"step {index}", step)
 
 
+def _check_attention_steps(
+    case_id: str, kind: str, steps: list[Any], manifest: Mapping[str, Any]
+) -> None:
+    if kind not in ATTENTION_KINDS:
+        return
+    if steps[-1].get("op") not in manifest["step_ops"].get("attention", ()):
+        raise ValueError(f"{case_id}: the final step of a {kind} case is an attention op")
+    for index, step in enumerate(steps):
+        name = step.get("name")
+        if name is not None and not str(name).startswith(SYNTHETIC_PREFIX):
+            raise ValueError(f"{case_id}: step {index} names {name!r}, not {SYNTHETIC_PREFIX}*")
+        if step.get("op") != "pane_fingerprint":
+            continue
+        if not isinstance(step.get("label"), str) or not step["label"]:
+            raise ValueError(f"{case_id}: fingerprint step {index} names its label")
+        if not isinstance(step.get("text"), str):
+            raise ValueError(f"{case_id}: fingerprint step {index} names its pane text")
+
+
 def _check_lock_order(case_id: str, case: Mapping[str, Any], manifest: Mapping[str, Any]) -> None:
     holder = case.get("holder")
     if not isinstance(holder, Mapping) or not isinstance(holder.get("generation"), int):
@@ -113,6 +145,7 @@ def _check_case(case: Any, manifest: Mapping[str, Any], seen: set[str]) -> dict[
     if case.get("provenance") != "synthetic":
         raise ValueError(f"{case_id}: provenance {case.get('provenance')!r} is not synthetic")
     _check_steps(case_id, kind, case.get("steps"), manifest)
+    _check_attention_steps(case_id, kind, case["steps"], manifest)
     if kind == "lock_order":
         _check_lock_order(case_id, case, manifest)
     failure = case.get("failure")
@@ -122,7 +155,7 @@ def _check_case(case: Any, manifest: Mapping[str, Any], seen: set[str]) -> dict[
         or not isinstance(failure.get("method"), str)
     ):
         raise ValueError(f"{case_id}: unknown collaborator in failure {failure!r}")
-    if kind != "reducer" and not isinstance(case.get("session"), Mapping):
+    if kind not in {"reducer", "fingerprint"} and not isinstance(case.get("session"), Mapping):
         raise ValueError(f"{case_id}: a {kind} case seeds a session")
     unsynthetic = [
         identity
@@ -160,8 +193,13 @@ def load_waivers(corpus_dir: Path) -> list[dict[str, Any]]:
     Each entry names its waiver id, the ledger surface, the plan entry, Python's recorded
     answer, the corrected native answer and the corpus cases that show the difference.
     """
-    del corpus_dir
-    return []
+    document = _read_json(corpus_dir / WAIVERS_FILE)
+    if not isinstance(document, Mapping) or not isinstance(document.get("waivers"), list):
+        raise ValueError(f"{corpus_dir}: the waiver fixture holds {{'waivers': [...]}}")
+    entries = document["waivers"]
+    if not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError(f"{corpus_dir}: each waiver fixture entry is an object")
+    return list(entries)
 
 
 def replay_case(case: dict[str, Any]) -> dict[str, Any]:
