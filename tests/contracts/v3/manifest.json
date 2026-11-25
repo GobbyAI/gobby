@@ -566,7 +566,20 @@
     "hooks_stop_claimed_blocked.json",
     "hooks_session_end_lock_label.json",
     "hooks_after_agent_applied.json",
-    "hooks_v2_notification_ok.json"
+    "hooks_v2_notification_ok.json",
+    "closure_project_policy_allowed.json",
+    "closure_project_policy_blocked.json",
+    "closure_project_policy_available_allowed.json",
+    "closure_project_policy_available_blocked.json",
+    "closure_default_fallback_blocked.json",
+    "closure_when_exception_blocked.json",
+    "closure_block_effect_blocked.json",
+    "closure_block_effect_allowed.json",
+    "closure_children_blocked.json",
+    "closure_children_allowed.json",
+    "closure_repository_available_blocked.json",
+    "closure_repository_available_allowed.json",
+    "closure_nodefault_sessionless_close.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -577,9 +590,11 @@
     "voice": {"parity": "proxy", "origin": "python"},
     "tasks_http": {"parity": "proxy", "origin": "python"},
     "tasks_mcp": {"parity": "proxy", "origin": "python"},
-    "hooks": {"parity": "proxy", "origin": "python"}
+    "hooks": {"parity": "proxy", "origin": "python"},
+    "closure": {"parity": "proxy", "origin": "python"},
+    "closure_nodefault": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -695,6 +710,84 @@
           {"name": "synthetic-hook-proxy_hook", "definition": {"event": "before_tool", "when": "variables.get('synthetic_vector') == 'proxy_hook'", "effects": [{"type": "proxy_hook", "handler": "rtk"}]}}
         ]
       }
+    },
+    "closure": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-closure-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-implementation", "synthetic-review"], "task_attestation_kinds": {"synthetic-implementation": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}, "synthetic-review": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}}},
+          {"name": "synthetic-closer", "definition": {"name": "synthetic-closer", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-closure-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-implementation", "synthetic-review"], "task_attestation_kinds": {"synthetic-implementation": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}, "synthetic-review": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}, "capabilities": ["land_tasks", "direct_integration_commit"], "direct_integration_commit_paths": ["synthetic/*"]}},
+          {"name": "synthetic-noland", "definition": {"name": "synthetic-noland", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-closure-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-implementation", "synthetic-review"], "task_attestation_kinds": {"synthetic-implementation": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}, "synthetic-review": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}, "task_close_scope": {"task_types": ["task"]}, "respect_task_protections": true}},
+          {"name": "synthetic-closer-raises", "definition": {"name": "synthetic-closer-raises", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-raises-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-implementation", "synthetic-review"], "task_attestation_kinds": {"synthetic-implementation": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}, "synthetic-review": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}}}
+        ],
+        "rules": [
+          {"name": "synthetic-closure-closure_intent", "definition": {"event": "task_close", "when": "'synthetic-closure_intent' in (task.get('labels') or []) and facts.get('closure_intent') == 'explicit'", "effects": [{"type": "block", "reason": "synthetic-closure-closure_intent"}]}},
+          {"name": "synthetic-closure-superseded_by", "definition": {"event": "task_close", "when": "'synthetic-superseded_by' in (task.get('labels') or []) and facts.get('superseded_by') is not None", "effects": [{"type": "block", "reason": "synthetic-closure-superseded_by"}]}},
+          {"name": "synthetic-closure-repository_available", "definition": {"event": "task_close", "when": "'synthetic-repository_available' in (task.get('labels') or []) and not facts.get('repository_available')", "effects": [{"type": "block", "reason": "synthetic-closure-repository_available"}]}},
+          {"name": "synthetic-closure-commit_shas", "definition": {"event": "task_close", "when": "'synthetic-commit_shas' in (task.get('labels') or []) and len(facts.get('commit_shas') or []) > 0", "effects": [{"type": "block", "reason": "synthetic-closure-commit_shas"}]}},
+          {"name": "synthetic-closure-candidate_commit_sha", "definition": {"event": "task_close", "when": "'synthetic-candidate_commit_sha' in (task.get('labels') or []) and facts.get('candidate_commit_sha') is not None", "effects": [{"type": "block", "reason": "synthetic-closure-candidate_commit_sha"}]}},
+          {"name": "synthetic-closure-candidate_covers_linked_commits", "definition": {"event": "task_close", "when": "'synthetic-candidate_covers_linked_commits' in (task.get('labels') or []) and not facts.get('candidate_covers_linked_commits')", "effects": [{"type": "block", "reason": "synthetic-closure-candidate_covers_linked_commits"}]}},
+          {"name": "synthetic-closure-attribution_complete", "definition": {"event": "task_close", "when": "'synthetic-attribution_complete' in (task.get('labels') or []) and not facts.get('attribution_complete')", "effects": [{"type": "block", "reason": "synthetic-closure-attribution_complete"}]}},
+          {"name": "synthetic-closure-task_files_clean", "definition": {"event": "task_close", "when": "'synthetic-task_files_clean' in (task.get('labels') or []) and not facts.get('task_files_clean')", "effects": [{"type": "block", "reason": "synthetic-closure-task_files_clean"}]}},
+          {"name": "synthetic-closure-dirty_checkouts", "definition": {"event": "task_close", "when": "'synthetic-dirty_checkouts' in (task.get('labels') or []) and len(facts.get('dirty_checkouts') or {}) > 0", "effects": [{"type": "block", "reason": "synthetic-closure-dirty_checkouts"}]}},
+          {"name": "synthetic-closure-unavailable_checkouts", "definition": {"event": "task_close", "when": "'synthetic-unavailable_checkouts' in (task.get('labels') or []) and len(facts.get('unavailable_checkouts') or []) > 0", "effects": [{"type": "block", "reason": "synthetic-closure-unavailable_checkouts"}]}},
+          {"name": "synthetic-closure-integration_ancestry", "definition": {"event": "task_close", "when": "'synthetic-integration_ancestry' in (task.get('labels') or []) and not facts.get('integration_ancestry')", "effects": [{"type": "block", "reason": "synthetic-closure-integration_ancestry"}]}},
+          {"name": "synthetic-closure-candidate_paths", "definition": {"event": "task_close", "when": "'synthetic-candidate_paths' in (task.get('labels') or []) and paths_match(facts.get('candidate_paths') or [], ['synthetic/'])", "effects": [{"type": "block", "reason": "synthetic-closure-candidate_paths"}]}},
+          {"name": "synthetic-closure-paths_available", "definition": {"event": "task_close", "when": "'synthetic-paths_available' in (task.get('labels') or []) and not facts.get('candidate_paths_available')", "effects": [{"type": "block", "reason": "synthetic-closure-paths_available"}]}},
+          {"name": "synthetic-closure-children", "definition": {"event": "task_close", "when": "'synthetic-children' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])", "effects": [{"type": "block", "reason": "synthetic-closure-children"}]}},
+          {"name": "synthetic-closure-children_closed", "definition": {"event": "task_close", "when": "'synthetic-children_closed' in (task.get('labels') or []) and not facts.get('children_closed', True)", "effects": [{"type": "block", "reason": "synthetic-closure-children_closed"}]}},
+          {"name": "synthetic-closure-descendants", "definition": {"event": "task_close", "when": "'synthetic-descendants' in (task.get('labels') or []) and len(facts.get('descendants') or []) > 1", "effects": [{"type": "block", "reason": "synthetic-closure-descendants"}]}},
+          {"name": "synthetic-closure-descendants_closed", "definition": {"event": "task_close", "when": "'synthetic-descendants_closed' in (task.get('labels') or []) and not facts.get('descendants_closed', True)", "effects": [{"type": "block", "reason": "synthetic-closure-descendants_closed"}]}},
+          {"name": "synthetic-closure-subtree_revision", "definition": {"event": "task_close", "when": "'synthetic-subtree_revision' in (task.get('labels') or []) and len(str(facts.get('subtree_revision') or '')) > 0", "effects": [{"type": "block", "reason": "synthetic-closure-subtree_revision"}]}},
+          {"name": "synthetic-closure-claimants", "definition": {"event": "task_close", "when": "'synthetic-claimants' in (task.get('labels') or []) and len(facts.get('claimants') or []) > 1", "effects": [{"type": "block", "reason": "synthetic-closure-claimants"}]}},
+          {"name": "synthetic-closure-project_policy", "definition": {"event": "task_close", "when": "'synthetic-project_policy' in (task.get('labels') or []) and 'synthetic_paths' in (facts.get('project_policy') or {})", "effects": [{"type": "block", "reason": "synthetic-closure-project_policy"}]}},
+          {"name": "synthetic-closure-project_policy_available", "definition": {"event": "task_close", "when": "'synthetic-project_policy_available' in (task.get('labels') or []) and not facts.get('project_policy_available')", "effects": [{"type": "block", "reason": "synthetic-closure-project_policy_available"}]}},
+          {"name": "synthetic-closure-landing_receipts", "definition": {"event": "task_close", "when": "'synthetic-landing_receipts' in (task.get('labels') or []) and len(facts.get('landing_receipts') or []) > 0", "effects": [{"type": "block", "reason": "synthetic-closure-landing_receipts"}]}},
+          {"name": "synthetic-closure-integration_branch", "definition": {"event": "task_land", "when": "'synthetic-integration_branch' in (task.get('labels') or []) and facts.get('integration_branch') == 'trunk'", "effects": [{"type": "block", "reason": "synthetic-closure-integration_branch"}]}},
+          {"name": "synthetic-closure-integration_base", "definition": {"event": "task_land", "when": "'synthetic-integration_base' in (task.get('labels') or []) and facts.get('integration_base') == '527d658c5b45519cd202a99f9a9fdce5ba5a8ca0'", "effects": [{"type": "block", "reason": "synthetic-closure-integration_base"}]}},
+          {"name": "synthetic-closure-candidate_contains_integration_base", "definition": {"event": "task_land", "when": "'synthetic-candidate_contains_integration_base' in (task.get('labels') or []) and not facts.get('candidate_contains_integration_base')", "effects": [{"type": "block", "reason": "synthetic-closure-candidate_contains_integration_base"}]}},
+          {"name": "synthetic-closure-integration_path_grant", "definition": {"event": "task_land", "when": "'synthetic-integration_path_grant' in (task.get('labels') or []) and not facts.get('integration_path_grant')", "effects": [{"type": "block", "reason": "synthetic-closure-integration_path_grant"}]}},
+          {"name": "synthetic-closure-land_candidate_paths", "definition": {"event": "task_land", "when": "'synthetic-land_candidate_paths' in (task.get('labels') or []) and paths_match(facts.get('candidate_paths') or [], ['synthetic/'])", "effects": [{"type": "block", "reason": "synthetic-closure-land_candidate_paths"}]}},
+          {"name": "synthetic-closure-root_event", "definition": {"event": "task_close", "when": "'synthetic-root_event' in (task.get('labels') or []) and event == 'task_close'", "effects": [{"type": "block", "reason": "synthetic-closure-root_event"}]}},
+          {"name": "synthetic-closure-root_task", "definition": {"event": "task_close", "when": "'synthetic-root_task' in (task.get('labels') or []) and task.get('task_type') == 'bug'", "effects": [{"type": "block", "reason": "synthetic-closure-root_task"}]}},
+          {"name": "synthetic-closure-root_caller", "definition": {"event": "task_close", "when": "'synthetic-root_caller' in (task.get('labels') or []) and not holds_capability(caller.get('capabilities') or [], 'land_tasks')", "effects": [{"type": "block", "reason": "synthetic-closure-root_caller"}]}},
+          {"name": "synthetic-closure-root_reason", "definition": {"event": "task_close", "when": "'synthetic-root_reason' in (task.get('labels') or []) and reason == 'wont_fix'", "effects": [{"type": "block", "reason": "synthetic-closure-root_reason"}]}},
+          {"name": "synthetic-closure-root_attestations", "definition": {"event": "task_close", "when": "'synthetic-root_attestations' in (task.get('labels') or []) and len(attestations) > 0", "effects": [{"type": "block", "reason": "synthetic-closure-root_attestations"}]}},
+          {"name": "synthetic-closure-root_all_attestations", "definition": {"event": "task_close", "when": "'synthetic-root_all_attestations' in (task.get('labels') or []) and len(all_attestations) > len(attestations)", "effects": [{"type": "block", "reason": "synthetic-closure-root_all_attestations"}]}},
+          {"name": "synthetic-closure-helper_latest", "definition": {"event": "task_close", "when": "'synthetic-helper_latest' in (task.get('labels') or []) and latest_attestation('synthetic-review').get('result') == 'rejected'", "effects": [{"type": "block", "reason": "synthetic-closure-helper_latest"}]}},
+          {"name": "synthetic-closure-helper_any", "definition": {"event": "task_close", "when": "'synthetic-helper_any' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])", "effects": [{"type": "block", "reason": "synthetic-closure-helper_any"}]}},
+          {"name": "synthetic-closure-helper_all", "definition": {"event": "task_close", "when": "'synthetic-helper_all' in (task.get('labels') or []) and all(c.get('closed') for c in facts.get('children') or [])", "effects": [{"type": "block", "reason": "synthetic-closure-helper_all"}]}},
+          {"name": "synthetic-closure-helper_len", "definition": {"event": "task_close", "when": "'synthetic-helper_len' in (task.get('labels') or []) and len(task.get('labels') or []) > 1", "effects": [{"type": "block", "reason": "synthetic-closure-helper_len"}]}},
+          {"name": "synthetic-closure-helper_str", "definition": {"event": "task_close", "when": "'synthetic-helper_str' in (task.get('labels') or []) and str(task.get('priority')) == '1'", "effects": [{"type": "block", "reason": "synthetic-closure-helper_str"}]}},
+          {"name": "synthetic-closure-helper_int", "definition": {"event": "task_close", "when": "'synthetic-helper_int' in (task.get('labels') or []) and int(task.get('priority') or 0) == 1", "effects": [{"type": "block", "reason": "synthetic-closure-helper_int"}]}},
+          {"name": "synthetic-closure-helper_bool", "definition": {"event": "task_close", "when": "'synthetic-helper_bool' in (task.get('labels') or []) and bool(task.get('description'))", "effects": [{"type": "block", "reason": "synthetic-closure-helper_bool"}]}},
+          {"name": "synthetic-closure-helper_paths_match", "definition": {"event": "task_close", "when": "'synthetic-helper_paths_match' in (task.get('labels') or []) and paths_match(facts.get('candidate_paths') or [], ['synthetic/'])", "effects": [{"type": "block", "reason": "synthetic-closure-helper_paths_match"}]}},
+          {"name": "synthetic-closure-helper_holds_capability", "definition": {"event": "task_close", "when": "'synthetic-helper_holds_capability' in (task.get('labels') or []) and holds_capability(caller.get('capabilities') or [], 'land_tasks')", "effects": [{"type": "block", "reason": "synthetic-closure-helper_holds_capability"}]}},
+          {"name": "synthetic-closure-helper_timestamp", "definition": {"event": "task_close", "when": "'synthetic-helper_timestamp' in (task.get('labels') or []) and timestamp(task.get('created_at') or '1970-01-01T00:00:00+00:00') > timestamp('2026-06-01T00:00:00+00:00')", "effects": [{"type": "block", "reason": "synthetic-closure-helper_timestamp"}]}},
+          {"name": "synthetic-closure-block_effect", "definition": {"event": "task_close", "when": "'synthetic-block_effect' in (task.get('labels') or []) and task.get('priority') == 1", "effects": [{"type": "block", "reason": "synthetic-closure-block_effect"}]}},
+          {"name": "synthetic-closure-closure_intent-other", "definition": {"event": "task_close", "when": "'synthetic-closure_intent-other' in (task.get('labels') or []) and facts.get('closure_intent') != 'explicit'", "effects": [{"type": "block", "reason": "synthetic-closure-closure_intent-other"}]}},
+          {"name": "synthetic-closure-subtree_revision-other", "definition": {"event": "task_close", "when": "'synthetic-subtree_revision-other' in (task.get('labels') or []) and not facts.get('subtree_revision')", "effects": [{"type": "block", "reason": "synthetic-closure-subtree_revision-other"}]}},
+          {"name": "synthetic-closure-root_event-other", "definition": {"event": "task_close", "when": "'synthetic-root_event-other' in (task.get('labels') or []) and event != 'task_close'", "effects": [{"type": "block", "reason": "synthetic-closure-root_event-other"}]}},
+          {"name": "synthetic-raises-when", "definition": {"event": "task_close", "when": "facts['missing_key'] == 1", "effects": [{"type": "block", "reason": "synthetic-raises-when"}]}}
+        ]
+      },
+      "git_histories": {
+        "base": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]},
+        "candidate": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b"]},
+        "unlinked": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-unlinked", "message": "synthetic-unlinked", "files": {"synthetic/unlinked.txt": "Synthetic unlinked change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "9b398ac7fd45019839046ff86c062de1c22f188b"]},
+        "diverged": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "trunk", "message": "synthetic-trunk-advance", "files": {"synthetic/change.txt": "Synthetic trunk change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "527d658c5b45519cd202a99f9a9fdce5ba5a8ca0"]},
+        "outside": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-outside", "message": "synthetic-outside", "files": {"docs/outside.txt": "Synthetic outside change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "86885e8bc2871ac8ca38878789ba7b1220bbf5d0"]},
+        "mainline": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-mainline", "message": "synthetic-mainline", "files": {"MAINLINE.md": "Synthetic mainline.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "65d0602bcec3cc0d715988a49808edf914161ee2", "955a3c59824406c1ee527ad047a9be4828f7e407"]}
+      }
+    },
+    "closure_nodefault": {
+      "definitions": {
+        "agents": [
+          {"name": "synthetic-closer", "definition": {"name": "synthetic-closer", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-closure-*"], "exclude": []}}, "task_attestation_writes": ["synthetic-implementation", "synthetic-review"], "task_attestation_kinds": {"synthetic-implementation": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}, "synthetic-review": {"allowed_results": ["approved", "rejected"], "guidance": "Record the observed result."}}, "capabilities": ["land_tasks", "direct_integration_commit"], "direct_integration_commit_paths": ["synthetic/*"]}}
+        ],
+        "rules": [
+          {"name": "synthetic-closure-children", "definition": {"event": "task_close", "when": "'synthetic-children' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])", "effects": [{"type": "block", "reason": "synthetic-closure-children"}]}}
+        ]
+      }
     }
   },
   "groups": {
@@ -711,6 +804,22 @@
                 "effects": [{"type": "block", "reason": "synthetic-close-open-children"}]
               }
             }
+          ]
+        }
+      }
+    },
+    "closure": {
+      "policy_installed": {
+        "definitions": {
+          "rules": [
+            {"name": "synthetic-policy-writer", "source": "installed", "enabled": true, "definition": {"event": "session_start", "effects": [{"type": "set_variable", "variable": "project_policy", "value": {"security_paths": ["synthetic/"], "synthetic_paths": true}}]}}
+          ]
+        }
+      },
+      "policy_untrusted": {
+        "definitions": {
+          "rules": [
+            {"name": "synthetic-policy-writer-untrusted", "source": "custom", "enabled": true, "definition": {"event": "session_start", "effects": [{"type": "set_variable", "variable": "project_policy", "value": {"security_paths": ["synthetic/"], "synthetic_paths": true}}]}}
           ]
         }
       }

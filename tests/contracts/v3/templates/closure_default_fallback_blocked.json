@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "closure_default_fallback_blocked",
+  "kind": "http",
+  "family": "closure",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/close",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c1050a01-1d2e-4b6a-8c90-5e1f2a3b0005/close",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "3aba411c-35d2-519f-ad7f-0a6ba2cb5221"},
+    "body": {"reason": "done"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "closure_default_fallback_blocked.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "closed_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}
