@@ -16,7 +16,8 @@ over the product's own mount functions on a bare FastAPI app:
   ``FAKE_VITE_HEADER: 1`` and ``connection: close`` and a ``text/javascript`` JSON echo
   ``{"method", "path", "body", "headers"}``, where ``path`` keeps the query and ``headers``
   lists the received header names, sorted and lower-cased. ``GET /gzip`` answers
-  ``GZIP_PLAIN`` gzip-compressed, with ``content-encoding: gzip`` and the compressed length.
+  ``GZIP_PLAIN`` gzip-encoded, with ``content-encoding: gzip`` and the encoded length. The
+  encoding uses stored blocks and mtime 0, so its bytes do not depend on the zlib build.
   Its WebSocket side accepts ``/__vite_hmr`` paths, picks the first requested subprotocol and
   echoes each frame.
 - ``dev_down``: the same mounts with the UI port pointing at a closed port.
@@ -41,10 +42,33 @@ into a recording, which lists their names only.
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import gzip
 import json
+import os
+import shutil
+import socket
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from types import SimpleNamespace
+from typing import Any, Literal, cast
+
+import httpx
+import uvicorn
+from fastapi import FastAPI
+from starlette.types import Message, Receive, Scope, Send
+
+from gobby.config.app import DaemonConfig
+from gobby.config.bootstrap import BootstrapConfig
+from gobby.servers._app_ui import (
+    _mount_production_ui,
+    _mount_vite_dev_ui,
+    _mount_vite_hmr_proxy,
+    _mount_ws_endpoint,
+)
+from tests.contracts import platform_http
 
 INPROCESS_DIR = Path(__file__).parent / "webui"
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "webui"
@@ -248,9 +272,416 @@ def recorded_cases() -> dict[str, dict[str, Any]]:
 
 async def record_case(name: str) -> dict[str, Any]:
     """Record one named case over a fresh app, fixture copy and fake Vite."""
-    raise NotImplementedError(f"the in-process recording of {name} is not written yet")
+    case: HttpCase | WsCase
+    if name in HTTP_CASES:
+        case = HTTP_CASES[name]
+    elif name in WS_CASES:
+        case = WS_CASES[name]
+    else:
+        raise KeyError(f"{name} is not a web UI case")
+    with tempfile.TemporaryDirectory(prefix="webui-") as temp:
+        root = Path(temp)
+        if case.mode in ("dev", "dev_down"):
+            vite = _FakeVite()
+            port = await vite.start() if case.mode == "dev" else _closed_port()
+            app = _dev_app(port)
+            try:
+                document = await _record(name, case, app, vite.hits)
+            finally:
+                await app.state.vite_proxy_client.aclose()
+                await vite.stop()
+        else:
+            app = _production_app(root, with_dist=case.mode == "production")
+            document = await _record(name, case, app, None)
+    loaded: dict[str, Any] = json.loads(json.dumps(document))
+    return loaded
+
+
+def serialize(document: dict[str, Any]) -> str:
+    """The committed text of one recording."""
+    return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
 
 
 async def write_recordings(directory: Path = INPROCESS_DIR) -> list[Path]:
     """Record every case into ``directory`` and return the files written."""
-    raise NotImplementedError("the in-process web UI recorder is not written yet")
+    directory.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for name in CASE_NAMES:
+        path = directory / f"{name}.json"
+        path.write_text(serialize(await record_case(name)))
+        written.append(path)
+    return written
+
+
+# Every in-process exchange is bounded, so a stuck mount fails the recording instead of hanging.
+_EXCHANGE_SECONDS = 10.0
+_BASE_URL = "http://testserver"
+_SENT_CONTENT_TYPE = "text/plain"
+# The cases whose request also carries ``FORWARDED_CREDENTIALS``.
+_CREDENTIAL_CASES = frozenset({"dev_forwarded_credentials"})
+# Production mode never reads the UI port; this is the bootstrap default.
+_UNUSED_PORT = 60889
+
+
+async def _record(
+    name: str, case: HttpCase | WsCase, app: FastAPI, hits: list[dict[str, Any]] | None
+) -> dict[str, Any]:
+    if isinstance(case, WsCase):
+        request, response = await asyncio.wait_for(_send_ws(app, case), _EXCHANGE_SECONDS)
+        return {
+            "name": name,
+            "kind": "ws",
+            "family": FAMILY,
+            "ledger_key": case.ledger_key,
+            "request": request,
+            "response": response,
+            "upstream": list(hits or []),
+        }
+    sent = case.headers | (FORWARDED_CREDENTIALS if name in _CREDENTIAL_CASES else {})
+    send = _send_raw if case.raw else _send_client
+    status, headers, content = await asyncio.wait_for(send(app, case, sent), _EXCHANGE_SECONDS)
+    document: dict[str, Any] = {
+        "schema_version": 3,
+        "name": name,
+        "kind": "http",
+        "family": FAMILY,
+        "backend": "up",
+        "credential": "none",
+        "ledger_key": case.ledger_key,
+        "request": _request_record(case),
+        "response": {
+            "status": status,
+            "headers": {key: headers[key] for key in RESPONSE_HEADERS if key in headers},
+            "body": _body(headers.get("content-type", ""), content),
+        },
+        "platform_http": True,
+        "mask": [],
+    }
+    if hits is not None:
+        document["upstream"] = list(hits)
+    return document
+
+
+def _request_record(case: HttpCase) -> dict[str, Any]:
+    request: dict[str, Any] = {"method": case.method, "path": case.path}
+    if case.raw:
+        request["raw"] = True
+    if case.headers:
+        request["headers"] = dict(case.headers)
+    if case.body is not None:
+        request["content"] = {
+            "content_type": _SENT_CONTENT_TYPE,
+            "base64": base64.b64encode(case.body).decode("ascii"),
+        }
+    return request
+
+
+def _body(content_type: str, content: bytes) -> Any:
+    """The recorded body, in the platform form: JSON, text, else base64; an empty body is null."""
+    plain = httpx.Response(200, headers={"content-type": content_type}, content=content)
+    return platform_http.response_body(plain)
+
+
+def _sent_headers(case: HttpCase, sent: dict[str, str]) -> dict[str, str]:
+    if case.body is None:
+        return dict(sent)
+    return {**sent, "content-type": _SENT_CONTENT_TYPE}
+
+
+async def _send_client(
+    app: FastAPI, case: HttpCase, sent: dict[str, str]
+) -> tuple[int, dict[str, str], bytes]:
+    """Send through an HTTP client with no default headers, to an absolute URL."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        client.headers = httpx.Headers()
+        response = await client.request(
+            case.method,
+            f"{_BASE_URL}{case.path}",
+            headers=_sent_headers(case, sent),
+            content=case.body,
+        )
+    return response.status_code, dict(response.headers), response.content
+
+
+async def _send_raw(
+    app: FastAPI, case: HttpCase, sent: dict[str, str]
+) -> tuple[int, dict[str, str], bytes]:
+    """Send one ASGI scope whose path is the literal path, and read the undecoded answer."""
+    path, _, query = case.path.partition("?")
+    headers = {"host": "testserver", **_sent_headers(case, sent)}
+    body = case.body or b""
+    if body:
+        headers["content-length"] = str(len(body))
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": case.method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": query.encode(),
+        "root_path": "",
+        "headers": [(key.encode(), value.encode()) for key, value in headers.items()],
+        "server": ("testserver", 80),
+        "client": ("127.0.0.1", 1),
+    }
+    complete = asyncio.Event()
+    delivered = False
+    start: dict[str, Any] = {}
+    chunks: list[bytes] = []
+
+    async def receive() -> Message:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await complete.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            start.update(message)
+        elif message["type"] == "http.response.body":
+            chunks.append(bytes(message.get("body", b"")))
+            if not message.get("more_body", False):
+                complete.set()
+
+    await app(scope, receive, send)
+    answered = {
+        bytes(key).decode("latin-1").lower(): bytes(value).decode("latin-1")
+        for key, value in start.get("headers", [])
+    }
+    return int(start["status"]), answered, b"".join(chunks)
+
+
+async def _send_ws(app: FastAPI, case: WsCase) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Open one WebSocket over ASGI, send the frames, and read until the echoes or a close.
+
+    The client disconnects once every frame is echoed. Nothing after that is recorded, so the
+    proxy's teardown order never reaches a recording.
+    """
+    path, _, query = case.path.partition("?")
+    headers = [(b"host", b"testserver")]
+    if case.subprotocols:
+        headers.append((b"sec-websocket-protocol", ", ".join(case.subprotocols).encode()))
+    scope: dict[str, Any] = {
+        "type": "websocket",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "scheme": "ws",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": query.encode(),
+        "root_path": "",
+        "headers": headers,
+        "subprotocols": list(case.subprotocols),
+        "server": ("testserver", 80),
+        "client": ("127.0.0.1", 1),
+    }
+    inbox: asyncio.Queue[Message] = asyncio.Queue()
+    inbox.put_nowait({"type": "websocket.connect"})
+    response: dict[str, Any] = {
+        "accepted": False,
+        "subprotocol": None,
+        "frames": [],
+        "close_code": None,
+        "close_reason": None,
+    }
+    finished = asyncio.Event()
+
+    async def send(message: Message) -> None:
+        if finished.is_set():
+            return
+        if message["type"] == "websocket.accept":
+            response["accepted"] = True
+            response["subprotocol"] = message.get("subprotocol")
+            for frame in case.frames:
+                inbox.put_nowait({"type": "websocket.receive", "text": frame})
+        elif message["type"] == "websocket.send":
+            response["frames"].append(message.get("text"))
+            if case.frames and len(response["frames"]) >= len(case.frames):
+                finished.set()
+        elif message["type"] == "websocket.close":
+            response["close_code"] = message.get("code", 1000)
+            response["close_reason"] = message.get("reason") or ""
+            finished.set()
+
+    async def receive() -> Message:
+        return await inbox.get()
+
+    task = asyncio.create_task(app(scope, receive, send))
+    waiter = asyncio.create_task(finished.wait())
+    await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+    finished.set()
+    inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
+    await task
+    waiter.cancel()
+    request = {
+        "path": case.path,
+        "subprotocols": list(case.subprotocols),
+        "frames": list(case.frames),
+    }
+    return request, response
+
+
+class _Server:
+    """The attributes the UI mounts read from the daemon's HTTP server."""
+
+    def __init__(self, config: DaemonConfig, ui_port: int) -> None:
+        self.services = SimpleNamespace(config=config, websocket_server=None)
+        self.websocket_server = None
+        self.startup_config = config
+        self.bootstrap_config = BootstrapConfig(ui_port=ui_port)
+
+
+def _probe_route(app: FastAPI) -> None:
+    @app.get(PROBE_PATH)
+    async def probe() -> dict[str, str]:
+        return dict(PROBE_BODY)
+
+
+def _production_app(root: Path, *, with_dist: bool) -> FastAPI:
+    web = root / "web"
+    web.mkdir()
+    app = FastAPI()
+    if not with_dist:
+        (web / "package.json").write_text("{}\n")
+        config = DaemonConfig(ui={"enabled": True, "mode": "production", "web_dir": str(web)})
+        _mount_production_ui(app, cast(Any, _Server(config, _UNUSED_PORT)))
+        return app
+    _write_site(web)
+    config = DaemonConfig(ui={"enabled": True, "mode": "production", "web_dir": str(web)})
+    server = cast(Any, _Server(config, _UNUSED_PORT))
+    _probe_route(app)
+    _mount_ws_endpoint(app, server)
+    _mount_production_ui(app, server)
+    return app
+
+
+def _write_site(web: Path) -> None:
+    dist = web / "dist"
+    shutil.copytree(FIXTURE_SITE, dist)
+    for outside in sorted(FIXTURE_OUTSIDE.iterdir()):
+        shutil.copyfile(outside, web / outside.name)
+    (dist / "blob.bin").write_bytes(BLOB_BYTES)
+    for path in sorted(web.rglob("*")):
+        if path.is_file():
+            os.utime(path, (FIXED_MTIME, FIXED_MTIME))
+    for link, target in SYMLINKS.items():
+        (dist / link).symlink_to(target)
+
+
+def _dev_app(port: int) -> FastAPI:
+    config = DaemonConfig(ui={"enabled": True, "mode": "dev", "port": port})
+    server = cast(Any, _Server(config, port))
+    app = FastAPI()
+    _probe_route(app)
+    _mount_ws_endpoint(app, server)
+    _mount_vite_hmr_proxy(app, server)
+    _mount_vite_dev_ui(app, server)
+    return app
+
+
+def _closed_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+    return port
+
+
+class _FakeVite:
+    """A Vite double on ``127.0.0.1:0`` that echoes what it receives and records each hit."""
+
+    def __init__(self) -> None:
+        self.hits: list[dict[str, Any]] = []
+        self._server: uvicorn.Server | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> int:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        port: int = listener.getsockname()[1]
+        config = uvicorn.Config(
+            self._app,
+            http="h11",
+            ws="websockets-sansio",
+            interface="asgi3",
+            lifespan="off",
+            log_config=None,
+            log_level="critical",
+            access_log=False,
+            timeout_graceful_shutdown=1,
+        )
+        self._server = uvicorn.Server(config)
+        self._task = asyncio.create_task(self._server.serve(sockets=[listener]))
+        async with asyncio.timeout(_EXCHANGE_SECONDS):
+            while not self._server.started:
+                if self._task.done():
+                    await self._task
+                    raise RuntimeError("the fake Vite stopped before it started")
+                await asyncio.sleep(0.01)
+        return port
+
+    async def stop(self) -> None:
+        if self._server is None or self._task is None:
+            return
+        self._server.should_exit = True
+        await asyncio.wait_for(self._task, _EXCHANGE_SECONDS)
+
+    async def _app(self, scope: Scope, receive: Receive, send: Send) -> None:
+        target = bytes(scope.get("raw_path") or scope["path"].encode()).decode()
+        if scope.get("query_string"):
+            target += "?" + bytes(scope["query_string"]).decode()
+        if scope["type"] == "websocket":
+            await self._websocket(target, scope, receive, send)
+        elif scope["type"] == "http":
+            await self._http(target, scope, receive, send)
+
+    async def _http(self, target: str, scope: Scope, receive: Receive, send: Send) -> None:
+        body = b""
+        while True:
+            message = await receive()
+            body += message.get("body", b"")
+            if not message.get("more_body", False):
+                break
+        hit = {
+            "method": scope["method"],
+            "path": target,
+            "body": body.decode(),
+            "headers": sorted(bytes(key).decode().lower() for key, _ in scope["headers"]),
+        }
+        self.hits.append(hit)
+        if target.split("?", 1)[0] == "/gzip":
+            content_type, content = "text/plain", gzip.compress(GZIP_PLAIN, 0, mtime=0)
+            extra = [(b"content-encoding", b"gzip")]
+        else:
+            content_type, content, extra = "text/javascript", json.dumps(hit).encode(), []
+        headers = [
+            (b"content-type", content_type.encode()),
+            *extra,
+            (b"content-length", str(len(content)).encode()),
+            (FAKE_VITE_HEADER.encode(), b"1"),
+            (b"connection", b"close"),
+        ]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send(
+            {"type": "http.response.body", "body": b"" if scope["method"] == "HEAD" else content}
+        )
+
+    async def _websocket(self, target: str, scope: Scope, receive: Receive, send: Send) -> None:
+        requested = list(scope.get("subprotocols") or [])
+        self.hits.append({"path": target, "subprotocols": requested})
+        message = await receive()
+        if message["type"] != "websocket.connect":
+            return
+        await send({"type": "websocket.accept", "subprotocol": requested[0] if requested else None})
+        while True:
+            message = await receive()
+            if message["type"] != "websocket.receive":
+                return
+            if message.get("text") is not None:
+                await send({"type": "websocket.send", "text": message["text"]})
+            else:
+                await send({"type": "websocket.send", "bytes": message.get("bytes", b"")})

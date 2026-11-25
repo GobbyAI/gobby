@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "dev_owned_mcp",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/mcp/missing"
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "22"
+    },
+    "body": {
+      "detail": "Not Found"
+    }
+  },
+  "platform_http": true,
+  "mask": [],
+  "upstream": []
+}

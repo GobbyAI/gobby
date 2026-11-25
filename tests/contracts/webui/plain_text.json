@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "plain_text",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/plain.txt"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "content-length": "25",
+      "accept-ranges": "bytes",
+      "etag": "\"9fad591cac25014481d309ceb334fbeb\"",
+      "last-modified": "Thu, 01 Jan 2026 00:00:00 GMT"
+    },
+    "body": "webui fixture plain text\n"
+  },
+  "platform_http": true,
+  "mask": []
+}

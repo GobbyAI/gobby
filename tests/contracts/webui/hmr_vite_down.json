@@ -1,0 +1,21 @@
+{
+  "name": "hmr_vite_down",
+  "kind": "ws",
+  "family": "webui",
+  "ledger_key": "WS transport /__vite_hmr",
+  "request": {
+    "path": "/__vite_hmr",
+    "subprotocols": [
+      "vite-hmr"
+    ],
+    "frames": []
+  },
+  "response": {
+    "accepted": false,
+    "subprotocol": null,
+    "frames": [],
+    "close_code": 1011,
+    "close_reason": ""
+  },
+  "upstream": []
+}

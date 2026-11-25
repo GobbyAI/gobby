@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "root_post",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /{path:path}",
+  "request": {
+    "method": "POST",
+    "path": "/"
+  },
+  "response": {
+    "status": 405,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "31",
+      "allow": "GET"
+    },
+    "body": {
+      "detail": "Method Not Allowed"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

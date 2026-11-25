@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "dev_named_hop_header",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/src/hop.js",
+    "headers": {
+      "connection": "keep-alive, x-hop",
+      "x-hop": "1"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/javascript",
+      "content-length": "160",
+      "x-fake-vite": "1"
+    },
+    "body": "{\"method\": \"GET\", \"path\": \"/src/hop.js\", \"body\": \"\", \"headers\": [\"accept\", \"accept-encoding\", \"connection\", \"host\", \"transfer-encoding\", \"user-agent\", \"x-hop\"]}"
+  },
+  "platform_http": true,
+  "mask": [],
+  "upstream": [
+    {
+      "method": "GET",
+      "path": "/src/hop.js",
+      "body": "",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "connection",
+        "host",
+        "transfer-encoding",
+        "user-agent",
+        "x-hop"
+      ]
+    }
+  ]
+}

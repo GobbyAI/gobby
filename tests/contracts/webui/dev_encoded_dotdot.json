@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "dev_encoded_dotdot",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/%2e%2e/secret.txt"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/javascript",
+      "content-length": "151",
+      "x-fake-vite": "1"
+    },
+    "body": "{\"method\": \"GET\", \"path\": \"/secret.txt\", \"body\": \"\", \"headers\": [\"accept\", \"accept-encoding\", \"connection\", \"host\", \"transfer-encoding\", \"user-agent\"]}"
+  },
+  "platform_http": true,
+  "mask": [],
+  "upstream": [
+    {
+      "method": "GET",
+      "path": "/secret.txt",
+      "body": "",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "connection",
+        "host",
+        "transfer-encoding",
+        "user-agent"
+      ]
+    }
+  ]
+}

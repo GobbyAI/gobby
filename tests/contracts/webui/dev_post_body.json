@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "dev_post_body",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /{path:path}",
+  "request": {
+    "method": "POST",
+    "path": "/src/x",
+    "content": {
+      "content_type": "text/plain",
+      "base64": "YWJj"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/javascript",
+      "content-length": "163",
+      "x-fake-vite": "1"
+    },
+    "body": "{\"method\": \"POST\", \"path\": \"/src/x\", \"body\": \"abc\", \"headers\": [\"accept\", \"accept-encoding\", \"connection\", \"content-length\", \"content-type\", \"host\", \"user-agent\"]}"
+  },
+  "platform_http": true,
+  "mask": [],
+  "upstream": [
+    {
+      "method": "POST",
+      "path": "/src/x",
+      "body": "abc",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent"
+      ]
+    }
+  ]
+}

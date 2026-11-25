@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "dev_gzip_passthrough",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/gzip",
+    "raw": true
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain",
+      "content-length": "115",
+      "content-encoding": "gzip",
+      "x-fake-vite": "1"
+    },
+    "body": "webui gzip passthrough webui gzip passthrough webui gzip passthrough webui gzip passthrough "
+  },
+  "platform_http": true,
+  "mask": [],
+  "upstream": [
+    {
+      "method": "GET",
+      "path": "/gzip",
+      "body": "",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "connection",
+        "host",
+        "transfer-encoding",
+        "user-agent"
+      ]
+    }
+  ]
+}

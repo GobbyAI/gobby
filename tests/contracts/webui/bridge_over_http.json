@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "bridge_over_http",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/_gobby/ws/bridge"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/html; charset=utf-8",
+      "content-length": "122",
+      "accept-ranges": "bytes",
+      "etag": "\"f824c1e257d8093a191c5509cf685ed8\"",
+      "last-modified": "Thu, 01 Jan 2026 00:00:00 GMT"
+    },
+    "body": "<!doctype html>\n<html><head><title>webui fixture</title></head><body><main id=\"webui-fixture-index\"></main></body></html>\n"
+  },
+  "platform_http": true,
+  "mask": []
+}

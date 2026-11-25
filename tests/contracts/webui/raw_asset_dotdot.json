@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "raw_asset_dotdot",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /assets/{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/assets/../app.js",
+    "raw": true
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "22"
+    },
+    "body": {
+      "detail": "Not Found"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

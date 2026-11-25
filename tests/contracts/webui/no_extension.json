@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "no_extension",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/noext"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/octet-stream",
+      "content-length": "19",
+      "accept-ranges": "bytes",
+      "etag": "\"9ee22ea9537a364691436fcc8cf378c3\"",
+      "last-modified": "Thu, 01 Jan 2026 00:00:00 GMT"
+    },
+    "body": {
+      "base64": "d2VidWkgbm8gZXh0ZW5zaW9uCg=="
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

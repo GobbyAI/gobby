@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "binary_blob",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/blob.bin"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/octet-stream",
+      "content-length": "27",
+      "accept-ranges": "bytes",
+      "etag": "\"6380063a6561f98c0a3a62d41c5d6eba\"",
+      "last-modified": "Thu, 01 Jan 2026 00:00:00 GMT"
+    },
+    "body": {
+      "base64": "AAECA/7/gH93ZWJ1aSBmaXh0dXJlIGJsb2IK"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

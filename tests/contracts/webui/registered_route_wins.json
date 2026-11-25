@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "registered_route_wins",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/probe",
+  "request": {
+    "method": "GET",
+    "path": "/api/probe"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "17"
+    },
+    "body": {
+      "route": "probe"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

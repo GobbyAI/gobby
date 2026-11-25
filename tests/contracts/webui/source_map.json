@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "source_map",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/page.map"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/octet-stream",
+      "content-length": "28",
+      "accept-ranges": "bytes",
+      "etag": "\"60f6fe206dfa5273f9fabd8bb3decaf5\"",
+      "last-modified": "Thu, 01 Jan 2026 00:00:00 GMT"
+    },
+    "body": {
+      "base64": "eyJ2ZXJzaW9uIjozLCJtYXBwaW5ncyI6IiJ9Cg=="
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

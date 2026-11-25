@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "dev_registered_route",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/probe",
+  "request": {
+    "method": "GET",
+    "path": "/api/probe"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "17"
+    },
+    "body": {
+      "route": "probe"
+    }
+  },
+  "platform_http": true,
+  "mask": [],
+  "upstream": []
+}

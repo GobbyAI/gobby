@@ -1,0 +1,19 @@
+{
+  "name": "dev_ws_route_precedence",
+  "kind": "ws",
+  "family": "webui",
+  "ledger_key": "WS transport /ws/{path:path}",
+  "request": {
+    "path": "/ws/x",
+    "subprotocols": [],
+    "frames": []
+  },
+  "response": {
+    "accepted": true,
+    "subprotocol": null,
+    "frames": [],
+    "close_code": 1013,
+    "close_reason": "WebSocket server unavailable"
+  },
+  "upstream": []
+}

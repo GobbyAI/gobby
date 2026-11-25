@@ -1,0 +1,32 @@
+{
+  "name": "hmr_subprotocol",
+  "kind": "ws",
+  "family": "webui",
+  "ledger_key": "WS transport /__vite_hmr",
+  "request": {
+    "path": "/__vite_hmr?token=webui",
+    "subprotocols": [
+      "vite-hmr"
+    ],
+    "frames": [
+      "ping"
+    ]
+  },
+  "response": {
+    "accepted": true,
+    "subprotocol": "vite-hmr",
+    "frames": [
+      "ping"
+    ],
+    "close_code": null,
+    "close_reason": null
+  },
+  "upstream": [
+    {
+      "path": "/__vite_hmr?token=webui",
+      "subprotocols": [
+        "vite-hmr"
+      ]
+    }
+  ]
+}

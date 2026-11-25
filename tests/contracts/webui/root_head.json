@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "root_head",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP HEAD /{path:path}",
+  "request": {
+    "method": "HEAD",
+    "path": "/"
+  },
+  "response": {
+    "status": 405,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "31",
+      "allow": "GET"
+    },
+    "body": null
+  },
+  "platform_http": true,
+  "mask": []
+}
