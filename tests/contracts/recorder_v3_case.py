@@ -11,7 +11,9 @@ passes through unchanged, so its recording is the landed recorder's.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,8 +26,17 @@ from tests.contracts.recorder_v3_seeds import SeededCase
 
 LANDED_CREDENTIALS = frozenset({"none", "operator", "grant"})
 PILOT_SEED_KINDS = frozenset(recorder_v3_seeds.SEED_KINDS - {"http", "sql"})
-PLACEHOLDER_MARKERS = ("@session_id:", "@run_id:", "@fail_once_key@", "@checkout@")
+PLACEHOLDER_MARKERS = (
+    "@session_id:",
+    "@run_id:",
+    "@fail_once_key@",
+    "@checkout@",
+    recorder_v3_seeds.SECRET_VALUE_PLACEHOLDER,
+)
 RUN_TOKEN_LENGTH = 8
+SECRET_VALUE_KIND = "secret_value"
+# Bytes of randomness in a run-generated secret value: 48 hex characters, above the minimum.
+SECRET_VALUE_BYTES = 24
 
 
 @dataclass
@@ -100,6 +111,11 @@ def prepare_case(
             )
         finally:
             database.close()
+    if recorder_v3_seeds.SECRET_VALUE_PLACEHOLDER in json.dumps(case):
+        # Registered before anything is sent; only the sent copy holds it, never the case.
+        secret_value = secrets.token_hex(SECRET_VALUE_BYTES)
+        registry.register(secret_value, SECRET_VALUE_KIND)
+        seeded = dataclasses.replace(seeded, secret_value=secret_value)
     sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
         copy.deepcopy(dict(case)), seeded=seeded, case_name=name
     )
@@ -128,4 +144,4 @@ def case_headers(
     if context is None or credential in LANDED_CREDENTIALS:
         headers: dict[str, str] = landed()
         return headers
-    return recorder_v3_credentials.credential_headers(credential, context=context)
+    return recorder_v3_credentials.credential_headers(credential, context=context, request=request)

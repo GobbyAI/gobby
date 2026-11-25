@@ -669,6 +669,7 @@ def _send(
             str(case.get("credential", "none")),
             context=context,
             landed=lambda: recorder_credential_headers(client, case["credential"], operator),
+            request=case.get("request"),
         )
 
     if kind == "http":
@@ -912,23 +913,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         recorder_v3_pins.write_pins(args.family)
         return 0
     scratch = Path(tempfile.mkdtemp(prefix="recorder-v3-"))
-    if args.family is not None:
-        pilot_replay.record_family_to(
-            args.family,
-            out=args.out,
-            corpus_dir=V3_DIR,
-            scratch=scratch,
-            reverse=args.reverse,
-            cases=names,
-        )
-        return 0
-    manifest = corpus_v3.load_manifest(V3_DIR)
-    shared = set(manifest.get("shared_families", []))
-    documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
     edge = FakeEdge(scratch / "edge")
     (scratch / "edge").mkdir(parents=True, exist_ok=True)
     edge.start()
     try:
+        if args.family is not None:
+            pilot_replay.record_family_to(
+                args.family,
+                out=args.out,
+                corpus_dir=V3_DIR,
+                scratch=scratch,
+                reverse=args.reverse,
+                cases=names,
+                edge=edge,
+            )
+            return 0
+        manifest = corpus_v3.load_manifest(V3_DIR)
+        shared = set(manifest.get("shared_families", []))
+        documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
         for document in (doc for doc in documents if doc.get("family") not in shared):
             startup = startup_for(str(document.get("family", "")), manifest)
             registry = SecretRegistry()
