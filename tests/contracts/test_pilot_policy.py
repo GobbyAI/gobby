@@ -672,3 +672,40 @@ def test_global_state_check_requires_isolation_and_tags() -> None:
         "hooks_fence_operator_unpinned",
         "tasks_mcp_list_cross_project_tasks_ok",
     ], problems
+
+
+def _send_bearer(
+    run_root: Path, case: Mapping[str, Any], bearer: str
+) -> tuple[_Counting, BaseException | None]:
+    """Send ``case`` with ``bearer`` as its only credential through a PolicyTransport."""
+    counting = _Counting()
+    transport = PolicyTransport(counting, case=case, run_root=run_root, origin=ORIGIN, families={})
+    request = case["request"]
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        try:
+            client.request(
+                request["method"],
+                f"{ORIGIN}{request['path']}",
+                headers={"Authorization": f"Bearer {bearer}"},
+            )
+        except SendRefusedError as error:
+            return counting, error
+    return counting, None
+
+
+def test_bootstrap_machine_key_is_admitted_on_the_backend_leg_only(tmp_path: Path) -> None:
+    run_root, operator = _run_root(tmp_path)
+    minted = "gobby_" + secrets.token_hex(24)
+    backend = _case("callers_backend_probe_tasks", "machine:bootstrap", "GET", "/api/tasks")
+    backend["target"] = "backend"
+    counting, error = _send_bearer(run_root, backend, operator)
+    admitted = error is None and len(counting.requests) == 1
+    assert admitted, f"the bootstrap bearer on a machine:bootstrap backend case is refused: {error}"
+    front = _case("callers_probe_tasks", "machine:bootstrap", "GET", "/api/tasks")
+    counting, error = _send_bearer(run_root, front, operator)
+    _assert_refused(counting, error, "the bootstrap bearer on a front-door machine:bootstrap case")
+    counting, error = _send_bearer(run_root, backend, minted)
+    _assert_refused(counting, error, "another API key on a machine:bootstrap backend case")
+    other = {**backend, "name": "callers_backend_probe_minted", "credential": "machine:minted"}
+    counting, error = _send_bearer(run_root, other, operator)
+    _assert_refused(counting, error, "the bootstrap bearer on a machine:minted backend case")

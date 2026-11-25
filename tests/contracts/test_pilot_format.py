@@ -20,9 +20,12 @@ from typing import Any
 import httpx
 import pytest
 
+from gobby.storage.agents import ACTIVE_AGENT_RUN_STATUSES
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.mcp import LocalMCPManager
 from gobby.storage.projects import GLOBAL_PROJECT_ID
+from gobby.storage.sessions import LIVE_SESSION_STATUSES
+from gobby.utils import api_key_format
 from gobby.utils.break_glass import break_glass_path
 from tests.contracts import (
     corpus_v3,
@@ -39,7 +42,7 @@ from tests.contracts import (
 )
 from tests.contracts.normalizers_v3 import NormalizationError, Window
 from tests.contracts.pilot_format_cases import FAMILY, _case, _load, _loads, _refused
-from tests.contracts.recorder_daemon_v3 import _apply_schema
+from tests.contracts.recorder_daemon_v3 import _apply_schema, _seed_rows
 from tests.contracts.recorder_v3_credentials import (
     CREDENTIAL_KINDS,
     INVALID_FORMS,
@@ -48,10 +51,14 @@ from tests.contracts.recorder_v3_credentials import (
     CredentialError,
     RecipeContext,
 )
-from tests.contracts.recorder_v3_redact import MIN_SECRET_CHARS, SecretRegistry
+from tests.contracts.recorder_v3_redact import (
+    MIN_SECRET_CHARS,
+    SecretRegistry,
+    seed_from_run_home,
+)
 from tests.contracts.recorder_v3_seeds import PILOT_NS, Principal, SeededCase, SeedError
 from tests.contracts.recorder_v3_startup import StartupError
-from tests.contracts.recorder_v3_support import RecorderError, send_seed_http
+from tests.contracts.recorder_v3_support import E2E_MACHINE_ID, RecorderError, send_seed_http
 
 CONTRACTS = Path(__file__).resolve().parent
 VECTORS: dict[str, Any] = json.loads((CONTRACTS / "pilot_normalizer_vectors.json").read_text())
@@ -684,6 +691,142 @@ def test_agent_run_seed_is_canonical_uuid_with_reverse_link(tmp_path: Path) -> N
         envelope = {"run": f"@run_id:{label}@", "session": f"@session_id:{label}@"}
         resolved = recorder_v3_seeds.resolve_placeholders(envelope, seeded=seeded, case_name=name)
         assert resolved == {"run": principal.run_id, "session": principal.session_id}
+
+
+def test_agent_run_principal_seed_can_leave_its_run_completed(tmp_path: Path) -> None:
+    name = "pilot_probe_run_done"
+    seeds = [
+        {"principal": {"label": "done", "kind": "agent_run", "status": "completed", "agent": "a"}}
+    ]
+    with _migrated(tmp_path) as (database, run_token):
+        refusal: str | None = None
+        try:
+            seeded = recorder_v3_seeds.apply_case_seeds(
+                {"name": name, "seed": seeds},
+                database=database,
+                run_root=tmp_path / "run",
+                run_token=run_token,
+            )
+        except SeedError as error:
+            refusal = str(error)
+            seeded = SeededCase()
+        assert refusal is None, f"a completed agent-run principal is refused: {refusal}"
+        principal = seeded.principals["done"]
+        with database.transaction() as connection:
+            run = connection.execute(
+                "SELECT status FROM agent_runs WHERE id = %s", (principal.run_id,)
+            ).fetchone()
+            session = connection.execute(
+                "SELECT status, agent_run_id FROM sessions WHERE id = %s", (principal.session_id,)
+            ).fetchone()
+    assert run is not None and session is not None, "the principal's run or session is absent"
+    assert run["status"] not in ACTIVE_AGENT_RUN_STATUSES, (
+        f"the seeded run is left {run['status']}, which the daemon counts as live"
+    )
+    assert session["status"] in LIVE_SESSION_STATUSES, (
+        f"the session is left {session['status']}, so a refusal would be the session's"
+    )
+    assert session["agent_run_id"] == principal.run_id, "the run's reverse link is not kept"
+
+
+# A case with no definitions, servers, histories or sql writes no row to a run database.
+NO_RUN_DATABASE: Any = None
+
+
+def test_break_glass_startup_ensures_the_run_home_credential_before_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _operator = _run_home(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(_no_home))
+    refusals: list[str] = []
+    values: list[str] = []
+    for _attempt in range(2):
+        try:
+            recorder_v3_startup.apply_pilot_startup(
+                {"break_glass": True},
+                database=NO_RUN_DATABASE,
+                home=home,
+                project_root=tmp_path / "project",
+                machine_id=str(uuid.uuid4()),
+            )
+        except StartupError as error:
+            refusals.append(str(error))
+        path = break_glass_path(home)
+        values.append(path.read_text().strip() if path.is_file() else "")
+    assert refusals == [], f"the break_glass startup key is refused: {refusals}"
+    made = len(values[0]) >= MIN_SECRET_CHARS
+    assert made, "the run home holds no break-glass credential of the minimum length"
+    kept = values[0] == values[1]
+    assert kept, "a second startup replaces the run home's break-glass credential"
+    registry = SecretRegistry()
+    run_url = f"postgresql://127.0.0.1:1/gobby_harness_1_{secrets.token_hex(6)}"
+    seed_from_run_home(registry, run_home=home, database_url=run_url)
+    registered = any(
+        entry.kind == "break_glass" and entry.value == values[0] for entry in registry.entries()
+    )
+    assert registered, "the break-glass credential is not registered before the first case"
+
+
+def test_machine_bootstrap_recipe_sends_the_run_bootstrap_bearer(tmp_path: Path) -> None:
+    home, operator = _run_home(tmp_path)
+    context = _context(home, operator)
+    refusal: str | None = None
+    headers: dict[str, str] = {}
+    try:
+        headers = recorder_v3_credentials.credential_headers("machine:bootstrap", context=context)
+    except CredentialError as error:
+        refusal = str(error)
+    assert refusal is None, f"the machine:bootstrap recipe refuses to build: {refusal}"
+    same = headers == recorder_v3_credentials.credential_headers("operator", context=context)
+    assert same, "machine:bootstrap does not send the operator recipe's bootstrap bearer"
+
+
+@contextmanager
+def _minting_home(tmp_path: Path) -> Iterator[tuple[RecipeContext, PostgresHubDatabase]]:
+    """A run home whose bootstrap names a migrated run database holding the run machine."""
+    home, operator = _run_home(tmp_path)
+    with recorder_v3.open_run_database() as run:
+        _apply_schema(run.url, tmp_path / "schema-home")
+        (home / "bootstrap.yaml").write_text(f"api_key: {operator}\ndatabase_url: {run.url}\n")
+        (home / "machine_id").write_text(E2E_MACHINE_ID)
+        database = PostgresHubDatabase(run.url)
+        try:
+            _seed_rows(database, secrets.token_hex(32))
+            yield _context(home, operator), database
+        finally:
+            database.close()
+
+
+def _live_key_count(database: PostgresHubDatabase, plaintext: str) -> int:
+    with database.transaction() as connection:
+        rows = connection.execute(
+            "SELECT id FROM api_keys WHERE key_hash = %s AND machine_id = %s"
+            " AND revoked_at IS NULL",
+            (api_key_format.hash(plaintext), E2E_MACHINE_ID),
+        ).fetchall()
+    return len(rows)
+
+
+def test_minted_key_recipes_mint_one_live_run_key_per_label(tmp_path: Path) -> None:
+    with _minting_home(tmp_path) as (context, database):
+        refusal: str | None = None
+        sent: dict[str, str] = {}
+        try:
+            for credential in ("api_key:minted", "machine:minted"):
+                headers = recorder_v3_credentials.credential_headers(credential, context=context)
+                sent[credential] = headers.get("Authorization", "")
+        except CredentialError as error:
+            refusal = str(error)
+        assert refusal is None, f"a minted key recipe refuses to build: {refusal}"
+        key = sent["api_key:minted"].removeprefix("Bearer ")
+        twins = sent["machine:minted"] == sent["api_key:minted"] and key != context.operator
+        assert twins, "machine:minted does not send the key api_key:minted minted"
+        live = _live_key_count(database, key) == 1
+        assert live, "the minted key is not one live key of the run machine in the run database"
+    registered = any(
+        entry.kind == "api_key" and entry.value == key for entry in context.registry.entries()
+    )
+    assert registered, "the minted key is not registered as an api_key secret"
 
 
 def _rule_rows(database: PostgresHubDatabase) -> list[Any]:

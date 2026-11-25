@@ -2,7 +2,9 @@
 
 A send-time secret value replaces its template placeholder and is registered before the request
 leaves. The signed credential asks the run's own daemon for a nonce and signs with the run's
-temporary key. A grant file the daemon writes during a case has its declared secret leaves
+temporary key; its invalid forms sign as the case's one seeded agent-run principal, so a reused
+nonce is one the daemon issued and spent, and a bad MAC rides a live payload and a real nonce.
+A malformed run token or nonce answer is a credential error. A grant file the daemon writes during a case has its declared secret leaves
 registered before the answer is written or compared. A family recording and a family replay pass
 one provider edge to every group daemon and every case.
 
@@ -45,6 +47,7 @@ from tests.contracts import (
     pilot_send,
     pilot_writer,
     recorder_v3,
+    recorder_v3_credentials,
     recorder_v3_isolation,
 )
 from tests.contracts.recorder_v3_credentials import CredentialError, RecipeContext
@@ -210,13 +213,18 @@ def _verifies(request: httpx.Request, key: bytes, issued: Mapping[str, str], run
 
 @dataclass
 class _SignedDaemon:
-    """Issues nonces bound to a payload and verifies signed requests as the daemon does."""
+    """Issues nonces bound to a payload and verifies signed requests as the daemon does.
+
+    A verified request spends its nonce, so the same nonce sent again is refused.
+    """
 
     key: bytes
     run_id: str
     issued: dict[str, str] = field(default_factory=dict)
+    spent: set[str] = field(default_factory=set)
     verdicts: list[bool] = field(default_factory=list)
     macs: list[str] = field(default_factory=list)
+    signed: list[httpx.Request] = field(default_factory=list)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         route = (request.method, request.url.path)
@@ -226,8 +234,16 @@ class _SignedDaemon:
             self.issued[nonce] = payload
             return httpx.Response(200, json={"nonce": nonce})
         if route == SIGNED_ROUTE:
-            self.verdicts.append(_verifies(request, self.key, self.issued, self.run_id))
+            nonce = request.headers.get(SIGNED_NONCE_HEADER, "")
+            verified = _verifies(request, self.key, self.issued, self.run_id)
+            verified = verified and nonce not in self.spent
+            if verified:
+                self.spent.add(nonce)
+            self.verdicts.append(verified)
             self.macs.append(request.headers.get(SIGNED_MAC_HEADER, ""))
+            self.signed.append(request)
+            if not verified:
+                return httpx.Response(401, json={"code": "signed_request_rejected"})
             return httpx.Response(200, json={"protected_runs": []})
         return httpx.Response(404, json={"detail": "Not Found"})
 
@@ -277,6 +293,131 @@ def test_signed_credential_is_signed_with_a_daemon_nonce_and_the_run_key(tmp_pat
     assert nonce_registered, "the daemon-issued nonce is not registered"
     mac_registered = bool(daemon.macs) and set(daemon.macs) <= values
     assert mac_registered, "the MAC the recipe built is not registered"
+
+
+@dataclass
+class _SignedRun:
+    """A run home with its signing key and the case's one seeded agent-run principal."""
+
+    home: Path
+    operator: str
+    key: bytes
+    seat: Principal
+
+    def context(self, client: httpx.Client, registry: SecretRegistry) -> RecipeContext:
+        return RecipeContext(
+            run_home=self.home,
+            client=client,
+            operator=self.operator,
+            registry=registry,
+            principals={self.seat.label: self.seat},
+            project_id=self.seat.project_id or "",
+        )
+
+
+def _signed_run(tmp_path: Path) -> _SignedRun:
+    home, operator = _run_home(tmp_path)
+    key = local_token.read_managed_signing_key(home / "bootstrap.yaml")
+    assert key, "the run home holds no managed signing key"
+    project_id = str(uuid.uuid4())
+    seat = Principal("seat", "agent_run", str(uuid.uuid4()), "#1", str(uuid.uuid4()), project_id)
+    return _SignedRun(home, operator, key, seat)
+
+
+def _send_signed_form(
+    tmp_path: Path, run: _SignedRun, credential: str
+) -> tuple[_SignedDaemon, SecretRegistry, str | None]:
+    """Send a signed-route case declaring ``credential``; the daemon, registry and any refusal."""
+    daemon = _SignedDaemon(key=run.key, run_id=run.seat.run_id or "")
+    registry = SecretRegistry()
+    method, path = SIGNED_ROUTE
+    case = _template(f"pilot_input_probe_{credential.split(':')[1]}", method, path)
+    case["credential"] = credential
+    refusal: str | None = None
+    with httpx.Client(
+        base_url=ORIGIN, transport=httpx.MockTransport(daemon.handle), trust_env=False
+    ) as client:
+        try:
+            recorder_v3._send(
+                "http",
+                case,
+                client,
+                SimpleNamespace(home=run.home),
+                operator={"Authorization": f"Bearer {run.operator}"},
+                scratch=tmp_path / "scratch",
+                context=run.context(client, registry),
+            )
+        except CredentialError as error:
+            refusal = str(error)
+    return daemon, registry, refusal
+
+
+def test_reused_nonce_form_sends_one_daemon_nonce_twice(tmp_path: Path) -> None:
+    run = _signed_run(tmp_path)
+    daemon, registry, refusal = _send_signed_form(tmp_path, run, "invalid:signed_reused_nonce")
+    assert refusal is None, f"the reused-nonce form refuses to build: {refusal}"
+    nonces = [request.headers.get(SIGNED_NONCE_HEADER, "") for request in daemon.signed]
+    reused = len(nonces) == 2 and nonces[0] == nonces[1] and nonces[0] in daemon.issued
+    assert reused, f"the form sent {len(nonces)} signed requests, not one daemon nonce twice"
+    spent_then_refused = daemon.verdicts == [True, False]
+    assert spent_then_refused, f"the daemon's verdicts on the two sends are {daemon.verdicts}"
+    values = {entry.value for entry in registry.entries()}
+    registered = set(nonces) <= values and set(daemon.macs) <= values
+    assert registered, "the reused nonce or its MAC is not registered"
+
+
+def test_bad_mac_form_signs_a_live_payload_and_daemon_nonce_with_a_wrong_mac(
+    tmp_path: Path,
+) -> None:
+    run = _signed_run(tmp_path)
+    daemon, registry, refusal = _send_signed_form(tmp_path, run, "invalid:signed_bad_mac")
+    assert refusal is None, f"the bad-MAC form refuses to build: {refusal}"
+    sent = daemon.signed[0] if len(daemon.signed) == 1 else None
+    payload = sent.headers.get(SIGNED_PAYLOAD_HEADER, "") if sent is not None else ""
+    nonce = sent.headers.get(SIGNED_NONCE_HEADER, "") if sent is not None else ""
+    verified = local_token.verify_managed_payload(payload, run.key) if payload else None
+    live_payload = verified is not None and verified[0].agent_run_id == run.seat.run_id
+    assert live_payload, "the bad-MAC form does not carry the seat's run payload"
+    issued = bool(nonce) and daemon.issued.get(nonce) == payload
+    assert issued, "the bad-MAC form does not carry a nonce the daemon issued for its payload"
+    assert daemon.verdicts == [False], "the daemon accepts the bad-MAC form's MAC"
+    registered = set(daemon.macs) <= {entry.value for entry in registry.entries()}
+    assert registered, "the wrong MAC is not registered"
+
+
+def _bad_signature_token(*_args: Any, **_kwargs: Any) -> str:
+    """A run token whose signature segment is not base64: five characters is one past four."""
+    return "gobby-agent-v1.e30.AAAAA"
+
+
+def _array_nonce(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=[secrets.token_urlsafe(32)])
+
+
+@pytest.mark.parametrize("broken", ["signature_segment", "nonce_body"])
+def test_signed_recipe_reports_a_malformed_input_as_a_credential_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    run = _signed_run(tmp_path)
+    daemon = _SignedDaemon(key=run.key, run_id=run.seat.run_id or "")
+    handler: Callable[[httpx.Request], httpx.Response] = daemon.handle
+    if broken == "signature_segment":
+        monkeypatch.setattr(local_token, "issue_agent_api_token", _bad_signature_token)
+    else:
+        handler = _array_nonce
+    method, path = SIGNED_ROUTE
+    raised: str | None = None
+    with httpx.Client(
+        base_url=ORIGIN, transport=httpx.MockTransport(handler), trust_env=False
+    ) as client:
+        context = run.context(client, SecretRegistry())
+        try:
+            recorder_v3_credentials.signed_headers(
+                context, run.seat, {"method": method, "path": path}
+            )
+        except (ValueError, AttributeError) as error:
+            raised = type(error).__name__
+    assert raised == CredentialError.__name__, f"a malformed {broken} raises {raised}"
 
 
 # The grant file a case's daemon writes.
