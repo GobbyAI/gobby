@@ -1,13 +1,4 @@
-//! The Projects family's method, path and principal inventory.
-
-/// Who may call a route through the front door.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Principal {
-    /// Operator reads (GET).
-    OperatorRead,
-    /// Operator writes (POST, PUT, PATCH, DELETE).
-    OperatorWrite,
-}
+//! The Projects family's method and path inventory.
 
 /// One HTTP route in the family's inventory, spelled as the parity ledger spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,29 +7,21 @@ pub struct RouteRow {
     pub method: &'static str,
     /// The path in ledger spelling, for example `/api/projects/{project_id}`.
     pub path: &'static str,
-    /// The principal class the route admits.
-    pub principal: Principal,
 }
 
 const fn read(path: &'static str) -> RouteRow {
     RouteRow {
         method: "GET",
         path,
-        principal: Principal::OperatorRead,
     }
 }
 
 const fn write(method: &'static str, path: &'static str) -> RouteRow {
-    RouteRow {
-        method,
-        path,
-        principal: Principal::OperatorWrite,
-    }
+    RouteRow { method, path }
 }
 
 /// Every route the family owns: one row per parity-ledger `HTTP` key under the family's
-/// prefixes. No row is in the agent capability matrix, so agent tokens are refused on
-/// all of them; browser sessions reach only the reads.
+/// prefixes.
 pub static ROUTES: &[RouteRow] = &[
     read("/api/projects"),
     read("/api/projects/{project_id}"),

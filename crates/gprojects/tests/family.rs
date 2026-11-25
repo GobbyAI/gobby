@@ -14,7 +14,7 @@ use gobby_core::family::{
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
-use gobby_projects::inventory::{Principal, ROUTES};
+use gobby_projects::inventory::ROUTES;
 use gobby_projects::{PROJECTS, ProjectServices};
 
 /// The three prefixes the family owns.
@@ -44,14 +44,6 @@ fn under(path: &str, prefix: &str) -> bool {
         || path
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn principal_for(method: &str) -> Principal {
-    if method == "GET" {
-        Principal::OperatorRead
-    } else {
-        Principal::OperatorWrite
-    }
 }
 
 /// Every `HTTP <METHOD> <path>` key of the parity ledger under the owned prefixes.
@@ -127,16 +119,6 @@ fn dispatch_is_exact() {
         inventory, expected,
         "the inventory equals the ledger's keys"
     );
-    for row in ROUTES {
-        assert_eq!(
-            row.principal,
-            principal_for(row.method),
-            "{} {} principal",
-            row.method,
-            row.path
-        );
-    }
-
     for row in ROUTES {
         let method = Method::from_bytes(row.method.as_bytes()).expect("a valid method");
         let uri = concrete(row.path);
