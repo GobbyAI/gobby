@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_search_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {"server_name": "gobby-tasks", "tool_name": "search_tasks", "project_id": "8c587899-a825-5914-a561-5746679bc7c3"}
+  },
+  "mask": []
+}

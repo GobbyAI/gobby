@@ -97,7 +97,7 @@
         "mcp_config": true,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": "https://llm.example.test/v1",
           "api_token": "sk-launch-corpus-token",
           "code_index_preflight": null,
@@ -250,7 +250,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -447,7 +447,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": "https://llm.example.test/v1",
           "api_token": "sk-launch-corpus-token",
           "code_index_preflight": null,
@@ -647,7 +647,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -845,7 +845,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -977,7 +977,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": "https://llm.example.test/v1",
           "api_token": "sk-launch-corpus-token",
           "code_index_preflight": null,
@@ -1110,7 +1110,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -1234,7 +1234,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -1363,7 +1363,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": "https://llm.example.test/v1",
           "api_token": "sk-launch-corpus-token",
           "code_index_preflight": null,
@@ -1493,7 +1493,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -1616,7 +1616,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -1741,7 +1741,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -1873,7 +1873,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,
@@ -2006,7 +2006,7 @@
         "mcp_config": false,
         "payload": {
           "agent_depth": 2,
-          "agent_name": "developer",
+          "agent_name": "synthetic-seat",
           "api_base": null,
           "api_token": null,
           "code_index_preflight": null,

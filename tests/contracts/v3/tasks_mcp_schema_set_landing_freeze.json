@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_set_landing_freeze",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "set_landing_freeze",
+      "project_id": "db75f3bc-dbf0-5d7e-b396-ac88993c2dc2"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"set_landing_freeze\",\n    \"description\": \"Set or clear the landing freeze for the calling session's project. A landing freeze refuses new landings; an already-landed candidate still reports landed. Setting it (on=true) requires a non-empty reason. With task_id the freeze binds to that task: its claim holder alone may change it or land new candidates while it is set. The state, the setting or clearing session and the time are stored at <git-common-dir>/gobby/landing-freeze.json.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"on\": {\n          \"type\": \"boolean\",\n          \"description\": \"true sets the freeze, false clears it\"\n        },\n        \"reason\": {\n          \"type\": \"string\",\n          \"description\": \"Why the freeze is set or cleared\"\n        },\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference or UUID to bind the freeze to (on=true only). The caller must hold that task's claim.\"\n        }\n      },\n      \"required\": [\n        \"on\",\n        \"reason\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "set_landing_freeze",
+          "description": "Set or clear the landing freeze for the calling session's project. A landing freeze refuses new landings; an already-landed candidate still reports landed. Setting it (on=true) requires a non-empty reason. With task_id the freeze binds to that task: its claim holder alone may change it or land new candidates while it is set. The state, the setting or clearing session and the time are stored at <git-common-dir>/gobby/landing-freeze.json.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "on": {
+                "type": "boolean",
+                "description": "true sets the freeze, false clears it"
+              },
+              "reason": {
+                "type": "string",
+                "description": "Why the freeze is set or cleared"
+              },
+              "task_id": {
+                "type": "string",
+                "description": "Task reference or UUID to bind the freeze to (on=true only). The caller must hold that task's claim."
+              }
+            },
+            "required": [
+              "on",
+              "reason"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

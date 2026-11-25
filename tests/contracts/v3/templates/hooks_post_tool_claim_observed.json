@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "hooks_post_tool_claim_observed",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {"X-Gobby-Envelope-Id": "hooks_post_tool_claim_observed"},
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "post-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_post_tool_claim_observed/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {"gobby_agent_run_id": "@run_id:seat@"},
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {
+          "server_name": "gobby-tasks",
+          "tool_name": "claim_task",
+          "arguments": {"task_id": "#1"}
+        },
+        "tool_response": {"success": true, "result": {"task_id": "#1", "claimed": true}}
+      }
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    },
+    {"sql": "hooks_post_tool_claim_observed.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": ["session_id"],
+      "columns": ["session_id", "variables"],
+      "order": "set"
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action"],
+      "order": "set"
+    }
+  ],
+  "normalizers": {"/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"},
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/task_selection_history/0/epoch",
+    "/db_delta/0/recorded/changed/0/after/project/path"
+  ]
+}

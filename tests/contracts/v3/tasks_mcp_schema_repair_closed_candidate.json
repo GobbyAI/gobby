@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_repair_closed_candidate",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "repair_closed_candidate",
+      "project_id": "fdb6eb90-c6dd-5168-a47e-4ea608a1a31f"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"repair_closed_candidate\",\n    \"description\": \"Correct a CLOSED/VALID task's commit marker to the exact full candidate from its original completed VALID close review. Defaults to read-only preview. Apply preserves closure, review evidence and all links, and records a transactional lifecycle audit.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\"\n        },\n        \"review_id\": {\n          \"type\": \"string\"\n        },\n        \"expected_closed_commit_sha\": {\n          \"type\": \"string\"\n        },\n        \"reason\": {\n          \"type\": \"string\",\n          \"minLength\": 20\n        },\n        \"project_path\": {\n          \"type\": \"string\"\n        },\n        \"preview\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"review_id\",\n        \"expected_closed_commit_sha\",\n        \"reason\"\n      ],\n      \"additionalProperties\": false\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "repair_closed_candidate",
+          "description": "Correct a CLOSED/VALID task's commit marker to the exact full candidate from its original completed VALID close review. Defaults to read-only preview. Apply preserves closure, review evidence and all links, and records a transactional lifecycle audit.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "review_id": {
+                "type": "string"
+              },
+              "expected_closed_commit_sha": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 20
+              },
+              "project_path": {
+                "type": "string"
+              },
+              "preview": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": [
+              "task_id",
+              "review_id",
+              "expected_closed_commit_sha",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

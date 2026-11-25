@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_create_task_dependency_cycle",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:plain",
+  "ledger_key": "MCP gobby-tasks:create_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "create_task",
+    "arguments": {
+      "title": "Synthetic cyclic task",
+      "category": "code",
+      "blocks": ["#1"],
+      "depends_on": ["#1"]
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "plain", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_create_task_dependency_cycle.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "task_dependencies",
+      "key": ["task_id", "depends_on", "dep_type"],
+      "columns": ["task_id", "depends_on", "dep_type"],
+      "normalizers": {"depends_on": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "normalizers": {"/response/result/id": "uuid_ordinal"},
+  "mask": []
+}

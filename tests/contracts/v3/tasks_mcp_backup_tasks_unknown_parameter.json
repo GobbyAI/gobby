@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_backup_tasks_unknown_parameter",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-tasks:backup_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "backup_tasks",
+    "arguments": {
+      "synthetic_flag": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_flag'. Valid parameters: []\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_flag'. Valid parameters: []"
+    ],
+    "server_name": "gobby-tasks",
+    "tool_name": "backup_tasks",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "mask": []
+}

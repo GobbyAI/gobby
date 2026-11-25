@@ -42,6 +42,7 @@ from scripts.parity_waivers import Waiver
 from tests.contracts import (
     corpus_v3,
     http_corpus,
+    pilot_large_body,
     pilot_replay,
     pilot_send,
     pilot_writer,
@@ -633,10 +634,11 @@ def _run_case(
         observed_effects.append(
             normalize_captures(items, effect.get("normalizers", {}), window=window)
         )
+    lengths = pilot_large_body.sizes(case)
     return Observation(
         response=collected.response,
-        db_delta=observed_db,
-        side_effects=observed_effects,
+        db_delta=pilot_large_body.contract(observed_db, lengths),
+        side_effects=pilot_large_body.contract(observed_effects, lengths),
         tags=collected.tags,
     ), window
 
@@ -668,8 +670,11 @@ def _send(
 
     With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
     case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``.
+    Each large-body placeholder is expanded here, just before the request leaves.
     """
     from tests.contracts.recorder_v3_case import case_headers
+
+    case = pilot_large_body.expand(case)
 
     def credential() -> dict[str, str]:
         return case_headers(

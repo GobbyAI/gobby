@@ -443,63 +443,63 @@ fn managed_worktree_refresh_updates_offsets_and_denies_foreign_overlay() {
                 .get(0);
             assert_eq!(foreign_count, 0);
 
-            // The already-issued reviewer login gains reads from live registration.
+            // The already-issued read-only login gains reads from live registration.
             // Its frozen admitted overlay remains its only write scope.
-            let developer_id = uuid::Uuid::new_v4();
-            let reviewer_run_id = uuid::Uuid::new_v4();
+            let writer_id = uuid::Uuid::new_v4();
+            let reader_run_id = uuid::Uuid::new_v4();
             let task_id = uuid::Uuid::new_v4();
-            let review_worktree_id = uuid::Uuid::new_v4();
+            let sibling_worktree_id = uuid::Uuid::new_v4();
             let parent_uuid = db::id_param(&parent_id).expect("parent UUID");
-            let _assignment_cleanup = ReviewAssignmentCleanup {
+            let _assignment_cleanup = ReaderAssignmentCleanup {
                 database_url: owner_database_url.clone(),
-                reviewer_id: managed.session_id,
-                developer_id,
+                reader_id: managed.session_id,
+                writer_id,
                 task_id,
-                run_id: reviewer_run_id,
-                worktree_id: review_worktree_id,
+                run_id: reader_run_id,
+                worktree_id: sibling_worktree_id,
             };
             owner.execute(
                 "INSERT INTO sessions(id, external_id, machine_id, source, project_id, workspace_path)
                  VALUES ($1, $2, $3, 'test', $4, $5)",
-                &[&developer_id, &developer_id.to_string(), &managed.machine_id,
+                &[&writer_id, &writer_id.to_string(), &managed.machine_id,
                     &parent_uuid, &foreign_root.to_string_lossy().as_ref()],
             ).expect("seed current task claimant");
             owner
                 .execute(
                     "INSERT INTO agent_runs(id, parent_session_id, child_session_id, machine_id,
                      provider, prompt, agent_name, status)
-                 VALUES ($1, $2, $2, $3, 'codex', 'review fixture', 'synthetic-reviewer', 'running')",
-                    &[&reviewer_run_id, &managed.session_id, &managed.machine_id],
+                 VALUES ($1, $2, $2, $3, 'codex', 'reader fixture', 'synthetic-reader', 'running')",
+                    &[&reader_run_id, &managed.session_id, &managed.machine_id],
                 )
-                .expect("bind existing session to reviewer seat");
+                .expect("bind existing session to agent run");
             owner
                 .execute(
                     "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
-                    &[&reviewer_run_id, &managed.session_id],
+                    &[&reader_run_id, &managed.session_id],
                 )
-                .expect("bind reviewer run");
+                .expect("bind agent run");
             owner.execute(
                 "INSERT INTO tasks(id, project_id, title, claimed_by_session_id, validation_criteria)
-                 VALUES ($1, $2, 'managed review evidence', $3, 'Bound evidence remains read-only.')",
-                &[&task_id, &parent_uuid, &developer_id],
-            ).expect("seed review task");
+                 VALUES ($1, $2, 'managed reader evidence', $3, 'Bound evidence remains read-only.')",
+                &[&task_id, &parent_uuid, &writer_id],
+            ).expect("seed claimed task");
             owner
                 .execute(
                     "INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path)
                  VALUES ($1, $2, $3, $4, $5)",
                     &[
-                        &review_worktree_id,
+                        &sibling_worktree_id,
                         &parent_uuid,
                         &managed.machine_id,
-                        &review_worktree_id.to_string(),
+                        &sibling_worktree_id.to_string(),
                         &foreign_root.to_string_lossy().as_ref(),
                     ],
                 )
-                .expect("register developer worktree");
+                .expect("register sibling worktree");
             owner.execute(
                 "INSERT INTO session_tasks(session_id, task_id, action) VALUES ($1, $2, 'reviewing')",
                 &[&managed.session_id, &task_id],
-            ).expect("start review assignment");
+            ).expect("start task assignment");
 
             let git = |args: &[&str]| {
                 let output = std::process::Command::new("git")
@@ -538,8 +538,8 @@ fn managed_worktree_refresh_updates_offsets_and_denies_foreign_overlay() {
                     .expect("foreign fixture Git directory"),
             ]);
             git(&["add", rel]);
-            git(&["commit", "--quiet", "-m", "review fixture"]);
-            let mut developer_ctx = test_context(
+            git(&["commit", "--quiet", "-m", "reader fixture"]);
+            let mut writer_ctx = test_context(
                 owner_database_url.clone(),
                 &foreign_id,
                 ProjectIndexScope::Overlay {
@@ -549,8 +549,8 @@ fn managed_worktree_refresh_updates_offsets_and_denies_foreign_overlay() {
                     parent_root: parent_root.clone(),
                 },
             );
-            developer_ctx.project_root = foreign_root.clone();
-            let _review_cleanup = ProjectCleanup {
+            writer_ctx.project_root = foreign_root.clone();
+            let _sibling_cleanup = ProjectCleanup {
                 database_url: owner_database_url.clone(),
                 project_id: foreign_id.clone(),
             };
@@ -563,17 +563,17 @@ fn managed_worktree_refresh_updates_offsets_and_denies_foreign_overlay() {
                     require_cpp_semantics: false,
                     sync_projections: false,
                 },
-                &developer_ctx,
+                &writer_ctx,
                 IndexOptions::default(),
             )
-            .expect("developer indexes committed candidate");
-            let mut review_ctx =
-                resolve(&foreign_root).expect("registered sibling admits reviewer evidence");
-            review_ctx.quiet = false;
+            .expect("writer indexes committed candidate");
+            let mut reader_ctx =
+                resolve(&foreign_root).expect("registered sibling admits read-only evidence");
+            reader_ctx.quiet = false;
             assert!(
-                !review_ctx
+                !reader_ctx
                     .can_refresh_index()
-                    .expect("review write authority")
+                    .expect("read-only write authority")
             );
             let request = serde_json::json!({
                 "schema_version": 1, "operation": "read",
@@ -586,31 +586,31 @@ fn managed_worktree_refresh_updates_offsets_and_denies_foreign_overlay() {
                 &request.to_string(),
                 crate::output::Format::Json,
                 false,
-                Some(foreign_root.to_str().expect("review root")),
+                Some(foreign_root.to_str().expect("sibling root")),
             )
             .expect("prepare commit-bound evidence");
             crate::test_env::clear_captured_logs();
-            crate::commands::evidence::run(&review_ctx, prepared, false)
-                .expect("existing reviewer reads bound developer evidence");
+            crate::commands::evidence::run(&reader_ctx, prepared, false)
+                .expect("second reader reads bound evidence");
             fs::write(
                 foreign_root.join(rel),
-                "// stale review\npub fn located() {}\n",
+                "// stale read\npub fn located() {}\n",
             )
-            .expect("stale read-only review checkout");
+            .expect("stale read-only checkout");
             assert_eq!(
-                ensure_fresh(&review_ctx, FreshnessScope::Project)
-                    .expect("read-only review skips refresh"),
+                ensure_fresh(&reader_ctx, FreshnessScope::Project)
+                    .expect("read-only context skips refresh"),
                 FreshnessStatus::Stale(vec![rel.to_string()])
             );
-            crate::dispatch::ensure_project_fresh(&review_ctx, false)
-                .expect("read-only review dispatch skips writes");
+            crate::dispatch::ensure_project_fresh(&reader_ctx, false)
+                .expect("read-only dispatch skips writes");
             assert!(
                 crate::test_env::captured_logs(log::Level::Warn)
                     .iter()
                     .any(|line| line.contains("gcode index is stale for 1 path(s)"))
             );
             let write_error = crate::commands::index::run(
-                &review_ctx,
+                &reader_ctx,
                 &foreign_root,
                 None,
                 None,
@@ -621,19 +621,19 @@ fn managed_worktree_refresh_updates_offsets_and_denies_foreign_overlay() {
                 None,
                 crate::output::Format::Json,
             )
-            .expect_err("review assignment cannot run index writes");
+            .expect_err("assigned read-only session cannot run index writes");
             assert!(
                 format!("{write_error:#}").contains("row-level security"),
                 "unexpected write denial: {write_error:#}"
             );
             owner
                 .execute("DELETE FROM session_tasks WHERE task_id = $1", &[&task_id])
-                .expect("end review assignment");
+                .expect("end task assignment");
             resolve(&foreign_root).expect("registered sibling remains readable without assignment");
             owner
                 .execute(
                     "UPDATE worktrees SET status = 'removed' WHERE id = $1",
-                    &[&review_worktree_id],
+                    &[&sibling_worktree_id],
                 )
                 .expect("retire sibling worktree");
             resolve(&foreign_root).expect_err("inactive sibling worktree is refused again");
@@ -2301,27 +2301,27 @@ pub(crate) struct ProjectCleanup {
     project_id: String,
 }
 
-struct ReviewAssignmentCleanup {
+struct ReaderAssignmentCleanup {
     database_url: String,
-    reviewer_id: uuid::Uuid,
-    developer_id: uuid::Uuid,
+    reader_id: uuid::Uuid,
+    writer_id: uuid::Uuid,
     task_id: uuid::Uuid,
     run_id: uuid::Uuid,
     worktree_id: uuid::Uuid,
 }
 
-impl Drop for ReviewAssignmentCleanup {
+impl Drop for ReaderAssignmentCleanup {
     fn drop(&mut self) {
         if let Ok(mut owner) = db::connect_readwrite(&self.database_url) {
             let _ = owner.execute(
                 "UPDATE sessions SET agent_run_id = NULL WHERE id = $1",
-                &[&self.reviewer_id],
+                &[&self.reader_id],
             );
             for (statement, id) in [
                 ("DELETE FROM tasks WHERE id = $1", self.task_id),
                 ("DELETE FROM agent_runs WHERE id = $1", self.run_id),
                 ("DELETE FROM worktrees WHERE id = $1", self.worktree_id),
-                ("DELETE FROM sessions WHERE id = $1", self.developer_id),
+                ("DELETE FROM sessions WHERE id = $1", self.writer_id),
             ] {
                 let _ = owner.execute(statement, &[&id]);
             }

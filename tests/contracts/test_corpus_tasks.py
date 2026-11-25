@@ -95,7 +95,10 @@ AUTHORITY: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("claim_scope_in", ("claim_foreign",)),
     ("claim_scope_out", ("claim_foreign",)),
     ("releaser", ("release_own", "release_foreign")),
-    ("team_seat", ("label_add_team", "label_add_other")),
+    # A seat labelling a task held by another seat of its team is not ported: Python
+    # admits it only through a role variable the port does not carry, so no case is
+    # recorded for it.
+    ("team_seat", ("label_add_other",)),
     ("land_scope_in", ("land",)),
     ("land_scope_out", ("land",)),
     ("close_scope_in", ("close",)),
