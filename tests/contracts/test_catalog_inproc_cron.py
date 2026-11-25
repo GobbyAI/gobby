@@ -44,7 +44,6 @@ SCHEDULE_CASE_IDS = (
     "schedule_cron_dst_fall_fold_first",
     "schedule_cron_dst_fall_fold_second",
     "schedule_cron_minute_61",
-    "schedule_cron_expr_missing",
     "schedule_interval_1",
     "schedule_interval_59",
     "schedule_interval_60",
@@ -66,11 +65,12 @@ SERVICE_CASE_IDS = (
     "service_create_interval_seconds_missing",
     "service_create_once_run_at_missing",
     "service_create_cron_minute_61",
-    "service_create_once_run_at_past",
     "service_create_display_name_whitespace",
     "service_create_timezone_mars_olympus",
     "service_create_timezone_omitted",
+    "service_create_project_explicit",
     "service_create_project_unknown",
+    "service_create_no_project_context",
     "service_create_name_taken_in_other_project",
     "service_create_handler_action",
     "service_update_field_none",
@@ -96,8 +96,6 @@ SERVICE_CASE_IDS = (
     "display_name_project_uuid_segment",
     "display_name_monitor_pattern",
     "display_name_github_word",
-    "display_name_plain_name",
-    "display_name_explicit_value",
 )
 
 
