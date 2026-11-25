@@ -1,0 +1,366 @@
+{
+  "schema_version": 3,
+  "name": "hooks_edit_claimed",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:0699301d0aec6e73bfa4bea0c0caab7cb922d659"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_edit_claimed"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2099-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "post-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_edit_claimed/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {
+          "gobby_agent_run_id": "@run_id:seat@"
+        },
+        "tool_name": "Edit",
+        "tool_input": {
+          "file_path": "@checkout@/synthetic/edited.txt",
+          "old_string": "before",
+          "new_string": "after"
+        },
+        "tool_response": {
+          "filePath": "@checkout@/synthetic/edited.txt",
+          "success": true
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "hooks_edit_claimed.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-tasks/tools/claim_task",
+        "credential": "agent_run:seat",
+        "body": {
+          "task_id": "#1"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/hooks/execute",
+        "credential": "agent_run:seat",
+        "headers": {
+          "X-Gobby-Envelope-Id": "hooks_edit_claimed/pre"
+        },
+        "body": {
+          "schema_version": 1,
+          "response_capability": "hook-response.v1",
+          "enqueued_at": "2099-01-01T00:00:00Z",
+          "critical": false,
+          "hook_type": "pre-tool-use",
+          "source": "claude",
+          "input_data": {
+            "session_id": "hooks_edit_claimed/seat",
+            "machine_id": "21000000-0000-4000-8000-000000000002",
+            "cwd": "@checkout@",
+            "terminal_context": {
+              "gobby_agent_run_id": "@run_id:seat@"
+            },
+            "tool_name": "Edit",
+            "tool_input": {
+              "file_path": "@checkout@/synthetic/edited.txt",
+              "old_string": "before",
+              "new_string": "after"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "continue": true,
+      "_gobby_delivery_receipt": {
+        "receipt_id": "@uuid:1@",
+        "original_envelope_id": "hooks_edit_claimed",
+        "delivery_generation": 1
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "61b67196-6e06-5e09-b908-15290ca83f1e"
+            },
+            "column": "variables",
+            "before": {
+              "project": {
+                "id": "369c8303-21b5-5b0a-9da9-f0049ee4a15a",
+                "name": "hooks_edit_claimed",
+                "path": "@mask@"
+              },
+              "mcp_calls": {
+                "gobby-tasks": [
+                  "claim_task"
+                ]
+              },
+              "_agent_type": "synthetic-hook-seat",
+              "mcp_results": {
+                "gobby-tasks": {
+                  "claim_task": null
+                }
+              },
+              "task_claimed": true,
+              "_skill_format": null,
+              "claimed_tasks": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": "#1"
+              },
+              "active_task_id": "9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+              "is_spawned_agent": true,
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_last_blocked_tool": "",
+              "edit_write_pending": true,
+              "task_tool_bindings": {
+                "claude:anonymous:2099-01-01T00:00:00+00:00": {
+                  "source": "claude",
+                  "pending": true,
+                  "task_id": "9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+                  "anonymous": true,
+                  "tool_name": "Edit",
+                  "background": false,
+                  "started_at": 4070908800.0,
+                  "fences_switch": false,
+                  "checkout_tasks": {},
+                  "selection_count": 1
+                }
+              },
+              "tool_block_pending": false,
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "_last_blocked_reason": "",
+              "session_edited_files": [],
+              "_agent_definition_hash": "c1b7b1542468822728f61a3357d5637b2185871dd1a734d7be377a541f47cfd7",
+              "_agent_definition_keys": [],
+              "task_selection_history": [
+                {
+                  "epoch": "@mask@",
+                  "task_id": "9cd8b44d-4160-50ee-8054-b6ca093a5bd1"
+                }
+              ],
+              "_last_blocked_rule_name": "",
+              "consecutive_tool_blocks": 0,
+              "session_unclaimed_edits": null,
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_found_work_gate_armed_at": "@mask@",
+              "_variable_defaults_loaded": true,
+              "claimed_task_extra_skills": [],
+              "claimed_task_requires_tdd": false,
+              "edit_write_pending_process": "@mask@",
+              "_agent_workspace_definition": "synthetic-hook-seat",
+              "_agent_workspace_persistent": false,
+              "_last_blocked_batch_counted": false,
+              "claimed_task_is_source_work": true,
+              "_found_work_activity_revision": 1,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "context_compact_block_message": "",
+              "context_compact_guidance_kind": "",
+              "_agent_definition_explicit_keys": [],
+              "context_compact_guidance_message": "",
+              "_last_blocked_recovery_conditions": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1,
+              "context_compact_mid_turn_pressure_band": "none",
+              "unresolvable_claimed_task_extra_skills": []
+            },
+            "after": {
+              "project": {
+                "id": "369c8303-21b5-5b0a-9da9-f0049ee4a15a",
+                "name": "hooks_edit_claimed",
+                "path": "@mask@"
+              },
+              "mcp_calls": {
+                "gobby-tasks": [
+                  "claim_task"
+                ]
+              },
+              "_agent_type": "synthetic-hook-seat",
+              "mcp_results": {
+                "gobby-tasks": {
+                  "claim_task": null
+                }
+              },
+              "task_claimed": true,
+              "_skill_format": null,
+              "claimed_tasks": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": "#1"
+              },
+              "active_task_id": "9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+              "is_spawned_agent": true,
+              "task_edited_files": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": [
+                  "synthetic/edited.txt"
+                ]
+              },
+              "_active_rule_names": "@mask@",
+              "_last_blocked_tool": "",
+              "edit_write_pending": false,
+              "task_tool_bindings": {
+                "claude:anonymous:2099-01-01T00:00:00+00:00": {
+                  "source": "claude",
+                  "aliases": [],
+                  "pending": false,
+                  "task_id": "9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+                  "anonymous": true,
+                  "tool_name": "Edit",
+                  "background": false,
+                  "started_at": 4070908800.0,
+                  "fences_switch": false,
+                  "checkout_tasks": {},
+                  "selection_count": 1
+                }
+              },
+              "tool_block_pending": false,
+              "_active_skill_names": null,
+              "session_dirty_files": [
+                "synthetic/edited.txt"
+              ],
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "_last_blocked_reason": "",
+              "session_edited_files": [
+                "synthetic/edited.txt"
+              ],
+              "task_live_edit_starts": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": "@mask@"
+              },
+              "_agent_definition_hash": "c1b7b1542468822728f61a3357d5637b2185871dd1a734d7be377a541f47cfd7",
+              "_agent_definition_keys": [],
+              "edit_write_stop_blocks": 0,
+              "task_edited_file_times": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": {
+                  "synthetic/edited.txt": 4070908800.0
+                }
+              },
+              "task_selection_history": [
+                {
+                  "epoch": "@mask@",
+                  "task_id": "9cd8b44d-4160-50ee-8054-b6ca093a5bd1"
+                }
+              ],
+              "_last_blocked_rule_name": "",
+              "consecutive_tool_blocks": 0,
+              "session_unclaimed_edits": null,
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_found_work_gate_armed_at": "@mask@",
+              "_variable_defaults_loaded": true,
+              "claimed_task_extra_skills": [],
+              "claimed_task_requires_tdd": false,
+              "edit_write_pending_process": "@mask@",
+              "task_edited_checkout_times": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": "@mask@"
+              },
+              "task_edited_file_checkouts": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": "@mask@"
+              },
+              "_agent_workspace_definition": "synthetic-hook-seat",
+              "_agent_workspace_persistent": false,
+              "_last_blocked_batch_counted": false,
+              "claimed_task_is_source_work": true,
+              "task_edited_checkout_hashes": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": "@mask@"
+              },
+              "session_dirty_file_checkouts": "@mask@",
+              "_found_work_activity_revision": 1,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "context_compact_block_message": "",
+              "context_compact_guidance_kind": "",
+              "_agent_definition_explicit_keys": [],
+              "context_compact_guidance_message": "",
+              "_last_blocked_recovery_conditions": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "task_edited_file_checkouts_history": {
+                "9cd8b44d-4160-50ee-8054-b6ca093a5bd1": "@mask@"
+              },
+              "_session_activation_contract_version": 1,
+              "context_compact_mid_turn_pressure_band": "none",
+              "unresolvable_claimed_task_extra_skills": [],
+              "task_edited_file_checkouts_history_started_at": "@mask@"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/db_delta/0/recorded/changed/0/before/project/path",
+    "/db_delta/0/recorded/changed/0/after/project/path",
+    "/db_delta/0/recorded/changed/0/before/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/before/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/after/session_dirty_file_checkouts",
+    "/db_delta/0/recorded/changed/0/after/task_edited_checkout_hashes/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/after/task_edited_checkout_times/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/after/task_edited_file_checkouts/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/after/task_edited_file_checkouts_history/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/after/task_edited_file_checkouts_history_started_at",
+    "/db_delta/0/recorded/changed/0/after/task_live_edit_starts/9cd8b44d-4160-50ee-8054-b6ca093a5bd1",
+    "/db_delta/0/recorded/changed/0/before/_found_work_gate_armed_at",
+    "/db_delta/0/recorded/changed/0/after/_found_work_gate_armed_at",
+    "/db_delta/0/recorded/changed/0/before/edit_write_pending_process",
+    "/db_delta/0/recorded/changed/0/after/edit_write_pending_process",
+    "/db_delta/0/recorded/changed/0/before/task_selection_history/0/epoch",
+    "/db_delta/0/recorded/changed/0/after/task_selection_history/0/epoch"
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "hooks_v2_below_floor",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:0699301d0aec6e73bfa4bea0c0caab7cb922d659"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_v2_below_floor"
+    },
+    "body": {
+      "schema_version": 1,
+      "hook_type": "Notification",
+      "input_data": {
+        "message": "HTTP contract probe"
+      },
+      "source": "claude",
+      "critical": false,
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "response_capability": "hook-response.v0"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "continue": true,
+      "hookSpecificOutput": {
+        "hookEventName": "Notification",
+        "additionalContext": "Gobby hook error (non-fatal): hook-response capability below floor. Tool execution will proceed normally."
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

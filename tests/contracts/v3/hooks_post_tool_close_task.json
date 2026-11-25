@@ -1,0 +1,275 @@
+{
+  "schema_version": 3,
+  "name": "hooks_post_tool_close_task",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:0699301d0aec6e73bfa4bea0c0caab7cb922d659"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_post_tool_close_task"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "post-tool-use",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_post_tool_close_task/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {
+          "gobby_agent_run_id": "@run_id:seat@"
+        },
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {
+          "server_name": "gobby-tasks",
+          "tool_name": "close_task",
+          "arguments": {
+            "task_id": "#1",
+            "reason": "done"
+          }
+        },
+        "tool_response": {
+          "success": true,
+          "result": {
+            "task_id": "#1",
+            "closed": true
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "hooks_post_tool_close_task.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-tasks/tools/claim_task",
+        "credential": "agent_run:seat",
+        "body": {
+          "task_id": "#1"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "continue": true,
+      "_gobby_delivery_receipt": {
+        "receipt_id": "@uuid:1@",
+        "original_envelope_id": "hooks_post_tool_close_task",
+        "delivery_generation": 1
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "c5d9fa7f-346b-5721-8edd-0512f5977197"
+            },
+            "column": "variables",
+            "before": {
+              "project": {
+                "id": "fa464fb6-ac0f-54db-9bda-a97d25656b31",
+                "name": "hooks_post_tool_close_task",
+                "path": "@mask@"
+              },
+              "mcp_calls": {
+                "gobby-tasks": [
+                  "claim_task"
+                ]
+              },
+              "_agent_type": "synthetic-hook-seat",
+              "mcp_results": {
+                "gobby-tasks": {
+                  "claim_task": null
+                }
+              },
+              "task_claimed": true,
+              "_skill_format": null,
+              "claimed_tasks": {
+                "7e876c26-b472-5da7-a815-a6d592e49485": "#1"
+              },
+              "active_task_id": "7e876c26-b472-5da7-a815-a6d592e49485",
+              "is_spawned_agent": true,
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_last_blocked_tool": "",
+              "tool_block_pending": false,
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "_last_blocked_reason": "",
+              "session_edited_files": [],
+              "_agent_definition_hash": "c1b7b1542468822728f61a3357d5637b2185871dd1a734d7be377a541f47cfd7",
+              "_agent_definition_keys": [],
+              "task_selection_history": [
+                {
+                  "epoch": "@mask@",
+                  "task_id": "7e876c26-b472-5da7-a815-a6d592e49485"
+                }
+              ],
+              "_last_blocked_rule_name": "",
+              "consecutive_tool_blocks": 0,
+              "session_unclaimed_edits": null,
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_found_work_gate_armed_at": "@mask@",
+              "_variable_defaults_loaded": true,
+              "claimed_task_extra_skills": [],
+              "claimed_task_requires_tdd": false,
+              "_agent_workspace_definition": "synthetic-hook-seat",
+              "_agent_workspace_persistent": false,
+              "_last_blocked_batch_counted": false,
+              "claimed_task_is_source_work": true,
+              "_found_work_activity_revision": 1,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "context_compact_block_message": "",
+              "context_compact_guidance_kind": "",
+              "_agent_definition_explicit_keys": [],
+              "context_compact_guidance_message": "",
+              "_last_blocked_recovery_conditions": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1,
+              "context_compact_mid_turn_pressure_band": "none",
+              "unresolvable_claimed_task_extra_skills": []
+            },
+            "after": {
+              "project": {
+                "id": "fa464fb6-ac0f-54db-9bda-a97d25656b31",
+                "name": "hooks_post_tool_close_task",
+                "path": "@mask@"
+              },
+              "mcp_calls": {
+                "gobby-tasks": [
+                  "claim_task",
+                  "close_task"
+                ]
+              },
+              "_agent_type": "synthetic-hook-seat",
+              "mcp_results": {
+                "gobby-tasks": {
+                  "claim_task": null,
+                  "close_task": {
+                    "closed": true,
+                    "task_id": "#1"
+                  }
+                }
+              },
+              "task_claimed": false,
+              "_skill_format": null,
+              "claimed_tasks": {},
+              "active_task_id": null,
+              "is_spawned_agent": true,
+              "task_has_commits": false,
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_last_blocked_tool": "",
+              "tool_block_pending": false,
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "_last_blocked_reason": "",
+              "session_edited_files": [],
+              "_agent_definition_hash": "c1b7b1542468822728f61a3357d5637b2185871dd1a734d7be377a541f47cfd7",
+              "_agent_definition_keys": [],
+              "task_selection_history": [
+                {
+                  "epoch": "@mask@",
+                  "task_id": "7e876c26-b472-5da7-a815-a6d592e49485"
+                },
+                {
+                  "epoch": "@mask@",
+                  "task_id": null
+                }
+              ],
+              "_last_blocked_rule_name": "",
+              "consecutive_tool_blocks": 0,
+              "session_unclaimed_edits": null,
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_found_work_gate_armed_at": "@mask@",
+              "_variable_defaults_loaded": true,
+              "claimed_task_extra_skills": [],
+              "claimed_task_requires_tdd": false,
+              "_agent_workspace_definition": "synthetic-hook-seat",
+              "_agent_workspace_persistent": false,
+              "_last_blocked_batch_counted": false,
+              "claimed_task_is_source_work": false,
+              "_found_work_activity_revision": 2,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "context_compact_block_message": "",
+              "context_compact_guidance_kind": "",
+              "_agent_definition_explicit_keys": [],
+              "context_compact_guidance_message": "",
+              "_last_blocked_recovery_conditions": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1,
+              "context_compact_mid_turn_pressure_band": "none",
+              "unresolvable_claimed_task_extra_skills": []
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/db_delta/0/recorded/changed/0/before/task_selection_history/0/epoch",
+    "/db_delta/0/recorded/changed/0/after/task_selection_history/0/epoch",
+    "/db_delta/0/recorded/changed/0/after/task_selection_history/1/epoch",
+    "/db_delta/0/recorded/changed/0/before/project/path",
+    "/db_delta/0/recorded/changed/0/after/project/path",
+    "/db_delta/0/recorded/changed/0/before/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/before/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/before/_found_work_gate_armed_at",
+    "/db_delta/0/recorded/changed/0/after/_found_work_gate_armed_at"
+  ]
+}
