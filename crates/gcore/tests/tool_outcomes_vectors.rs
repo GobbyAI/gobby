@@ -10,7 +10,8 @@
 //!   under `python3 -I -B` and called with the case's `args` and `kwargs`;
 //! - [`DEBT_CASES`] and the deep-JSON test: the native answers where Python crashes or
 //!   answers differently (deep JSON, a null camelCase `isError`, Python's whitespace
-//!   set, and exit codes outside i64);
+//!   set, exit codes outside i64, a non-string canonical provenance, and a non-finite
+//!   number read as null);
 //! - [`PARSE_CASES`] and the nesting-depth test: JSON text Python's `json.loads` reads
 //!   and `serde_json` refuses. Bare `NaN`, `Infinity` and `-Infinity` and lone surrogate
 //!   escapes classify as Python does, look-alikes inside string literals stay intact,
@@ -135,8 +136,14 @@ const PARITY_CASES: &str = r#"[
 /// reads as an out-of-range exit code and fails, where Python succeeds. A float of smaller
 /// magnitude stays no exit code, as in Python.
 ///
-/// The `null_alias` group and those float literals differ from Python's outcome; the
-/// out-of-range integers differ only in the exit code. Deep JSON needs inputs too long
+/// A `canonical_provenance` status whose `provenance` is truthy and not a string takes
+/// `<path>.status`, where Python writes `str()` of the value ("7", "{'a': 1}"). A
+/// `non_finite_null` token reads as null, so `"error": NaN` is no error, where Python's
+/// float NaN is a present error and fails the wrapper as `raw_result.wrapped_failure`.
+///
+/// The `null_alias` and `non_finite_null` groups and those float literals differ from
+/// Python's outcome; the out-of-range integers differ only in the exit code, and the
+/// `canonical_provenance` group only in the provenance. Deep JSON needs inputs too long
 /// for this table; its test builds them.
 const DEBT_CASES: &str = r#"[
 {"name": "null_camel_case_is_error_falls_through_in_a_raw_result", "fn": "classify_raw_tool_result", "args": [{"isError": null, "is_error": true, "content": [{"type": "text", "text": "x"}]}], "kwargs": {}, "group": "null_alias", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.is_error"}},
@@ -155,7 +162,10 @@ const DEBT_CASES: &str = r#"[
 {"name": "float_literal_minus_two_to_the_63_reads_as_an_out_of_range_integer", "fn": "classify_raw_tool_result", "args": [{"exit_code": -9223372036854775808.0}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exit_code"}},
 {"name": "canonical_status_drops_an_out_of_range_exit_code", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "exit_code": 9223372036854775808}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
 {"name": "out_of_range_first_exit_code_alias_still_decides", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 1180591620717411303424, "exit_code": 0}}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exitCode"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "tool_output.exitCode"}}},
-{"name": "stored_out_of_range_exit_code_reads_as_none", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "failed", "exit_code": 9223372036854775808, "provenance": "p"}}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "p"}}
+{"name": "stored_out_of_range_exit_code_reads_as_none", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "failed", "exit_code": 9223372036854775808, "provenance": "p"}}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "p"}},
+{"name": "canonical_status_with_an_integer_provenance_takes_the_path", "fn": "classify_raw_tool_result", "args": [{"status": "succeeded", "provenance": 7}], "kwargs": {}, "group": "canonical_provenance", "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.status"}},
+{"name": "canonical_status_with_a_mapping_provenance_takes_the_path", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": {"a": 1}}], "kwargs": {}, "group": "canonical_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
+{"name": "nan_error_in_a_wrapped_text_block_reads_as_no_error", "fn": "classify_raw_tool_result", "args": [{"isError": false, "content": [{"type": "text", "text": "{\"error\": NaN}"}]}], "kwargs": {}, "group": "non_finite_null", "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.isError"}}
 ]"#;
 
 /// JSON text Python's `json.loads` reads and `serde_json` refuses, grouped by `group`.
@@ -358,10 +368,14 @@ fn deep_json_fails_closed_in_a_raw_result_and_never_crashes() {
 /// in its provenance (Python's is `tool_output.json.success`,
 /// `tool_output.result.json.success` or `raw_result.wrapped_failure`). An explicit
 /// top-level success flag stays authoritative beside such text, as in Python. Text that
-/// is not JSON to Python either stays a plain string, as in Python.
+/// is not JSON to Python either stays a plain string, as in Python. A number beyond `f64`
+/// (Python's float infinity or big int) is refused the same way and fails closed. A
+/// wrapper's single block without a text type is read for its body as in Python, so its
+/// depth-refused text fails closed too, where Python answers `raw_result.wrapped_failure`.
 #[test]
 fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
     let deep_failure = nested_beside_success(false, 130);
+    let huge_integer = format!(r#"{{"success": false, "x": 1{}}}"#, "0".repeat(400));
     let default_success = json!({"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"});
     let cases = [
         (
@@ -396,9 +410,29 @@ fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
             unparsed_container(),
         ),
         (
+            "130 deep in a wrapper's untyped single block",
+            json!({"isError": false, "content": [{"text": deep_failure}]}),
+            unparsed_container(),
+        ),
+        (
             "130 deep under a nested field beside an explicit success flag",
             json!({"success": true, "result": deep_failure}),
             json!({"status": "succeeded", "exit_code": null, "provenance": "tool_output.success"}),
+        ),
+        (
+            "float beyond f64 beside success false",
+            json!(r#"{"success": false, "x": 1e400}"#),
+            unparsed_container(),
+        ),
+        (
+            "float beyond f64 beside success true",
+            json!(r#"{"success": true, "x": 1e400}"#),
+            unparsed_container(),
+        ),
+        (
+            "integer beyond f64 beside success false",
+            Value::String(huge_integer),
+            unparsed_container(),
         ),
     ];
     let mismatches: Vec<String> = cases
@@ -412,6 +446,26 @@ fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
         mismatches.is_empty(),
         "depth-refused container cases differ:\n{}",
         mismatches.join("\n")
+    );
+}
+
+/// A Gobby call the provider reported successful is checked against its payload, and a
+/// payload of refused container text fails that check. Python parses the text, reads its
+/// success flag and keeps the provider's success.
+#[test]
+fn refused_container_text_fails_a_gobby_call_the_provider_reported_successful() {
+    let event = json!({
+        "tool_name": "call_tool",
+        "tool_output": nested_beside_success(true, 130),
+    });
+    let got = replay_form(&normalize_tool_outcome(object(&event), Some(true), None).outcome);
+    assert_eq!(
+        got,
+        json!({
+            "status": "failed",
+            "exit_code": null,
+            "provenance": "adapter.explicit_tool_outcome.mcp_payload_failure",
+        })
     );
 }
 
@@ -441,6 +495,26 @@ fn exit_code_outside_i64_fails_without_an_exit_code() {
     assert!(
         mismatches.is_empty(),
         "out-of-range exit code cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn non_string_canonical_provenance_takes_the_status_path() {
+    let mismatches = outcome_mismatches(&debt_cases("canonical_provenance"));
+    assert!(
+        mismatches.is_empty(),
+        "canonical provenance cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn non_finite_tokens_read_as_null() {
+    let mismatches = outcome_mismatches(&debt_cases("non_finite_null"));
+    assert!(
+        mismatches.is_empty(),
+        "non-finite null cases differ:\n{}",
         mismatches.join("\n")
     );
 }
