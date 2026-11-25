@@ -38,8 +38,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FAMILY_DIR = REPO_ROOT / "tests" / "contracts" / "family_policy"
 FAMILIES = ("sessions_http", "sessions_mcp", "agents_http", "agents_mcp", "worktrees")
 FAMILY_KEYS = {"family", "cannot_record", "admits", "routes", "tools"}
-# The family that also lists its synthetic recipient definitions.
-DEFINITIONS_FAMILY = "agents_mcp"
+# The synthetic recipient definitions the agents MCP family sends between; they are case data,
+# so they live beside the family files rather than in one.
+SYNTHETIC_DEFINITIONS_PATH = REPO_ROOT / "tests" / "contracts" / "agents_mcp_definitions.json"
 # sha256 of tests/contracts/pilot_policy.json at the chunk's base; this chunk never edits it.
 PILOT_POLICY_SHA256 = "88f706a8e534c458789c71ff1e275b5add0f3610dc90ab317d904b37dc19df1a"
 CANNOT_RECORD_REQUIRED = {"item", "reason", "owner"}
@@ -337,8 +338,7 @@ def test_policy_rows_reads_by_segment_prefix_skips_preflight_and_merges_spelling
 def test_family_policy_files_have_the_ruled_keys_and_shapes() -> None:
     for name in FAMILIES:
         document = _family(name)
-        keys = FAMILY_KEYS | ({"synthetic_definitions"} if name == DEFINITIONS_FAMILY else set())
-        assert set(document) == keys, f"{name}.json keys differ from the family file keys"
+        assert set(document) == FAMILY_KEYS, f"{name}.json keys differ from the family file keys"
         assert document["family"] == name, f"{name}.json names another family"
         for row in document["cannot_record"]:
             assert CANNOT_RECORD_REQUIRED <= set(row), f"{name}: a cannot_record row lacks a key"
@@ -352,8 +352,21 @@ def test_family_policy_files_have_the_ruled_keys_and_shapes() -> None:
         assert bad_admits == [], f"{name}: {bad_admits} are not '<METHOD> <route>'"
         blocks = [*document["routes"], *document["tools"]]
         assert [block for block in blocks if "." in block] == [], f"{name}: a block is not bare"
-    definitions = _family(DEFINITIONS_FAMILY)["synthetic_definitions"]
-    assert definitions, "agents_mcp lists no synthetic recipient definitions"
+
+
+def test_the_pilot_loader_accepts_every_family_file() -> None:
+    try:
+        families = pilot_policy.load_family_policies()
+    except pilot_policy.FamilyPolicyError as error:
+        pytest.fail(f"the pilot loader refuses a family policy file: {error}")
+    assert sorted(families) == sorted(FAMILIES), "the loader read another set of family files"
+
+
+def test_agents_mcp_synthetic_definitions_are_synthetic_with_sender_capabilities() -> None:
+    path = SYNTHETIC_DEFINITIONS_PATH
+    assert path.is_file(), f"{path.relative_to(REPO_ROOT)} does not exist"
+    definitions = json.loads(path.read_text())
+    assert isinstance(definitions, list) and definitions, "no synthetic recipient definitions"
     for definition in definitions:
         assert str(definition["name"]).startswith("synthetic-"), "a definition is not synthetic"
         capabilities = definition["message_sender_capabilities"]
