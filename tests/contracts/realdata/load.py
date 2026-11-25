@@ -1,8 +1,8 @@
 """Local-only real-data loader: allowlisted CSV exports into a guarded test database.
 
-Commit-10 stub (plan section 10, ruling C1): the signatures are final and every function
-returns the empty value of its type, so the contracts in ``test_realdata_load.py`` fail on
-their assertions. The loader itself lands in commit 11.
+Signature-level stub: the signatures are final and every function returns the empty value of
+its type, so the contracts in ``test_realdata_load.py`` fail on their assertions until the
+loader is written.
 """
 
 from __future__ import annotations

@@ -1,9 +1,10 @@
-"""Contracts of the local-only real-data loader (plan section 10; rulings C1, C2, D5, G3, G4, I3).
+"""Contracts of the local-only real-data loader and of its generated export script.
 
 Every database here is a disposable synthetic target on the isolated test hub, built from the
 checkout's migrations. No test reads real data, the live hub or its bootstrap file. Each test
-that creates a database drops it through the tool's guarded drop form; the module fixture
-force-drops any ``gobby_realdata_<suffix>`` of this module's suffixes that a failure left behind.
+that creates a database drops it through the tool's guarded drop form. A raw drop is used only
+where the tool itself is what failed: the module fixture removes any ``gobby_realdata_<suffix>``
+of this module's suffixes that a failure left behind.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from tests.contracts.secret_dispositions import (
     TABLE_PATH,
     Disposition,
     export_script,
+    export_selects,
     load_dispositions,
 )
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
@@ -93,6 +95,7 @@ TEXT_TYPES = frozenset({"text", "character varying", "json", "jsonb"})
 JSON_TYPES = frozenset({"json", "jsonb"})
 PLACEHOLDER_TEXT = "@text@"
 PLACEHOLDER_JSON = '["@text@"]'
+DISTINCT_PREFIX = "@text@:"
 OTHER = "@other@"
 FORMER_PATTERN_COLUMNS = (
     ("tasks", "closed_commit_sha"),
@@ -121,8 +124,8 @@ LEGAL_TEXT = {
     ("tasks", "state_bucket"): "open",
     ("task_lifecycle_events", "failure_category"): "code",
 }
-# Ruling I3: values in the shape of each withdrawn pattern (a UUID, hex of 7, 16, 40 and 64
-# characters, a task ref). A shape says nothing about what a value is.
+# Values in the shape of an identifier (a UUID, hex of 7, 16, 40 and 64 characters, a task
+# ref). A shape says nothing about what a value is, so none of them may leave.
 PATTERN_SENTINELS = (
     "5d0c7a9e-3b21-4f6a-9c8d-e1f2a3b4c5d6",
     "badc0de",
@@ -154,6 +157,7 @@ class ExportLine:
     select: str
     expressions: tuple[str, ...]
     listed_columns: tuple[str, ...]
+    file_name: str
 
 
 class MigratedSource:
@@ -229,6 +233,8 @@ def _expected_name(suffix: str) -> str:
 def drop_leftover_targets() -> Iterator[None]:
     """Hub hygiene: no database of this module's suffixes outlives the module."""
     yield
+    # A leftover exists only when the tool's own create, failure cleanup or drop did not work,
+    # so the tool is what failed and a raw drop removes what it left.
     leftovers = {_expected_name(suffix) for suffix in _SUFFIXES} & _realdata_databases()
     for name in sorted(leftovers):
         _force_drop(name)
@@ -318,24 +324,27 @@ _LINE = re.compile(
     r'^\\copy \((?P<select>SELECT (?P<list>.*) FROM "(?P<schema>[a-z_]+)"\."(?P<table>[a-z_]+)")\)'
     r" TO (?P<rest>.*)$"
 )
+_TARGET = re.compile(r"^'(?P<file>[^']*)' WITH \(FORMAT csv, HEADER true\) -- columns: ")
+
+
+def _parse_export_line(raw: str) -> ExportLine:
+    match = _LINE.fullmatch(raw)
+    assert match is not None, f"an export line has an unexpected form: {raw[:80]}"
+    target = _TARGET.match(match["rest"])
+    assert target is not None, f"an export line has an unexpected TO clause: {match['rest'][:80]}"
+    listed = re.findall(r'"([a-z_]+)"', match["rest"].partition("-- columns:")[2])
+    return ExportLine(
+        schema=match["schema"],
+        table=match["table"],
+        select=match["select"],
+        expressions=_split_select(match["list"]),
+        listed_columns=tuple(listed),
+        file_name=target["file"],
+    )
 
 
 def _export_lines() -> list[ExportLine]:
-    lines: list[ExportLine] = []
-    for raw in _export_block().splitlines():
-        match = _LINE.fullmatch(raw)
-        assert match is not None, f"an export line has an unexpected form: {raw[:80]}"
-        listed = re.findall(r'"([a-z_]+)"', match["rest"].partition("-- columns:")[2])
-        lines.append(
-            ExportLine(
-                schema=match["schema"],
-                table=match["table"],
-                select=match["select"],
-                expressions=_split_select(match["list"]),
-                listed_columns=tuple(listed),
-            )
-        )
-    return lines
+    return [_parse_export_line(raw) for raw in _export_block().splitlines()]
 
 
 def _quote(value: str) -> str:
@@ -343,10 +352,15 @@ def _quote(value: str) -> str:
 
 
 def _expected_expression(entry: Disposition, data_type: str) -> str:
-    """The expression plan 10.2 gives the column's rule."""
+    """The expression the column's rule gives it in the export SELECT."""
     column = f'"{entry.column}"'
     if entry.realdata == "typed":
         return column
+    if entry.distinct_by:
+        return (
+            f"CASE WHEN {column} IS NULL THEN NULL"
+            f" ELSE '{DISTINCT_PREFIX}' || \"{entry.distinct_by}\"::text END AS {column}"
+        )
     if entry.realdata == "vocab":
         listed = ", ".join(_quote(value) for value in entry.vocabulary)
         return (
@@ -481,11 +495,22 @@ def test_refuses_existing_database(csv_dir: Path, suffix: str) -> None:
         connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
     try:
         message = _refusal(csv_dir, suffix)
-        assert message is not None, f"the loader accepted an existing database {name}"
-        assert "exists" in message.lower() and name in message, message
-        assert _database_exists(name), "the refusal dropped a database it did not create"
+        kept = _database_exists(name)
     finally:
-        _force_drop(name)
+        load.drop(suffix)
+    assert message is not None, f"the loader accepted an existing database {name}"
+    assert "exists" in message.lower() and name in message, message
+    assert kept, "the refusal dropped a database it did not create"
+    assert not _database_exists(name), "the guarded drop left the database"
+
+
+def _name_refusal(name: str) -> str | None:
+    """The guard's refusal of a database name, or None when it accepted the name."""
+    try:
+        load.check_database_name(name)
+    except load.LoadRefused as exc:
+        return str(exc)
+    return None
 
 
 @pytest.mark.parametrize(
@@ -500,12 +525,13 @@ def test_refuses_existing_database(csv_dir: Path, suffix: str) -> None:
     ],
 )
 def test_refuses_non_prefixed_database_name(name: str) -> None:
+    refusal = _name_refusal(name)
+    assert refusal is not None, f"the guard accepted the database name {name!r}"
+    assert "gobby_realdata_" in refusal, f"the refusal does not name the prefix: {refusal}"
+    assert _name_refusal("gobby_realdata_0123456789ab") is None, "the guard refused a good name"
     assert load.database_name("0123456789ab") == "gobby_realdata_0123456789ab", (
         "the guard derives no gobby_realdata_ name from a good suffix"
     )
-    load.check_database_name("gobby_realdata_0123456789ab")
-    with pytest.raises(load.LoadRefused, match="gobby_realdata_"):
-        load.check_database_name(name)
 
 
 @pytest.mark.parametrize("variable", REFUSED_ENV)
@@ -649,9 +675,9 @@ def test_identity_asserted_on_every_connection_and_before_drop(
         load.drop(suffix)
     finally:
         monkeypatch.undo()
-        _force_drop(_expected_name(suffix))
     assert opened, "the loader opened no connection"
     assert name == _expected_name(suffix), "the loader created no database"
+    assert not _database_exists(name), "the guarded drop left the database"
     asserted_ids = {id(connection) for connection, _dbname in asserted}
     unchecked = [
         connection.info.dbname for connection in opened if id(connection) not in asserted_ids
@@ -674,6 +700,7 @@ def test_load_failure_leaves_no_database(csv_dir: Path, suffix: str, gdaemon: Pa
         failure = exc
     finally:
         created = _database_exists(_expected_name(suffix))
+        # The tool's own failure cleanup is under test, so what it left is removed raw.
         _force_drop(_expected_name(suffix))
     assert failure is not None, "the loader accepted a row that violates tasks_closed_reason_check"
     assert isinstance(failure, load.LoadFailed), f"the failure is not a load failure: {failure!r}"
@@ -699,6 +726,16 @@ def test_loads_synthetic_csv_into_migrated_schema_with_constraints(
                 assert ids <= loaded, f"{table} lacks fixture rows {sorted(ids - loaded)}"
                 if table != "projects":
                     assert len(loaded) == len(ids), f"{table} holds rows the fixture lacks"
+            project_ids = [row[0] for row in _read_csv(FIXTURES / "public.projects.csv")[1:]]
+            names: dict[str, str] = dict(
+                connection.execute(
+                    "SELECT id::text, name FROM projects WHERE id = ANY(%s::uuid[])",
+                    (project_ids,),
+                ).fetchall()
+            )
+            assert names == {pid: f"{DISTINCT_PREFIX}{pid}" for pid in project_ids}, (
+                "a loaded project name is not the distinct placeholder of its own id"
+            )
             withheld = connection.execute(
                 "SELECT count(*) FROM tasks WHERE created_in_session_id IS NOT NULL"
                 " OR claimed_by_session_id IS NOT NULL OR closed_in_session_id IS NOT NULL"
@@ -849,16 +886,68 @@ def test_documented_invocation_runs_verbatim(tmp_path: Path, suffix: str, gdaemo
             check=False,
         )
         exists = _database_exists(name)
-        _force_drop(name)
+        if exists:
+            load.drop(suffix)
     assert dropped.returncode == 0, f"the guarded drop form failed: {dropped.stderr[-2000:]}"
     assert not exists, "the guarded drop form left the database"
 
 
-# The export script (plan 10.2).
+# The export script, generated from the disposition table.
 
 
 def test_export_script_regenerates_from_table() -> None:
     assert _export_block() == export_script(), "the README's export script differs from the table"
+    selects = export_selects()
+    assert {(line.schema, line.table): line.select for line in _export_lines()} == selects, (
+        "the README's SELECTs differ from export_selects()"
+    )
+    text = README.read_text(encoding="utf-8")
+    assert "rename" not in text.lower(), "the README asks the operator to rename an export file"
+    moves = [block for block in _readme_blocks() if re.search(r"^\s*mv\s", block, re.MULTILINE)]
+    assert moves == [], "the README carries a file move"
+
+
+def test_export_script_names_each_file_by_schema_and_table() -> None:
+    lines = [_parse_export_line(raw) for raw in export_script().splitlines()]
+    assert lines, "the generated export script has no line"
+    named = {(line.schema, line.table): line.file_name for line in lines}
+    assert named == {key: f"{key[0]}.{key[1]}.csv" for key in named}, (
+        f"an export file is not named <schema>.<table>.csv: {sorted(named.values())}"
+    )
+
+
+def test_export_script_wraps_each_export_select() -> None:
+    selects = export_selects()
+    assert selects, "export_selects() returns no SELECT"
+    lines = [_parse_export_line(raw) for raw in export_script().splitlines()]
+    assert {(line.schema, line.table): line.select for line in lines} == selects, (
+        "the export script's SELECTs differ from export_selects()"
+    )
+
+
+def test_export_gives_the_project_name_a_placeholder_distinct_by_id() -> None:
+    distinct = {
+        (entry.schema, entry.table, entry.column): entry.distinct_by
+        for entry in load_dispositions().entries
+        if entry.distinct_by
+    }
+    assert distinct == {("public", "projects", "name"): "id"}, (
+        f"the distinct placeholder entries are {distinct}, not public.projects.name by id"
+    )
+    selects = export_selects()
+    projects = selects.get(("public", "projects"), "")
+    expected = (
+        f'CASE WHEN "name" IS NULL THEN NULL ELSE \'{DISTINCT_PREFIX}\' || "id"::text END AS "name"'
+    )
+    assert expected in projects, f"the projects SELECT lacks {expected}: {projects[:200]!r}"
+    appending = sorted(
+        key
+        for key, select in selects.items()
+        if key != ("public", "projects") and f"'{DISTINCT_PREFIX}' ||" in select
+    )
+    assert appending == [], (
+        f"another table's SELECT appends a column to the placeholder: {appending}"
+    )
 
 
 def test_export_expressions_follow_disposition_rules(migrated: MigratedSource) -> None:
@@ -880,6 +969,9 @@ def test_export_expressions_follow_disposition_rules(migrated: MigratedSource) -
         assert line.expressions == expected, f"{line.table}: an expression breaks its rule"
         assert line.listed_columns == tuple(entry.column for entry in selected), (
             f"{line.table}: the listed columns differ from the selected ones"
+        )
+        assert line.file_name == f"{line.schema}.{line.table}.csv", (
+            f"{line.table}: the export file {line.file_name!r} is not the name the loader accepts"
         )
 
 
@@ -1016,6 +1108,13 @@ def test_export_of_sensitive_text_rows_leaks_no_text(
         for entry in _selected(table)
         if entry.realdata == "vocab"
     }
+    distinct = {
+        (entry.table, entry.column): entry.distinct_by
+        for _schema, table in FIVE_TABLES
+        for entry in _selected(table)
+        if entry.distinct_by
+    }
+    assert distinct == {("projects", "name"): "id"}, "projects.name has no distinct placeholder"
     for table, output in outputs.items():
         header, body = output[0], output[1:]
         raw = "\n".join(",".join(row) for row in output)
@@ -1026,7 +1125,10 @@ def test_export_of_sensitive_text_rows_leaks_no_text(
                 data_type = text_columns[table].get(column)
                 if data_type is None:
                     continue
-                if (table, column) in vocabularies:
+                if (table, column) in distinct:
+                    own = row[header.index(distinct[(table, column)])]
+                    allowed = frozenset({f"{DISTINCT_PREFIX}{own}"})
+                elif (table, column) in vocabularies:
                     allowed = vocabularies[(table, column)] | {OTHER, ""}
                 elif data_type in JSON_TYPES:
                     allowed = frozenset({PLACEHOLDER_JSON, ""})
@@ -1041,8 +1143,9 @@ def test_export_of_sensitive_text_rows_leaks_no_text(
         )
     export = tmp_path / "export"
     export.mkdir()
+    file_names = {line.table: line.file_name for line in lines}
     for table, output in outputs.items():
-        _write_csv(export / f"public.{table}.csv", output)
+        _write_csv(export / file_names[table], output)
     name = load.load(export, suffix, gdaemon)
     try:
         assert name == _expected_name(suffix), "the export did not load through the loader"

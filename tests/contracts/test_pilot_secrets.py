@@ -842,3 +842,96 @@ def test_disposition_loader_refuses_ident_rule_and_pattern_key(tmp_path: Path) -
             secret_dispositions.load_dispositions(_table_file(tmp_path, name, entry))
     loaded = secret_dispositions.load_dispositions(_table_file(tmp_path, "control", PRESENCE_ENTRY))
     assert len(loaded.entries) == 1, "the well-formed presence entry does not load"
+
+
+def test_committed_table_distinguishes_only_the_project_name_by_its_id() -> None:
+    table = secret_dispositions.load_dispositions()
+    distinct = {
+        (entry.schema, entry.table, entry.column): entry.distinct_by
+        for entry in table.entries
+        if entry.distinct_by
+    }
+    assert distinct == {("public", "projects", "name"): "id"}, (
+        f"the distinct_by entries are {distinct}, not public.projects.name by id"
+    )
+    by_name = {(entry.schema, entry.table, entry.column): entry for entry in table.entries}
+    assert by_name[("public", "projects", "id")].realdata == "typed", "projects.id is not typed"
+
+
+def _synthetic_entry(table: str, column: str, realdata: str, **extra: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "schema": "public",
+        "table": table,
+        "column": column,
+        "recorder": "show",
+        "realdata": realdata,
+        "provenance": "jsonb" if column == "tags" else "synthetic",
+        "reason": "synthetic control",
+    }
+    if realdata == "vocab":
+        entry["vocabulary"] = ["alpha"]
+    entry.update(extra)
+    return entry
+
+
+def _distinct_table(tmp_path: Path, name: str, entries: list[dict[str, Any]]) -> Path:
+    path = tmp_path / f"{name}.json"
+    document = {
+        "schema_version": 1,
+        "column_regex": "secret",
+        "whole_tables": [],
+        "entries": entries,
+    }
+    path.write_text(json.dumps(document))
+    return path
+
+
+def _distinct_entries(**overrides: Any) -> list[dict[str, Any]]:
+    """A synthetic table whose ``label`` is distinguished by its row's ``id``."""
+    entries = {
+        "id": _synthetic_entry("widgets", "id", "typed"),
+        "label": _synthetic_entry("widgets", "label", "presence", distinct_by="id"),
+        "note": _synthetic_entry("widgets", "note", "presence"),
+        "tags": _synthetic_entry("widgets", "tags", "presence"),
+        "kind": _synthetic_entry("widgets", "kind", "vocab"),
+        "hidden": _synthetic_entry("widgets", "hidden", "withhold"),
+        "owner_id": _synthetic_entry("owners", "owner_id", "typed"),
+    }
+    for column, extra in overrides.items():
+        entries[column] = {**entries[column], **extra}
+    return list(entries.values())
+
+
+def test_disposition_loader_refuses_distinct_by_outside_presence_text(tmp_path: Path) -> None:
+    error: DispositionError | None = None
+    try:
+        loaded = secret_dispositions.load_dispositions(
+            _distinct_table(tmp_path, "control", _distinct_entries())
+        )
+    except DispositionError as exc:
+        error = exc
+    assert error is None, f"the well-formed distinct_by entry is refused: {error}"
+    by_column = {entry.column: entry for entry in loaded.entries}
+    assert by_column["label"].distinct_by == "id", "the loader dropped the distinct_by column"
+    assert [entry.column for entry in loaded.entries if entry.distinct_by] == ["label"], (
+        "an entry without distinct_by carries one"
+    )
+    refused: dict[str, tuple[str, dict[str, Any]]] = {
+        "on-typed": ("id", {"id": {"distinct_by": "id"}}),
+        "on-json-presence": ("tags", {"tags": {"distinct_by": "id"}}),
+        "on-vocab": ("kind", {"kind": {"distinct_by": "id"}}),
+        "on-withhold": ("hidden", {"hidden": {"distinct_by": "id"}}),
+        "names-presence": ("label", {"label": {"distinct_by": "note"}}),
+        "names-vocab": ("label", {"label": {"distinct_by": "kind"}}),
+        "names-withheld": ("label", {"label": {"distinct_by": "hidden"}}),
+        "names-itself": ("label", {"label": {"distinct_by": "label"}}),
+        "names-absent": ("label", {"label": {"distinct_by": "missing"}}),
+        "names-other-table": ("label", {"label": {"distinct_by": "owner_id"}}),
+        "not-text": ("label", {"label": {"distinct_by": 1}}),
+        "empty": ("label", {"label": {"distinct_by": ""}}),
+    }
+    for name, (column, overrides) in refused.items():
+        with pytest.raises(DispositionError, match=re.escape(f"widgets.{column}")):
+            secret_dispositions.load_dispositions(
+                _distinct_table(tmp_path, name, _distinct_entries(**overrides))
+            )

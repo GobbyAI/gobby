@@ -46,6 +46,7 @@ class Disposition:
     provenance: str = ""
     reason: str = ""
     vocabulary: tuple[str, ...] = ()
+    distinct_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -196,6 +197,11 @@ def _select_expression(entry: Disposition) -> str:
     is_json = entry.provenance == "jsonb"
     placeholder = f"'[\"{TEXT_PLACEHOLDER}\"]'::jsonb" if is_json else f"'{TEXT_PLACEHOLDER}'"
     return f"CASE WHEN {column} IS NULL THEN NULL ELSE {placeholder} END AS {column}"
+
+
+def export_selects(table: DispositionTable | None = None) -> dict[tuple[str, str], str]:
+    """The bare export SELECT of each table with a selected column, keyed by schema and table."""
+    return {}
 
 
 def export_script(table: DispositionTable | None = None) -> str:
