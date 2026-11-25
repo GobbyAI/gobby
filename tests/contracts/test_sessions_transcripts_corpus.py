@@ -6,8 +6,9 @@ file, so editing the committed JSON cannot relax them. Loader refusals and the r
 against small synthetic corpora written to ``tmp_path`` from the dictionaries below, never
 against a copy of the committed corpus.
 
-The committed cases are checked against ``REQUIRED_CASES``: each required id must be present
-with its declared kind, provenance, fixture or CLI format, edge case and operation, must replay
+The committed cases are checked against ``REQUIRED_CASES`` and ``REQUIRED_LIVE_CASES`` (windows,
+search, status, cursors, Codex compact boundaries and the live processor): each required id must
+be present with its declared kind, provenance, fixture or CLI format, edge case and operation, must replay
 to its recorded ``expect``, and must change outcome when the production path it exercises is
 broken. That path is derived here from the case's kind and CLI format or operation, never read
 from the case, so a case cannot name a path it does not reach. A broken path is replaced in
@@ -30,6 +31,7 @@ from unittest import mock
 
 import pytest
 
+from gobby.sessions.transcript_window import MAX_WINDOW_SPAN_BYTES
 from gobby.sessions.transcripts import PARSER_REGISTRY
 from tests.contracts import sessions_transcripts_corpus
 
@@ -328,6 +330,115 @@ REQUIRED_CASES: dict[str, dict[str, str]] = {
         "index", "synthetic", cli_format="claude", operation="gzip_stale"
     ),
 }
+# The second slice: windows, search, status, cursors, Codex compact boundaries and the live
+# processor, with the same attribute, replay and broken-path checks as ``REQUIRED_CASES``.
+REQUIRED_LIVE_CASES: dict[str, dict[str, str]] = {
+    **{
+        f"window_tail_{fixture.replace('-', '_')}": _required(
+            "window", "provider_fixture", fixture=fixture, operation="tail"
+        )
+        for fixture in REQUIRED_FIXTURES
+    },
+    "window_head_claude_golden_path": _required(
+        "window", "provider_fixture", fixture="claude-golden-path", operation="head"
+    ),
+    "window_incremental_equals_full_render": _required(
+        "window", "provider_fixture", fixture="claude-golden-path", operation="incremental"
+    ),
+    "window_reader_limit_clamp": _required(
+        "window", "synthetic", cli_format="claude", operation="reader_limit"
+    ),
+    "window_gzip_archive_equals_full_render": _required(
+        "window", "synthetic", cli_format="claude", operation="gzip"
+    ),
+    "edge_above_rendered_size_limit": _required(
+        "window",
+        "synthetic",
+        cli_format="claude",
+        edge_case="above_rendered_size_limit",
+        operation="budget",
+    ),
+    "search_claude_golden_path": _required(
+        "search", "provider_fixture", fixture="claude-golden-path"
+    ),
+    "search_refusals_and_snippets": _required("search", "synthetic", cli_format="claude"),
+    "status_live_messages": _required("status", "synthetic", cli_format="claude"),
+    "status_archive_only": _required("status", "synthetic", cli_format="claude"),
+    "status_missing": _required("status", "synthetic", cli_format="claude"),
+    "status_content_states": _required("status", "synthetic", cli_format="claude"),
+    "cursor_tail_records_window": _required(
+        "cursor", "synthetic", cli_format="claude", operation="tail"
+    ),
+    "cursor_fresh_records_after_append": _required(
+        "cursor", "synthetic", cli_format="claude", operation="fresh_records"
+    ),
+    "cursor_claude_queued_prompt": _required(
+        "cursor", "synthetic", cli_format="claude", operation="queued_prompt"
+    ),
+    "cursor_interrupt_observer_per_provider": _required(
+        "cursor", "synthetic", operation="interrupt_observer"
+    ),
+    "cursor_turn_settled_observer_per_provider": _required(
+        "cursor", "synthetic", operation="turn_settled_observer"
+    ),
+    "cursor_lifecycle_interrupt_from_lines": _required(
+        "cursor", "synthetic", operation="lifecycle_interrupt"
+    ),
+    "cursor_turn_interrupt_initiated": _required(
+        "cursor", "synthetic", operation="turn_interrupt_initiated"
+    ),
+    "compact_boundary_inside_window": _required(
+        "compact_boundary", "synthetic", cli_format="codex", operation="between"
+    ),
+    "compact_boundary_refusals": _required(
+        "compact_boundary", "synthetic", cli_format="codex", operation="between"
+    ),
+    "compact_boundary_codex_fresh_compacted": _required(
+        "compact_boundary", "synthetic", cli_format="codex", operation="codex_fresh_compacted"
+    ),
+    "compact_boundary_droid_fresh_compacted": _required(
+        "compact_boundary", "synthetic", cli_format="droid", operation="droid_fresh_compacted"
+    ),
+    "compact_boundary_reconcile": _required(
+        "compact_boundary", "synthetic", cli_format="codex", operation="reconcile"
+    ),
+    "compact_boundary_out_of_band_watch": _required(
+        "compact_boundary", "synthetic", cli_format="codex", operation="watch"
+    ),
+    "processor_register_session_offsets": _required(
+        "processor", "synthetic", cli_format="claude", operation="register"
+    ),
+    "processor_register_hydrates_from_sidecar": _required(
+        "processor", "synthetic", cli_format="claude", operation="register_hydrate"
+    ),
+    "processor_live_pass_claude_golden_path": _required(
+        "processor", "provider_fixture", fixture="claude-golden-path", operation="process"
+    ),
+    "processor_truncated_final_line": _required(
+        "processor", "synthetic", cli_format="claude", operation="process"
+    ),
+    "processor_reset_on_rewrite": _required(
+        "processor", "synthetic", cli_format="claude", operation="process"
+    ),
+    "processor_interrupt_reduction": _required(
+        "processor", "synthetic", cli_format="codex", operation="process_interrupt"
+    ),
+    "processor_flush_outcomes": _required(
+        "processor", "synthetic", cli_format="claude", operation="flush"
+    ),
+    "processor_complete_turn_outcomes": _required(
+        "processor", "synthetic", cli_format="claude", operation="complete_turn"
+    ),
+    "processor_unregister_and_reset": _required(
+        "processor", "synthetic", cli_format="claude", operation="unregister"
+    ),
+    "processor_mirror_text_blocks": _required(
+        "processor", "synthetic", cli_format="claude", operation="mirror"
+    ),
+    "processor_mirror_floor_gating": _required(
+        "processor", "synthetic", cli_format="claude", operation="mirror_gate"
+    ),
+}
 # Raw separators the Unicode edge case must carry inside a JSON string.
 UNICODE_SEPARATORS = ("\u0085", " ", " ")
 # Production paths broken per kind, or per (kind, operation), as (module, attribute) pairs.
@@ -340,7 +451,15 @@ KIND_SEAMS: dict[str, tuple[str, str]] = {
         "TranscriptProcessingMixin._persist_session_token_usage",
     ),
     "observation": ("gobby.sessions.observation_tracker", "ObservationTracker._observe"),
+    "search": ("gobby.sessions.transcript_search", "search_rendered_messages"),
+    "status": ("gobby.sessions.transcript_status", "get_transcript_status_for_session"),
 }
+_WINDOW = ("gobby.sessions.transcript_window", "render_window")
+_CURSOR = "gobby.sessions.transcript_cursor"
+_INTERRUPT = "gobby.sessions.transcript_interrupt"
+_LIFECYCLE = "gobby.sessions.processor_lifecycle"
+_PROCESSOR = "gobby.sessions.processor_transcripts"
+_STATS = "gobby.sessions.processor_stats"
 OPERATION_SEAMS: dict[tuple[str, str], tuple[str, str]] = {
     ("path", "detect"): ("gobby.sessions.transcript_paths", "detect_source_from_path"),
     ("path", "find"): ("gobby.sessions.transcript_paths", "find_transcript_on_disk"),
@@ -357,6 +476,51 @@ OPERATION_SEAMS: dict[tuple[str, str], tuple[str, str]] = {
     ("index", "resume"): ("gobby.sessions.transcript_index_resume", "extend_index_from_file"),
     ("index", "gzip_seek"): ("gobby.sessions.gzip_seek_index", "iter_gzip_block_raw_lines"),
     ("index", "gzip_stale"): ("gobby.sessions.gzip_seek_index", "load_gzip_block_index"),
+    ("window", "tail"): _WINDOW,
+    ("window", "head"): _WINDOW,
+    ("window", "gzip"): _WINDOW,
+    ("window", "budget"): _WINDOW,
+    ("window", "incremental"): ("gobby.sessions.transcript_renderer", "render_incremental"),
+    ("window", "reader_limit"): (
+        "gobby.sessions.transcript_reader",
+        "TranscriptReader.get_rendered_messages",
+    ),
+    ("cursor", "tail"): (_CURSOR, "TranscriptTailCursor.tail_records"),
+    ("cursor", "fresh_records"): (_CURSOR, "TranscriptTailCursor.fresh_records"),
+    ("cursor", "queued_prompt"): (_CURSOR, "ClaudeTranscriptCursor.latest_queued_prompt"),
+    ("cursor", "interrupt_observer"): (_CURSOR, "build_interrupt_observer"),
+    ("cursor", "turn_settled_observer"): (_CURSOR, "build_turn_settled_observer"),
+    ("cursor", "lifecycle_interrupt"): (_INTERRUPT, "lifecycle_interrupt_from_lines"),
+    ("cursor", "turn_interrupt_initiated"): (_INTERRUPT, "turn_interrupt_initiated"),
+    ("compact_boundary", "between"): (_CURSOR, "codex_compact_boundary_between"),
+    ("compact_boundary", "codex_fresh_compacted"): (
+        _CURSOR,
+        "CodexRolloutCursor.saw_fresh_compacted",
+    ),
+    ("compact_boundary", "droid_fresh_compacted"): (
+        _CURSOR,
+        "DroidTranscriptCursor.saw_fresh_compacted",
+    ),
+    ("compact_boundary", "reconcile"): (
+        _LIFECYCLE,
+        "ProcessorLifecycleMixin.reconcile_codex_transcript",
+    ),
+    ("compact_boundary", "watch"): ("gobby.sessions.codex_compact_watch", "_watch"),
+    ("processor", "register"): (_LIFECYCLE, "ProcessorLifecycleMixin.register_session"),
+    ("processor", "register_hydrate"): (
+        _LIFECYCLE,
+        "ProcessorLifecycleMixin._hydrate_registration_from_sidecar",
+    ),
+    ("processor", "process"): (_PROCESSOR, "ProcessorTranscriptMixin._process_session_unlocked"),
+    ("processor", "process_interrupt"): (_INTERRUPT, "lifecycle_interrupt_from_lines"),
+    ("processor", "flush"): (_LIFECYCLE, "ProcessorLifecycleMixin.flush_session"),
+    ("processor", "complete_turn"): (_LIFECYCLE, "ProcessorLifecycleMixin.complete_turn"),
+    ("processor", "unregister"): (_LIFECYCLE, "ProcessorLifecycleMixin.unregister_session"),
+    ("processor", "mirror"): (_STATS, "ProcessorStatsMixin._mirror_text_blocks"),
+    ("processor", "mirror_gate"): (
+        _STATS,
+        "ProcessorStatsMixin._broadcast_rendered_session_message",
+    ),
 }
 # Text no recorded transcript answer contains, so a broken path cannot pass as recorded output.
 BROKEN_PATH = "corpus reach check: production path broken"
@@ -381,12 +545,14 @@ def _committed_cases_by_id() -> dict[str, dict[str, Any]]:
     return {str(case["id"]): case for case in cases}
 
 
-def _required_cases() -> dict[str, dict[str, Any]]:
-    """The committed required cases, after asserting every required id is present."""
+def _required_cases(
+    required: dict[str, dict[str, str]] = REQUIRED_CASES,
+) -> dict[str, dict[str, Any]]:
+    """The committed ``required`` cases, after asserting every required id is present."""
     committed = _committed_cases_by_id()
-    missing = sorted(set(REQUIRED_CASES) - set(committed))
+    missing = sorted(set(required) - set(committed))
     assert not missing, f"{len(missing)} required transcript cases are missing: {missing}"
-    return {case_id: committed[case_id] for case_id in REQUIRED_CASES}
+    return {case_id: committed[case_id] for case_id in required}
 
 
 def _seam(case: dict[str, Any]) -> tuple[object, str]:
@@ -431,14 +597,39 @@ def test_committed_manifest_pins_a_provider_fixture_per_cli_format() -> None:
     )
 
 
-def test_committed_corpus_carries_the_required_cases() -> None:
-    cases = _required_cases()
-    wrong = [
+def _wrong_attributes(required: dict[str, dict[str, str]]) -> list[str]:
+    cases = _required_cases(required)
+    return [
         f"{case_id}: {field} {cases[case_id].get(field)!r} is not {value!r}"
-        for case_id, fields in REQUIRED_CASES.items()
+        for case_id, fields in required.items()
         for field, value in fields.items()
         if cases[case_id].get(field) != value
     ]
+
+
+def _unreplayed(required: dict[str, dict[str, str]]) -> list[str]:
+    return [
+        case_id
+        for case_id, case in _required_cases(required).items()
+        if "expect" not in case or sessions_transcripts_corpus.replay_case(case) != case["expect"]
+    ]
+
+
+def _unreached(required: dict[str, dict[str, str]]) -> list[str]:
+    # Import the recorder before any path is broken, so a name it binds at import time is the
+    # real one once the patch is undone.
+    importlib.import_module("tests.contracts.sessions_transcripts_recorder")
+    unreached: list[str] = []
+    for case_id, case in _required_cases(required).items():
+        owner, attribute = _seam(case)
+        with _path_broken(owner, attribute):
+            if _outcome(case) != BROKEN_PATH:
+                unreached.append(f"{case_id}: outcome unchanged with {attribute} broken")
+    return unreached
+
+
+def test_committed_corpus_carries_the_required_cases() -> None:
+    wrong = _wrong_attributes(REQUIRED_CASES)
     assert not wrong, f"required transcript cases with the wrong attributes: {wrong}"
 
 
@@ -454,21 +645,34 @@ def test_edge_cases_carry_their_synthesized_input() -> None:
 
 
 def test_required_cases_replay_to_their_recorded_expect() -> None:
-    cases = _required_cases()
-    mismatched = [
-        case_id
-        for case_id, case in cases.items()
-        if "expect" not in case or sessions_transcripts_corpus.replay_case(case) != case["expect"]
-    ]
+    mismatched = _unreplayed(REQUIRED_CASES)
     assert not mismatched, f"required transcript cases that do not replay: {mismatched}"
 
 
 def test_required_cases_change_outcome_when_their_path_is_broken() -> None:
-    cases = _required_cases()
-    unreached: list[str] = []
-    for case_id, case in cases.items():
-        owner, attribute = _seam(case)
-        with _path_broken(owner, attribute):
-            if _outcome(case) != BROKEN_PATH:
-                unreached.append(f"{case_id}: outcome unchanged with {attribute} broken")
+    unreached = _unreached(REQUIRED_CASES)
     assert not unreached, f"required transcript cases that never reach their path: {unreached}"
+
+
+def test_committed_corpus_carries_the_live_cases() -> None:
+    wrong = _wrong_attributes(REQUIRED_LIVE_CASES)
+    assert not wrong, f"required live transcript cases with the wrong attributes: {wrong}"
+
+
+def test_size_limit_edge_case_exceeds_its_window_span() -> None:
+    case = _required_cases(REQUIRED_LIVE_CASES)["edge_above_rendered_size_limit"]
+    span = case.get("max_span", MAX_WINDOW_SPAN_BYTES)
+    size = len(str(case.get("text", "")).encode())
+    assert isinstance(span, int) and 0 < span < size, (
+        f"the size-limit edge case's text ({size} bytes) must exceed its window span {span!r}"
+    )
+
+
+def test_live_cases_replay_to_their_recorded_expect() -> None:
+    mismatched = _unreplayed(REQUIRED_LIVE_CASES)
+    assert not mismatched, f"required live transcript cases that do not replay: {mismatched}"
+
+
+def test_live_cases_change_outcome_when_their_path_is_broken() -> None:
+    unreached = _unreached(REQUIRED_LIVE_CASES)
+    assert not unreached, f"required live transcript cases that never reach their path: {unreached}"
