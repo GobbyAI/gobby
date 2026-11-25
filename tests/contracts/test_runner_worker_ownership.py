@@ -1,22 +1,23 @@
-"""Pins that every runner lifecycle start and stop has exactly one worker owner (R5, #25954).
+"""Pins that every runner lifecycle start and stop has exactly one worker owner.
 
 The ownership map (``runner_worker_ownership.json``) gives one row per id from four sources:
 
-- the phases, tasks and services of the 1.1 inventory (``runner_lifecycle.json``);
-- the six lifespan cites R0's census pins (``runner_census.json``, ``outside_runner_lifecycle``);
-- the four create-time services R4 placed (rulings R4-H1) and the three lifespan-born or lazy
-  services G4 placed;
+- the phases, tasks and services of the lifecycle inventory (``runner_lifecycle.json``);
+- the six lifespan cites the census pins (``runner_census.json``, ``outside_runner_lifecycle``);
+- the four services that start inside ``GobbyRunner.create``, and the three services born with
+  the lifespan's ``HookManager`` or started lazily;
 - every call in ``shutdown_daemon_services`` and the module-local helpers it reaches.
 
 Each row has one ``owner_kind``. A row whose kind is ``r5_start`` names the ``entry`` of the
 compiled worker start list (``worker_start_list.json``) that starts it, and the set of those
-entries equals the list's entries in both directions (rulings H3). A start-list entry with no
-source id gets its own ``entry:<name>`` row. Sources are parsed with ``ast``; nothing is imported.
+entries equals the list's entries in both directions. A start-list entry with no source id gets
+its own ``entry:<name>`` row. Sources are parsed with ``ast``; nothing is imported.
 """
 
 from __future__ import annotations
 
 import ast
+import builtins
 import copy
 import json
 from collections import Counter
@@ -45,7 +46,7 @@ OWNER_KINDS = {
 CONSTRUCTION_STOPS = {"sigterm_shutdown", "R6"}
 ENTRY_PREFIX = "entry:"
 
-# Rulings R4-H1: services that start inside GobbyRunner.create, with their start sites.
+# Services that start inside GobbyRunner.create, with their start sites.
 CREATE_TIME_SERVICES: dict[str, tuple[tuple[str, str], ...]] = {
     "create:config_revision_listen_and_poll": (
         ("config/runtime.py", "ConfigRuntime.start"),
@@ -65,7 +66,7 @@ CREATE_TIME_SERVICES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
-# Rulings G4: services born with the lifespan's HookManager, or started lazily.
+# Services born with the lifespan's HookManager, or started lazily.
 PLACED_SERVICES: dict[str, tuple[tuple[str, str], ...]] = {
     "placed:hook_health_monitor": (
         ("hooks/hook_manager.py", "HookManager.__init__"),
@@ -99,21 +100,52 @@ RULED_OWNERS: dict[str, tuple[str, str | None]] = {
 
 # Wrappers whose second argument names one shutdown step.
 STEP_WRAPPERS = {"_best_effort", "_best_effort_sync"}
-# Scheduling plumbing inside the helpers; it stops no service of its own.
+# The helper that cancels one runner task attribute; each attribute it cancels is one id.
+CANCEL_HELPER = "_cancel_runner_task"
+# Callee prefixes that stop no service of their own: logging, asyncio primitives and the
+# running loop's clock. Their arguments are still walked, so a call they wrap is kept.
+NON_SERVICE_PREFIXES = ("logger.", "asyncio.", "loop.")
+# Python builtins (getattr, isinstance, max, zip, ...) stop no service either.
+BUILTIN_CALLEES = frozenset(dir(builtins))
+# Scheduling plumbing on task handles inside the helpers; it stops no service of its own.
 PLUMBING_CALLEES = {
     "task.cancel",
+    "task.done",
     "task.add_done_callback",
     "task.exception",
+    "finished.cancelled",
+    "finished.exception",
+    "current_task.cancelling",
     "owned.cancel",
+    "owned.done",
     "owned.result",
     "owned.add_done_callback",
+    "websocket_task.cancel",
+    "websocket_task.done",
+    "websocket_task.cancelled",
+    "websocket_task.exception",
 }
-# Calls the shutdown walk must find, so that an empty or broken walk cannot pass.
+# Calls the shutdown walk must find, so that an empty or broken walk cannot pass. They cover a
+# direct call, an awaited call, a call wrapped in asyncio.wait_for, a call that is an assignment's
+# value, a call passed to asyncio.create_task, a step, a task cancelled by a literal attribute and
+# tasks cancelled from a comprehension over a literal tuple.
 SHUTDOWN_ANCHORS = {
-    "shutdown:await:shutdown_daemon_services:send_hold_notice_if_restarting",
+    "shutdown:call:shutdown_daemon_services:send_hold_notice_if_restarting",
     "shutdown:call:shutdown_daemon_services:_close_http_admission",
     "shutdown:call:shutdown_daemon_services:runner.database.close",
+    "shutdown:call:_close_managers_and_storage:memory_manager.close",
+    "shutdown:call:_close_managers_and_storage:vector_store.close",
+    "shutdown:call:_cleanup_pipeline_background_tasks:cleanup_background_tasks",
+    "shutdown:call:_settle_terminal_delivery_barrier:cancel_and_await_health_checks",
+    "shutdown:call:_settle_terminal_delivery_barrier:drain_shielded_terminal_deliveries",
+    "shutdown:call:_settle_terminal_delivery_barrier:detach_shielded_terminal_deliveries",
+    "shutdown:call:_settle_finalizers_under_cancellation:detach_shielded_terminal_deliveries",
+    "shutdown:call:_settle_finalizers_under_cancellation:_run_terminal_delivery_finalizers",
     "shutdown:step:Graceful shutdown sequence",
+    "shutdown:cancel:_composer_ledger_task",
+    "shutdown:cancel:_generation_endpoint_health_task",
+    "shutdown:cancel:_memory_reconcile_task",
+    "shutdown:cancel:_subsystem_init_task",
 }
 
 
@@ -190,30 +222,84 @@ def _dotted(node: ast.expr) -> str | None:
     return None
 
 
-def _loop_labels(function: ast.AST) -> dict[int, list[str]]:
-    """Expand an f-string step label over the literal tuple its ``for`` loop iterates."""
-    labels: dict[int, list[str]] = {}
-    for loop in ast.walk(function):
-        if not (
-            isinstance(loop, ast.For)
-            and isinstance(loop.target, ast.Name)
-            and isinstance(loop.iter, ast.Tuple)
-            and all(isinstance(item, ast.Constant) for item in loop.iter.elts)
+def _literal_strings(node: ast.expr) -> list[str] | None:
+    if isinstance(node, ast.Tuple | ast.List) and all(
+        isinstance(item, ast.Constant) and isinstance(item.value, str) for item in node.elts
+    ):
+        return [str(item.value) for item in node.elts if isinstance(item, ast.Constant)]
+    return None
+
+
+def _loop_bindings(function: ast.AST) -> dict[int, tuple[str, list[str]]]:
+    """Map each call inside a loop over literal strings to the loop variable and its values.
+
+    A ``for`` statement or a comprehension counts when it iterates a literal tuple of strings,
+    or a local name assigned one, with a single name as its target.
+    """
+    tuples: dict[str, list[str]] = {}
+    for node in ast.walk(function):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and (values := _literal_strings(node.value)) is not None
         ):
+            tuples[node.targets[0].id] = values
+    bindings: dict[int, tuple[str, list[str]]] = {}
+    for loop in ast.walk(function):
+        if isinstance(loop, ast.For):
+            heads: list[ast.For | ast.comprehension] = [loop]
+        elif isinstance(loop, ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp):
+            heads = list(loop.generators)
+        else:
             continue
-        variable = loop.target.id
-        values = [str(item.value) for item in loop.iter.elts if isinstance(item, ast.Constant)]
-        for node in ast.walk(loop):
-            if not (
-                isinstance(node, ast.Call)
-                and _dotted(node.func) in STEP_WRAPPERS
-                and len(node.args) > 1
-                and isinstance(node.args[1], ast.JoinedStr)
-            ):
+        for head in heads:
+            if not isinstance(head.target, ast.Name):
                 continue
-            template = node.args[1]
-            labels[id(node)] = [_render(template, variable, value) for value in values]
-    return labels
+            values = (
+                tuples.get(head.iter.id)
+                if isinstance(head.iter, ast.Name)
+                else _literal_strings(head.iter)
+            )
+            if values is None:
+                continue
+            for node in ast.walk(loop):
+                if isinstance(node, ast.Call):
+                    bindings[id(node)] = (head.target.id, values)
+    return bindings
+
+
+def _step_labels(call: ast.Call, binding: tuple[str, list[str]] | None) -> list[str]:
+    label = call.args[1]
+    if isinstance(label, ast.Constant):
+        return [str(label.value)]
+    if isinstance(label, ast.JoinedStr) and binding is not None:
+        variable, values = binding
+        return [_render(label, variable, value) for value in values]
+    return [ast.unparse(label)]
+
+
+def _cancelled_attrs(call: ast.Call, binding: tuple[str, list[str]] | None) -> list[str] | None:
+    """The runner attributes one ``_cancel_runner_task`` call cancels, when they are literal."""
+    attr = call.args[1] if len(call.args) > 1 else None
+    attr = attr or next((kw.value for kw in call.keywords if kw.arg == "attr"), None)
+    if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+        return [attr.value]
+    if isinstance(attr, ast.Name) and binding is not None and binding[0] == attr.id:
+        return binding[1]
+    return None
+
+
+def _calls_outside_steps(node: ast.AST) -> list[ast.Call]:
+    """Every call under ``node``, not descending into a step wrapper's arguments."""
+    found: list[ast.Call] = []
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.Call):
+            found.append(child)
+            if _dotted(child.func) in STEP_WRAPPERS:
+                continue
+        found.extend(_calls_outside_steps(child))
+    return found
 
 
 def _render(template: ast.JoinedStr, variable: str, value: str) -> str:
@@ -235,9 +321,13 @@ def _render(template: ast.JoinedStr, variable: str, value: str) -> str:
 def _shutdown_ids() -> set[str]:
     """Every call in ``shutdown_daemon_services`` and the module-local helpers it reaches.
 
-    A ``_best_effort`` or ``_best_effort_sync`` call is one step, keyed by its label. Any other
-    awaited call, and any call made as a statement, is keyed by its helper and callee. Logging,
-    ``asyncio`` primitives and task-handle plumbing are not calls of their own.
+    A ``_best_effort`` or ``_best_effort_sync`` call is one step, keyed by its label, and the
+    call it wraps is that step. A ``_cancel_runner_task`` call is keyed by each runner attribute
+    it cancels, including every attribute of a literal tuple a loop or comprehension iterates.
+    Every other call is keyed by its helper and callee wherever it sits: awaited, a statement,
+    an assignment's value, an argument to ``asyncio.wait_for`` or ``asyncio.create_task``, or a
+    comprehension element. Logging, ``asyncio`` primitives, builtins and task-handle plumbing
+    stop no service and are not ids, but the calls in their arguments are.
     """
     tree = ast.parse(SHUTDOWN_FILE.read_text(encoding="utf-8"))
     functions = {
@@ -260,29 +350,23 @@ def _shutdown_ids() -> set[str]:
     ids: set[str] = set()
     for name in reached:
         function = functions[name]
-        expanded = _loop_labels(function)
-        for node in ast.walk(function):
-            if isinstance(node, ast.Call) and _dotted(node.func) in STEP_WRAPPERS:
-                label = node.args[1]
-                steps = expanded.get(id(node)) or [
-                    str(label.value) if isinstance(label, ast.Constant) else ast.unparse(label)
-                ]
-                ids.update(f"shutdown:step:{step}" for step in steps)
+        bindings = _loop_bindings(function)
+        for call in _calls_outside_steps(function):
+            callee = _dotted(call.func) or ast.unparse(call.func)
+            binding = bindings.get(id(call))
+            if callee in STEP_WRAPPERS:
+                ids.update(f"shutdown:step:{step}" for step in _step_labels(call, binding))
                 continue
-            if isinstance(node, ast.Await) and isinstance(node.value, ast.Call):
-                kind, callee = "await", _dotted(node.value.func)
-            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                kind, callee = "call", _dotted(node.value.func)
-            else:
+            if callee == CANCEL_HELPER and (attrs := _cancelled_attrs(call, binding)):
+                ids.update(f"shutdown:cancel:{attr}" for attr in attrs)
                 continue
             if (
-                callee is None
-                or callee in STEP_WRAPPERS
+                callee in BUILTIN_CALLEES
                 or callee in PLUMBING_CALLEES
-                or callee.startswith(("logger.", "asyncio."))
+                or callee.startswith(NON_SERVICE_PREFIXES)
             ):
                 continue
-            ids.add(f"shutdown:{kind}:{name}:{callee}")
+            ids.add(f"shutdown:call:{name}:{callee}")
     missing_anchors = SHUTDOWN_ANCHORS - ids
     assert not missing_anchors, f"the shutdown walk lost its anchors: {sorted(missing_anchors)}"
     return ids
