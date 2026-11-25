@@ -677,7 +677,21 @@
     "closure_root_reason_blocked.json",
     "closure_root_reason_allowed.json",
     "closure_root_caller_blocked.json",
-    "closure_root_caller_allowed.json"
+    "closure_root_caller_allowed.json",
+    "closure_root_attestations_blocked.json",
+    "closure_root_attestations_allowed.json",
+    "closure_root_all_attestations_blocked.json",
+    "closure_root_all_attestations_allowed.json",
+    "closure_helper_latest_attestation_blocked.json",
+    "closure_helper_latest_attestation_allowed.json",
+    "closure_helper_timestamp_blocked.json",
+    "closure_helper_timestamp_allowed.json",
+    "closure_helper_bool_blocked.json",
+    "closure_helper_bool_allowed.json",
+    "closure_helper_int_blocked.json",
+    "closure_helper_int_allowed.json",
+    "closure_helper_str_blocked.json",
+    "closure_helper_str_allowed.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
