@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:e0c620cc8160eb36d0f5b51e9b77005ed00cc35b",
+    "head:6293580ed0232aa1fad08cd71d541fd471897662",
     "scope:peer-resolvable"
   ],
   "ledger_key": "HTTP POST /api/hooks/execute",

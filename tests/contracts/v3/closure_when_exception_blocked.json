@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:raiser",
   "tags": [
-    "head:74bf1e78da66e20904c9610330ace348a1fd67f5"
+    "head:6293580ed0232aa1fad08cd71d541fd471897662"
   ],
   "ledger_key": "MCP gobby-tasks:close_task",
   "invocation": {

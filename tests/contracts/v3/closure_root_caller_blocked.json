@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:noland",
   "tags": [
-    "head:c55884a5ba8cde2073f42130f2bab35694d6875d"
+    "head:6293580ed0232aa1fad08cd71d541fd471897662"
   ],
   "ledger_key": "MCP gobby-tasks:close_task",
   "invocation": {
