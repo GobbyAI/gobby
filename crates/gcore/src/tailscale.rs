@@ -301,11 +301,12 @@ fn text_detail(stream: &[u8]) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{READ_TIMEOUT, node_name, read_node_name, spawn_reader_thread};
+    use crate::test_log::Captured;
     use std::cell::Cell;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, Once};
+    use std::sync::Barrier;
     use std::time::{Duration, Instant};
 
     const TARGET: &str = "gobby_core::tailscale";
@@ -313,51 +314,16 @@ mod tests {
         "WARN: /mcp exposure host not admitted; Tailscale node name unavailable: ";
     const FIXTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// This module's log records, as `LEVEL: message`.
-    struct CaptureLogger {
-        records: Mutex<Vec<String>>,
-    }
-
-    static LOGGER: CaptureLogger = CaptureLogger {
-        records: Mutex::new(Vec::new()),
-    };
-    static LOGGER_INIT: Once = Once::new();
-
-    impl log::Log for CaptureLogger {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.target() == TARGET
-        }
-
-        fn log(&self, record: &log::Record<'_>) {
-            if self.enabled(record.metadata()) {
-                self.records
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(format!("{}: {}", record.level(), record.args()));
-            }
-        }
-
-        fn flush(&self) {}
-    }
-
-    /// Runs `f` and returns what this module logged.
+    /// Runs `f` and returns what this module logged on this thread while it
+    /// ran, as `LEVEL: message`.
     fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
-        LOGGER_INIT.call_once(|| {
-            // nextest runs each test in its own process, so this logger is the process's only one.
-            let _ = log::set_logger(&LOGGER);
-            log::set_max_level(log::LevelFilter::Trace);
-        });
-        let take = || {
-            std::mem::take(
-                &mut *LOGGER
-                    .records
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            )
-        };
-        take();
-        let result = f();
-        (result, take())
+        let (result, records) = crate::test_log::capture(f);
+        let lines = records
+            .iter()
+            .filter(|record| record.target == TARGET)
+            .map(Captured::line)
+            .collect();
+        (result, lines)
     }
 
     fn warning(reason: &str) -> Vec<String> {
@@ -707,6 +673,46 @@ mod tests {
             .map(|(_, reason)| (None, warning(reason)))
             .collect();
         assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn node_name_warnings_are_captured_per_thread_while_reads_overlap() {
+        let not_running = FakeTailscale::answering(&serde_json::json!({
+            "CurrentTailnet": {},
+            "Self": {"DNSName": "n."},
+        }));
+        let disabled = FakeTailscale::answering(&serde_json::json!({
+            "BackendState": "Running",
+            "CurrentTailnet": {"MagicDNSEnabled": false},
+            "Self": {"DNSName": "n."},
+        }));
+        // Both reads start inside their captures together and both finish
+        // logging before either capture ends.
+        let inside = Barrier::new(2);
+        let overlapped = |fake: &FakeTailscale| {
+            capture_logs(|| {
+                inside.wait();
+                let name = node_name(&fake.command(), FIXTURE_TIMEOUT);
+                inside.wait();
+                name
+            })
+        };
+
+        let observed = std::thread::scope(|scope| {
+            let first = scope.spawn(|| overlapped(&not_running));
+            let second = scope.spawn(|| overlapped(&disabled));
+            [
+                first.join().expect("first read thread"),
+                second.join().expect("second read thread"),
+            ]
+        });
+        assert_eq!(
+            observed,
+            [
+                (None, warning("Tailscale backend is not running")),
+                (None, warning("Tailscale MagicDNS is disabled")),
+            ]
+        );
     }
 
     #[test]

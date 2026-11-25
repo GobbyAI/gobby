@@ -90,3 +90,5 @@ pub mod route_family;
 
 #[cfg(test)]
 pub(crate) mod test_http;
+#[cfg(test)]
+pub(crate) mod test_log;
