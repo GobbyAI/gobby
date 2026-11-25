@@ -1,0 +1,286 @@
+"""The CLI send policy: argv paths stay under the run home and cwd, and modes are declared."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from tests.contracts import cli_send_policy
+from tests.contracts.cli_send_policy import CliSend, CliSendPolicyError, CliSendRefusedError
+from tests.fixtures.hub_guard import harness_database_name
+
+pytestmark = pytest.mark.unit
+
+HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
+SHIPPED_MODES = {
+    "live": {"external_argv": "optional", "database_url_argv": False, "help_flag": False},
+    "stub": {"external_argv": "required", "database_url_argv": False, "help_flag": False},
+    "test_hub": {"external_argv": "optional", "database_url_argv": True, "help_flag": False},
+    "help": {"external_argv": "forbidden", "database_url_argv": False, "help_flag": True},
+}
+LAUNCHCTL_EFFECT = {"channel": "external_argv", "match": {"tools": ["launchctl"]}}
+# A synthetic row that declares one mode, for the row-declaration rule.
+STUB_ONLY_ROW = "CLI gobby service install"
+
+
+def _policy(rows: dict[str, list[str]] | None = None) -> dict[str, Any]:
+    """The shipped policy's shape, built here so a red loader cannot hide it, plus ``rows``."""
+    return {
+        "default_mode": "live",
+        "modes": copy.deepcopy(SHIPPED_MODES),
+        "placeholders": {
+            "@root:home@": "home",
+            "@root:cwd@": "cwd",
+            "@run:database_url@": "database_url",
+        },
+        "reserved_ports": [60887, 60888, 60889, 60890, 60891, 60892],
+        "url_schemes": {
+            "http": "loopback",
+            "https": "loopback",
+            "postgres": "run_database",
+            "postgresql": "run_database",
+        },
+        "rows": dict(rows or {}),
+    }
+
+
+def _roots(tmp_path: Path) -> tuple[Path, Path, str]:
+    root = tmp_path.resolve() / "cli" / "cli_probe"
+    home = root / "home"
+    cwd = root / "cwd"
+    for directory in (home / "files", cwd, root / "stub-bin"):
+        directory.mkdir(parents=True)
+    name = harness_database_name(os.getpid(), uuid4().hex[:12])
+    return home, cwd, f"{HUB}/{name}"
+
+
+def _case(
+    argv: list[str],
+    *,
+    mode: str | None = None,
+    ledger_key: str = "CLI gobby status",
+    side_effects: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    invocation: dict[str, Any] = {"argv": argv, "stdin": None}
+    if mode is not None:
+        invocation["sandbox"] = mode
+    return {
+        "name": "cli_probe_case",
+        "kind": "cli",
+        "family": "cli_probe",
+        "ledger_key": ledger_key,
+        "invocation": invocation,
+        "side_effects": side_effects or [],
+    }
+
+
+def _check(
+    tmp_path: Path, case: dict[str, Any], policy: dict[str, Any] | None = None
+) -> tuple[CliSend, Path, Path, str]:
+    home, cwd, database_url = _roots(tmp_path)
+    sent = cli_send_policy.check_cli_send(
+        case,
+        home=home,
+        cwd=cwd,
+        database_url=database_url,
+        policy=policy if policy is not None else _policy(),
+    )
+    return sent, home, cwd, database_url
+
+
+def test_the_shipped_policy_declares_each_sandbox_mode_and_live_by_default() -> None:
+    policy = cli_send_policy.load_cli_policy()
+    assert policy.get("modes") == SHIPPED_MODES
+    assert policy.get("default_mode") == "live"
+    assert policy.get("placeholders") == _policy()["placeholders"]
+    assert isinstance(policy.get("rows"), dict)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        ("default_mode", "yolo"),
+        ("modes", {"live": {"external_argv": "sometimes"}}),
+        ("rows", {STUB_ONLY_ROW: ["yolo"]}),
+        ("rows", {STUB_ONLY_ROW: []}),
+        ("rows", {"gobby service install": ["stub"]}),
+        ("placeholders", {"@root:sandbox@": "sandbox"}),
+        ("url_schemes", {"file": "anywhere"}),
+        ("extra", True),
+    ],
+    ids=[
+        "default-mode-undefined",
+        "mode-rule-unknown",
+        "row-names-an-unknown-mode",
+        "row-declares-no-mode",
+        "row-is-not-a-cli-ledger-key",
+        "placeholder-names-the-sandbox-root",
+        "url-scheme-rule-unknown",
+        "unknown-top-level-key",
+    ],
+)
+def test_a_malformed_policy_file_is_refused(tmp_path: Path, mutation: tuple[str, Any]) -> None:
+    key, value = mutation
+    document = _policy()
+    document[key] = value
+    path = tmp_path / "cli_send_policy.json"
+    path.write_text(json.dumps(document))
+    with pytest.raises(CliSendPolicyError):
+        cli_send_policy.load_cli_policy(path)
+
+
+def test_run_placeholders_expand_to_the_sandbox_home_cwd_and_run_database(
+    tmp_path: Path,
+) -> None:
+    argv = [
+        "postgres",
+        "restore",
+        "--from",
+        "@root:home@/files/dump.sql",
+        "--config=@root:cwd@/gobby.yaml",
+        "@run:database_url@",
+    ]
+    sent, home, cwd, database_url = _check(tmp_path, _case(argv, mode="test_hub"))
+    assert sent == CliSend(
+        argv=[
+            "postgres",
+            "restore",
+            "--from",
+            f"{home}/files/dump.sql",
+            f"--config={cwd}/gobby.yaml",
+            database_url,
+        ],
+        mode="test_hub",
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["status"],
+        ["tasks", "import", "exports/tasks.json"],
+        ["tasks", "import", "./tasks.json"],
+        ["init", "--path", "@root:cwd@"],
+        ["daemon", "ping", "--url", "http://127.0.0.1:61234/api/health"],
+    ],
+    ids=["no-path", "relative-under-cwd", "dot-relative", "cwd-itself", "loopback-family-port"],
+)
+def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    sent, _home, cwd, _database_url = _check(tmp_path, _case(argv))
+    expected = [arg.replace("@root:cwd@", str(cwd)) for arg in argv]
+    assert sent == CliSend(argv=expected, mode="live")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["tasks", "import", "/etc/hosts"],
+        ["tasks", "import", "--file=/tmp/tasks.json"],
+        ["tasks", "import", "@root:home@/../stub-bin/docker"],
+        ["tasks", "import", "../home/bootstrap.yaml"],
+        ["tasks", "import", "~/tasks.json"],
+        ["tasks", "import", "@root:sandbox@/external-argv.jsonl"],
+        ["daemon", "ping", "--url", "http://127.0.0.1:60887/api/health"],
+        ["daemon", "ping", "--url", "http://192.0.2.10:61234/api/health"],
+        ["daemon", "ping", "--url", "file:///etc/hosts"],
+        ["postgres", "restore", "@run:database_url@"],
+    ],
+    ids=[
+        "absolute-outside",
+        "option-equals-outside",
+        "parent-segment-out-of-the-home",
+        "relative-parent-segment",
+        "tilde-prefix",
+        "undeclared-sandbox-root-placeholder",
+        "operator-daemon-port",
+        "off-loopback-url",
+        "unlisted-url-scheme",
+        "database-url-outside-a-test-hub-mode",
+    ],
+)
+def test_an_argv_that_reaches_outside_the_run_home_and_cwd_is_refused(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    with pytest.raises(CliSendRefusedError, match="cli_probe_case"):
+        _check(tmp_path, _case(argv))
+
+
+def test_a_symlink_under_the_home_that_leaves_it_is_refused(tmp_path: Path) -> None:
+    home, cwd, database_url = _roots(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (home / "files" / "escape").symlink_to(outside)
+    case = _case(["tasks", "import", "@root:home@/files/escape/tasks.json"])
+    with pytest.raises(CliSendRefusedError, match="outside"):
+        cli_send_policy.check_cli_send(
+            case, home=home, cwd=cwd, database_url=database_url, policy=_policy()
+        )
+
+
+def test_a_test_hub_case_may_name_only_the_runs_own_database(tmp_path: Path) -> None:
+    other = f"{HUB}/{harness_database_name(4242, '0123456789ab')}"
+    with pytest.raises(CliSendRefusedError, match="database"):
+        _check(tmp_path, _case(["postgres", "restore", other], mode="test_hub"))
+    with pytest.raises(CliSendRefusedError, match="database"):
+        _check(tmp_path, _case(["postgres", "restore", f"{HUB}/gobby_test"], mode="test_hub"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "argv", "side_effects"),
+    [
+        ("stub", ["service", "install"], [LAUNCHCTL_EFFECT]),
+        ("help", ["service", "--help"], []),
+        ("live", ["service", "status"], [LAUNCHCTL_EFFECT]),
+    ],
+    ids=["stub-with-external-argv", "help-with-help-flag", "live-may-capture"],
+)
+def test_a_case_that_keeps_its_declared_modes_rules_is_admitted_in_that_mode(
+    tmp_path: Path, mode: str, argv: list[str], side_effects: list[dict[str, Any]]
+) -> None:
+    sent, _home, _cwd, _database_url = _check(
+        tmp_path, _case(argv, mode=mode, side_effects=side_effects)
+    )
+    assert sent == CliSend(argv=argv, mode=mode)
+
+
+@pytest.mark.parametrize(
+    ("mode", "argv", "side_effects", "why"),
+    [
+        ("yolo", ["status"], [], "mode"),
+        ("stub", ["service", "install"], [], "external_argv"),
+        ("help", ["service", "list"], [], "--help"),
+        ("help", ["service", "--help"], [LAUNCHCTL_EFFECT], "external_argv"),
+    ],
+    ids=[
+        "undefined-mode",
+        "stub-without-external-argv",
+        "help-without-help-flag",
+        "help-with-external-argv",
+    ],
+)
+def test_a_case_that_breaks_its_declared_modes_rules_is_refused(
+    tmp_path: Path, mode: str, argv: list[str], side_effects: list[dict[str, Any]], why: str
+) -> None:
+    with pytest.raises(CliSendRefusedError, match=why):
+        _check(tmp_path, _case(argv, mode=mode, side_effects=side_effects))
+
+
+def test_a_row_the_policy_lists_runs_only_in_a_mode_it_declares(tmp_path: Path) -> None:
+    policy = _policy({STUB_ONLY_ROW: ["stub"]})
+    argv = ["service", "install"]
+    admitted, _home, _cwd, _database_url = _check(
+        tmp_path / "stub",
+        _case(argv, mode="stub", ledger_key=STUB_ONLY_ROW, side_effects=[LAUNCHCTL_EFFECT]),
+        policy,
+    )
+    assert admitted == CliSend(argv=argv, mode="stub")
+    with pytest.raises(CliSendRefusedError, match="declares"):
+        _check(tmp_path / "live", _case(argv, ledger_key=STUB_ONLY_ROW), policy)

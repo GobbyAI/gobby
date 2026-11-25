@@ -20,6 +20,7 @@ from gobby.config.bootstrap import load_bootstrap
 from gobby.utils.daemon_url import resolve_daemon_url
 from gobby.utils.local_token import read_local_api_token
 from tests.contracts import corpus_v3, recorder_v3, recorder_v3_cli
+from tests.contracts.cli_send_policy import CliSendRefusedError
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3 import RunDatabase
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
@@ -102,6 +103,14 @@ printf 'url=%s\\n' "$GOBBY_DAEMON_URL"
 printf 'at=%s\\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
 printf 'id=11111111-1111-4111-8111-111111111111 sha=0123456789abcdef0123456789abcdef01234567\\n'
 printf 'again=11111111-1111-4111-8111-111111111111\\n' >&2
+exit 0
+"""
+# Names each argument it was given, and whether it is an existing directory.
+ARGV_PROBE = """#!/bin/sh
+for arg in "$@"; do
+  if [ -d "$arg" ]; then printf 'dir=%s\\n' "$arg"; else printf 'arg=%s\\n' "$arg"; fi
+done
+: > "$HOME/probe-wrote"
 exit 0
 """
 
@@ -458,3 +467,46 @@ def test_a_recorded_cli_cases_output_aliases_its_run_roots_daemon_port_ids_and_c
         ),
         "stderr": "again=@uuid:1@\n",
     }
+
+
+def _argv_case(argv: list[str]) -> dict[str, object]:
+    return {
+        "name": "cli_probe_send_policy",
+        "kind": "cli",
+        "family": "cli_probe",
+        "ledger_key": "CLI gobby tasks import",
+        "invocation": {"argv": argv, "stdin": None},
+    }
+
+
+def test_the_recorder_refuses_a_cli_case_whose_argv_leaves_the_run_home_before_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _venv_entry_point(tmp_path, monkeypatch, ARGV_PROBE)
+    daemon = SimpleNamespace(http_url=FAMILY_DAEMON_URL, ws_port=61235, operator_token=_credential)
+    case = _argv_case(["tasks", "import", "/etc/hosts"])
+    with (
+        _no_http_client() as client,
+        pytest.raises(CliSendRefusedError, match="cli_probe_send_policy"),
+    ):
+        recorder_v3._send(
+            "cli", case, client, daemon, operator={}, scratch=tmp_path, run=_run_database()
+        )
+    home = tmp_path.resolve() / "cli" / "cli_probe" / "home"
+    assert not (home / "probe-wrote").exists(), "the refused cli case still started its child"
+
+
+def test_the_recorder_runs_a_cli_case_with_its_run_placeholders_expanded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _venv_entry_point(tmp_path, monkeypatch, ARGV_PROBE)
+    daemon = SimpleNamespace(http_url=FAMILY_DAEMON_URL, ws_port=61235, operator_token=_credential)
+    case = _argv_case(["tasks", "import", "@root:home@/files"])
+    with _no_http_client() as client:
+        response = recorder_v3._send(
+            "cli", case, client, daemon, operator={}, scratch=tmp_path, run=_run_database()
+        )
+    assert response["exit"] == 0, response
+    # The child saw the home's real files directory, which the output aliases back.
+    assert _lines(response["stdout"], "dir=") == ["@root:home@/files"]
+    assert _lines(response["stdout"], "arg=") == ["tasks", "import"]
