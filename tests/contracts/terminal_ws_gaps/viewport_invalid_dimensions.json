@@ -1,0 +1,19 @@
+{
+  "name": "viewport_invalid_dimensions",
+  "ledger_key": "WS message terminal_set_viewport",
+  "frames": [
+    {
+      "type": "terminal_set_viewport",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "attachment_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "rows": -1,
+      "cols": 100
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"invalid_dimensions\",\"type\":\"terminal_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

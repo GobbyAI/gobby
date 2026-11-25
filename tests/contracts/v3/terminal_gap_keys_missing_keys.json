@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_keys_missing_keys",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-sessions:send_keys",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "send_keys",
+    "arguments": {
+      "session_id": "0b5f0000-0000-4000-8000-00000000e404"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Missing required parameter 'keys'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Missing required parameter 'keys'"
+    ],
+    "server_name": "gobby-sessions",
+    "tool_name": "send_keys",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "keys": {
+          "type": "string"
+        },
+        "literal": {
+          "type": "boolean",
+          "default": true
+        },
+        "idempotency_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "keys"
+      ]
+    }
+  },
+  "mask": []
+}

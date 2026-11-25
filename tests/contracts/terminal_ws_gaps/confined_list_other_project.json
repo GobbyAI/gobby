@@ -1,0 +1,17 @@
+{
+  "name": "confined_list_other_project",
+  "ledger_key": "WS message terminal_list",
+  "frames": [
+    {
+      "type": "terminal_list",
+      "project_id": "0b5f0000-0000-4000-8000-00000000e404",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"ERROR\",\"message\":\"Browser message refused\",\"type\":\"error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

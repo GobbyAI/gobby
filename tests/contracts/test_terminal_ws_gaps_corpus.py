@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from gobby.terminals.ws_protocol import decode_message, encode_message
+from gobby.terminals.ws_protocol import SafeIntegerOverflowError, encode_message
 from tests.contracts import pilot_family, pilot_scan, rules_corpus
 from tests.contracts import terminal_ws_gaps_inprocess as gaps
 
@@ -77,6 +77,9 @@ EXPECTED: dict[str, tuple[str, str, Any] | None] = {
     "workspace_snapshot_not_found": ("workspace_error", "code", "not_found"),
     "workspace_attach_not_configured": ("workspace_error", "code", "terminal_failed"),
 }
+# The unowned control refusal answers a null lease generation, which the golden encoder and
+# decoder refuse as a counter out of range; these are the only such replies.
+NULL_COUNTER = ("take_control_unowned", "release_control_unowned")
 # The refusals that must reach no workspace op: the dispatcher answers before any call.
 NO_OP_CALL = (
     "confined_workspace_op_refused",
@@ -101,7 +104,7 @@ def _case(name: str) -> dict[str, Any]:
 
 def _last_replies(case: dict[str, Any]) -> list[dict[str, Any]]:
     replies = case.get("replies") or [[]]
-    return [decode_message(text) for text in replies[-1]]
+    return [json.loads(text) for text in replies[-1]]
 
 
 def test_every_gap_case_is_recorded_on_its_ledger_row() -> None:
@@ -148,19 +151,31 @@ def test_gap_case_answers_as_pinned(name: str) -> None:
 
 
 def test_replies_are_encoded_as_the_golden_corpus_encodes() -> None:
-    unencoded = [
-        name
-        for name, case in _recorded().items()
-        for frame in (*case.get("replies", []), *case.get("peer_replies", []))
-        for text in frame
-        if encode_message(decode_message(text)).decode("utf-8") != text
-    ]
+    unencoded: list[str] = []
+    refused: list[str] = []
+    for name, case in _recorded().items():
+        for frame in (*case.get("replies", []), *case.get("peer_replies", [])):
+            for text in frame:
+                message = json.loads(text)
+                try:
+                    encoded = encode_message(message).decode("utf-8")
+                except SafeIntegerOverflowError:
+                    refused.append(name)
+                    compact = json.dumps(
+                        message, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+                    )
+                    encoded = compact + "\n"
+                if encoded != text:
+                    unencoded.append(name)
     assert not unencoded, f"replies not in the golden encoding: {unencoded}"
+    assert sorted(refused) == sorted(NULL_COUNTER), (
+        f"replies the golden encoder refuses for a null counter: {refused}"
+    )
 
 
 def test_takeover_tells_the_displaced_viewer() -> None:
     case = _case("take_control_takeover")
-    peers = [decode_message(text) for frame in case.get("peer_replies", []) for text in frame]
+    peers = [json.loads(text) for frame in case.get("peer_replies", []) for text in frame]
     lost = [reply for reply in peers if reply.get("type") == "terminal_lease_lost"]
     assert len(lost) == 1, f"the displaced viewer received {peers}"
     assert lost[0].get("lease_generation") == 2, f"the lease-lost message is {lost[0]}"

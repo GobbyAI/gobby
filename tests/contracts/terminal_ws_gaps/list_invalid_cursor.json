@@ -1,0 +1,17 @@
+{
+  "name": "list_invalid_cursor",
+  "ledger_key": "WS message terminal_list",
+  "frames": [
+    {
+      "type": "terminal_list",
+      "cursor": "synthetic",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"invalid_cursor\",\"request_id\":\"r1\",\"type\":\"terminal_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

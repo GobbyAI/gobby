@@ -1,0 +1,18 @@
+{
+  "name": "detach_unowned",
+  "ledger_key": "WS message terminal_detach",
+  "frames": [
+    {
+      "type": "terminal_detach",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "attachment_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"attachment_id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"code\":\"stale_attachment\",\"request_id\":\"r1\",\"success\":false,\"terminal_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"type\":\"terminal_detach_result\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

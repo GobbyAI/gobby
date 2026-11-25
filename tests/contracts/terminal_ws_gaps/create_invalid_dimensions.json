@@ -1,0 +1,19 @@
+{
+  "name": "create_invalid_dimensions",
+  "ledger_key": "WS message terminal_create",
+  "frames": [
+    {
+      "type": "terminal_create",
+      "project_id": "33333333-3333-4333-8333-333333333333",
+      "rows": 0,
+      "cols": 80,
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"invalid_dimensions\",\"request_id\":\"r1\",\"type\":\"terminal_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

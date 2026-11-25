@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_terminate_seeded_live",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-sessions:terminate_terminal",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "terminate_terminal",
+    "arguments": {
+      "reference": "a1e8d4b3-ae58-5f58-9eb8-db06436fd4c9"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "terminal_gap_terminate_seeded_live.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "terminal_id": "a1e8d4b3-ae58-5f58-9eb8-db06436fd4c9",
+      "state": "exited"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "a1e8d4b3-ae58-5f58-9eb8-db06436fd4c9"
+            },
+            "column": "state",
+            "before": "live",
+            "after": "exited"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

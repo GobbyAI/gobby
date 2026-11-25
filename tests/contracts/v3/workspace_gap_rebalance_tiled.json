@@ -1,0 +1,182 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_rebalance_tiled",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:rebalance_tab",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "rebalance_tab",
+    "arguments": {
+      "tab": "0b29d798-5efc-59e0-8ae2-906cef9fe146",
+      "rows": 24,
+      "columns": 80,
+      "layout": "tiled",
+      "seats": [
+        {
+          "name": "seat-a",
+          "pane": "3b57af13-ef28-5583-8fa7-d81ffc11298a"
+        },
+        {
+          "name": "seat-b",
+          "pane": null
+        }
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_rebalance_tiled.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "tab": {
+        "id": "0b29d798-5efc-59e0-8ae2-906cef9fe146",
+        "workspace_id": "d9468690-2694-5f28-a442-044e01172c3b",
+        "ref": 0,
+        "title": "tab-0",
+        "project_id": "b054a9e7-1363-55e0-8b0e-55ad62272834",
+        "worktree_id": null,
+        "position": 0,
+        "focused_pane_id": null,
+        "layout": {
+          "kind": "split",
+          "axis": "vertical",
+          "ratio": 0.5217391304347826,
+          "children": [
+            {
+              "kind": "pane",
+              "pane_id": "3b57af13-ef28-5583-8fa7-d81ffc11298a"
+            },
+            {
+              "kind": "pane",
+              "pane_id": "602de60a-52a4-50b7-b9d9-3907c4a7d43b"
+            }
+          ]
+        },
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@ts:1@"
+      },
+      "tiled": [
+        "seat-a"
+      ],
+      "skipped": [
+        {
+          "seat": "seat-b",
+          "reason": "pane_missing"
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "workspaces",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "ref",
+        "name"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "workspace_tabs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "workspace_id",
+        "position",
+        "title",
+        "layout"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "0b29d798-5efc-59e0-8ae2-906cef9fe146"
+            },
+            "column": "layout",
+            "before": {
+              "axis": "horizontal",
+              "kind": "split",
+              "ratio": 0.5,
+              "children": [
+                {
+                  "kind": "pane",
+                  "pane_id": "3b57af13-ef28-5583-8fa7-d81ffc11298a"
+                },
+                {
+                  "kind": "pane",
+                  "pane_id": "602de60a-52a4-50b7-b9d9-3907c4a7d43b"
+                }
+              ]
+            },
+            "after": {
+              "axis": "vertical",
+              "kind": "split",
+              "ratio": 0.5217391304347826,
+              "children": [
+                {
+                  "kind": "pane",
+                  "pane_id": "3b57af13-ef28-5583-8fa7-d81ffc11298a"
+                },
+                {
+                  "kind": "pane",
+                  "pane_id": "602de60a-52a4-50b7-b9d9-3907c4a7d43b"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "table": "workspace_panes",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "tab_id",
+        "terminal_id",
+        "label"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/tab/updated_at": "ts_rank"
+  },
+  "mask": []
+}

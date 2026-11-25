@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_none",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {
+      "project_id": "0b5f0000-0000-4000-8000-00000000e404"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

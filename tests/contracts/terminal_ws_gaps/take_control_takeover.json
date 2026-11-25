@@ -1,0 +1,24 @@
+{
+  "name": "take_control_takeover",
+  "ledger_key": "WS message terminal_take_control",
+  "frames": [
+    {
+      "type": "terminal_take_control",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "attachment_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "takeover": true
+    }
+  ],
+  "replies": [
+    [
+      "{\"attachment_id\":\"dddddddd-0000-4000-8000-000000000001\",\"daemon_epoch\":\"00000000-0000-4000-8000-000000000000\",\"holder\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"lease_generation\":2,\"seq\":1,\"type\":\"terminal_lease_lost\"}\n",
+      "{\"attachment_id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"granted\":true,\"lease_generation\":2,\"reason\":null,\"type\":\"terminal_control_result\"}\n"
+    ]
+  ],
+  "peer_replies": [
+    [
+      "{\"attachment_id\":\"dddddddd-0000-4000-8000-000000000001\",\"daemon_epoch\":\"00000000-0000-4000-8000-000000000000\",\"holder\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"lease_generation\":2,\"seq\":1,\"type\":\"terminal_lease_lost\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

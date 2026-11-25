@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_send_text_stale",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:send_text",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "send_text",
+    "arguments": {
+      "pane": "d694ccbb-3df5-51b0-9ab6-196b9617ab68",
+      "text": "synthetic",
+      "idempotency_key": "synthetic-text-1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_send_text_stale.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "terminal write failed at stage none",
+    "code": "terminal_failed"
+  },
+  "mask": []
+}

@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_read_stale",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:read_pane",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "read_pane",
+    "arguments": {
+      "pane": "941ebf10-cddc-5a33-b5b4-7820a4e4f49d",
+      "lines": 5
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_read_stale.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "text": "",
+      "truncated": false,
+      "dropped_bytes": 0,
+      "total_bytes": 0
+    }
+  },
+  "mask": []
+}

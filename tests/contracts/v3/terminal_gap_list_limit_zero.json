@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_limit_zero",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {
+      "project_id": "718fe8d2-fd8d-5a38-9e2d-31d1810f0e13",
+      "states": "exited",
+      "limit": "0"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "terminal_gap_list_limit_zero.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "items": [
+        {
+          "terminal_id": "c81eef2d-d65d-5713-8896-b18a16345798",
+          "backend": "native",
+          "ownership": "gobby",
+          "state": "exited",
+          "title": null,
+          "session_id": null,
+          "agent_run_id": null,
+          "lease_holder": null,
+          "dims": {
+            "rows": 24,
+            "cols": 80
+          },
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "id": "c81eef2d-d65d-5713-8896-b18a16345798",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "attach": null,
+          "command": null,
+          "cwd": null
+        }
+      ],
+      "next_cursor": null,
+      "snapshot": {
+        "daemon_epoch": "@uuid:1@",
+        "seq": 0
+      }
+    }
+  },
+  "normalizers": {
+    "/response/body/snapshot/daemon_epoch": "uuid_ordinal"
+  },
+  "mask": []
+}

@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_nodes_local",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:list_nodes",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "list_nodes",
+    "arguments": {}
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "nodes": [
+        {
+          "id": "21000000-0000-4000-8000-000000000002",
+          "hostname": "@mask@",
+          "os": "@mask@",
+          "label": null,
+          "tailscale_name": null,
+          "owner_user_id": "20000000-0000-4000-8000-000000000001",
+          "first_seen": "@mask@",
+          "last_seen": "@mask@",
+          "ref": 0,
+          "local": true
+        }
+      ]
+    }
+  },
+  "mask": [
+    "/response/result/nodes/0/hostname",
+    "/response/result/nodes/0/os",
+    "/response/result/nodes/0/first_seen",
+    "/response/result/nodes/0/last_seen"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "name": "workspace_op_field_type",
+  "ledger_key": "WS message workspace_op",
+  "frames": [
+    {
+      "type": "workspace_op",
+      "op": "pane.split",
+      "request_id": "r1",
+      "pane": 7,
+      "axis": "horizontal"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"invalid_op\",\"reason\":\"Field pane must be str\",\"request_id\":\"r1\",\"type\":\"workspace_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

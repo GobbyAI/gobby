@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_send_text_live",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:send_text",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "send_text",
+    "arguments": {
+      "pane": "0:1035:0:0",
+      "text": "true",
+      "submit": true,
+      "idempotency_key": "synthetic-text-2"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_send_text_live.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-workspaces/tools/create_tab",
+        "credential": "operator",
+        "body": {
+          "workspace": "0767ee16-d1a1-5771-8005-7ab568f0bf02",
+          "project_id": "f12abfa9-ace6-5bc1-ae10-589920bdda6b"
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "idempotency_key": "synthetic-text-2",
+      "indeterminate": true,
+      "detail": "Pane text was not submitted: pane text was written and Enter sent, but this CLI has no composer reader to verify the text arrived",
+      "error_code": "submit_unverified"
+    }
+  },
+  "mask": []
+}

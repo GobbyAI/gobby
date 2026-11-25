@@ -1,0 +1,18 @@
+{
+  "name": "attach_invalid_encoding",
+  "ledger_key": "WS message terminal_attach",
+  "frames": [
+    {
+      "type": "terminal_attach",
+      "request_id": "r1",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "encoding": "synthetic"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"invalid_encoding\",\"request_id\":\"r1\",\"type\":\"terminal_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

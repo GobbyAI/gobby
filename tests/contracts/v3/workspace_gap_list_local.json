@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_list_local",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:list_workspaces",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "list_workspaces",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_list_local.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "node_ref": 0,
+      "workspaces": [
+        {
+          "id": "e04c9326-cbc3-55e2-8f5f-b9223bd39394",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "ref": 1001,
+          "name": "gap-1001",
+          "focused_project_id": null,
+          "focused_tab_id": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

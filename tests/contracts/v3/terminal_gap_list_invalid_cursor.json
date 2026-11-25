@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_invalid_cursor",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {
+      "project_id": "df00cb33-281a-5eaf-abc9-2990152abcfa",
+      "cursor": "synthetic"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "invalid cursor"
+    }
+  },
+  "mask": []
+}

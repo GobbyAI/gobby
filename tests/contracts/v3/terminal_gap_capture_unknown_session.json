@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_capture_unknown_session",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-sessions:capture_output",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "capture_output",
+    "arguments": {
+      "session_id": "0b5f0000-0000-4000-8000-00000000e404",
+      "lines": 5
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "No live managed terminal for session 0b5f0000-0000-4000-8000-00000000e404",
+    "error_code": "no_live_pane_or_transcript",
+    "transcript_error": "session_not_found"
+  },
+  "mask": []
+}

@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_capture_missing_session",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-sessions:capture_output",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "capture_output",
+    "arguments": {
+      "lines": 5
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Missing required parameter 'session_id'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Missing required parameter 'session_id'"
+    ],
+    "server_name": "gobby-sessions",
+    "tool_name": "capture_output",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "integer",
+          "default": 50
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    }
+  },
+  "mask": []
+}

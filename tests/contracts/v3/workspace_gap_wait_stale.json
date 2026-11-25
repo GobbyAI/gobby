@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_wait_stale",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:wait_for_pane_output",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "wait_for_pane_output",
+    "arguments": {
+      "pane": "fbb3c429-f3a5-5bf1-9f8f-266f746cab7e",
+      "pattern": "synthetic",
+      "timeout_seconds": 1,
+      "poll_interval_seconds": 0.5
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_wait_stale.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "matched": false,
+      "reason": "timeout",
+      "snapshot": {
+        "text": "",
+        "truncated": false,
+        "dropped_bytes": 0,
+        "total_bytes": 0
+      }
+    }
+  },
+  "mask": []
+}

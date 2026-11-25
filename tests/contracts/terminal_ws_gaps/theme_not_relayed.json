@@ -1,0 +1,18 @@
+{
+  "name": "theme_not_relayed",
+  "ledger_key": "WS message terminal_set_theme",
+  "frames": [
+    {
+      "type": "terminal_set_theme",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "attachment_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "theme": {}
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"theme_not_relayed\",\"terminal_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"type\":\"terminal_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_get_seeded",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:get_workspace",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "get_workspace",
+    "arguments": {
+      "workspace": "53ac32ae-25b9-597d-a409-2266bed10fda"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_get_seeded.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "workspace": {
+        "id": "53ac32ae-25b9-597d-a409-2266bed10fda",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "ref": 1002,
+        "name": "gap-1002",
+        "focused_project_id": null,
+        "focused_tab_id": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "node_ref": 0
+      },
+      "tabs": [
+        {
+          "id": "2ff6a64e-a7c8-53eb-ac48-cc706398cecf",
+          "workspace_id": "53ac32ae-25b9-597d-a409-2266bed10fda",
+          "ref": 0,
+          "title": "tab-0",
+          "project_id": "afc122db-99a1-5cf5-8acb-93f7950c2337",
+          "worktree_id": null,
+          "position": 0,
+          "focused_pane_id": null,
+          "layout": {
+            "kind": "split",
+            "axis": "horizontal",
+            "ratio": 0.5,
+            "children": [
+              {
+                "kind": "pane",
+                "pane_id": "ed94ff11-f2a3-5d6b-889d-ebe5e4ef840d"
+              },
+              {
+                "kind": "pane",
+                "pane_id": "a679ff6c-728d-529a-bbe1-73d74dfa68e7"
+              }
+            ]
+          },
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ],
+      "panes": [
+        {
+          "id": "ed94ff11-f2a3-5d6b-889d-ebe5e4ef840d",
+          "tab_id": "2ff6a64e-a7c8-53eb-ac48-cc706398cecf",
+          "ref": 0,
+          "terminal_id": "02e303fa-64d6-5abc-b108-9ade0748bac9",
+          "owns_terminal": false,
+          "label": "p0",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "role": null
+        },
+        {
+          "id": "a679ff6c-728d-529a-bbe1-73d74dfa68e7",
+          "tab_id": "2ff6a64e-a7c8-53eb-ac48-cc706398cecf",
+          "ref": 1,
+          "terminal_id": "562cf96c-6111-5837-9d02-7fd24d4c6bbf",
+          "owns_terminal": false,
+          "label": "p1",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "role": null
+        }
+      ]
+    }
+  },
+  "mask": []
+}

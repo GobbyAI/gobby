@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_split_bad_axis",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:split_pane",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "split_pane",
+    "arguments": {
+      "pane": "0b5f0000-0000-4000-8000-00000000e404",
+      "axis": "diagonal"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid value for parameter 'axis': expected one of 'horizontal', 'vertical'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid value for parameter 'axis': expected one of 'horizontal', 'vertical'"
+    ],
+    "server_name": "gobby-workspaces",
+    "tool_name": "split_pane",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "pane": {
+          "type": "string"
+        },
+        "axis": {
+          "type": "string",
+          "enum": [
+            "horizontal",
+            "vertical"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pane",
+        "axis"
+      ]
+    }
+  },
+  "mask": []
+}
