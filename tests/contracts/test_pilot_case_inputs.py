@@ -346,10 +346,8 @@ def test_grant_file_leaves_do_not_appear_in_a_written_case(
     assert placed, f"the echoed grant token is not the {token_kind} placeholder"
 
 
-RUNTIME_CAPTURE = {
-    "channel": "files_home_write",
-    "match": {"root": "runtime", "glob": "**/grant.json"},
-}
+RUNTIME_MATCH: dict[str, Any] = {"root": "runtime", "glob": "**/grant.json"}
+RUNTIME_CAPTURE: dict[str, Any] = {"channel": "files_home_write", "match": RUNTIME_MATCH}
 
 
 CANONICAL_GRANT_PATH = "managed-executions/@uuid:1@/grant.json"
@@ -390,12 +388,11 @@ def test_a_grant_file_a_case_writes_is_recorded_as_path_and_presence(
 
 
 def test_runtime_captures_of_two_executions_do_not_depend_on_their_minted_ids() -> None:
-    match = RUNTIME_CAPTURE["match"]
     recordings = []
     for _ in range(8):
         kept, gone = (_grant_file(str(uuid.uuid4())).relative_to("runtime") for _ in range(2))
         delta = {"created": [kept.as_posix()], "modified": [], "removed": [gone.as_posix()]}
-        recordings.append(recorder_v3_captures.home_captures(delta, match))
+        recordings.append(recorder_v3_captures.home_captures(delta, RUNTIME_MATCH))
     expected = [
         {"path": CANONICAL_GRANT_PATH, "present": False},
         {"path": "managed-executions/@uuid:2@/grant.json", "present": True},
