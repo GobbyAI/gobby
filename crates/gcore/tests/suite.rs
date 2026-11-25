@@ -35,3 +35,6 @@ mod public_boundary;
 #[cfg(feature = "route-family")]
 #[path = "route_claims.rs"]
 mod route_claims;
+
+#[path = "tool_error_text_vectors.rs"]
+mod tool_error_text_vectors;
