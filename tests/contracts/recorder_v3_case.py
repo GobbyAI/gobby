@@ -28,6 +28,7 @@ PLACEHOLDER_MARKERS = (
     "@session_id:",
     "@run_id:",
     "@fail_once_key@",
+    recorder_v3_seeds.CHECKOUT_PLACEHOLDER,
     recorder_v3_seeds.RUN_PASSWORD_PLACEHOLDER,
     recorder_v3_credentials.SIGN_IN_TOKEN_PLACEHOLDER,
     recorder_v3_credentials.CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER,

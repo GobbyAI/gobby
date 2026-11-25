@@ -1,0 +1,133 @@
+{
+  "schema_version": 3,
+  "name": "closure_integration_branch_allowed",
+  "kind": "mcp",
+  "family": "closure",
+  "backend": "up",
+  "credential": "session:closer",
+  "tags": [
+    "head:6293580ed0232aa1fad08cd71d541fd471897662"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:land_commit",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "land_commit",
+    "arguments": {
+      "task_id": "#1",
+      "commit_sha": "955a3c59824406c1ee527ad047a9be4828f7e407"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "closer",
+        "agent": "synthetic-closer"
+      }
+    },
+    {
+      "git": "mainline",
+      "dirty": {
+        ".git/HEAD": "ref: refs/heads/synthetic-mainline\n"
+      }
+    },
+    {
+      "sql": "closure_integration_branch_allowed.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "landed": true,
+      "commit_sha": "955a3c59824406c1ee527ad047a9be4828f7e407",
+      "branch": "synthetic-mainline",
+      "landed_tip": "955a3c59824406c1ee527ad047a9be4828f7e407",
+      "observed_tip": "955a3c59824406c1ee527ad047a9be4828f7e407",
+      "mode": "ff",
+      "activation_class": "none",
+      "provenance": "recorded",
+      "admission_basis": "request_snapshot",
+      "admission_policy_revision": "@alias:1@",
+      "admission_snapshot_revision": "@alias:2@",
+      "receipt_id": "@uuid:1@",
+      "already_landed": false,
+      "landed_by_session_id": "@uuid:2@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "commits",
+        "is_escalated",
+        "escalation_reason",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "author_type"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "task_id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b0015",
+            "author_type": "close_receipt"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/result/admission_policy_revision": "alias",
+    "/response/result/admission_snapshot_revision": "alias",
+    "/response/result/receipt_id": "uuid_ordinal",
+    "/response/result/landed_by_session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

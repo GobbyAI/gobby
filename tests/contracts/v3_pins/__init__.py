@@ -4,7 +4,9 @@ The family modules are written by the recorder's ``--pins``; ``ALL`` is the mani
 """
 
 from tests.contracts.v3_pins.auth import AUTH as AUTH
+from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
 from tests.contracts.v3_pins.files_hub import FILES_HUB as FILES_HUB
+from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
 from tests.contracts.v3_pins.landed import LANDED as LANDED
 from tests.contracts.v3_pins.obs import OBS as OBS
 from tests.contracts.v3_pins.obs_mcp import OBS_MCP as OBS_MCP
@@ -18,6 +20,8 @@ ALL: tuple[str, ...] = (
     *LANDED,
     *TASKS_HTTP,
     *TASKS_MCP,
+    *HOOKS,
+    *CLOSURE,
     *AUTH,
     *OBS,
     *OBS_MCP,

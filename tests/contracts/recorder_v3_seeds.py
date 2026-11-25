@@ -293,6 +293,35 @@ def _seed_project(
     return project_id, checkout
 
 
+def fixed_session_id(case_name: str, label: str) -> str:
+    """The session id a ``fixed_session`` principal is registered under."""
+    return str(uuid.uuid5(PILOT_NS, f"{case_name}/{label}/session"))
+
+
+def _insert_fixed_session(
+    database: PostgresHubDatabase, *, name: str, label: str, source: str, project_id: str
+) -> None:
+    """Pre-insert the principal's session row under its fixed id, so ``register`` reuses it.
+
+    A hook answer names its session's id in prose (the session banner, a lock label), where no
+    pointer normalizer reaches; a fixed id keeps that prose equal in every run.
+    """
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)"
+            " SELECT %s, %s, %s, %s, %s, 'active', COALESCE(MAX(seq_num), 0) + 1"
+            " FROM sessions WHERE project_id = %s",
+            (
+                fixed_session_id(name, label),
+                f"{name}/{label}",
+                _machine(),
+                source,
+                project_id,
+                project_id,
+            ),
+        )
+
+
 def _seed_principal(
     name: str,
     body: Any,
@@ -309,11 +338,16 @@ def _seed_principal(
         kinds = sorted(PRINCIPAL_KINDS | {USER_KIND})
         raise SeedError(f"{name}: a principal seed needs a kind of {kinds}")
     label = str(body.get("label", ""))
+    source = str(body.get("source", "claude"))
+    if body.get("fixed_session"):
+        _insert_fixed_session(
+            database, name=name, label=label, source=source, project_id=project_id
+        )
     sessions = SessionManager(database)
     session = sessions.register(
         external_id=f"{name}/{label}",
         machine_id=_machine(),
-        source="claude",
+        source=source,
         project_id=project_id,
     )
     variables = {"_agent_type": str(body.get("agent", "agent")), **dict(body.get("variables", {}))}

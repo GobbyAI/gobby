@@ -11,6 +11,7 @@ from gobby.mcp_proxy.services.session_context import (
     resolve_tool_event_context,
     should_synthesize_direct_after_tool,
 )
+from gobby.storage.project_checkouts import CheckoutNotFoundError
 from gobby.storage.projects import CHECKOUT_FREE_PROJECT_IDS
 from gobby.storage.workspace_machine_scope import MachineOwnershipMismatchError
 
@@ -176,6 +177,48 @@ def test_resolve_tool_event_context_builds_for_a_foreign_machine_session() -> No
         except MachineOwnershipMismatchError as exc:
             refusal = exc
 
+    assert refusal is None, f"tool event context raised: {refusal}"
+    assert outcome is not None
+    _hook, _storage, returned_session, _source, metadata, cwd, project_id = outcome
+    assert returned_session is session
+    assert cwd == "/tmp/main"
+    assert project_id == "project-main"
+    assert metadata["external_id"] == "external-1"
+
+
+def test_resolve_tool_event_context_builds_for_a_project_without_a_checkout_row() -> None:
+    """A project with no checkout row on this machine has no root; the event builds without one."""
+    session = SimpleNamespace(
+        source="codex",
+        project_id="project-1",
+        machine_id="machine-1",
+        workspace_path=None,
+        external_id="external-1",
+    )
+    session_storage = MagicMock()
+    session_storage.get.return_value = session
+    hook_manager = SimpleNamespace(_session_manager=session_storage)
+    outcome: tuple[Any, ...] | None = None
+    refusal: CheckoutNotFoundError | None = None
+
+    with (
+        patch(
+            "gobby.utils.project_context.get_project_context",
+            return_value={"project_path": "/tmp/main", "id": "project-main"},
+        ),
+        patch(
+            "gobby.storage.project_checkouts.resolve_operation_root",
+            side_effect=CheckoutNotFoundError(
+                "no checkout for machine machine-1 project project-1"
+            ),
+        ) as resolve_root,
+    ):
+        try:
+            outcome = resolve_tool_event_context(_Service(hook_manager), "session-1")
+        except CheckoutNotFoundError as exc:
+            refusal = exc
+
+    resolve_root.assert_called_once_with(session_storage.db, "project-1", "machine-1")
     assert refusal is None, f"tool event context raised: {refusal}"
     assert outcome is not None
     _hook, _storage, returned_session, _source, metadata, cwd, project_id = outcome

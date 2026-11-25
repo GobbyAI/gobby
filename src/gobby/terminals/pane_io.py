@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from gobby.storage.terminals import Terminal
 
 __all__ = [
+    "WIPE_PAIRS",
     "COMPOSER_MATCH_CHARS",
     "COMPOSER_NOT_CLEAN_ERROR_CODE",
     "DEFAULT_SNAPSHOT_LINES",
@@ -93,9 +94,25 @@ COMPOSER_MATCH_CHARS = 24
 SUBMIT_VERIFY_SECONDS = 2.0
 SUBMIT_HELD_RETRY_SECONDS = 30.0
 _SUBMIT_VERIFY_POLL_SECONDS = 0.1
-#: Drain passes a wipe spends before it fails. A wrapped draft shows only its first
-#: row, so each pass sizes its backspaces to one row.
-_WIPE_PASSES = 8
+#: (delete, ctrl_k) pairs, then as many (backspace, ctrl_u) pairs, that a wipe sends on
+#: every CLI. ctrl_k kills to the end of the logical line and ctrl_u to its start
+#: (Claude Code; Codex 0.171.0 keymap.rs). The single-character key eats the line break
+#: (or one character, which also dissolves a leading slash) and the kill takes the rest
+#: of the line, so each pair removes at least one whole line of any length: the wipe
+#: clears this many logical lines on each side of the cursor. A keymap with the kills
+#: unbound still loses this many characters on each side. It is a Gobby-side bound.
+WIPE_PAIRS = 128
+_FORWARD_PAIR: tuple[NamedKey, NamedKey] = ("delete", "ctrl_k")
+_BACKWARD_PAIR: tuple[NamedKey, NamedKey] = ("backspace", "ctrl_u")
+#: One insert key leads the pairs. Codex Vim Normal mode ignores all four erase keys
+#: and binds plain Insert to ``vim_normal.enter_insert`` (0.171.0 keymap.rs:2028), so
+#: the key returns that composer to Insert mode, where the pairs edit. Codex's ordinary
+#: editor leaves Insert unbound. Its effect on the other CLIs is assumed to be none.
+_WIPE_SEQUENCE: tuple[NamedKey, ...] = (
+    "insert",
+    *_FORWARD_PAIR * WIPE_PAIRS,
+    *_BACKWARD_PAIR * WIPE_PAIRS,
+)
 #: Gap held between the write and its Enter. Claude Code folds a newline into any
 #: single stdin read of 64 bytes or more and inserts the whole run literally (read
 #: from the 2.1.278 bundle), so a long text submits only when a Return arrives in a
@@ -368,46 +385,28 @@ async def clear_composer(
     return DrainResult(True, verdict=verdict)
 
 
-async def wipe_composer(
-    pane: PaneIO,
-    cli_source: str | None,
-    composer_read: ComposerReader | None = None,
-    *,
-    verify_seconds: float | None = None,
-) -> DrainResult:
-    """Drain whatever the composer holds, an operator draft included, and start it clean.
+async def wipe_composer(pane: PaneIO) -> DrainResult:
+    """Clear whatever the composer holds, an operator draft included, blind and in one pass.
 
     Only a caller that owns the composer outright uses this: set_handoff discards any
-    draft or stuck continuation text so its command lands alone. Each pass leads the
-    standard drain with one backspace per character of the draft the frame shows,
-    since Codex binds no line kill; a frame that reads empty gets no keys, though the
-    polled read must still confirm it. Only a ``left`` read after a pass resets the
-    ledger entry; text that survives every pass, or a frame that never reads empty,
-    fails the wipe so the caller types nothing into it. Without a reader one blind
-    pass is trusted, as in ``clear_composer``.
+    draft or stuck continuation text so its command lands alone. No pane is read,
+    because every CLI redraws its screen between releases and a frame that reads empty
+    may be stale. Every CLI gets the same keys: one insert, which returns a Codex
+    composer in Vim Normal mode to Insert mode, then ``WIPE_PAIRS`` (delete, ctrl_k)
+    pairs and then as many (backspace, ctrl_u) pairs. That clears up to that many
+    logical lines of any length on each side of the cursor, wherever it sits (that many
+    characters if the seat's keymap leaves the kills unbound). Longer text can survive
+    and go out with the caller's command, and so can text in a Vim sub-mode other than
+    resting Normal (pending operator, search, visual). Ctrl+C is never sent: on an empty Codex
+    composer it exits the CLI. The ledger entry is then reset; only a key that fails to
+    send fails the wipe, and nothing here proves the composer empty.
     """
-    window = max(SUBMIT_VERIFY_SECONDS if verify_seconds is None else verify_seconds, 0.0)
-    verdict: ComposerVerdict | None = None
-    for _ in range(_WIPE_PASSES):
-        shown = ""
-        drain = composer_drain_keys(pane.target, cli_source)
-        if composer_read is not None:
-            read = composer_read(await pane.snapshot(COMPOSER_PROBE_LINES, mode="ansi"))
-            shown = (read.line or "") if read.state == "draft" else ""
-            if read.state == "empty":
-                drain = ()
-        backspace: NamedKey = "backspace"
-        for key in (*(backspace,) * len(shown), *drain):
-            ok, reason = await pane.send_key(key)
-            if not ok:
-                return DrainResult(False, reason)
-        if composer_read is not None:
-            verdict = await composer_verdict(pane, shown, composer_read, window_seconds=window)
-            if verdict != "left":
-                continue
-        record_composer_wipe(pane.target)
-        return DrainResult(True, verdict=verdict)
-    return DrainResult(False, "no frame showed the composer empty after the wipe", verdict)
+    for key in _WIPE_SEQUENCE:
+        ok, reason = await pane.send_key(key)
+        if not ok:
+            return DrainResult(False, reason)
+    record_composer_wipe(pane.target)
+    return DrainResult(True)
 
 
 async def composer_gate_for_write(

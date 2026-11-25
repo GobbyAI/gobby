@@ -159,7 +159,8 @@ pub struct Leg(pub Vec<JoinHandle<()>>);
 
 impl Leg {
     /// Stop the leg's tasks, then `target`: the listener's proxy pool hangs up first, so the
-    /// target's connections close, and a serve error of one of them fails the leg.
+    /// target's connections close, and the target's accept error or a serve error of one of
+    /// its connections fails the leg.
     pub async fn stop(self, target: Option<RecordedTarget>) -> std::io::Result<()> {
         drop(self);
         match target {

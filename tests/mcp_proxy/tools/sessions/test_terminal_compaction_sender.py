@@ -14,7 +14,6 @@ import pytest
 from gobby.agents.idle_detector import IdleDetector
 from gobby.mcp_proxy.tools.sessions import _terminal
 from gobby.mcp_proxy.tools.sessions._terminal_compaction import (
-    _COMMAND_NOT_SUBMITTED_ERROR_CODE,
     _INTERRUPT_ATTEMPTS,
     _INTERRUPT_UNCONFIRMED_ERROR_CODE,
     NO_TERMINAL_TARGET_ERROR_CODE,
@@ -27,7 +26,6 @@ from gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery import (
 )
 from gobby.sessions.compact_continuation import CompactBoundaryWaiter
 from gobby.sessions.transcript_cursor import CodexRolloutCursor, DroidTranscriptCursor
-from gobby.terminals.composer import composer_clear_sequence
 from gobby.terminals.composer_ledger import ComposerLedger
 from gobby.terminals.pane_io import ComposerReader, RuntimePaneIO
 from gobby.terminals.runtime import SnapshotMode
@@ -40,6 +38,10 @@ _CLAUDE_READ = IdleDetector(BundledDetectionRegistry(), "claude").composer_read
 _DELIVERY = "gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery"
 _COMPACTION = "gobby.mcp_proxy.tools.sessions._terminal_compaction"
 _RULE = "─" * 40
+# The one blind wipe pass every CLI gets: one insert, then 128 (delete, ctrl_k) pairs, then 128
+# (backspace, ctrl_u) pairs, whatever the composer or the ledger holds.
+_WIPE_PAIRS = 128
+_WIPE = ["insert"] + ["delete", "ctrl_k"] * _WIPE_PAIRS + ["backspace", "ctrl_u"] * _WIPE_PAIRS
 
 
 @pytest.fixture(autouse=True)
@@ -165,7 +167,7 @@ async def test_confirmed_interrupt_drains_then_submits_once() -> None:
     result, mark, clear = await _send(pane, lambda: True)
 
     assert result == (True, None, True, {"submit_unverified": True})
-    assert pane.keys == ["escape", *composer_clear_sequence("claude"), "enter"]
+    assert pane.keys == ["escape", *_WIPE, "enter"]
     assert pane.typed == ["/compact\n"]
     mark.assert_called_once()
     clear.assert_not_called()
@@ -178,7 +180,7 @@ async def test_codex_uses_escape_and_the_line_drain() -> None:
     result, _mark, _clear = await _send(pane, lambda: True, cli_source="codex")
 
     assert result == (True, None, True, {"submit_unverified": True})
-    assert pane.keys == ["escape", *composer_clear_sequence("codex"), "enter"]
+    assert pane.keys == ["escape", *_WIPE, "enter"]
     assert pane.typed == ["/compact\n"]
 
 
@@ -208,8 +210,8 @@ async def test_failed_followup_enter_keeps_codex_compact_attempt_pending() -> No
 
     assert result == (True, None, True, {"enter_delivery_unconfirmed": True})
     assert pane.typed == ["/compact\n"]
-    # The ledger reads the settled seat's composer empty, so nothing is drained.
-    assert pane.keys == [*composer_clear_sequence("codex"), "enter"]
+    # The ledger reads the settled seat's composer empty; the wipe pass is sent anyway.
+    assert pane.keys == [*_WIPE, "enter"]
     mark.assert_called_once()
     clear.assert_not_called()
     schedule.assert_called_once()
@@ -249,9 +251,8 @@ async def test_unverified_compact_submit_keeps_the_attempt_without_retyping(
 
     assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     assert pane.typed == ["/compact\n"]
-    # Without a reader the wipe is one blind drain pass; a readable empty frame needs none.
-    blind_wipe = composer_clear_sequence(cli_source) if composer_read is None else ()
-    assert pane.keys == [*blind_wipe, "enter"]
+    # Without a reader the wipe is one blind pass; a readable empty frame ends it after one.
+    assert pane.keys == [*_WIPE, "enter"]
     mark.assert_called_once()
     clear.assert_not_called()
     schedule.assert_called_once()
@@ -413,7 +414,7 @@ async def test_droid_presses_enter_on_the_compress_confirm_modal_only(
     result, _mark, _clear = await _send(pane, lambda: True, cli_source="droid", command=command)
 
     assert result == (True, None, True, {"submit_unverified": True})
-    assert pane.keys == ["escape", *composer_clear_sequence("droid"), "enter", *["enter"] * enters]
+    assert pane.keys == ["escape", *_WIPE, "enter", *["enter"] * enters]
     assert pane.typed == [f"{command}\n"]
 
 
@@ -425,9 +426,10 @@ async def test_a_composer_the_enter_empties_is_submitted_once() -> None:
         pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
     )
 
-    assert result == (True, None, True, None)
+    # The wipe is blind, so only the provider boundary confirms the delivery.
+    assert result == (True, None, True, {"submit_unverified": True})
     # Escape may restore a prompt the ledger cannot see, so a drain precedes the command.
-    assert pane.keys == ["escape", "enter"]
+    assert pane.keys == ["escape", *_WIPE, "enter"]
     assert pane.typed == ["/compact\n"]
 
 
@@ -439,13 +441,13 @@ async def test_a_command_the_paste_kept_is_submitted_by_the_enter() -> None:
         pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
     )
 
-    assert result == (True, None, True, None)
+    assert result == (True, None, True, {"submit_unverified": True})
     assert pane.typed == ["/compact\n"]
-    assert pane.keys == ["escape", "enter"]
+    assert pane.keys == ["escape", *_WIPE, "enter"]
     clear.assert_not_called()
 
 
-async def test_command_the_recovery_enter_cannot_submit_fails_without_retyping(
+async def test_command_the_recovery_enter_cannot_clear_awaits_its_boundary_without_retyping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("gobby.terminals.pane_io.SUBMIT_HELD_RETRY_SECONDS", 0.04)
@@ -455,62 +457,73 @@ async def test_command_the_recovery_enter_cannot_submit_fails_without_retyping(
         pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
     )
 
-    compacted, reason, continuation_pending, detail = result
-    assert compacted is False
-    assert continuation_pending is False
-    assert detail == {
-        "error_code": _COMMAND_NOT_SUBMITTED_ERROR_CODE,
-        "continuation_pending": False,
-    }
-    assert reason is not None and "/compact" in reason
+    assert result == (True, None, True, {"submit_unverified": True})
     assert pane.typed == ["/compact\n"]
-    assert pane.keys == ["escape", "enter", "enter"]
-    clear.assert_called_once()
+    assert pane.keys == ["escape", *_WIPE, "enter", "enter"]
+    clear.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_command_that_never_leaves_the_composer_fails_typed(
+async def test_stale_held_frame_after_every_enter_leaves_the_command_pending_its_boundary(
+    composer_ledger: ComposerLedger,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """A frame that still shows the command is capture-only evidence, not a provider refusal.
+
+    The Enter retries run out, yet the write and every Enter were delivered, so only the
+    provider boundary may settle the attempt: the continuation stays pending, and the
+    ledger keeps the command so a retry presses Enter alone and never types it again.
+    """
     monkeypatch.setattr("gobby.terminals.pane_io.SUBMIT_HELD_RETRY_SECONDS", 0.04)
     pane = _UnsubmittedPane()
 
-    with caplog.at_level(logging.ERROR, logger=_COMPACTION):
+    with caplog.at_level(logging.WARNING, logger=_COMPACTION):
         result, _mark, clear = await _send(
             pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
         )
 
-    compacted, reason, continuation_pending, detail = result
-    assert compacted is False
-    assert continuation_pending is False
-    assert detail == {
-        "error_code": _COMMAND_NOT_SUBMITTED_ERROR_CODE,
-        "continuation_pending": False,
-    }
-    assert reason is not None and "/compact" in reason
+    assert result == (True, None, True, {"submit_unverified": True})
+    clear.assert_not_called()
     records = [
         record
         for record in caplog.records
         if getattr(record, "event", None) == "handoff_continuation_not_submitted"
     ]
     assert len(records) == 1
-    assert records[0].levelno == logging.ERROR
+    assert records[0].levelno == logging.WARNING
     assert pane.typed == ["/compact\n"]
-    assert pane.keys == ["escape", "enter", "enter"]
-    clear.assert_called_once()
+    assert pane.keys == ["escape", *_WIPE, "enter", "enter"]
+    assert composer_ledger.read(pane.target).holds("/compact")
+
+    keys_before_retry = len(pane.keys)
+    retry, _mark, retry_clear = await _send(
+        pane, lambda: True, command="/compact", composer_read=_CLAUDE_READ
+    )
+
+    assert retry == (True, None, True, {"interrupted": False, "submit_unverified": True})
+    assert pane.typed == ["/compact\n"]
+    assert set(pane.keys[keys_before_retry:]) == {"enter"}
+    retry_clear.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_unsubmitted_command_records_no_handoff_delivery(
+async def test_unsubmitted_command_awaits_the_boundary_and_times_out_unconfirmed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(f"{_COMPACTION}._SUBMIT_VERIFY_SETTLE_SECONDS", _SETTLE)
+    monkeypatch.setattr(f"{_COMPACTION}._COMPACTION_CONFIRM_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(f"{_COMPACTION}._COMPACTION_REJECTION_SETTLE_SECONDS", 0.0)
     monkeypatch.setattr("gobby.terminals.pane_io.SUBMIT_HELD_RETRY_SECONDS", 0.04)
     pane = _UnsubmittedPane()
     session_manager = MagicMock()
     session_manager.get.return_value = SimpleNamespace(id="session-1", source="claude")
     record = MagicMock(return_value=True)
+    clear_pending = MagicMock(return_value=True)
+    boundary = MagicMock(return_value=_COMPACT_BOUNDARY_TIMEOUT_REASON)
+
+    async def boundary_never_arrives(*args: object, **kwargs: object) -> str:
+        return str(boundary(*args, **kwargs))
 
     with (
         patch(f"{_DELIVERY}._resolve_pane_io", return_value=(pane, None)),
@@ -518,7 +531,8 @@ async def test_unsubmitted_command_records_no_handoff_delivery(
         patch(f"{_DELIVERY}._turn_settled_observer", return_value=None),
         patch(f"{_DELIVERY}.composer_reader", return_value=_CLAUDE_READ),
         patch(f"{_DELIVERY}.mark_handoff_compact_continuation_pending", return_value=True),
-        patch(f"{_DELIVERY}.clear_handoff_compact_continuation_pending", return_value=True),
+        patch(f"{_DELIVERY}.clear_handoff_compact_continuation_pending", clear_pending),
+        patch(f"{_DELIVERY}._wait_for_compact_boundary", boundary_never_arrives),
         patch(f"{_DELIVERY}.clear_queued_context"),
         patch("gobby.sessions.compact_continuation.record_handoff_delivery", record),
     ):
@@ -531,9 +545,14 @@ async def test_unsubmitted_command_records_no_handoff_delivery(
             agent_run_manager=MagicMock(),
         )
 
+    # The attempt fails only once the boundary deadline passes, as an unconfirmed compact
+    # whose continuation stays pending for a late boundary to reconcile.
+    boundary.assert_called_once()
     assert result["compacted"] is False
-    assert result["error_code"] == _COMMAND_NOT_SUBMITTED_ERROR_CODE
+    assert result["error_code"] == "compact_unconfirmed"
+    clear_pending.assert_not_called()
     record.assert_not_called()
+    assert pane.typed == ["/compact\n"]
 
 
 @pytest.mark.asyncio
@@ -637,7 +656,7 @@ async def test_seat_leaving_after_the_command_write_gets_no_enter(command: str) 
 
     assert ok is False
     assert detail == {"error_code": NO_TERMINAL_TARGET_ERROR_CODE, "continuation_pending": False}
-    assert pane.keys == list(composer_clear_sequence("codex"))
+    assert pane.keys == _WIPE
     assert pane.typed == [f"{command}\n"]
     clear.assert_called_once()
 
@@ -708,7 +727,7 @@ async def test_settled_codex_with_no_interrupt_observation_never_interrupts() ->
     assert ok is True
     assert reason is None
     assert pane.typed == ["/compact\n"]
-    assert pane.keys == [*composer_clear_sequence("codex"), "enter"]
+    assert pane.keys == [*_WIPE, "enter"]
     observe.assert_not_called()
 
 
@@ -867,7 +886,7 @@ async def test_draft_typed_during_the_interrupt_is_wiped_before_the_command(comm
 
     assert result[0] is True, result
     assert pane.keys[0] == "escape"
-    assert pane.keys[1:-1] == list(composer_clear_sequence("claude"))
+    assert pane.keys[1:-1] == _WIPE
     assert pane.typed == [f"{command}\n"]
     clear.assert_not_called()
 
@@ -941,10 +960,10 @@ async def test_claude_compact_requested_mid_turn_is_sent_once_after_the_turn_set
 
     result, mark, clear = await _send_mid_turn(pane, _turn_settling_on_second_poll(pane))
 
-    assert result == (True, None, True, {"interrupted": False})
+    assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     assert pane.typed == ["/compact\n"]
     assert pane.typed_while_settled == [True]
-    assert pane.keys == ["enter"]
+    assert pane.keys == [*_WIPE, "enter"]
     mark.assert_called_once_with()
     clear.assert_not_called()
 
@@ -966,7 +985,7 @@ async def test_claude_draft_typed_while_the_turn_runs_is_wiped_before_the_comman
 
     result, mark, clear = await _send_mid_turn(pane, turn_settled)
 
-    assert result == (True, None, True, {"interrupted": False})
+    assert result == (True, None, True, {"interrupted": False, "submit_unverified": True})
     assert pane.settled is True
     assert pane.typed == ["/compact\n"]
     assert pane.typed_while_settled == [True]
@@ -1001,7 +1020,7 @@ async def test_unreadable_frame_no_longer_stalls_compaction(cli_source: str) -> 
 
     assert result == (True, None, True, {"submit_unverified": True})
     interrupt = "ctrl_c" if cli_source == "grok" else "escape"
-    assert pane.keys == [interrupt, *composer_clear_sequence(cli_source), "enter"]
+    assert pane.keys == [interrupt, *_WIPE, "enter"]
     assert pane.typed == ["/compact\n"]
     mark.assert_called_once_with()
     clear.assert_not_called()
@@ -1045,21 +1064,24 @@ _CODEX_READ = IdleDetector(BundledDetectionRegistry(), "codex").composer_read
 @pytest.mark.asyncio
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("wrapped", [False, True])
-async def test_codex_placeholder_after_enter_proves_the_submit(newline: str, wrapped: bool) -> None:
+async def test_codex_placeholder_after_enter_ends_the_enter_retries(
+    newline: str, wrapped: bool
+) -> None:
+    """The placeholder read stops the Enter retries; the blind wipe still leaves the boundary."""
     pane = _CodexPlaceholderPane(newline=newline, wrapped=wrapped)
 
     result, _, _ = await _send(
         pane, lambda: True, cli_source="codex", command="/compact", composer_read=_CODEX_READ
     )
 
-    assert result == (True, None, True, None)
+    assert result == (True, None, True, {"submit_unverified": True})
     assert pane.typed == ["/compact\n"]
-    assert pane.keys == ["escape", "enter"]
+    assert pane.keys == ["escape", *_WIPE, "enter"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("draft", ["operator draft", "Ask Codex to do anything"])
-async def test_codex_draft_that_survives_the_wipe_is_never_typed_into(
+async def test_codex_draft_that_survives_the_wipe_does_not_stop_the_command(
     composer_ledger: ComposerLedger, draft: str
 ) -> None:
     composer_ledger.observe_write(
@@ -1071,12 +1093,12 @@ async def test_codex_draft_that_survives_the_wipe_is_never_typed_into(
         pane, lambda: True, cli_source="codex", command="/compact", composer_read=_CODEX_READ
     )
 
-    # The pane ignores every key, so even a draft that reads like the placeholder
-    # never shows an empty composer and the command is never typed after it.
-    assert result[0] is False
-    assert result[3] == {"error_code": "composer_not_clean", "continuation_pending": False}
-    assert pane.typed == []
-    assert "enter" not in pane.keys
+    # The pane ignores every key, so no read ever shows an empty composer. The handoff
+    # owns the composer and types its command once anyway; no read decides the delivery,
+    # and only the provider boundary can prove it.
+    assert result[0] is True, result
+    assert result[3] == {"submit_unverified": True}
+    assert pane.typed == ["/compact\n"]
 
 
 @pytest.mark.asyncio

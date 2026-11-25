@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import cache
@@ -58,6 +59,10 @@ GRANT_MINT_ROLE_CLASS = "gobby_ix_"
 GRANT_CREDENTIAL_KINDS = frozenset({"grant", "grant_for"})
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 AUDIT_PATH_MARKER = ": ~/.gobby/"
+# The daemon's startup notice outcomes (sessions/daemon_notices.py); one of them ends startup.
+STARTUP_NOTICE_LOGGED = re.compile(r"Daemon notice (sent|failed|exceeded)|Skipping daemon notice")
+STARTUP_NOTICE_TIMEOUT_SECONDS = 60.0
+STARTUP_NOTICE_POLL_SECONDS = 0.1
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 
@@ -266,6 +271,30 @@ def launcher_capture_files(run_root: Path) -> tuple[Path, ...]:
     return (logs / "daemon.log", logs / "daemon_error.log")
 
 
+def await_startup_notice(
+    log_file: Path,
+    *,
+    process: subprocess.Popen[bytes] | None = None,
+    timeout: float = STARTUP_NOTICE_TIMEOUT_SECONDS,
+) -> None:
+    """Wait until the daemon has settled its startup notice to every live session.
+
+    The daemon announces its start once its subsystems are up, which lands after health. A
+    case seat seeded before then would receive that notice in its first hook answer, so no
+    case runs until the daemon logs the notice as sent, skipped or failed.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        text = log_file.read_text(errors="replace") if log_file.exists() else ""
+        if STARTUP_NOTICE_LOGGED.search(text):
+            return
+        if process is not None and process.poll() is not None:
+            raise RuntimeError("the daemon exited before it sent its startup notice")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"the daemon logged no startup notice within {timeout:.0f}s")
+        time.sleep(STARTUP_NOTICE_POLL_SECONDS)
+
+
 @contextmanager
 def start_isolated_daemon(
     project_dir: Path, config: tuple[Path, int, int], *, env: Mapping[str, str]
@@ -308,6 +337,7 @@ def start_isolated_daemon(
         failure = e2e.probe_daemon_websocket(ws_port, home, timeout=10.0)
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
+        await_startup_notice(log_file, process=process)
         yield instance
     finally:
         if process.poll() is None:

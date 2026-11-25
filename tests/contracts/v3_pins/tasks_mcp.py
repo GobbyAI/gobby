@@ -234,4 +234,9 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_land_commit_ok.json",
     "tasks_mcp_land_commit_session_required.json",
     "tasks_mcp_close_task_remote_session_ownership.json",
+    "tasks_mcp_auto_link_commits_ok.json",
+    "tasks_mcp_auto_link_commits_without_claim_authority.json",
+    "tasks_mcp_create_task_parent_not_found.json",
+    "tasks_mcp_get_team_ok.json",
+    "tasks_mcp_authority_land_scope_in_land.json",
 )
