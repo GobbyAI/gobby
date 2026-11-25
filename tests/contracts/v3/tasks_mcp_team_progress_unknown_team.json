@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_team_progress_unknown_team",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:fd931218238aa1fad7e73bb6033e92e4bb07806c"
+  ],
+  "ledger_key": "MCP gobby-tasks:team_progress",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "team_progress",
+    "arguments": {
+      "team_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bb101"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "error": "Team 7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bb101 not found",
+    "error_code": "team_not_found",
+    "success": false
+  },
+  "mask": []
+}

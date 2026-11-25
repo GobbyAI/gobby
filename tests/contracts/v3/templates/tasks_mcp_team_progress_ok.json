@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_team_progress_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:worker",
+  "ledger_key": "MCP gobby-tasks:team_progress",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "team_progress",
+    "arguments": {}
+  },
+  "seed": [
+    {"project": {}},
+    {
+      "team": {
+        "pipeline": "synthetic-claim-flow",
+        "seats": {
+          "synthetic-implement": {"label": "worker", "agent": "synthetic-worker"},
+          "synthetic-review": {"label": "reviewer", "agent": "synthetic-reviewer"}
+        },
+        "holder": "synthetic-implement"
+      }
+    },
+    {"sql": "tasks_mcp_team_progress_ok.sql"}
+  ],
+  "normalizers": {
+    "/response/result/team_id": "uuid_ordinal",
+    "/response/result/tasks/0/task_id": "uuid_ordinal"
+  },
+  "mask": []
+}

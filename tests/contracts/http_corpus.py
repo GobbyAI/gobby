@@ -40,6 +40,21 @@ ORIGIN_VALUES = frozenset({"python", "gdaemon"})
 BACKEND_VALUES = frozenset({"up", "down"})
 CREDENTIALS = frozenset({"none", "operator", "grant"})
 SCHEMA_VERSIONS = frozenset({2, 3})
+
+
+def is_known_credential(credential: Any) -> bool:
+    """Whether ``credential`` names a recipe: a bare name, ``<kind>:<label>`` or an invalid form."""
+    from tests.contracts.recorder_v3_credentials import CredentialError, parse_credential
+
+    if not isinstance(credential, str):
+        return False
+    try:
+        parse_credential(credential)
+    except CredentialError:
+        return False
+    return True
+
+
 RESPONSE_HEADER_ALLOWLIST = (
     "cache-control",
     "content-type",
@@ -48,6 +63,8 @@ RESPONSE_HEADER_ALLOWLIST = (
     "x-gobby-machine-id",
     "x-gobby-key-id",
 )
+# The response headers a case keeps when it sets ``cors_headers`` (see normalize_response).
+CORS_HEADER_PREFIX = "access-control-"
 SECRET_KEYS = frozenset(
     {
         "dsn",
@@ -229,12 +246,22 @@ def _normalized(document: dict[str, Any], mask: Iterable[str]) -> dict[str, Any]
 
 
 def normalize_response(case: Mapping[str, Any], response: httpx.Response) -> dict[str, Any]:
-    """Build the case's normalized ``response``: allowlisted headers, redacted and masked body."""
+    """Build the case's normalized ``response``: allowlisted headers, redacted and masked body.
+
+    A case whose ``cors_headers`` is true also keeps every ``access-control-`` header, after the
+    allowlisted ones and in name order. It is a fixed prefix, never a list a case names, so no
+    case can opt in to a credential header.
+    """
     headers = {
         name: response.headers[name]
         for name in RESPONSE_HEADER_ALLOWLIST
         if name in response.headers
     }
+    if case.get("cors_headers") is True:
+        names = {name.lower() for name in response.headers}
+        for name in sorted(names):
+            if name.startswith(CORS_HEADER_PREFIX):
+                headers[name] = response.headers[name]
     captured = {
         "response": {
             "status": response.status_code,

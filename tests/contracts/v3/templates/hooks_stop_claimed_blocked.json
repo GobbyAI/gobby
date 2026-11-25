@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "hooks_stop_claimed_blocked",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {"X-Gobby-Envelope-Id": "hooks_stop_claimed_blocked"},
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "stop",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_stop_claimed_blocked/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {"gobby_agent_run_id": "@run_id:seat@"},
+        "stop_hook_active": false
+      }
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true
+      }
+    },
+    {"sql": "hooks_stop_claimed_blocked.sql"},
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/tasks/03b1cea9-d9c8-5553-8731-f315aad0a592/claim",
+        "credential": "operator",
+        "headers": {"X-Gobby-Project-Id": "7debe24e-72c1-5d83-8254-ab0d2cd866ac"},
+        "body": {"session_id": "@session_id:seat@"}
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": ["session_id"],
+      "columns": ["session_id", "variables"],
+      "order": "set"
+    }
+  ],
+  "normalizers": {"/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"},
+  "mask": [
+    "/db_delta/0/recorded/changed/0/before/task_selection_history/0/epoch",
+    "/db_delta/0/recorded/changed/0/after/task_selection_history/0/epoch",
+    "/db_delta/0/recorded/changed/0/after/_found_work_analysis_cache_key",
+    "/db_delta/0/recorded/changed/0/after/_found_work_gate_armed_at",
+    "/db_delta/0/recorded/changed/0/after/project/path"
+  ]
+}

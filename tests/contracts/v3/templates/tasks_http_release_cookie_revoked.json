@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_release_cookie_revoked",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/release-claim",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000002301/release-claim",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "5d598aa6-db97-5239-9ac9-9cf7943aaab3"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "owner", "agent": "synthetic-plain"}},
+    {"sql": "tasks_http_release_cookie_revoked.sql"},
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000002301/claim",
+        "credential": "operator",
+        "headers": {"X-Gobby-Project-Id": "5d598aa6-db97-5239-9ac9-9cf7943aaab3"},
+        "body": {"session_id": "#1"}
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

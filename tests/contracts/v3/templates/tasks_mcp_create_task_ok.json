@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_create_task_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:plain",
+  "ledger_key": "MCP gobby-tasks:create_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "create_task",
+    "arguments": {"title": "Synthetic created task", "category": "code"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "plain", "agent": "synthetic-plain"}}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "task_type", "category", "priority"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "normalizers": {"/response/result/id": "uuid_ordinal"},
+  "mask": []
+}

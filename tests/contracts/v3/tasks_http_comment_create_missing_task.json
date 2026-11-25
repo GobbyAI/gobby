@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_create_missing_task",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d461b1f5fa62ebd1cb0cefac8aabab9dc38b010a",
+    "intent_review:TASK-404-400"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2cff16/comments",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "1218cdc9-07d2-53c6-a4ab-74ed123e39a9"
+    },
+    "body": {
+      "body": "Synthetic comment on no task.",
+      "author": "synthetic-author"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task 19c6eaf2-7f5d-4a01-82d4-6f8a0b2cff16 not found"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "parent_comment_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_set_affected_files_under_protection",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:guarded",
+  "ledger_key": "MCP gobby-tasks-ops:set_affected_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "set_affected_files",
+    "arguments": {"task_id": "#1", "files": ["synthetic/a.py", "synthetic/b.py"]}
+  },
+  "seed": [
+    {"project": {"policy": {"foreign_claims": true, "labels": ["synthetic-protected-label"], "subtree_roots": ["#1"]}}},
+    {"principal": {"kind": "session", "label": "guarded", "agent": "synthetic-protected"}},
+    {"sql": "tasks_ops_set_affected_files_under_protection.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_affected_files",
+      "key": ["task_id", "file_path"],
+      "columns": ["task_id", "file_path", "annotation_source"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

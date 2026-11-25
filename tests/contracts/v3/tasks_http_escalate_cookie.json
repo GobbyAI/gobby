@@ -1,0 +1,264 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_escalate_cookie",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:0934b371a6ad1068ae33e8d727636122e49817ed"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000002401/escalate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "87fe3086-cbed-5944-bd15-06efc4188b43"
+    },
+    "body": {
+      "reason": "Synthetic cookie escalation reason."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "owner",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_http_escalate_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ref": "#1",
+      "project_id": "87fe3086-cbed-5944-bd15-06efc4188b43",
+      "title": "Synthetic cookie stuck task",
+      "state": {
+        "name": "escalated",
+        "hold_state": null,
+        "follow_up_at": null,
+        "owner_session_id": null,
+        "is_claimed": false,
+        "is_closed": false,
+        "is_escalated": true,
+        "is_blocked": false,
+        "closed_at": null,
+        "closed_reason": null,
+        "closed_in_session_id": null,
+        "closed_commit_sha": null,
+        "escalated_at": "@ts:1@",
+        "escalation_reason": "Synthetic cookie escalation reason.",
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": null
+      },
+      "priority": 2,
+      "task_type": "task",
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "@ts:1@",
+      "description": null,
+      "parent_task_id": null,
+      "created_in_session_id": null,
+      "claimed_by_session_id": null,
+      "delegated_to_session_id": null,
+      "delegated_by_session_id": null,
+      "delegation_reason": null,
+      "delegated_at": null,
+      "closed_in_session_id": null,
+      "closed_commit_sha": null,
+      "closed_at": null,
+      "labels": [],
+      "closed_reason": null,
+      "review_status": "pending",
+      "review_feedback": null,
+      "category": "code",
+      "validation_criteria": null,
+      "review_fail_count": 0,
+      "review_epoch": 1,
+      "validation_override_reason": null,
+      "merge_in_progress": false,
+      "blocked_by_merge": false,
+      "commits": null,
+      "escalated_at": "@ts:1@",
+      "escalation_reason": "Synthetic cookie escalation reason.",
+      "is_escalated": true,
+      "seq_num": 1,
+      "path_cache": "1",
+      "start_date": null,
+      "due_date": null,
+      "assigned_agent": null,
+      "implementation_domain": null,
+      "additional_skills": null,
+      "id": "c0c0e512-4a1b-4c2d-8e3f-000000002401",
+      "owner_session_ref": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket",
+        "is_escalated",
+        "escalation_reason"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "c0c0e512-4a1b-4c2d-8e3f-000000002401"
+            },
+            "column": "escalation_reason",
+            "before": null,
+            "after": "Synthetic cookie escalation reason."
+          },
+          {
+            "key": {
+              "id": "c0c0e512-4a1b-4c2d-8e3f-000000002401"
+            },
+            "column": "is_escalated",
+            "before": false,
+            "after": true
+          },
+          {
+            "key": {
+              "id": "c0c0e512-4a1b-4c2d-8e3f-000000002401"
+            },
+            "column": "state_bucket",
+            "before": "in_progress",
+            "after": "escalated"
+          },
+          {
+            "key": {
+              "id": "c0c0e512-4a1b-4c2d-8e3f-000000002401"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank",
+        "/task/escalated_at": "ts_rank",
+        "/task/state/escalated_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_escalated",
+          "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000002401",
+          "timestamp": "@ts:2@",
+          "task": {
+            "ref": "#1",
+            "project_id": "87fe3086-cbed-5944-bd15-06efc4188b43",
+            "title": "Synthetic cookie stuck task",
+            "state": {
+              "name": "escalated",
+              "hold_state": null,
+              "follow_up_at": null,
+              "owner_session_id": null,
+              "is_claimed": false,
+              "is_closed": false,
+              "is_escalated": true,
+              "is_blocked": false,
+              "closed_at": null,
+              "closed_reason": null,
+              "closed_in_session_id": null,
+              "closed_commit_sha": null,
+              "escalated_at": "@ts:1@",
+              "escalation_reason": "Synthetic cookie escalation reason.",
+              "assigned_agent": null,
+              "implementation_domain": null,
+              "additional_skills": null
+            },
+            "priority": 2,
+            "task_type": "task",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "@ts:1@",
+            "description": null,
+            "parent_task_id": null,
+            "created_in_session_id": null,
+            "claimed_by_session_id": null,
+            "delegated_to_session_id": null,
+            "delegated_by_session_id": null,
+            "delegation_reason": null,
+            "delegated_at": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "closed_at": null,
+            "labels": [],
+            "closed_reason": null,
+            "review_status": "pending",
+            "review_feedback": null,
+            "category": "code",
+            "validation_criteria": null,
+            "review_fail_count": 0,
+            "review_epoch": 1,
+            "validation_override_reason": null,
+            "merge_in_progress": false,
+            "blocked_by_merge": false,
+            "commits": null,
+            "escalated_at": "@ts:1@",
+            "escalation_reason": "Synthetic cookie escalation reason.",
+            "is_escalated": true,
+            "seq_num": 1,
+            "path_cache": "1",
+            "start_date": null,
+            "due_date": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null,
+            "id": "c0c0e512-4a1b-4c2d-8e3f-000000002401",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank",
+    "/response/body/escalated_at": "ts_rank",
+    "/response/body/state/escalated_at": "ts_rank"
+  },
+  "mask": []
+}

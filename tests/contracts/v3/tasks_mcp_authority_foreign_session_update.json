@@ -1,0 +1,92 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_foreign_session_update",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:visitor",
+  "tags": [
+    "head:c07b808df415af427c0e96cec7fb4cfe546583e5"
+  ],
+  "ledger_key": "MCP gobby-tasks:update_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "update_task",
+    "arguments": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4cf1",
+      "title": "Synthetic retitled by a visitor"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "visitor",
+        "agent": "synthetic-plain",
+        "project": "peer"
+      }
+    },
+    {
+      "sql": "tasks_mcp_authority_foreign_session_update.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {}
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4cf1"
+            },
+            "column": "title",
+            "before": "Synthetic visited task",
+            "after": "Synthetic retitled by a visitor"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

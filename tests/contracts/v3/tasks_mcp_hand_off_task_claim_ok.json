@@ -1,0 +1,168 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_hand_off_task_claim_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:coordinator",
+  "tags": [
+    "head:598a264ccfc3aca7ede161fbafe23a36e0c1e193"
+  ],
+  "ledger_key": "MCP gobby-tasks:hand_off_task_claim",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "hand_off_task_claim",
+    "arguments": {
+      "task_id": "#1",
+      "holder_session_ref": "#2",
+      "recipient_session_ref": "#3",
+      "reason": "Synthetic hand-off to the recipient"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "coordinator",
+        "agent": "synthetic-coordinator"
+      }
+    },
+    {
+      "sql": "tasks_mcp_hand_off_task_claim_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc311",
+      "handed_from_session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f1",
+      "handed_to_session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f2",
+      "handed_by_session_id": "@uuid:1@",
+      "reason": "Synthetic hand-off to the recipient",
+      "event_id": 913002
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "claimed_by_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc311"
+            },
+            "column": "claimed_by_session_id",
+            "before": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f1",
+            "after": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f2"
+          }
+        ]
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f2",
+            "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc311",
+            "action": "claim_handed"
+          },
+          {
+            "session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f2",
+            "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc311",
+            "action": "claimed"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": [
+        "task_id",
+        "from_state",
+        "to_state"
+      ],
+      "columns": [
+        "task_id",
+        "from_state",
+        "to_state",
+        "reason",
+        "by_actor"
+      ],
+      "normalizers": {
+        "by_actor": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc311",
+            "from_state": "claim:held",
+            "to_state": "claim:handed_off",
+            "reason": "Handed claim from 7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f1 to 7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f2: Synthetic hand-off to the recipient",
+            "by_actor": "@uuid:1@"
+          },
+          {
+            "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc311",
+            "from_state": null,
+            "to_state": "claim:started",
+            "reason": "First task claim",
+            "by_actor": "@uuid:2@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/result/handed_by_session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

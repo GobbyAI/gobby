@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import os
 import queue
@@ -28,7 +27,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,11 +36,18 @@ from typing import Any
 import httpx
 import psycopg
 from psycopg import sql
-from websockets.exceptions import ConnectionClosed
-from websockets.sync.client import ClientConnection, connect
+from websockets.sync.client import connect
 
 from scripts.parity_waivers import Waiver
-from tests.contracts import corpus_v3, http_corpus
+from tests.contracts import (
+    corpus_v3,
+    http_corpus,
+    pilot_large_body,
+    pilot_replay,
+    pilot_send,
+    pilot_writer,
+    recorder_v3_pins,
+)
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -49,10 +55,21 @@ from tests.contracts.normalizers_v3 import (
     json_form,
     normalize_captures,
     normalize_document,
-    normalize_images,
     unordered_key,
 )
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
+from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
+from tests.contracts.recorder_v3_captures import check_home_captures, home_files_root
+from tests.contracts.recorder_v3_captures import pg_notify_capture as pg_notify_capture
+from tests.contracts.recorder_v3_captures import ws_publish_capture as ws_publish_capture
+from tests.contracts.recorder_v3_delta import files_captures as files_captures
+from tests.contracts.recorder_v3_delta import files_delta as files_delta
+from tests.contracts.recorder_v3_delta import snapshot_files as snapshot_files
+from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
+from tests.contracts.recorder_v3_delta import table_delta as table_delta
+from tests.contracts.recorder_v3_isolation import role_issuer_block, role_issuers_checked
+from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
     CAPTURE_QUIET_SECONDS,
@@ -83,6 +100,8 @@ TEMPLATE_DIR = V3_DIR / "templates"
 SEED_DIR = V3_DIR / "seeds"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GLOB_ALL = "*"
+# The front door proxies to its backend runner at its own port plus this offset.
+BACKEND_PORT_OFFSET = 100
 
 
 @dataclass(frozen=True)
@@ -108,7 +127,12 @@ def sweep_dead_runs(admin_base_url: str) -> list[str]:
 def open_run_database(
     *, base_url: str | None = None, env: Mapping[str, str] | None = None
 ) -> Iterator[RunDatabase]:
-    """Create this run's database after the guard accepts the base URL; drop it on exit."""
+    """Create this run's database after the guard accepts the base URL; drop it on exit.
+
+    On exit, success or failure, the managed roles the run database records are dropped first.
+    """
+    from tests.contracts.recorder_v3_isolation import cleanup_recorded_roles
+
     source: Mapping[str, str] = os.environ if env is None else env
     url = base_url if base_url is not None else source.get("DATABASE_URL")
     guard: HubGuard = check_test_hub(url, source)
@@ -118,21 +142,25 @@ def open_run_database(
         # has no rehearsal path, so it refuses before the sweep and before any connection.
         raise RecorderError("rehearsal profiles are not built on the Python recorder (H6)")
     sweep_dead_runs(url)
-    name = harness_database_name(os.getpid(), secrets.token_hex(6))
+    token = secrets.token_hex(6)
+    name = harness_database_name(os.getpid(), token)
     derived = derive_run_url(guard, name)
     check_derived_url(derived, name)
     admin = maintenance_url(url)
     with psycopg.connect(admin, autocommit=True) as connection:
         connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    run = RunDatabase(name=name, url=derived, base_url=url)
     try:
         with psycopg.connect(derived, autocommit=True) as connection:
             connection.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
-        yield RunDatabase(name=name, url=derived, base_url=url)
+        yield run
     finally:
-        with psycopg.connect(admin, autocommit=True) as connection:
-            connection.execute(
-                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
-            )
+        try:
+            cleanup_recorded_roles(run, run_token=token)
+        finally:
+            with psycopg.connect(admin, autocommit=True) as connection:
+                drop = sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)")
+                connection.execute(drop.format(sql.Identifier(name)))
 
 
 # Seeds: ordered, applied before the before-snapshot, results not asserted.
@@ -159,309 +187,11 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
+        elif "git" in step or next(iter(step), "") in ("project", "principal", "team"):
+            # Per-case seeds: applied before these steps, when the case is prepared.
+            continue
         else:
             raise RecorderError(f"seed step {index} is neither sql nor http")
-
-
-# DB deltas: a snapshot per entry, then a diff over normalized images.
-
-
-def _columns(connection: psycopg.Connection[Any], entry: Mapping[str, Any]) -> list[str]:
-    requested = entry["columns"]
-    if requested != "all":
-        return list(requested)
-    rows = connection.execute(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema = current_schema() AND table_name = %s ORDER BY ordinal_position",
-        (entry["table"],),
-    ).fetchall()
-    return [row[0] for row in rows]
-
-
-def snapshot_table(run: RunDatabase, entry: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Return the table's selected columns as JSON-form rows, in the entry's snapshot order."""
-    with run.connect() as connection:
-        columns = _columns(connection, entry)
-        order_by = list(entry.get("order_by") or entry["key"])
-        query = sql.SQL("SELECT {columns} FROM {table} ORDER BY {order}").format(
-            columns=sql.SQL(", ").join(sql.Identifier(column) for column in columns),
-            table=sql.Identifier(entry["table"]),
-            order=sql.SQL(", ").join(sql.Identifier(column) for column in order_by),
-        )
-        rows = connection.execute(query).fetchall()
-    return [json_form(dict(zip(columns, row, strict=True))) for row in rows]
-
-
-def _index(rows: Sequence[Mapping[str, Any]], key: Sequence[str]) -> dict[tuple[str, ...], Any]:
-    indexed: dict[tuple[str, ...], Any] = {}
-    for row in rows:
-        identity = tuple(json.dumps(row[column], sort_keys=True) for column in key)
-        if identity in indexed:
-            raise RecorderError(f"key {list(key)} is not unique in {identity}")
-        indexed[identity] = row
-    return indexed
-
-
-def table_delta(
-    before: Sequence[Mapping[str, Any]],
-    after: Sequence[Mapping[str, Any]],
-    entry: Mapping[str, Any],
-    *,
-    window: Window,
-) -> dict[str, Any]:
-    """Return the entry's normalized delta: added, removed and changed (column level).
-
-    The images of one entry are normalized as one unit, in the order added, removed, changed
-    before, changed after, so an identifier that recurs keeps one ordinal. A changed column is
-    reported only when its normalized values differ.
-    """
-    key = list(entry["key"])
-    before_by, after_by = _index(before, key), _index(after, key)
-    added = [after_by[identity] for identity in sorted(after_by.keys() - before_by.keys())]
-    removed = [before_by[identity] for identity in sorted(before_by.keys() - after_by.keys())]
-    pairs = [
-        (before_by[identity], after_by[identity])
-        for identity in sorted(before_by.keys() & after_by.keys())
-        if before_by[identity] != after_by[identity]
-    ]
-    images = [
-        *added,
-        *removed,
-        *(pair[0] for pair in pairs),
-        *(pair[1] for pair in pairs),
-    ]
-    normalized = normalize_images(
-        images,
-        order=entry["order"],
-        normalizers=entry.get("normalizers", {}),
-        window=window,
-    )
-    cut = len(added) + len(removed)
-    normalized_pairs = list(
-        zip(normalized[cut : cut + len(pairs)], normalized[cut + len(pairs) :], strict=True)
-    )
-    changed: list[dict[str, Any]] = []
-    for before_row, after_row in normalized_pairs:
-        for column in sorted(before_row):
-            if before_row[column] != after_row[column]:
-                changed.append(
-                    {
-                        "key": {name: before_row[name] for name in key},
-                        "column": column,
-                        "before": before_row[column],
-                        "after": after_row[column],
-                    }
-                )
-    return {
-        "added": normalized[: len(added)],
-        "removed": normalized[len(added) : cut],
-        "changed": changed,
-    }
-
-
-# Captures: every listener opens before the request and drains after it.
-
-
-class _Drainer:
-    """Collects items from a background reader until the stream has been quiet for a while."""
-
-    def __init__(self) -> None:
-        self.items: list[Any] = []
-        self._lock = threading.Lock()
-        self._last = time.monotonic()
-
-    def add(self, item: Any) -> None:
-        with self._lock:
-            self.items.append(item)
-            self._last = time.monotonic()
-
-    def touch(self) -> None:
-        """Restart the quiet period: a drain begins only after the request has returned."""
-        with self._lock:
-            self._last = time.monotonic()
-
-    def settled(self, started: float) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            quiet = now - self._last >= CAPTURE_QUIET_SECONDS
-        return quiet or now - started >= CAPTURE_CAP_SECONDS
-
-    def snapshot(self) -> list[Any]:
-        with self._lock:
-            return list(self.items)
-
-
-class PgNotifyCapture:
-    """LISTEN on the run database before the request, so every notification is captured."""
-
-    def __init__(self, run: RunDatabase, channels: Sequence[str]) -> None:
-        self._run = run
-        self._channels = list(channels)
-        self._connection: psycopg.Connection[Any] | None = None
-        self._drainer = _Drainer()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def __enter__(self) -> PgNotifyCapture:
-        self._connection = psycopg.connect(self._run.url, autocommit=True)
-        for channel in self._channels:
-            self._connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
-        self._thread = threading.Thread(target=self._read, daemon=True)
-        self._thread.start()
-        return self
-
-    def _read(self) -> None:
-        assert self._connection is not None
-        while not self._stop.is_set():
-            for notice in self._connection.notifies(timeout=0.1, stop_after=1):
-                self._drainer.add({"channel": notice.channel, "payload": notice.payload})
-
-    def drain(self) -> list[dict[str, Any]]:
-        self._drainer.touch()
-        started = time.monotonic()
-        while not self._drainer.settled(started):
-            time.sleep(0.05)
-        return list(self._drainer.snapshot())
-
-    def __exit__(self, *exc: object) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-        if self._connection is not None:
-            self._connection.close()
-
-
-@contextmanager
-def pg_notify_capture(run: RunDatabase, channels: Sequence[str]) -> Iterator[PgNotifyCapture]:
-    capture = PgNotifyCapture(run, channels)
-    with capture:
-        yield capture
-
-
-def _decode_frame(frame: Any) -> Any:
-    """Decode one text frame as JSON; a frame that is not JSON decodes to None and is skipped."""
-    try:
-        return json.loads(frame)
-    except ValueError:
-        return None
-
-
-class WsPublishCapture:
-    """A WS client connected before the request; keeps the frames whose type is declared."""
-
-    def __init__(self, url: str, types: Sequence[str], *, headers: Mapping[str, str] | None = None):
-        self._url = url
-        self._types = frozenset(types)
-        self._headers = dict(headers or {})
-        self._drainer = _Drainer()
-        self._socket: ClientConnection | None = None
-        self._thread: threading.Thread | None = None
-
-    def __enter__(self) -> WsPublishCapture:
-        self._socket = connect(self._url, additional_headers=self._headers)
-        try:
-            self._subscribe()
-        except BaseException:
-            # __exit__ does not run when __enter__ raises, so the socket is closed here.
-            self._socket.close()
-            raise
-        self._thread = threading.Thread(target=self._read, daemon=True)
-        self._thread.start()
-        return self
-
-    def _subscribe(self) -> None:
-        """Subscribe to the declared types, then wait for the daemon's acknowledgement.
-
-        The daemon delivers an event type only to a connection that subscribed to it (the
-        broadcast filter), so the capture must subscribe before the request. Frames that arrive
-        before the acknowledgement are kept when their type is declared.
-        """
-        assert self._socket is not None
-        self._socket.send(json.dumps({"type": "subscribe", "events": sorted(self._types)}))
-        deadline = time.monotonic() + CAPTURE_CAP_SECONDS
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RecorderError("the daemon did not acknowledge the ws_publish subscription")
-            try:
-                frame = self._socket.recv(timeout=remaining)
-            except TimeoutError as error:
-                raise RecorderError(
-                    "the daemon did not acknowledge the ws_publish subscription"
-                ) from error
-            decoded = _decode_frame(frame)
-            if not isinstance(decoded, dict):
-                continue
-            if decoded.get("type") == "subscribe_success":
-                return
-            if decoded.get("type") == "error":
-                raise RecorderError(f"the daemon rejected the ws_publish subscription: {decoded}")
-            self._keep(decoded)
-
-    def _keep(self, decoded: dict[str, Any]) -> None:
-        if decoded.get("type") in self._types:
-            self._drainer.add(decoded)
-
-    def _read(self) -> None:
-        assert self._socket is not None
-        try:
-            while True:
-                decoded = _decode_frame(self._socket.recv())
-                if isinstance(decoded, dict):
-                    self._keep(decoded)
-        except ConnectionClosed:
-            return
-
-    def drain(self) -> list[dict[str, Any]]:
-        self._drainer.touch()
-        started = time.monotonic()
-        while not self._drainer.settled(started):
-            time.sleep(0.05)
-        return list(self._drainer.snapshot())
-
-    def __exit__(self, *exc: object) -> None:
-        if self._socket is not None:
-            self._socket.close()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-
-
-@contextmanager
-def ws_publish_capture(
-    url: str, types: Sequence[str], *, headers: Mapping[str, str] | None = None
-) -> Iterator[WsPublishCapture]:
-    capture = WsPublishCapture(url, types, headers=headers)
-    with capture:
-        yield capture
-
-
-def snapshot_files(root: Path, glob: str) -> dict[str, str]:
-    """Map each regular file matching the glob (relative, posix) to its sha256; mtime is unused."""
-    found: dict[str, str] = {}
-    for path in sorted(root.glob(glob)):
-        if path.is_file():
-            found[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return found
-
-
-def files_delta(before: Mapping[str, str], after: Mapping[str, str]) -> dict[str, list[str]]:
-    """Return the created, modified and removed paths between two snapshots, sorted."""
-    return {
-        "created": sorted(set(after) - set(before)),
-        "modified": sorted(
-            path for path in set(before) & set(after) if before[path] != after[path]
-        ),
-        "removed": sorted(set(before) - set(after)),
-    }
-
-
-def files_captures(delta: Mapping[str, list[str]]) -> list[dict[str, str]]:
-    """One capture per changed path, in change order then path order."""
-    return [
-        {"change": change, "path": path}
-        for change in ("created", "modified", "removed")
-        for path in delta[change]
-    ]
 
 
 # Senders: one per kind. Each returns the raw answer for normalization.
@@ -653,7 +383,9 @@ def _stdio_reply(lines: queue.Queue[str | None]) -> dict[int, dict[str, Any]]:
 def send_ws(ws_url: str, frames: Sequence[str], *, operator: Mapping[str, str]) -> list[str]:
     """Send the frames on one connection and collect the text replies until the stream is quiet."""
     replies: list[str] = []
-    with connect(ws_url, additional_headers=dict(operator)) as socket_:
+    port = int(ws_url.rsplit(":", 1)[1].strip("/"))
+    uri, options = pilot_send.ws_connect_arguments(port)
+    with connect(uri, additional_headers=dict(operator), **options) as socket_:
         for frame in frames:
             socket_.send(frame)
         started = time.monotonic()
@@ -712,6 +444,7 @@ class Observation:
     response: Any
     db_delta: list[Any] = field(default_factory=list)
     side_effects: list[Any] = field(default_factory=list)
+    tags: tuple[str, ...] = ()
 
 
 def _normalize_response(case: Mapping[str, Any], raw: Any, window: Window) -> Any:
@@ -770,21 +503,55 @@ def _run_case(
     operator: Mapping[str, str],
     scratch: Path,
     edge: ProviderEdgeLog | None = None,
+    registry: SecretRegistry | None = None,
+    after_pass_observation: Mapping[str, Any] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[Observation, Window]:
-    """Run one case end to end and return its raw-but-normalized observation and its window."""
+    """Run one case end to end and return its raw-but-normalized observation and its window.
+
+    A pilot case's per-case seeds run first, inside the window, so the rows they write carry
+    timestamps the window ranks; its request then resolves against what they produced.
+    """
+    from tests.contracts.recorder_v3_case import prepare_case, resolve_step
+
     kind = corpus_v3.case_kind(case)
     seed = case.get("seed", [])
-    with httpx.Client(base_url=daemon.http_url, timeout=30.0) as client:
-        apply_seed(
-            run,
-            seed,
-            send_http=lambda step: send_seed_http(client, step, operator=operator),
+    # The send policy pins the numeric loopback origin, so the daemon's port is addressed there.
+    # A backend case skips the front door and goes to the backend listener, 100 ports above it.
+    port = int(httpx.URL(daemon.http_url).port or 0)
+    if case.get("target") == "backend":
+        port += BACKEND_PORT_OFFSET
+    origin = f"http://127.0.0.1:{port}"
+    pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent)
+    run_registry = registry if registry is not None else SecretRegistry()
+    window_start = datetime.now(UTC)
+    with closing(pool):
+        client = pool.client(case)
+        prepared = prepare_case(
+            run, daemon, case, client=client, registry=run_registry, operator=operator
         )
+        context = prepared.context
+
+        def seed_http(step: Mapping[str, Any]) -> None:
+            if context is None:
+                send_seed_http(client, step, operator=operator)
+                return
+            resolved = resolve_step(step, prepared, str(case.get("name")))
+            send_seed_http(
+                pool.client({**case, "credential": resolved["credential"]}),
+                resolved,
+                operator=operator,
+                context=context,
+            )
+
+        apply_seed(run, seed, send_http=seed_http)
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
         before = [snapshot_table(run, entry) for entry in entries]
         files_before = {
-            index: snapshot_files(daemon.home / "files", effect["match"]["glob"])
+            index: snapshot_files(
+                home_files_root(daemon.home, effect["match"]), effect["match"]["glob"]
+            )
             for index, effect in enumerate(effects)
             if effect["channel"] == "files_home_write"
         }
@@ -815,11 +582,32 @@ def _run_case(
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
                     )
-            started = datetime.now(UTC)
-            response = _send(kind, case, client, daemon, operator=operator, scratch=scratch)
+
+            def deliver(sent: Mapping[str, Any]) -> Any:
+                if context is None:
+                    return _send(kind, sent, client, daemon, operator=operator, scratch=scratch)
+                return _send(
+                    kind,
+                    prepared.sent,
+                    client,
+                    daemon,
+                    operator=operator,
+                    scratch=scratch,
+                    context=context,
+                )
+
+            sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
+            collected = pilot_replay.collect_redact_normalize(
+                case,
+                daemon=sender,
+                after_pass_observation=after_pass_observation,
+                response_secret_fields=response_secret_fields,
+                window_start=window_start if context is not None else None,
+            )
             drained = {index: capture.drain() for index, capture in captures.items()}
         finished = datetime.now(UTC)
-        window = Window(start=started, end=finished)
+        assert collected.window is not None
+        window = Window(start=collected.window.start, end=finished)
         after = [snapshot_table(run, entry) for entry in entries]
     observed_db = [
         table_delta(b, a, e, window=window) for b, a, e in zip(before, after, entries, strict=True)
@@ -827,19 +615,34 @@ def _run_case(
     observed_effects: list[Any] = []
     for index, effect in enumerate(effects):
         if effect["channel"] == "files_home_write":
-            delta = files_delta(
-                files_before[index], snapshot_files(daemon.home / "files", effect["match"]["glob"])
-            )
+            root = home_files_root(daemon.home, effect["match"])
+            delta = files_delta(files_before[index], snapshot_files(root, effect["match"]["glob"]))
             items: list[Any] = files_captures(delta)
+            check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
         else:
             items = drained[index]
         observed_effects.append(
             normalize_captures(items, effect.get("normalizers", {}), window=window)
         )
-    normalized = _normalize_response(case, response, window)
+    lengths = pilot_large_body.sizes(case)
     return Observation(
-        response=normalized, db_delta=observed_db, side_effects=observed_effects
+        response=collected.response,
+        db_delta=pilot_large_body.contract(observed_db, lengths),
+        side_effects=pilot_large_body.contract(observed_effects, lengths),
+        tags=collected.tags,
     ), window
+
+
+@dataclass
+class _CaseSender:
+    """The pipeline's view of a recorder daemon: its home, the run registry and one send."""
+
+    run_home: Path
+    registry: SecretRegistry
+    deliver: Callable[[Mapping[str, Any]], Any]
+
+    def send(self, case: Mapping[str, Any]) -> Any:
+        return self.deliver(case)
 
 
 def _send(
@@ -850,10 +653,26 @@ def _send(
     *,
     operator: Mapping[str, str],
     scratch: Path,
+    context: Any = None,
 ) -> Any:
-    """Send one case of the given kind and return its raw response, redacted by kind."""
+    """Send one case of the given kind and return its raw response, redacted by kind.
+
+    With a recipe ``context`` the case's declared credential sends its recipe's headers. Each
+    large-body placeholder is expanded here, just before the request leaves.
+    """
+    from tests.contracts.recorder_v3_case import case_headers
+
+    case = pilot_large_body.expand(case)
+
+    def credential() -> dict[str, str]:
+        return case_headers(
+            str(case.get("credential", "none")),
+            context=context,
+            landed=lambda: recorder_credential_headers(client, case["credential"], operator),
+        )
+
     if kind == "http":
-        headers = recorder_credential_headers(client, case["credential"], operator)
+        headers = credential()
         request = case["request"]
         headers.update(request["headers"])
         response = client.request(
@@ -869,7 +688,8 @@ def _send(
     if kind == "mcp":
         invocation = case["invocation"]
         if invocation["transport"] == "rest":
-            return send_mcp_rest(client, invocation, operator=operator)
+            rest = operator if context is None else credential()
+            return send_mcp_rest(client, invocation, operator=rest)
         if invocation["transport"] == "stdio":
             return send_mcp_stdio(
                 invocation,
@@ -946,22 +766,69 @@ def record_template(
     operator: Mapping[str, str],
     scratch: Path,
     edge: ProviderEdgeLog | None = None,
+    registry: SecretRegistry | None = None,
+    seed_registry: bool = False,
+    role_issuers: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Run one raw template and return the recorded case, keys in the frozen order.
 
-    A capture that holds a provider request still in flight is refused, never recorded.
+    A capture that holds a provider request still in flight is refused, never recorded. With
+    ``seed_registry`` the registry first takes the run's secrets. With ``role_issuers`` the
+    roles the case newly records in the run database must match that block.
     """
-    case = copy.deepcopy(dict(template))
-    observation, _window = _run_case(
-        run, daemon, case, operator=operator, scratch=scratch, edge=edge
+    if seed_registry and registry is not None:
+        pilot_replay._seed_registry(registry, daemon, run)
+    case, _tags = observe_template(
+        run,
+        daemon,
+        template,
+        operator=operator,
+        scratch=scratch,
+        edge=edge,
+        registry=registry,
+        role_issuers=role_issuers,
     )
+    return case
+
+
+def observe_template(
+    run: RunDatabase,
+    daemon: Any,
+    template: Mapping[str, Any],
+    *,
+    operator: Mapping[str, str],
+    scratch: Path,
+    edge: ProviderEdgeLog | None = None,
+    registry: SecretRegistry | None = None,
+    role_issuers: Mapping[str, Sequence[str]] | None = None,
+    after_pass_observation: Mapping[str, Any] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Run one template or committed case; return the case as recorded and its derived tags."""
+    case = copy.deepcopy(dict(template))
+    with ExitStack() as roles:
+        if role_issuers is not None:
+            roles.enter_context(
+                role_issuers_checked(run, str(case.get("name")), role_issuers, case=case)
+            )
+        observation, _window = _run_case(
+            run,
+            daemon,
+            case,
+            operator=operator,
+            scratch=scratch,
+            edge=edge,
+            registry=registry,
+            after_pass_observation=after_pass_observation,
+            response_secret_fields=response_secret_fields,
+        )
     refuse_pending_captures(str(case.get("name", "")), observation.side_effects)
     if "waiver" in case and str(case["waiver"]).endswith(".native-extension"):
         case.pop("response", None)
     else:
         case["response"] = observation.response
     _recorded_entries(case, observation)
-    return {key: case[key] for key in corpus_v3.V3_KEY_ORDER if key in case}
+    return {key: case[key] for key in corpus_v3.V3_KEY_ORDER if key in case}, observation.tags
 
 
 def case_bytes(case: Mapping[str, Any]) -> bytes:
@@ -989,11 +856,14 @@ def record_in_own_run(
     scratch: Path,
     startup: Mapping[str, Any] | None = None,
     edge: FakeEdge | None = None,
+    registry: SecretRegistry | None = None,
 ) -> dict[str, Any]:
     """Record one template in a run database and a daemon of its own.
 
     No case reads another case's writes, so every case starts from an empty run. The daemon
     starts from the case family's startup block, if it has one, and routes through the edge.
+    A passed registry is seeded with the run's secrets before the case runs. The roles the case
+    newly records in the run database must match the role issuer block.
     """
     with (
         open_run_database() as run,
@@ -1008,6 +878,9 @@ def record_in_own_run(
             operator=daemon.operator_headers(),
             scratch=scratch,
             edge=edge,
+            registry=registry,
+            seed_registry=registry is not None,
+            role_issuers=role_issuer_block(),
         )
 
 
@@ -1015,24 +888,55 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Record every template in the templates directory into the corpus directory.
 
     One provider edge serves the whole run, built before the first daemon and stopped after the
-    last. Its test authority lives in the run's scratch directory.
+    last. Its test authority lives in the run's scratch directory. With ``--family`` the shared
+    family driver records that family's manifest cases group by group instead, in reverse
+    manifest order with ``--reverse``, and only the comma-separated names of ``--cases``.
+    ``--pins`` with ``--family`` writes the family's pin module and starts no daemon. A run
+    without ``--family`` skips every template of a shared family, which its family run records.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--templates", type=Path, default=TEMPLATE_DIR)
     parser.add_argument("--out", type=Path, default=V3_DIR)
+    parser.add_argument("--family")
+    parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--cases")
+    parser.add_argument("--pins", action="store_true")
     args = parser.parse_args(argv)
-    templates = sorted(args.templates.glob("*.json"))
+    given = {"--reverse": args.reverse, "--cases": args.cases is not None, "--pins": args.pins}
+    for flag in (flag for flag, used in given.items() if used and args.family is None):
+        parser.error(f"{flag} needs --family")
+    names = None if args.cases is None else [name for name in args.cases.split(",") if name]
+    if names == []:
+        parser.error("--cases names no case")
+    if args.pins:
+        recorder_v3_pins.write_pins(args.family)
+        return 0
     scratch = Path(tempfile.mkdtemp(prefix="recorder-v3-"))
+    if args.family is not None:
+        pilot_replay.record_family_to(
+            args.family,
+            out=args.out,
+            corpus_dir=V3_DIR,
+            scratch=scratch,
+            reverse=args.reverse,
+            cases=names,
+        )
+        return 0
     manifest = corpus_v3.load_manifest(V3_DIR)
+    shared = set(manifest.get("shared_families", []))
+    documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
     edge = FakeEdge(scratch / "edge")
     (scratch / "edge").mkdir(parents=True, exist_ok=True)
     edge.start()
     try:
-        for template in templates:
-            document = read_template(template)
+        for document in (doc for doc in documents if doc.get("family") not in shared):
             startup = startup_for(str(document.get("family", "")), manifest)
-            case = record_in_own_run(document, scratch=scratch, startup=startup, edge=edge)
-            (args.out / f"{case['name']}.json").write_bytes(case_bytes(case))
+            registry = SecretRegistry()
+            case = record_in_own_run(
+                document, scratch=scratch, startup=startup, edge=edge, registry=registry
+            )
+            target = args.out / f"{case['name']}.json"
+            pilot_writer.write_committed(target, case, registry=registry, scratch_root=args.out)
             print(f"recorded {case['name']}", file=sys.stderr)
     finally:
         edge.stop()

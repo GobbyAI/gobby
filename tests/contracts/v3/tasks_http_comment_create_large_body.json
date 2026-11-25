@@ -1,0 +1,125 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_create_large_body",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:03d99dc3ade82f6740527fde5d96bd86fca507be"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c1801/comments",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "87fa50ad-2253-58b7-bf02-c0e930b8bfab"
+    },
+    "body": {
+      "body": "@large_body:1048576@",
+      "author": "synthetic-author"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comment_create_large_body.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "@uuid:1@",
+      "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c1801",
+      "parent_comment_id": null,
+      "author": "synthetic-author",
+      "author_type": "session",
+      "body": "@large_body:1048576@",
+      "created_at": "@ts:1@",
+      "updated_at": "@ts:1@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "parent_comment_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c1801",
+            "parent_comment_id": null,
+            "author": "synthetic-author",
+            "author_type": "session",
+            "body": "@large_body:1048576@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task_id": "uuid_ordinal",
+        "/task/id": "uuid_ordinal",
+        "/task/created_at": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_comment_added",
+          "task_id": "@uuid:1@",
+          "timestamp": "@ts:2@",
+          "task": {
+            "id": "@uuid:1@",
+            "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c1801",
+            "parent_comment_id": null,
+            "author": "synthetic-author",
+            "author_type": "session",
+            "body": "@large_body:1048576@",
+            "created_at": "@ts:1@",
+            "updated_at": "@ts:1@",
+            "task_ref": "#1",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

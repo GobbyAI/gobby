@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_pct23_seq",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/%232",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "401eed9c-e7de-58f1-aa98-408261ae397a"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_get_pct23_seq.sql"}
+  ],
+  "mask": []
+}

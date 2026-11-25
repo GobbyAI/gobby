@@ -1,0 +1,69 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_record_attestation_claim_flow_stall",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:worker",
+  "ledger_key": "MCP gobby-tasks:record_attestation",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "record_attestation",
+    "arguments": {
+      "task_id": "#1",
+      "kind": "synthetic-implementation",
+      "result": "approved",
+      "summary": "Synthetic implementation recorded."
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {
+      "team": {
+        "pipeline": "synthetic-claim-flow",
+        "seats": {
+          "synthetic-implement": {"label": "worker", "agent": "synthetic-worker"},
+          "synthetic-review": {"label": "reviewer", "agent": "synthetic-reviewer"}
+        },
+        "holder": "synthetic-implement"
+      }
+    },
+    {"sql": "tasks_mcp_record_attestation_claim_flow_stall.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action"],
+      "normalizers": {"session_id": "uuid_ordinal", "task_id": "uuid_ordinal"},
+      "order": "set"
+    },
+    {
+      "table": "task_comments",
+      "key": ["task_id", "author_type"],
+      "columns": ["task_id", "author_type"],
+      "normalizers": {"task_id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "normalizers": {
+    "/response/result/record/id": "uuid_ordinal",
+    "/response/result/record/task_id": "uuid_ordinal",
+    "/response/result/record/session_id": "uuid_ordinal",
+    "/response/result/record/created_at": "ts_rank",
+    "/response/result/claim_flow_stalled/execution_id": "uuid_ordinal"
+  },
+  "mask": []
+}

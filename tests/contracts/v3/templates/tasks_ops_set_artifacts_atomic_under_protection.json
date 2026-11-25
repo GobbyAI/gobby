@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_set_artifacts_atomic_under_protection",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:guarded",
+  "ledger_key": "MCP gobby-tasks-ops:set_artifacts_atomic",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "set_artifacts_atomic",
+    "arguments": {
+      "task_id": "#1",
+      "fields": {
+        "worktree_path": "worktrees/synthetic-isolated",
+        "worktree_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bd3d1",
+        "base_commit_sha": "370f771a3f7ab6bab858639c83ba753c408b9a05"
+      }
+    }
+  },
+  "seed": [
+    {"project": {"policy": {"foreign_claims": true, "labels": ["synthetic-protected-label"], "subtree_roots": ["#1"]}}},
+    {"principal": {"kind": "session", "label": "guarded", "agent": "synthetic-protected"}},
+    {"sql": "tasks_ops_set_artifacts_atomic_under_protection.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_artifacts",
+      "key": ["task_id"],
+      "columns": ["task_id", "plan_file_path", "worktree_path", "worktree_id", "base_commit_sha"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

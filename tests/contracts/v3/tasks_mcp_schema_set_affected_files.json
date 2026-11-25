@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_set_affected_files",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "set_affected_files",
+      "project_id": "f27c89e8-d976-51a1-a604-d7918f21fea9"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"set_affected_files\",\n    \"description\": \"Set affected files for a task. Replaces existing files for the given source.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N, path, or UUID\"\n        },\n        \"files\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\"\n          },\n          \"description\": \"List of file paths (relative to repo root)\"\n        },\n        \"source\": {\n          \"type\": \"string\",\n          \"description\": \"Annotation source: 'expansion', 'manual' (default), or 'observed'\",\n          \"default\": \"manual\",\n          \"enum\": [\n            \"expansion\",\n            \"manual\",\n            \"observed\"\n          ]\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"files\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "set_affected_files",
+          "description": "Set affected files for a task. Replaces existing files for the given source.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N, path, or UUID"
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "List of file paths (relative to repo root)"
+              },
+              "source": {
+                "type": "string",
+                "description": "Annotation source: 'expansion', 'manual' (default), or 'observed'",
+                "default": "manual",
+                "enum": [
+                  "expansion",
+                  "manual",
+                  "observed"
+                ]
+              }
+            },
+            "required": [
+              "task_id",
+              "files"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

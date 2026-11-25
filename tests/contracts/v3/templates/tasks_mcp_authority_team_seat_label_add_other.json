@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_team_seat_label_add_other",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "ledger_key": "MCP gobby-tasks:add_label",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "add_label",
+    "arguments": {"task_id": "#2", "label": "synthetic-team-label"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "agent_run", "label": "seat", "agent": "synthetic-team-seat"}},
+    {"sql": "tasks_mcp_authority_team_seat_label_add_other.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "labels"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

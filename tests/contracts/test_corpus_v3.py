@@ -13,57 +13,15 @@ from typing import Any
 import pytest
 
 from scripts.parity_waivers import DIFF, PASSED, WAIVED, Waiver
-from tests.contracts import corpus_v3, http_corpus, recorder_v3
+from tests.contracts import corpus_v3, http_corpus, recorder_v3, v3_pins
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError, classify_replay
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 
 V2_CASE_COUNT = 17
-# The schema 3 case files in manifest order. Adding or dropping a case changes this pin in the same
-# change, as V2_CASE_COUNT does for schema 2, so a case cannot leave the corpus silently.
-V3_CASE_FILES = (
-    "config_values_patch.json",
-    "mcp_http_gobby_list_tools.json",
-    "mcp_stdio_gobby_list_tools.json",
-    "ws_terminal_list.json",
-    "cli_schema_help.json",
-    "comms_channels_list.json",
-    "comms_channel_create.json",
-    "comms_channel_update.json",
-    "comms_channel_status.json",
-    "comms_send.json",
-    "comms_send_missing_channel.json",
-    "comms_messages.json",
-    "comms_attachment.json",
-    "comms_webhook_verify.json",
-    "comms_webhook_receive.json",
-    "comms_channel_delete.json",
-    "comms_mcp_add_channel.json",
-    "comms_mcp_attach_conversation.json",
-    "comms_mcp_compose_status_report.json",
-    "comms_mcp_detach_conversation.json",
-    "comms_mcp_get_messages.json",
-    "comms_mcp_link_identity.json",
-    "comms_mcp_list_channels.json",
-    "comms_mcp_list_conversation_attachments.json",
-    "comms_mcp_list_identities.json",
-    "comms_mcp_remove_channel.json",
-    "comms_mcp_resolve_operator_conversation.json",
-    "comms_mcp_send_attachment.json",
-    "comms_mcp_send_message.json",
-    "comms_mcp_send_operator_attachment.json",
-    "comms_mcp_send_operator_message.json",
-    "comms_mcp_send_proactive_message.json",
-    "comms_mcp_set_channel_project.json",
-    "comms_mcp_unlink_identity.json",
-    "voice_status.json",
-    "voice_status_want_tts.json",
-    "voice_transcribe_missing_file.json",
-    "voice_mcp_add_vocab.json",
-    "voice_mcp_list_vocab.json",
-    "voice_mcp_remove_vocab.json",
-    "voice_mcp_clear_vocab.json",
-)
+# The schema 3 case files in manifest order, from the pin package. Adding or dropping a case
+# changes a pin in the same change, as V2_CASE_COUNT does for schema 2.
+V3_CASE_FILES = v3_pins.ALL
 FAMILIES: dict[str, dict[str, str]] = {"probe": {"parity": "proxy", "origin": "python"}}
 # The frozen v3 key order, pinned here independently of the loader.
 V3_CASE_ORDER = (
@@ -73,6 +31,10 @@ V3_CASE_ORDER = (
     "family",
     "backend",
     "credential",
+    "target",
+    "daemon",
+    "group",
+    "tags",
     "ledger_key",
     "request",
     "invocation",
@@ -239,6 +201,9 @@ VALID_CASES: list[dict[str, Any]] = [
     _cli(),
 ]
 V3_CASES = corpus_v3.load_cases(corpus_v3.V3_DIR)
+# A shared family's cases replay on their group daemons, so the one-daemon self-replay skips them.
+V3_SHARED = set(corpus_v3.load_manifest(corpus_v3.V3_DIR).get("shared_families", []))
+V3_OWN_CASES = [case for case in V3_CASES if case["family"] not in V3_SHARED]
 
 
 @pytest.mark.unit
@@ -741,7 +706,7 @@ def test_v3_manifest_lists_its_cases_once() -> None:
 @pytest.mark.unit
 def test_v3_directory_holds_the_pinned_cases_and_one_vector() -> None:
     files = {path.name for path in corpus_v3.V3_DIR.glob("*.json")}
-    assert files == {*V3_CASE_FILES, "manifest.json", "grant_encoding.json"}
+    assert files == {*V3_CASE_FILES, "manifest.json", *corpus_v3.V3_NON_CASE_FILES}
 
 
 @pytest.mark.unit
@@ -785,7 +750,7 @@ def v3_replay_edge() -> Iterator[tuple[FakeEdge, Path]]:
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("case", V3_CASES, ids=lambda case: case["name"])
+@pytest.mark.parametrize("case", V3_OWN_CASES, ids=lambda case: case["name"])
 def test_v3_proxy_self_replay(case: dict[str, Any], v3_replay_edge: tuple[FakeEdge, Path]) -> None:
     """Replay one schema 3 case in its own run database and daemon.
 

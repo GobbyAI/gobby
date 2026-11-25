@@ -1,0 +1,145 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_page_2",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1ac4bc09fd7f76f691a730f5900158064ac05d5b"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "7368d55f-1dce-5459-8cb3-8dbb185aa114",
+      "limit": "2",
+      "offset": "2"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "7368d55f-1dce-5459-8cb3-8dbb185aa114"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_list_page_2.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "tasks": [
+        {
+          "ref": "#3",
+          "title": "Synthetic gamma closed",
+          "state": {
+            "name": "closed",
+            "hold_state": null,
+            "follow_up_at": null,
+            "owner_session_id": null,
+            "is_claimed": false,
+            "is_closed": true,
+            "is_escalated": false,
+            "is_blocked": false,
+            "closed_at": "2026-01-07T00:00:00+00:00",
+            "closed_reason": "done",
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null
+          },
+          "priority": 2,
+          "task_type": "bug",
+          "parent_task_id": null,
+          "created_at": "2026-01-03T00:00:00+00:00",
+          "updated_at": "2026-01-07T00:00:00+00:00",
+          "seq_num": 3,
+          "path_cache": "3",
+          "claimed_by_session_id": null,
+          "category": "code",
+          "closed_at": "2026-01-07T00:00:00+00:00",
+          "closed_in_session_id": null,
+          "review_fail_count": 0,
+          "review_epoch": 1,
+          "merge_in_progress": false,
+          "blocked_by_merge": false,
+          "escalated_at": null,
+          "is_escalated": false,
+          "start_date": null,
+          "due_date": null,
+          "assigned_agent": null,
+          "implementation_domain": null,
+          "additional_skills": null,
+          "id": "b3d1e0a7-5c4f-4e2a-9f61-0c7d8e9a1803",
+          "owner_session_ref": null
+        },
+        {
+          "ref": "#5",
+          "title": "Synthetic epsilon closed",
+          "state": {
+            "name": "closed",
+            "hold_state": null,
+            "follow_up_at": null,
+            "owner_session_id": null,
+            "is_claimed": false,
+            "is_closed": true,
+            "is_escalated": false,
+            "is_blocked": false,
+            "closed_at": "2026-01-05T12:00:00+00:00",
+            "closed_reason": "done",
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null
+          },
+          "priority": 2,
+          "task_type": "task",
+          "parent_task_id": null,
+          "created_at": "2026-01-05T00:00:00+00:00",
+          "updated_at": "2026-01-05T12:00:00+00:00",
+          "seq_num": 5,
+          "path_cache": "5",
+          "claimed_by_session_id": null,
+          "category": "code",
+          "closed_at": "2026-01-05T12:00:00+00:00",
+          "closed_in_session_id": null,
+          "review_fail_count": 0,
+          "review_epoch": 1,
+          "merge_in_progress": false,
+          "blocked_by_merge": false,
+          "escalated_at": null,
+          "is_escalated": false,
+          "start_date": null,
+          "due_date": null,
+          "assigned_agent": null,
+          "implementation_domain": null,
+          "additional_skills": null,
+          "id": "b3d1e0a7-5c4f-4e2a-9f61-0c7d8e9a1805",
+          "owner_session_ref": null
+        }
+      ],
+      "total": 5,
+      "stats": {
+        "closed": 2,
+        "open": 3
+      },
+      "limit": 2,
+      "offset": 2
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,106 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_set_artifacts_atomic_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:6de551d3a9c2b4b30236ed52f7f1005e614e919b"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:set_artifacts_atomic",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "set_artifacts_atomic",
+    "arguments": {
+      "task_id": "#1",
+      "fields": {
+        "worktree_path": "worktrees/synthetic-isolated",
+        "worktree_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6d01",
+        "base_commit_sha": "370f771a3f7ab6bab858639c83ba753c408b9a05"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_ops_set_artifacts_atomic_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a71",
+      "artifacts": {
+        "plan_file_path": null,
+        "plan_file_hash": null,
+        "worktree_path": "worktrees/synthetic-isolated",
+        "worktree_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6d01",
+        "clone_path": null,
+        "clone_id": null,
+        "base_commit_sha": "370f771a3f7ab6bab858639c83ba753c408b9a05",
+        "target_branch": null,
+        "integration_branch": null,
+        "integration_workspace_id": null,
+        "integration_clone_id": null,
+        "expansion_run_id": null,
+        "expansion_attempts": 0,
+        "plan_enhancement_rounds": 0,
+        "plan_enhancement_rounds_completed": 0,
+        "plan_enhancement_converged": false
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_artifacts",
+      "key": [
+        "task_id"
+      ],
+      "columns": [
+        "task_id",
+        "plan_file_path",
+        "worktree_path",
+        "worktree_id",
+        "base_commit_sha"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a71",
+            "plan_file_path": null,
+            "worktree_path": "worktrees/synthetic-isolated",
+            "worktree_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6d01",
+            "base_commit_sha": "370f771a3f7ab6bab858639c83ba753c408b9a05"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
