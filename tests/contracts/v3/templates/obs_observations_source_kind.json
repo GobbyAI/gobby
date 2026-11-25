@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "obs_observations_source_kind",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/observations/unmodeled",
+  "request": {
+    "method": "GET",
+    "path": "/api/observations/unmodeled",
+    "query": {
+      "source": "obs-observations-source-kind",
+      "kind": "payload_key"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_observations_source_kind.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/observations/0/first_seen_at",
+    "/response/body/observations/0/last_seen_at",
+    "/response/body/observations/1/first_seen_at",
+    "/response/body/observations/1/last_seen_at"
+  ]
+}

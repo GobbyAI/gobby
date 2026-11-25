@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "obs_traces_empty",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/traces",
+  "request": {
+    "method": "GET",
+    "path": "/api/traces",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

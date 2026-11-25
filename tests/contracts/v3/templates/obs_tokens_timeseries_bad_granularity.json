@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "obs_tokens_timeseries_bad_granularity",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/tokens/timeseries",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/tokens/timeseries",
+    "query": {
+      "hours": "0",
+      "granularity": "5m"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

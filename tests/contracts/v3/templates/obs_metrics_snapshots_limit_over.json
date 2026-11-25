@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "obs_metrics_snapshots_limit_over",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/metrics/snapshots",
+  "request": {
+    "method": "GET",
+    "path": "/api/metrics/snapshots",
+    "query": {
+      "limit": "1441"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

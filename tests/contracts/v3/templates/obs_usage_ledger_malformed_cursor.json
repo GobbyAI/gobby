@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_malformed_cursor",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "session_id": "0b5e0000-0000-4000-8000-0000000005f3",
+      "cursor": "%%%not-base64"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

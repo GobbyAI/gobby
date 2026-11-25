@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_metrics_metrics_off",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "group": "metrics_off",
+  "ledger_key": "HTTP GET /api/admin/metrics",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/metrics",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "platform_http": true,
+  "mask": [
+    "/response/headers/content-length",
+    "/response/body"
+  ]
+}

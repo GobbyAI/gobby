@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_status_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "ledger_key": "HTTP GET /api/admin/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

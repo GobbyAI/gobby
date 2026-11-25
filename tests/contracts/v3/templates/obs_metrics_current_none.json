@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "obs_metrics_current_none",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/metrics/current",
+  "request": {
+    "method": "GET",
+    "path": "/api/metrics/current",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

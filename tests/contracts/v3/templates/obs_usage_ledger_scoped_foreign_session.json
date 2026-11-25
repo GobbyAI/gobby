@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_scoped_foreign_session",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "session_id": "0b5e0000-0000-4000-8000-000000000801"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "addeb1e2-2286-5a95-82c4-cd44621c1780"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "sql": "obs_usage_ledger_scoped_foreign_session.sql"
+    }
+  ],
+  "mask": []
+}

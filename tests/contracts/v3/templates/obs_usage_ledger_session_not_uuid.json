@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_session_not_uuid",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "session_id": "not-a-session-uuid"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

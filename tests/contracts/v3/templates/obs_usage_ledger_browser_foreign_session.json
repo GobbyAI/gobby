@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_browser_foreign_session",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "browser:holder",
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "session_id": "0b5e0000-0000-4000-8000-000000000a01"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "holder"
+      }
+    },
+    {
+      "sql": "obs_usage_ledger_browser_foreign_session.sql"
+    }
+  ],
+  "mask": []
+}

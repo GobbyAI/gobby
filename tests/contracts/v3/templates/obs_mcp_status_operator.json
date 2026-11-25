@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_status_operator",
+  "kind": "mcp",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:status",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "status",
+    "arguments": {}
+  },
+  "mask": [
+    "/response/result/content/0/text",
+    "/response/result/structuredContent/http_port",
+    "/response/result/structuredContent/websocket_port",
+    "/response/result/structuredContent/uptime_seconds"
+  ]
+}

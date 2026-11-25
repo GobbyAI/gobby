@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_stats_days_out_of_range",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/stats",
+    "query": {
+      "days": "36501"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

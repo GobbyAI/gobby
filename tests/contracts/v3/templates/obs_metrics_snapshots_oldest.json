@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "obs_metrics_snapshots_oldest",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/metrics/snapshots",
+  "request": {
+    "method": "GET",
+    "path": "/api/metrics/snapshots",
+    "query": {
+      "hours": "24",
+      "limit": "1"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_metrics_snapshots_oldest.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/snapshots/0/timestamp"
+  ]
+}

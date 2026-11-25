@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_stats_project",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP GET /api/admin/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/stats",
+    "query": {
+      "days": "0",
+      "project_id": "6ece07e7-a1da-55e6-863b-d1cfe18ba3d5"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_admin_stats_project.sql"
+    }
+  ],
+  "mask": []
+}

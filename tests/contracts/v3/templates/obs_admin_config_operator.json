@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_config_operator",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/config",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/config",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/config/server/port",
+    "/response/body/config/server/version",
+    "/response/body/response_time_ms"
+  ]
+}

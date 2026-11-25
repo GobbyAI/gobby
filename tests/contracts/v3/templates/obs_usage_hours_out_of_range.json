@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_hours_out_of_range",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage",
+    "query": {
+      "hours": "8761"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

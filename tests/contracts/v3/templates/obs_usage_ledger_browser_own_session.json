@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_browser_own_session",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "browser:holder",
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "session_id": "@session_id:holder@"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "holder"
+      }
+    },
+    {
+      "sql": "obs_usage_ledger_browser_own_session.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/scope/session_id": "uuid_ordinal",
+    "/response/body/rows/0/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

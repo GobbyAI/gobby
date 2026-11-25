@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "obs_trace_detail",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "group": "traces",
+  "ledger_key": "HTTP GET /api/traces/{trace_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/traces/0b5e0000000000000000000000000d01",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_traces_spans.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,50 @@
+{
+  "family": "obs",
+  "cannot_record": [
+    {
+      "item": "MCP HTTP gobby:status refused for a caller without the operator credential",
+      "reason": "The send policy lets only the operator credential reach /mcp, so no refused caller can be sent to the status tool over the MCP HTTP transport",
+      "owner": "the native MCP front door's own tests"
+    },
+    {
+      "item": "GET /api/admin/status answering a configured MCP server that is not connected, or a connected stub server",
+      "reason": "No startup applier registers an MCP server for a family that does not declare its own, so the recorded mcp_servers block holds only the internal registries the daemon starts with",
+      "owner": "the native admin status route's own tests"
+    },
+    {
+      "item": "GET /api/health answering degraded for a stale ghook stamp or a named degraded service",
+      "reason": "No seed writes a file under the daemon home before it starts or adds a name to the runner's degraded set; the reused health goldens pin the up and backend-down answers",
+      "owner": "the native health route's own tests"
+    },
+    {
+      "item": "MCP gobby-hub:hub_stats answering that the hub database is not available",
+      "reason": "A running daemon always holds its hub database, so the tool's no-database branch cannot be reached over the wire",
+      "owner": "tests/mcp_proxy/tools/test_hub.py"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "admin": [
+      {"method": "GET", "route": "/api/admin/config"},
+      {"method": "GET", "route": "/api/admin/metrics"},
+      {"method": "GET", "route": "/api/admin/stats"},
+      {"method": "GET", "route": "/api/admin/status"},
+      {"method": "GET", "route": "/api/admin/tokens/timeseries"},
+      {"method": "GET", "route": "/api/admin/usage"},
+      {"method": "GET", "route": "/api/admin/usage/ledger"}
+    ],
+    "telemetry": [
+      {"method": "GET", "route": "/api/metrics/current"},
+      {"method": "GET", "route": "/api/metrics/snapshots"},
+      {"method": "GET", "route": "/api/traces"},
+      {"method": "GET", "route": "/api/traces/{trace_id}"},
+      {"method": "GET", "route": "/api/observations/unmodeled"}
+    ]
+  },
+  "tools": {
+    "status": [
+      {"server": "gobby", "tool": "status"},
+      {"server": "gobby-hub", "tool": "hub_stats"}
+    ]
+  }
+}
