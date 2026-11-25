@@ -571,7 +571,7 @@ def test_tree_hides_quoted_names_and_follows_links_inside_the_checkout() -> None
         linked.get("inside-link.txt"),
         (_body(by_name, "read_symlink_inside") or {}).get("content"),
     )
-    expected = (True, [], 14, "Files corpus.\n")
+    expected: tuple[bool, list[str], int, str] = (True, [], 14, "Files corpus.\n")
     assert found == expected, (
         f"tree (plain listed, quoted names listed, link size) and linked read {found}"
     )
