@@ -67,6 +67,8 @@ _CASES: dict[str, tuple[str, int]] = {
     "tree_unknown_project": (TREE, 404),
     "tree_no_checkout": (TREE, 409),
     "tree_dangling_symlink": (TREE, 500),
+    "tree_special_names": (TREE, 200),
+    "tree_symlink_inside": (TREE, 200),
     "tree_none": (TREE, 401),
     "read_text": (READ, 200),
     "read_json": (READ, 200),
@@ -81,6 +83,7 @@ _CASES: dict[str, tuple[str, int]] = {
     "read_directory": (READ, 404),
     "read_traversal": (READ, 403),
     "read_symlink_outside": (READ, 403),
+    "read_symlink_inside": (READ, 200),
     "read_unknown_project": (READ, 404),
     "read_unreadable": (READ, 500),
     "read_none": (READ, 401),
@@ -134,6 +137,7 @@ _CASES: dict[str, tuple[str, int]] = {
     "upload_nul_bytes_declared_png": (UPLOAD, 200),
     "upload_mismatched_mime": (UPLOAD, 415),
     "upload_invalid_utf8_text": (UPLOAD, 415),
+    "upload_late_invalid_utf8": (UPLOAD, 415),
     "upload_no_file_field": (UPLOAD, 400),
     "upload_file_as_text_field": (UPLOAD, 400),
     "upload_unknown_project": (UPLOAD, 400),
@@ -144,6 +148,10 @@ _CASES: dict[str, tuple[str, int]] = {
     "content_unpublished": (CONTENT, 404),
     "content_missing_bytes": (CONTENT, 404),
     "content_symlink_at_locator": (CONTENT, 409),
+    "content_stored_host_path": (CONTENT, 200),
+    "content_uuid_hyphenless": (CONTENT, 200),
+    "content_uuid_braced": (CONTENT, 200),
+    "content_uuid_urn": (CONTENT, 500),
     "content_unknown": (CONTENT, 404),
     "content_invalid_id": (CONTENT, 404),
     "content_none": (CONTENT, 401),
@@ -196,7 +204,13 @@ FILE_RESPONSES = (
     "files_hub_image_png",
     "files_hub_content_text_attachment",
     "files_hub_content_png_inline",
+    "files_hub_content_stored_host_path",
+    "files_hub_content_uuid_hyphenless",
+    "files_hub_content_uuid_braced",
 )
+# Untracked names git quotes in its file listing, and the plain name listed beside them.
+QUOTED_NAMES = ("line\nbreak.txt", "tab\there.txt", 'quote".txt', "back\\slash.txt", "café.txt")
+PLAIN_NAME = "plain.txt"
 LIST_MASK = [
     "/response/body/0/created_at",
     "/response/body/0/updated_at",
@@ -437,6 +451,30 @@ def test_attachment_content_answers_its_bytes_and_disposition() -> None:
     )
 
 
+def test_attachment_content_reads_the_locator_under_any_parsed_id_spelling() -> None:
+    by_name = _by_name()
+    names = (
+        "content_stored_host_path",
+        "content_uuid_hyphenless",
+        "content_uuid_braced",
+        "content_uuid_urn",
+        "upload_late_invalid_utf8",
+    )
+    found = {name: _body(by_name, name) for name in names}
+    expected = {
+        "content_stored_host_path": "locator bytes\n",
+        "content_uuid_hyphenless": "hyphenless\n",
+        "content_uuid_braced": "braced\n",
+        "content_uuid_urn": {
+            "status": "error",
+            "message": "Internal server error",
+            "error_logged": True,
+        },
+        "upload_late_invalid_utf8": {"detail": "Uploaded file 'late.txt' is not valid UTF-8 text"},
+    }
+    assert found == expected, f"attachment id spellings, stored path and late UTF-8 {found}"
+
+
 def test_delete_removes_an_unbound_row_and_its_bytes_only() -> None:
     by_name = _by_name()
     unbound = by_name.get("files_hub_delete_unbound")
@@ -518,6 +556,25 @@ def test_checkout_confinement_and_error_details() -> None:
         },
     }
     assert found == expected, f"checkout confinement answers {found}"
+
+
+def test_tree_hides_quoted_names_and_follows_links_inside_the_checkout() -> None:
+    by_name = _by_name()
+    special = [entry.get("name") for entry in _body(by_name, "tree_special_names") or []]
+    linked = {
+        entry.get("name"): entry.get("size")
+        for entry in _body(by_name, "tree_symlink_inside") or []
+    }
+    found = (
+        PLAIN_NAME in special,
+        [name for name in QUOTED_NAMES if name in special],
+        linked.get("inside-link.txt"),
+        (_body(by_name, "read_symlink_inside") or {}).get("content"),
+    )
+    expected = (True, [], 14, "Files corpus.\n")
+    assert found == expected, (
+        f"tree (plain listed, quoted names listed, link size) and linked read {found}"
+    )
 
 
 def test_git_status_codes_and_unborn_refusals() -> None:

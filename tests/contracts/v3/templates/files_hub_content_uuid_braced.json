@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_content_uuid_braced",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/attachments/{902c02a8-a964-5aaf-80e1-62304271e3d3}/content",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "files_hub_content_uuid_braced.sql"
+    },
+    {
+      "files": {
+        "root": "files_home",
+        "entries": [
+          {
+            "path": "_personal/attachments/915e8c28-f5e1-563e-bd34-2adbf098d748/90/902c02a8-a964-5aaf-80e1-62304271e3d3/notes.txt",
+            "base64": "YnJhY2VkCg=="
+          }
+        ]
+      }
+    }
+  ],
+  "platform_http": true,
+  "mask": [
+    "/response/headers/etag"
+  ]
+}

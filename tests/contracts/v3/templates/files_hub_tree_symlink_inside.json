@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_symlink_inside",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "6b2b5c59-6348-53ad-804c-6f56bc82e8c0"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    },
+    {
+      "files": {
+        "root": "checkout",
+        "entries": [
+          {
+            "path": "inside-link.txt",
+            "symlink": "README.md"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_content_uuid_urn",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/attachments/urn:uuid:d5388d2b-4c2d-5671-a02b-33e3c14cc2c3/content",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "files_hub_content_uuid_urn.sql"
+    },
+    {
+      "files": {
+        "root": "files_home",
+        "entries": [
+          {
+            "path": "_personal/attachments/583e5de5-2c7b-5329-a4be-a89c5e1b7b83/d5/d5388d2b-4c2d-5671-a02b-33e3c14cc2c3/notes.txt",
+            "base64": "dXJuCg=="
+          }
+        ]
+      }
+    }
+  ],
+  "platform_http": true,
+  "mask": []
+}
