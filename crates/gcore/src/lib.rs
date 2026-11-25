@@ -16,14 +16,17 @@ pub mod process_identity;
 pub mod project;
 
 // Always available - lightweight foundation modules.
+pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
 pub mod config;
 pub mod degradation;
+pub mod deployment;
 pub mod durable_file;
 pub mod grant;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
+pub mod installed_set;
 pub mod json;
 #[cfg(feature = "postgres")]
 mod libpq;
@@ -54,6 +57,9 @@ pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {
 // Feature-gated modules.
 #[cfg(feature = "ai")]
 pub mod ai;
+
+#[cfg(feature = "break-glass")]
+pub mod break_glass;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
