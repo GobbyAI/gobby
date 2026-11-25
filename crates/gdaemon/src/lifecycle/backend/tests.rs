@@ -1056,10 +1056,20 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         ),
     )?;
     std::fs::set_permissions(&bootstrap, std::fs::Permissions::from_mode(0o600))?;
+    // The handshake bound is the production deadline, and it starts when the request is written.
+    // The worker reads its channel only after its imports, so the prelude imports the worker's
+    // modules, then touches the marker, then runs the runner as `-m gobby.runner` would. The test
+    // starts the handshake only once the marker exists, so interpreter start and imports spend
+    // the test's own bound instead of the handshake's.
+    let imported = home.path().join("imported");
+    let prelude = "import os, pathlib, runpy\n\
+                   import gobby.runner, gobby.worker.channel, gobby.worker.facade\n\
+                   pathlib.Path(os.environ['HANDSHAKE_TEST_IMPORTED_PATH']).touch()\n\
+                   runpy.run_module('gobby.runner', run_name='__main__', alter_sys=True)\n";
     let command = serde_json::to_string(&[
         python.display().to_string(),
-        "-m".to_owned(),
-        "gobby.runner".to_owned(),
+        "-c".to_owned(),
+        prelude.to_owned(),
     ])?;
     let mut config = BackendConfig::from_command_json(home.path(), Some(&command))?;
     config
@@ -1072,11 +1082,27 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
     ] {
         config.environment.insert(name.into(), value.into());
     }
+    config.environment.insert(
+        "HANDSHAKE_TEST_IMPORTED_PATH".into(),
+        imported.clone().into_os_string(),
+    );
     let mut child = BackendChild::spawn(&config, Some(&GenerationSource::default())).await?;
     assert!(
         child.worker.is_some(),
         "a Rust-mode spawn attaches the worker channel"
     );
+    timeout(Duration::from_secs(300), async {
+        while !imported.exists() {
+            if let Some(status) = child.child.try_wait()? {
+                anyhow::bail!("the worker exited with {status} before it finished its imports");
+            }
+            // test-quality: allow SLEEP_IN_TEST -- a poll interval inside a deadline loop; the marker is a file another process creates, which offers no event to await, and paused time would advance over the real interpreter start
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("the worker did not finish its imports within 300 s")??;
     let mut attachment = child.worker.take().expect("attached above");
     let supervisor = rust_mode_supervisor(&home);
     let handshake = supervisor
