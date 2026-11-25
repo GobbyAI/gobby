@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_project",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage",
+    "query": {
+      "hours": "0",
+      "project_id": "edf3642d-7e73-5ea5-8141-d9a83c6dff0a"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_usage_project.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "hours": 0,
+      "totals": {
+        "input_tokens": 170,
+        "output_tokens": 14,
+        "cache_read_tokens": 6,
+        "cache_creation_tokens": 2,
+        "session_count": 2
+      },
+      "by_source": {
+        "claude": {
+          "input_tokens": 150,
+          "output_tokens": 10,
+          "cache_read_tokens": 5,
+          "cache_creation_tokens": 2,
+          "session_count": 1
+        },
+        "codex": {
+          "input_tokens": 20,
+          "output_tokens": 4,
+          "cache_read_tokens": 1,
+          "cache_creation_tokens": 0,
+          "session_count": 1
+        }
+      },
+      "by_model": {
+        "unknown": {
+          "input_tokens": 170,
+          "output_tokens": 14,
+          "cache_read_tokens": 6,
+          "cache_creation_tokens": 2,
+          "session_count": 2
+        }
+      }
+    }
+  },
+  "mask": []
+}

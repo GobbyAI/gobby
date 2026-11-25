@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "obs_metrics_snapshots_oldest",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/metrics/snapshots",
+  "request": {
+    "method": "GET",
+    "path": "/api/metrics/snapshots",
+    "query": {
+      "hours": "24",
+      "limit": "1"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_metrics_snapshots_oldest.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "snapshots": [
+        {
+          "timestamp": "@mask@",
+          "metrics": {
+            "counters": {
+              "synthetic_counter": {
+                "labels": {},
+                "value": 3
+              }
+            },
+            "gauges": {},
+            "histograms": {},
+            "uptime_seconds": 10.0
+          }
+        }
+      ],
+      "count": 1,
+      "hours": 24
+    }
+  },
+  "mask": [
+    "/response/body/snapshots/0/timestamp"
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "obs_hub_stats_unknown_argument",
+  "kind": "mcp",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "MCP gobby-hub:hub_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "hub_stats",
+    "arguments": {
+      "synthetic_unknown": 1
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_unknown'. Valid parameters: []\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_unknown'. Valid parameters: []"
+    ],
+    "server_name": "gobby-hub",
+    "tool_name": "hub_stats",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
+  },
+  "mask": []
+}

@@ -35,6 +35,7 @@
     "/response/body/status_collection",
     "/response/body/status",
     "/response/body/system_services/automation_loop/tick_count",
+    "/response/body/system_services/automation_loop/running",
     "/response/body/system_services/automation_loop/last_tick_at",
     "/response/body/system_services/automation_loop/last_success_at",
     "/response/body/system_services/automation_loop/last_tick",

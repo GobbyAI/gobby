@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_no_scope",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "exactly one of session_id and task_id is required"
+    }
+  },
+  "mask": []
+}

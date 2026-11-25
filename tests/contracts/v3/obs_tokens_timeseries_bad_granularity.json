@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "obs_tokens_timeseries_bad_granularity",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/tokens/timeseries",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/tokens/timeseries",
+    "query": {
+      "hours": "0",
+      "granularity": "5m"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "string_pattern_mismatch",
+          "loc": [
+            "query",
+            "granularity"
+          ],
+          "msg": "String should match pattern '^(30m|1h|1d)$'",
+          "input": "5m",
+          "ctx": {
+            "pattern": "^(30m|1h|1d)$"
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

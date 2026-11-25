@@ -595,7 +595,64 @@
     "auth_sign_in_link_operator.json",
     "auth_sign_in_link_cookie.json",
     "auth_sign_in_link_foreign_origin.json",
-    "auth_sign_in_link_browser.json"
+    "auth_sign_in_link_browser.json",
+    "obs_admin_config_operator.json",
+    "obs_admin_config_none.json",
+    "obs_admin_status_operator.json",
+    "obs_admin_status_none.json",
+    "obs_admin_status_invalid_bearer_garbage.json",
+    "obs_admin_metrics_operator.json",
+    "obs_admin_metrics_metrics_off.json",
+    "obs_admin_metrics_prometheus_off.json",
+    "obs_admin_metrics_none.json",
+    "obs_admin_stats_project.json",
+    "obs_admin_stats_days_out_of_range.json",
+    "obs_admin_stats_none.json",
+    "obs_tokens_timeseries_hourly.json",
+    "obs_tokens_timeseries_half_hour.json",
+    "obs_tokens_timeseries_bad_granularity.json",
+    "obs_tokens_timeseries_none.json",
+    "obs_usage_project.json",
+    "obs_usage_fallback_malformed_project.json",
+    "obs_usage_hours_out_of_range.json",
+    "obs_usage_none.json",
+    "obs_usage_ledger_session.json",
+    "obs_usage_ledger_session_paged.json",
+    "obs_usage_ledger_task.json",
+    "obs_usage_ledger_no_scope.json",
+    "obs_usage_ledger_both_scopes.json",
+    "obs_usage_ledger_session_not_uuid.json",
+    "obs_usage_ledger_malformed_cursor.json",
+    "obs_usage_ledger_session_ref_operator.json",
+    "obs_usage_ledger_scoped_foreign_session.json",
+    "obs_usage_ledger_scoped_own_session.json",
+    "obs_usage_ledger_browser_foreign_session.json",
+    "obs_usage_ledger_browser_foreign_task.json",
+    "obs_usage_ledger_browser_own_session.json",
+    "obs_usage_ledger_none.json",
+    "obs_metrics_current_operator.json",
+    "obs_metrics_current_none.json",
+    "obs_metrics_snapshots_oldest.json",
+    "obs_metrics_snapshots_hours_zero.json",
+    "obs_metrics_snapshots_limit_over.json",
+    "obs_metrics_snapshots_none.json",
+    "obs_traces_list.json",
+    "obs_traces_list_project.json",
+    "obs_traces_list_error_status.json",
+    "obs_traces_by_session.json",
+    "obs_traces_empty.json",
+    "obs_traces_limit_zero.json",
+    "obs_traces_none.json",
+    "obs_trace_detail.json",
+    "obs_trace_missing.json",
+    "obs_trace_none.json",
+    "obs_observations_source.json",
+    "obs_observations_source_kind.json",
+    "obs_observations_limit_zero.json",
+    "obs_observations_none.json",
+    "obs_mcp_status_operator.json",
+    "obs_hub_stats_operator.json",
+    "obs_hub_stats_unknown_argument.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -606,9 +663,10 @@
     "voice": {"parity": "proxy", "origin": "python"},
     "tasks_http": {"parity": "proxy", "origin": "python"},
     "tasks_mcp": {"parity": "proxy", "origin": "python"},
-    "auth": {"parity": "proxy", "origin": "python"}
+    "auth": {"parity": "proxy", "origin": "python"},
+    "obs": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "auth"],
+  "shared_families": ["tasks_http", "tasks_mcp", "auth", "obs"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -715,6 +773,11 @@
           ]
         }
       }
+    },
+    "obs": {
+      "metrics_off": {"config": {"telemetry.metrics_enabled": false}},
+      "prometheus_off": {"config": {"telemetry.exporter.prometheus_enabled": false}},
+      "traces": {}
     }
   }
 }

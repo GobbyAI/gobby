@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "obs_observations_source_kind",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/observations/unmodeled",
+  "request": {
+    "method": "GET",
+    "path": "/api/observations/unmodeled",
+    "query": {
+      "source": "obs-observations-source-kind",
+      "kind": "payload_key"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_observations_source_kind.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "count_semantics": "retention-window distinct transcript occurrences; hourly last-seen display/sort precision with matching pruning grace",
+      "observations": [
+        {
+          "source": "obs-observations-source-kind",
+          "kind": "payload_key",
+          "name": "synthetic_key_alpha",
+          "server_name": "",
+          "tool_type": "",
+          "count": 5,
+          "first_seen_at": "@mask@",
+          "last_seen_at": "@mask@",
+          "example_session_id": "0b5e0000-0000-4000-8000-000000000e01",
+          "sample_keys": [
+            "alpha",
+            "beta"
+          ],
+          "sample_hash": "synthetic-hash-alpha"
+        },
+        {
+          "source": "obs-observations-source-kind",
+          "kind": "payload_key",
+          "name": "synthetic_key_beta",
+          "server_name": "",
+          "tool_type": "",
+          "count": 2,
+          "first_seen_at": "@mask@",
+          "last_seen_at": "@mask@",
+          "example_session_id": null,
+          "sample_keys": [],
+          "sample_hash": "synthetic-hash-beta"
+        }
+      ]
+    }
+  },
+  "mask": [
+    "/response/body/observations/0/first_seen_at",
+    "/response/body/observations/0/last_seen_at",
+    "/response/body/observations/1/first_seen_at",
+    "/response/body/observations/1/last_seen_at"
+  ]
+}

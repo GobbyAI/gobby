@@ -25,5 +25,7 @@
       "sql": "obs_admin_stats_project.sql"
     }
   ],
-  "mask": []
+  "mask": [
+    "/response/body/tasks"
+  ]
 }

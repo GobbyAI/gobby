@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "obs_trace_missing",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/traces/{trace_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/traces/0b5e0000000000000000000000000dff",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Trace 0b5e0000000000000000000000000dff not found"
+    }
+  },
+  "mask": []
+}

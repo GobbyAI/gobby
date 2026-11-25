@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_metrics_operator",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/metrics",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/metrics",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; version=1.0.0; charset=utf-8",
+      "content-length": "@mask@"
+    },
+    "body": "@mask@"
+  },
+  "platform_http": true,
+  "mask": [
+    "/response/headers/content-length",
+    "/response/body"
+  ]
+}
