@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_remove_dependency",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {"server_name": "gobby-tasks", "tool_name": "remove_dependency", "project_id": "510213f6-d858-5c29-99f2-153221ce3805"}
+  },
+  "mask": []
+}

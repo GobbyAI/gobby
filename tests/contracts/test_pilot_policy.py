@@ -358,7 +358,7 @@ def test_inventory_pair_counts_pinned_and_every_pair_known() -> None:
     assert {server: len(tools.get(server, [])) for server in TOOL_COUNTS} == TOOL_COUNTS
     assert policy["pipelines"] == ["synthetic-big-step"], "the pipeline list differs from its pin"
     assert len(policy["daemon_side"]) == 4, "the daemon-side list differs from its pin"
-    assert len(policy["header_overrides"]) == 14, "the header override list differs from its pin"
+    assert len(policy["header_overrides"]) == 15, "the header override list differs from its pin"
     assert policy["mcp_credentials"] == MCP_CREDENTIALS, "the /mcp credential block differs"
     assert len(policy["CONFINED_FIELDS"]) == 1, "the confined-value list differs from its pin"
     entries = pilot_scan.load_proof_shape_allowed(policy)
@@ -610,7 +610,7 @@ def test_mcp_path_refuses_non_operator_credential_and_selector_headers(
     _assert_refused(*_send(tmp_path, case, headers=headers, body=body), f"{detail} by {mode}")
 
 
-ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 1, "gobby_mnt_": 1}
+ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 1}
 HANDSHAKES = {
     "a1_runtime_handshake_operator_ok": "gobby_ix_",
     "a1_runtime_handshake_agent_run_ok": "gobby_agent_",

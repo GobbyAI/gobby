@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_check_dependency_cycles_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:5d1d8fd166dce6df75d6d8c84ac66bc26eef7ce2"
+  ],
+  "ledger_key": "MCP gobby-tasks:check_dependency_cycles",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "check_dependency_cycles",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_check_dependency_cycles_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "has_cycles": false
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_add_dependency_self",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:5d1d8fd166dce6df75d6d8c84ac66bc26eef7ce2"
+  ],
+  "ledger_key": "MCP gobby-tasks:add_dependency",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "add_dependency",
+    "arguments": {
+      "task_id": "#1",
+      "depends_on": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_add_dependency_self.sql"
+    }
+  ],
+  "response": {
+    "error": "Task cannot depend on itself",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

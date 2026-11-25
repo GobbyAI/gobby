@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_wire_affected_files_from_run",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "wire_affected_files_from_run",
+      "project_id": "97c5cc3a-8270-5a1f-a790-91f5e63db7fc"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"wire_affected_files_from_run\",\n    \"description\": \"Re-apply affected files from a compiled expansion run using stable task IDs.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"run_id\": {\n          \"type\": \"string\",\n          \"description\": \"Expansion run ID with compiled spec and applied task map\"\n        }\n      },\n      \"required\": [\n        \"run_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "wire_affected_files_from_run",
+          "description": "Re-apply affected files from a compiled expansion run using stable task IDs.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string",
+                "description": "Expansion run ID with compiled spec and applied task map"
+              }
+            },
+            "required": [
+              "run_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_reindex_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks-ops",
+      "tool_name": "reindex_tasks",
+      "project_id": "c05b4309-d2ca-53db-82ae-9e460c04463a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"reindex_tasks\",\n    \"description\": \"Force rebuild of the task search index. Use after bulk operations or if search seems stale.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"all_projects\": {\n          \"type\": \"boolean\",\n          \"description\": \"If true, reindex all projects instead of just the current project\",\n          \"default\": false\n        },\n        \"project\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by project name or UUID (e.g., '_personal')\",\n          \"default\": null\n        }\n      }\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "reindex_tasks",
+          "description": "Force rebuild of the task search index. Use after bulk operations or if search seems stale.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "all_projects": {
+                "type": "boolean",
+                "description": "If true, reindex all projects instead of just the current project",
+                "default": false
+              },
+              "project": {
+                "type": "string",
+                "description": "Filter by project name or UUID (e.g., '_personal')",
+                "default": null
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

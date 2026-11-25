@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_find_file_overlaps_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:6de551d3a9c2b4b30236ed52f7f1005e614e919b"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:find_file_overlaps",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "find_file_overlaps",
+    "arguments": {
+      "task_ids": [
+        "#1",
+        "#2",
+        "#3"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_ops_find_file_overlaps_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "task_count": 3,
+      "overlapping_pairs": 1,
+      "overlaps": [
+        {
+          "task_a": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a31",
+          "task_b": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a32",
+          "shared_files": [
+            "synthetic/shared.py"
+          ],
+          "overlap_count": 1
+        }
+      ]
+    }
+  },
+  "mask": []
+}

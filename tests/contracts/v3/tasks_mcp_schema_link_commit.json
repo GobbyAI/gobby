@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_link_commit",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "link_commit",
+      "project_id": "9bad24e6-b670-50c7-a020-3a99a110ff62"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"link_commit\",\n    \"description\": \"Link a git commit to a task. NOTE: For closing tasks, prefer close_task(task_id, commit_sha='...') which links and closes in one call. Use link_commit only when you need to link without closing.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N, N (seq_num), path (1.2.3), or UUID\"\n        },\n        \"commit_sha\": {\n          \"type\": \"string\",\n          \"description\": \"Git commit SHA (short or full)\"\n        },\n        \"project_path\": {\n          \"type\": \"string\",\n          \"description\": \"Repository path that contains the commit. Optional; defaults to the current task project repository.\"\n        },\n        \"candidate\": {\n          \"type\": \"boolean\",\n          \"description\": \"Declare the commit the candidate even when it changes only tests, such as a test-only repair of a bounce.\"\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"commit_sha\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "link_commit",
+          "description": "Link a git commit to a task. NOTE: For closing tasks, prefer close_task(task_id, commit_sha='...') which links and closes in one call. Use link_commit only when you need to link without closing.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N, N (seq_num), path (1.2.3), or UUID"
+              },
+              "commit_sha": {
+                "type": "string",
+                "description": "Git commit SHA (short or full)"
+              },
+              "project_path": {
+                "type": "string",
+                "description": "Repository path that contains the commit. Optional; defaults to the current task project repository."
+              },
+              "candidate": {
+                "type": "boolean",
+                "description": "Declare the commit the candidate even when it changes only tests, such as a test-only repair of a bounce."
+              }
+            },
+            "required": [
+              "task_id",
+              "commit_sha"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

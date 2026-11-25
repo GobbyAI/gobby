@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_get_session_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "get_session_tasks",
+      "project_id": "fa7867ed-b1d5-5f0f-b4a2-ca765681c461"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_session_tasks\",\n    \"description\": \"Get all tasks associated with a session. Defaults to current session. Accepts #N, N, UUID, or prefix for session_id.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\",\n          \"description\": \"Session reference (accepts #N, N, UUID, or prefix). Defaults to current session.\",\n          \"default\": null\n        }\n      }\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_session_tasks",
+          "description": "Get all tasks associated with a session. Defaults to current session. Accepts #N, N, UUID, or prefix for session_id.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "string",
+                "description": "Session reference (accepts #N, N, UUID, or prefix). Defaults to current session.",
+                "default": null
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

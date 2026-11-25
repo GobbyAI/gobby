@@ -2,28 +2,60 @@
 //!
 //! Each observation runs a real transport: the CLI case runs a probe script in place of the
 //! `gobby` entry point, and the WS case goes through the front door to a stub, with a hop that
-//! rewrites bytes or a client that sends a frame after the reply. Five tests assert a value that
-//! only the transport can produce, so each fails if `observe` were replaced by an echo of the
-//! recording: the rewritten client leg, the CLI stdout, the stub's reply, the late frame, and the
-//! client frame sent after the reply. `a_ws_client_leg_without_a_hop_is_the_invocation` is a
-//! control and passes under an echo by design. The three waiver and native-extension tests call
+//! rewrites bytes or a client that sends a frame after the reply. The transport tests assert a
+//! value that only the transport can produce, so each fails if `observe` were replaced by an echo
+//! of the recording: the rewritten client leg, the CLI stdout, the stub's reply, the late frame,
+//! and the client frame sent after the reply, promptly or after a long silence.
+//! `a_ws_client_leg_without_a_hop_is_the_invocation` is a control and passes under an echo by
+//! design. The three waiver and native-extension tests call
 //! `classify` alone, so they never reach `observe`. The two ranked-sequence tests cover the
 //! self-replay's token expansion: a `@seq:<n>@` token comes back as the integer text `<n>`, so a
-//! document-level `seq_rank` pointer replays as recorded.
+//! document-level `seq_rank` pointer replays as recorded. The large-body test sends a case through
+//! `observe` to a backend that keeps what it read: the backend must read the generated text, and the
+//! observed answer must hold the placeholder again. The slow late-frame test holds the hop's late
+//! write for a long silence; the frame still precedes the peer's close, so it is part of the
+//! observation. The observation reads to the peer's close, so neither late-frame test depends on
+//! how quickly the hop's late write follows the reply. The slow surplus-client-frame test holds
+//! the client's surplus frame for the same long silence after the reply; the backend's client leg
+//! must still hold it, so the replay is refused. Each refusal test asserts the exact refusal
+//! detail. The never-ending-leg test holds the hop's write half to the stub open after the
+//! client closes, so the stub's capture never ends: the observation fails with a shape error
+//! that names its bound and can never read as the refusal.
 
+use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use bytes::Bytes;
 use gobby_daemon::front_door::waivers::WaiverManifest;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
 
 use super::backend::WsHop;
 use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
+use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
     Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
     frame, no_waivers, observe, open_window, v3_case,
 };
+use crate::common::TIMEOUT;
+
+/// The silence the slow late-frame tests leave before the late frame: after the stub's end of
+/// stream for the hop's frame, after the reply for the client's surplus frame.
+const LATE_GAP: Duration = Duration::from_secs(1);
+
+/// The shape error of a WS replay whose client leg differs from the invocation frames.
+const CLIENT_LEG_REFUSAL: &str = "client leg changed the invocation frames";
 
 /// Flips the first byte of each client chunk: a rewrite that keeps the length of the bytes.
 fn flip_first_byte(bytes: &mut [u8]) {
@@ -91,10 +123,36 @@ async fn a_ws_client_leg_rewritten_on_its_way_to_the_backend_is_refused() {
         ..WsHop::default()
     });
     match observe(&case, home.path(), &open_window(), &transports).await {
-        Err(DriverError::Shape(detail)) => {
-            assert!(detail.contains("client leg"), "{detail}");
-        }
+        Err(DriverError::Shape(detail)) => assert_eq!(detail, CLIENT_LEG_REFUSAL),
         other => panic!("a rewritten client leg must be refused, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_client_leg_that_never_ends_is_a_bounded_shape_error_not_the_refusal() {
+    // The hop never forwards the client's end of stream, so the stub's capture of the client
+    // leg cannot end. The observation must fail within its bound with an error of its own.
+    let (_, case) = v3_case("ws_terminal_list.json");
+    let home = tempfile::tempdir().expect("home");
+    let mut transports = Transports::recorded();
+    transports.ws_hop = Some(WsHop {
+        hold_client_leg: true,
+        ..WsHop::default()
+    });
+    let bound = format!("{TIMEOUT:?}");
+    match observe(&case, home.path(), &open_window(), &transports).await {
+        Err(DriverError::Shape(detail)) => assert!(
+            detail != CLIENT_LEG_REFUSAL
+                && !detail.contains("client leg")
+                && detail.contains(&bound),
+            "a capture that never ends must name its {bound} bound and never read as the \
+             refusal, got {detail:?}"
+        ),
+        Err(other) => panic!("a capture that never ends must be a shape error, got {other:?}"),
+        Ok(observed) => panic!(
+            "a capture that never ends must fail the observation, but it classifies as {:?}",
+            classify(&case, &no_waivers(), &observed, &open_window())
+        ),
     }
 }
 
@@ -191,8 +249,40 @@ async fn a_late_ws_frame_after_the_reply_is_observed_and_is_a_diff() {
         Some(3),
         "the recording's two frames and the late frame"
     );
+    assert_eq!(
+        observed.response[2],
+        json!(r#"{"type":"late"}"#),
+        "the late frame comes last"
+    );
     let replay = classify(&case, &no_waivers(), &observed, &open_window()).expect("classify");
     assert!(matches!(replay, Replay::Diff { .. }), "{replay:?}");
+}
+
+#[tokio::test]
+async fn a_frame_the_peer_sends_before_its_close_is_observed_after_a_quiet_gap() {
+    // The hop holds its late write for a long silence after the stub's end of stream, and closes
+    // the client leg only after that write, so the frame is still part of the exchange.
+    let (_, case) = v3_case("ws_terminal_list.json");
+    let home = tempfile::tempdir().expect("home");
+    let mut transports = Transports::recorded();
+    transports.ws_hop = Some(WsHop {
+        late_reply: frame(TEXT_FIN, br#"{"type":"late"}"#, false),
+        late_delay: Some(LATE_GAP),
+        ..WsHop::default()
+    });
+    let observed = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect("observe");
+    assert_eq!(
+        observed.response.as_array().map(Vec::len),
+        Some(3),
+        "a frame sent before the peer's close is missed after {LATE_GAP:?} of quiet"
+    );
+    assert_eq!(
+        observed.response[2],
+        json!(r#"{"type":"late"}"#),
+        "the late frame comes last"
+    );
 }
 
 #[tokio::test]
@@ -204,10 +294,30 @@ async fn a_client_frame_sent_after_the_reply_is_refused() {
     let mut transports = Transports::recorded();
     transports.ws_after_reply = frame(TEXT_FIN, br#"{"type":"terminal_list"}"#, true);
     match observe(&case, home.path(), &open_window(), &transports).await {
-        Err(DriverError::Shape(detail)) => assert!(detail.contains("client leg"), "{detail}"),
+        Err(DriverError::Shape(detail)) => assert_eq!(detail, CLIENT_LEG_REFUSAL),
         Err(other) => panic!("a surplus client frame must be a shape error, got {other:?}"),
         Ok(observed) => panic!(
             "a surplus client frame must be refused, but the observation classifies as {:?}",
+            classify(&case, &no_waivers(), &observed, &open_window())
+        ),
+    }
+}
+
+#[tokio::test]
+async fn a_client_frame_sent_long_after_the_reply_is_refused() {
+    // The client holds its surplus frame for a long silence after the stub's reply. The frame is
+    // still part of the client leg, so the backend must report it however late it comes.
+    let (_, case) = v3_case("ws_terminal_list.json");
+    let home = tempfile::tempdir().expect("home");
+    let mut transports = Transports::recorded();
+    transports.ws_after_reply = frame(TEXT_FIN, br#"{"type":"terminal_list"}"#, true);
+    transports.ws_after_reply_delay = LATE_GAP;
+    match observe(&case, home.path(), &open_window(), &transports).await {
+        Err(DriverError::Shape(detail)) => assert_eq!(detail, CLIENT_LEG_REFUSAL),
+        Err(other) => panic!("a late surplus client frame must be a shape error, got {other:?}"),
+        Ok(observed) => panic!(
+            "a client frame sent {LATE_GAP:?} after the reply must be refused, but the \
+             observation classifies as {:?}",
             classify(&case, &no_waivers(), &observed, &open_window())
         ),
     }
@@ -329,5 +439,87 @@ async fn a_document_seq_rank_pointer_self_replays() {
     assert!(
         matches!(replay, Ok(Replay::Match)),
         "a ranked sequence token self-replays: {replay:?}"
+    );
+}
+
+/// The length of the last request body a backend read, if any request reached it.
+type Received = Arc<Mutex<Option<usize>>>;
+
+/// An HTTP backend that reads each request's whole body, keeps its length, and answers the status
+/// and JSON body of `answer`.
+async fn reading_backend(answer: &Value) -> (SocketAddr, Received) {
+    let status = u16::try_from(answer["status"].as_u64().expect("answer status")).expect("u16");
+    let body = Bytes::from(serde_json::to_vec(&answer["body"]).expect("answer body"));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let addr = listener.local_addr().expect("backend addr");
+    let received = Received::default();
+    let kept = received.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (kept, body) = (kept.clone(), body.clone());
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let (kept, body) = (kept.clone(), body.clone());
+                    async move {
+                        let read = request.into_body().collect().await.map(|b| b.to_bytes());
+                        *kept.lock().expect("received") = read.ok().map(|bytes| bytes.len());
+                        let response = Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(Full::new(body))
+                            .expect("backend response");
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, received)
+}
+
+#[tokio::test]
+async fn a_large_body_case_sends_the_generated_text_and_observes_its_placeholder() {
+    // The backend answers the recording with its placeholder expanded, as the daemon echoes the
+    // text it stored, so the observation holds the placeholder only if `observe` contracts it.
+    let (_, case) = v3_case("tasks_http_create_large_body.json");
+    let window = open_window();
+    let request = case.request.clone().expect("a request");
+    let sent = serde_json::to_vec(&expand(request["body"].clone()))
+        .expect("serialize the expanded body")
+        .len();
+    let answer = expanded(expand(case.response.clone().expect("a response")), &window);
+    let (backend, received) = reading_backend(&answer).await;
+    let mut transports = Transports::recorded();
+    transports.http_backend = Some(backend);
+    let home = tempfile::tempdir().expect("home");
+
+    let observed = observe(&case, home.path(), &window, &transports)
+        .await
+        .expect("observe");
+    let read = *received.lock().expect("received");
+    let description = observed.response["body"]["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+
+    assert_eq!(
+        read,
+        Some(sent),
+        "the backend read {read:?} body bytes; the expanded request body is {sent} bytes"
+    );
+    assert!(
+        description == placeholder(LARGE_BODY_BYTES),
+        "the observed description is {} characters, not its placeholder",
+        description.len()
+    );
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "the large body case replays: {replay:?}"
     );
 }

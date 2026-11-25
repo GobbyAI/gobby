@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "hooks_set_permission_response_applied",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {"X-Gobby-Envelope-Id": "hooks_set_permission_response_applied"},
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "permission-request",
+      "source": "claude",
+      "input_data": {
+        "session_id": "hooks_set_permission_response_applied/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {"gobby_agent_run_id": "@run_id:seat@"},
+        "tool_name": "Bash",
+        "tool_input": {"command": "true"}
+      }
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "fixed_session": true,
+        "variables": {"synthetic_vector": "set_permission_response"}
+      }
+    }
+  ],
+  "db_delta": [],
+  "normalizers": {"/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"},
+  "mask": []
+}

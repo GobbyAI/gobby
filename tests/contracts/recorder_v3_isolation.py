@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import cache
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from psycopg import sql
 
 from tests.contracts import pilot_teardown
+from tests.fixtures.build_timeout import outside_test_timeout
 
 if TYPE_CHECKING:
     from tests.contracts.catalog.fakes.stubs import StubExecutable
@@ -58,6 +60,10 @@ GRANT_MINT_ROLE_CLASS = "gobby_ix_"
 GRANT_CREDENTIAL_KINDS = frozenset({"grant", "grant_for"})
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 AUDIT_PATH_MARKER = ": ~/.gobby/"
+# The daemon's startup notice outcomes (sessions/daemon_notices.py); one of them ends startup.
+STARTUP_NOTICE_LOGGED = re.compile(r"Daemon notice (sent|failed|exceeded)|Skipping daemon notice")
+STARTUP_NOTICE_TIMEOUT_SECONDS = 60.0
+STARTUP_NOTICE_POLL_SECONDS = 0.1
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 
@@ -212,15 +218,16 @@ def _build_native_members() -> tuple[Path, ...]:
     zig_packages = real_home() / ".cache" / "zig" / "p"
     if "LIBGHOSTTY_VT_ZIG_SYSTEM_DIR" not in env and zig_packages.is_dir():
         env["LIBGHOSTTY_VT_ZIG_SYSTEM_DIR"] = str(zig_packages)
-    result = subprocess.run(
-        command,
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=CARGO_BUILD_TIMEOUT_SECONDS,
-    )
+    with outside_test_timeout():
+        result = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=CARGO_BUILD_TIMEOUT_SECONDS,
+        )
     if result.returncode != 0:
         raise NativeBuildError(f"the native build failed: {result.stderr.strip()[-2000:]}")
     artifacts = tuple(_debug_dir() / member for member in NATIVE_MEMBERS)
@@ -230,17 +237,40 @@ def _build_native_members() -> tuple[Path, ...]:
     return artifacts
 
 
-def prebuild_native_bin(run_root: Path) -> Path:
-    """Build the native members from this checkout and copy them under ``run_root``."""
+_IDENTITY_STAMPS: dict[tuple[str, int, int], bytes] = {}
+
+
+def _identity_stamp(artifact: Path, copy: Path) -> bytes:
+    """The identity stamp of ``copy``, a byte-identical copy of the cargo ``artifact``.
+
+    The probe runs once per process for each build of the artifact: a copy carries the
+    artifact's size and modification time, so a rebuilt artifact is probed again. A failed
+    probe raises and is never remembered.
+    """
     from gobby.storage.schema_identity_pin import probe_identity, stamp_bytes
+
+    stat = copy.stat()
+    key = (str(artifact), stat.st_size, stat.st_mtime_ns)
+    if key not in _IDENTITY_STAMPS:
+        _IDENTITY_STAMPS[key] = stamp_bytes(probe_identity(copy))
+    return _IDENTITY_STAMPS[key]
+
+
+def prebuild_native_bin(run_root: Path) -> Path:
+    """Build the native members from this checkout and copy them under ``run_root``.
+
+    Every run gets its own copies and stamp; the build and the identity probe run once per
+    process (see ``_build_native_members`` and ``_identity_stamp``).
+    """
     from gobby.utils.native_bin import IDENTITY_STAMP_NAME
 
     bin_dir = run_root / NATIVE_BIN_NAME
     bin_dir.mkdir(parents=True, exist_ok=True)
-    for artifact in _build_native_members():
-        shutil.copy2(artifact, bin_dir / artifact.name)
-    gdaemon = bin_dir / "gdaemon"
-    (bin_dir / IDENTITY_STAMP_NAME).write_bytes(stamp_bytes(probe_identity(gdaemon)))
+    artifacts = {artifact.name: artifact for artifact in _build_native_members()}
+    for name, artifact in artifacts.items():
+        shutil.copy2(artifact, bin_dir / name)
+    stamp = _identity_stamp(artifacts["gdaemon"], bin_dir / "gdaemon")
+    (bin_dir / IDENTITY_STAMP_NAME).write_bytes(stamp)
     return bin_dir
 
 
@@ -264,6 +294,30 @@ def launcher_capture_files(run_root: Path) -> tuple[Path, ...]:
     """The only files the launcher owns: the daemon's stdout and stderr logs."""
     logs = run_root / HOME_NAME / "logs"
     return (logs / "daemon.log", logs / "daemon_error.log")
+
+
+def await_startup_notice(
+    log_file: Path,
+    *,
+    process: subprocess.Popen[bytes] | None = None,
+    timeout: float = STARTUP_NOTICE_TIMEOUT_SECONDS,
+) -> None:
+    """Wait until the daemon has settled its startup notice to every live session.
+
+    The daemon announces its start once its subsystems are up, which lands after health. A
+    case seat seeded before then would receive that notice in its first hook answer, so no
+    case runs until the daemon logs the notice as sent, skipped or failed.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        text = log_file.read_text(errors="replace") if log_file.exists() else ""
+        if STARTUP_NOTICE_LOGGED.search(text):
+            return
+        if process is not None and process.poll() is not None:
+            raise RuntimeError("the daemon exited before it sent its startup notice")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"the daemon logged no startup notice within {timeout:.0f}s")
+        time.sleep(STARTUP_NOTICE_POLL_SECONDS)
 
 
 @contextmanager
@@ -308,6 +362,7 @@ def start_isolated_daemon(
         failure = e2e.probe_daemon_websocket(ws_port, home, timeout=10.0)
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
+        await_startup_notice(log_file, process=process)
         yield instance
     finally:
         if process.poll() is None:
