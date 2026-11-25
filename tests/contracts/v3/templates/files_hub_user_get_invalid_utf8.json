@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_user_get_invalid_utf8",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP GET /api/files/user-md",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/user-md",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "files": {
+        "root": "files_home",
+        "entries": [
+          {
+            "path": "USER.md",
+            "base64": "cHJvZmlsZSD//g=="
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

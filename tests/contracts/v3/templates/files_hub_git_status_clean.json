@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_git_status_clean",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/git-status",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/git-status",
+    "query": {
+      "project_id": "1cb53653-d530-51a9-8194-7d8079f5461d"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

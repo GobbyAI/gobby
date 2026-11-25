@@ -1,0 +1,58 @@
+{
+  "family": "files_hub",
+  "cannot_record": [
+    {
+      "item": "HTTP /api/files/user-md and /api/chat/attachments answering from a daemon in remote files mode: the remote-target and repeated-hop refusals and the relay to the files owner",
+      "reason": "A recording daemon runs with a local files home and no owner daemon to relay to, so neither the remote refusals nor the relay can be reached over its wire",
+      "owner": "tests/servers/routes/test_hub_files_proxy.py"
+    },
+    {
+      "item": "HTTP /api/files/user-md and /api/chat/attachments answering 501 on an unsupported platform",
+      "reason": "The refusal depends on the host platform, which a recording daemon cannot change",
+      "owner": "tests/servers/routes/test_servers_routes_chat_attachments.py"
+    },
+    {
+      "item": "POST /api/chat/attachments answering 507 for insufficient disk space or an unavailable files home",
+      "reason": "A recording daemon always holds a writable files home on a disk with room, so neither storage refusal can be reached over the wire",
+      "owner": "tests/servers/routes/test_servers_routes_chat_attachments.py"
+    },
+    {
+      "item": "GET /api/files/git-status and /api/files/git-diff answering when git cannot be spawned",
+      "reason": "The isolated daemon's PATH always carries git, and no per-case PATH override exists",
+      "owner": "tests/servers/routes/test_files.py"
+    },
+    {
+      "item": "PUT /api/files/user-md refusing a body over the wire limit, an invalid Content-Length or a streamed body past the limit",
+      "reason": "The send path declares JSON or base64 bodies only, and a body of more than 6 MB with a forged or absent Content-Length cannot be sent through it",
+      "owner": "tests/servers/routes/test_hub_files_proxy.py"
+    },
+    {
+      "item": "DELETE /api/chat/attachments/{attachment_id} answering ok false when the attachment bytes cannot be unlinked",
+      "reason": "The failure needs a read-only attachment directory, which would leave the run root unremovable after the case",
+      "owner": "tests/servers/routes/test_servers_routes_chat_attachments.py"
+    },
+    {
+      "item": "GET /api/files/image's Content-Security-Policy and X-Content-Type-Options headers on an SVG",
+      "reason": "Neither header is in the recorded header allowlist or the platform header list, so the SVG case records its status, type and bytes without them",
+      "owner": "tests/servers/routes/test_files.py"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "files_hub_checkout": [
+      {"method": "GET", "route": "/api/files/projects"},
+      {"method": "GET", "route": "/api/files/tree"},
+      {"method": "GET", "route": "/api/files/read"},
+      {"method": "GET", "route": "/api/files/image"},
+      {"method": "POST", "route": "/api/files/write"},
+      {"method": "GET", "route": "/api/files/git-status"},
+      {"method": "GET", "route": "/api/files/git-diff"}
+    ],
+    "files_hub_attachments": [
+      {"method": "POST", "route": "/api/chat/attachments"},
+      {"method": "GET", "route": "/api/chat/attachments/limits"},
+      {"method": "GET", "route": "/api/chat/attachments/{attachment_id}/content"},
+      {"method": "DELETE", "route": "/api/chat/attachments/{attachment_id}"}
+    ]
+  }
+}

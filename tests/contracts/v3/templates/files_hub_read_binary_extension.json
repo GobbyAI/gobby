@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_binary_extension",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "c57d1553-9804-5b3f-a639-c29e1e12d171",
+      "path": "archive.zip"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

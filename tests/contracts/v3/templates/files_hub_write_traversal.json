@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_write_traversal",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/files/write",
+  "request": {
+    "method": "POST",
+    "path": "/api/files/write",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "336caa8b-0c8b-5b10-9b8b-b014479a916a",
+      "path": "../escape.txt",
+      "content": "x"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

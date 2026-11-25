@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_symlink_outside",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "558c05f6-2864-5546-a8b3-3e2fc87caf8f",
+      "path": "outside-link.txt"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    },
+    {
+      "files": {
+        "root": "files_home",
+        "entries": [
+          {
+            "path": "outside.txt",
+            "text": "outside the checkout\n"
+          }
+        ]
+      }
+    },
+    {
+      "files": {
+        "root": "checkout",
+        "entries": [
+          {
+            "path": "outside-link.txt",
+            "symlink": "../../files/outside.txt"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

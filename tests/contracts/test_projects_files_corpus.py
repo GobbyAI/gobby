@@ -57,6 +57,22 @@ PROJECT_ROUTE_KEYS = (
     "MCP gobby-hub:list_all_projects",
     "MCP stdio gobby:init_project",
 )
+FILE_ROUTE_KEYS = (
+    "HTTP GET /api/files/projects",
+    "HTTP GET /api/files/tree",
+    "HTTP GET /api/files/read",
+    "HTTP GET /api/files/image",
+    "HTTP POST /api/files/write",
+    "HTTP GET /api/files/git-status",
+    "HTTP GET /api/files/git-diff",
+    "HTTP GET /api/files/user-md",
+    "HTTP PUT /api/files/user-md",
+    "HTTP POST /api/chat/attachments",
+    "HTTP GET /api/chat/attachments/limits",
+    "HTTP GET /api/chat/attachments/{attachment_id}/content",
+    "HTTP DELETE /api/chat/attachments/{attachment_id}",
+)
+FILES_FAMILY = "files_hub"
 DIVERGENCES = {
     "projects.projects-put.cross-store-recovery": "HTTP PUT /api/projects/{project_id}",
     "projects.projects-patch.cross-store-recovery": "HTTP PATCH /api/projects/{project_id}",
@@ -195,6 +211,40 @@ def test_python_cases_match() -> None:
     if unlisted:
         wrong.append(f"recorded projects cases missing from the index: {unlisted}")
     assert not wrong, f"the case index does not match the recorded cases: {wrong}"
+
+
+def test_file_and_attachment_rows_point_at_their_recorded_cases() -> None:
+    inventory = _inventory()
+    index = _index()
+    recorded = {str(case["name"]): case for case in pilot_family.family_cases(FILES_FAMILY)}
+    owners = {str(row.get("key")): row.get("owner") for row in _rows(inventory)}
+    wrong = [
+        f"{key}: owned by {owners.get(key)}"
+        for key in FILE_ROUTE_KEYS
+        if owners.get(key) != FILES_FAMILY
+    ]
+    for key in FILE_ROUTE_KEYS:
+        names = index.get(key, [])
+        if not names:
+            wrong.append(f"{key}: no case")
+        for name in names:
+            case = recorded.get(name)
+            if case is None:
+                wrong.append(f"{key}: {name} is not a recorded {FILES_FAMILY} case")
+            elif case.get("ledger_key") != key:
+                wrong.append(f"{key}: {name} records {case.get('ledger_key')}")
+            elif "waiver" in case or "native_response" in case:
+                wrong.append(f"{key}: {name} is waived, not exact")
+    unlisted = sorted(
+        name
+        for name, case in recorded.items()
+        if name not in index.get(str(case.get("ledger_key")), [])
+    )
+    if not recorded:
+        wrong.append(f"no {FILES_FAMILY} case is recorded")
+    if unlisted:
+        wrong.append(f"recorded {FILES_FAMILY} cases missing from the index: {unlisted}")
+    assert not wrong, f"the file and attachment rows do not match their cases: {wrong}"
 
 
 def test_waivers_are_specific_and_keep_cases_exact(tmp_path: Path) -> None:

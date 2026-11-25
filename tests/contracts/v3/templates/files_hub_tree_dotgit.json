@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_dotgit",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "6bfe8536-13c6-5bc5-a81d-f403ff75a5bb",
+      "path": ".git"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_missing",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "23be7a25-d815-52ea-b3c3-a216a88f349a",
+      "path": "absent.txt"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

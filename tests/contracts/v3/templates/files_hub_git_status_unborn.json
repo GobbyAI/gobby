@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_git_status_unborn",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/git-status",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/git-status",
+    "query": {
+      "project_id": "4c8d7475-6b21-5066-b2f0-86451ad80811"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "unborn"
+    }
+  ],
+  "mask": []
+}

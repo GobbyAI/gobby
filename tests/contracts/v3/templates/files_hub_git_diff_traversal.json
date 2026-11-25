@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_git_diff_traversal",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/git-diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/git-diff",
+    "query": {
+      "project_id": "745ab5c2-c1eb-5c38-88a7-1f0e48d0eb02",
+      "path": "../../bootstrap.yaml"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

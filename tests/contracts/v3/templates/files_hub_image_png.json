@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_image_png",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/image",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/image",
+    "query": {
+      "project_id": "3154e3b1-fe20-552e-9964-f001adf7f86a",
+      "path": "pixel.png"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    },
+    {
+      "files": {
+        "root": "checkout",
+        "entries": [
+          {
+            "path": "pixel.png",
+            "base64": "iVBORw0KGgoAAAANSUhEUg=="
+          }
+        ]
+      }
+    }
+  ],
+  "platform_http": true,
+  "mask": [
+    "/response/headers/etag"
+  ]
+}

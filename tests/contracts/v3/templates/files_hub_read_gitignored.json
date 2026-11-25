@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_gitignored",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "60eaa7cc-04b0-5f75-8477-ce0a366655d1",
+      "path": "local.env"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files",
+      "dirty": {
+        "local.env": "IGNORED=1\n"
+      }
+    }
+  ],
+  "mask": []
+}

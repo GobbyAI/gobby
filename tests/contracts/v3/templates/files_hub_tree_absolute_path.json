@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_absolute_path",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "8c7bfd0e-7539-541c-bdf2-f88587ed5a18",
+      "path": "/etc"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

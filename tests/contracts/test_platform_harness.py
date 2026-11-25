@@ -47,7 +47,8 @@ FAMILY = "platform_probe"
 ORIGIN = "http://127.0.0.1:1"
 COOKIE_NAME = "gobby_session"
 POLICY = pilot_policy.load_policy()
-PROBE_ROUTE = "/api/chat/attachments"
+# A route no family policy lists, so the probe block it joins never duplicates a family pair.
+PROBE_ROUTE = "/api/platform-probe/body"
 PLATFORM_HEADERS = (
     "location",
     "referrer-policy",

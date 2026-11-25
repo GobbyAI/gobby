@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_git_diff_unborn",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/git-diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/git-diff",
+    "query": {
+      "project_id": "a723eab4-b4b9-58e3-8ad4-3d8126c92dea",
+      "path": "README.md"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "unborn"
+    }
+  ],
+  "mask": []
+}
