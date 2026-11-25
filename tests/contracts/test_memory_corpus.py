@@ -13,6 +13,14 @@ closure lineage gate. Each of the 64 behaviours in the memory plan's waiver inve
 recorded Python baseline on its exact surface, to the CLI case that records it in the operator
 CLI corpus, or to a cannot-record row of the family policy file, and each recorded baseline
 shows the Python branch the waiver changes.
+
+The memory_engines family records the graph, dream and surfacing engines on a daemon whose
+model outputs are pinned at the loopback LLM edge. Each model-backed case names the edge
+script it was recorded with and records every edge hit, so a case passes only when every
+scripted page was served once and nothing unscripted was asked. The graph cases record the
+pinned extraction and a canonical reclustering partition, the dream cases record the pinned
+plan applied and reverted, an interrupted run and the nightly job's restart lease binding, and
+the surfacing case records hits whose index lines carry their when clauses.
 """
 
 from __future__ import annotations
@@ -26,15 +34,28 @@ from dataclasses import dataclass
 from typing import Any
 from unittest.mock import MagicMock
 
+from jsonschema import Draft202012Validator
+
 from gobby.mcp_proxy.schema_hash import compute_schema_hash
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.mcp_proxy.tools.memory import create_memory_registry
 from gobby.mcp_proxy.tools.memory_surface import TURN_MIN_PROMPT_WORDS
 from gobby.mcp_proxy.tools.review_learning import create_review_learning_registry
+from gobby.memory.dream.cron import MEMORY_DREAM_CRON_HANDLER
+from gobby.memory.dream.planner import (
+    DEFAULT_MIN_ACTION_CONFIDENCE,
+    DEFAULT_MIN_DELETE_CONFIDENCE,
+    DEFAULT_MIN_PROMOTE_CONFIDENCE,
+)
+from gobby.memory.falkor_client import normalize_relationship_type
+from gobby.memory.generation_schemas import DREAM_ACTIONS_SCHEMA, ENTITY_EXTRACTION_SCHEMA
+from gobby.memory.identity import normalize_entity_name
 from gobby.memory.prompt_triage import is_substantive_prompt
+from gobby.memory.services.knowledge_graph.normalization import display_entity_name
+from gobby.memory.surface_format import format_memory_index
 from gobby.servers.auth_service import _AGENT_CAPABILITY_MATRIX
 from gobby.servers.browser_sessions import browser_route_allowed
-from tests.contracts import memory_admission, pilot_family, pilot_policy
+from tests.contracts import llm_edge, memory_admission, pilot_family, pilot_policy
 from tests.contracts.recorder_v3_credentials import parse_credential
 from tests.contracts.recorder_v3_stores import ENGINES_KEY
 
@@ -918,3 +939,411 @@ def test_memory_changed_branch_baselines_record_the_python_branch() -> None:
         if problem:
             problems.append(f"{behaviour.waiver_id}: {problem}")
     assert not problems, f"memory waiver baselines without the Python branch: {problems}"
+
+
+ENGINES_FAMILY = "memory_engines"
+ENGINES_PIN = ("memory_engines", "MEMORY_ENGINES")
+EDGE_CHANNEL = "llm_edge"
+# Ranking reads no wall clock with decay off, and one rebuild worker serves the pinned pages
+# in memory order, so the same page always reaches the same memory.
+ENGINE_CONFIG: dict[str, int] = {
+    "memory.temporal_decay_half_life_days": 0,
+    "memory.kg.max_rebuild_concurrency": 1,
+}
+GRAPH_REBUILD_CASE = "memory_engines_graph_rebuild_extracts"
+GRAPH_ENTITIES_CASE = "memory_engines_graph_entities_after_rebuild"
+RECLUSTER_CASE = "memory_engines_graph_recluster"
+DREAM_RUN_CASE = "memory_engines_dream_run_applies_plan"
+DREAM_STATUS_CASE = "memory_engines_dream_status_after_run"
+DREAM_REVERT_CASE = "memory_engines_dream_revert_restores"
+DREAM_INTERRUPTED_CASE = "memory_engines_dream_interrupted_run_status"
+DREAM_JOB_CASE = "memory_engines_dream_job_is_restart_protected"
+SURFACE_INDEX_CASE = "memory_engines_surface_index_lines"
+# Each required case and the ledger key of the surface it records.
+ENGINE_CASES: dict[str, str] = {
+    GRAPH_REBUILD_CASE: "HTTP POST /api/memories/graph/rebuild",
+    GRAPH_ENTITIES_CASE: "HTTP GET /api/memories/graph/entities",
+    RECLUSTER_CASE: "MCP gobby-memory:recluster_knowledge_graph_entities",
+    DREAM_RUN_CASE: "HTTP POST /memory/dream",
+    DREAM_STATUS_CASE: "HTTP GET /memory/dream/{run_id}",
+    DREAM_REVERT_CASE: "HTTP POST /memory/dream/{run_id}/revert",
+    DREAM_INTERRUPTED_CASE: "HTTP GET /memory/dream/{run_id}",
+    DREAM_JOB_CASE: "HTTP GET /api/cron/jobs",
+    SURFACE_INDEX_CASE: "MCP gobby-memory:surface_memories",
+}
+# The cases whose surface calls the model, so each records the edge script it ran with.
+SCRIPTED_CASES = frozenset({GRAPH_REBUILD_CASE, DREAM_RUN_CASE})
+# Cases that read what an earlier case of the same daemon wrote: (writer, reader).
+ENGINE_SEQUENCES = (
+    (GRAPH_REBUILD_CASE, GRAPH_ENTITIES_CASE),
+    (GRAPH_ENTITIES_CASE, RECLUSTER_CASE),
+    (DREAM_RUN_CASE, DREAM_STATUS_CASE),
+    (DREAM_STATUS_CASE, DREAM_REVERT_CASE),
+)
+# The derived edge type the graph writer adds beside the extracted relations (writer.py).
+COOCCURRENCE_TYPE = "CO_OCCURS"
+RELATION_FIELDS = ("source", "relationship", "destination")
+DREAM_THRESHOLDS = (
+    DEFAULT_MIN_ACTION_CONFIDENCE,
+    DEFAULT_MIN_DELETE_CONFIDENCE,
+    DEFAULT_MIN_PROMOTE_CONFIDENCE,
+)
+# A pinned confidence keeps at least this distance from every planner threshold.
+CONFIDENCE_MARGIN = 0.05
+# Columns a dream apply stamps with the run time; a revert need not restore them.
+DREAM_STAMP_COLUMNS = frozenset({"updated_at", "last_dreamed_at"})
+WHEN_CLAUSE = " | when: "
+
+
+def _engine_cases() -> dict[str, dict[str, Any]]:
+    cases = pilot_family.family_cases(ENGINES_FAMILY)
+    assert cases, f"the {ENGINES_FAMILY} corpus has no recorded case"
+    return _by_name(cases)
+
+
+def _engine_case(name: str) -> dict[str, Any]:
+    case = _engine_cases().get(name)
+    assert case is not None, f"the {ENGINES_FAMILY} case {name} is not recorded"
+    return case
+
+
+def _edge_effects(case: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [
+        effect
+        for effect in case.get("side_effects") or []
+        if isinstance(effect, Mapping) and effect.get("channel") == EDGE_CHANNEL
+    ]
+
+
+def _edge_script(effect: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]] | None]:
+    """The script an edge effect names and its routes, or None with the reason it is unusable."""
+    match = effect.get("match")
+    script = match.get("script") if isinstance(match, Mapping) else None
+    if not isinstance(script, str) or not script:
+        return "no script named", None
+    path = llm_edge.SCRIPTS_DIR / script
+    if not path.is_file():
+        return f"{script}: no such script", None
+    try:
+        return script, llm_edge.load_completions(path)
+    except llm_edge.LlmEdgeError as error:
+        return f"{script}: {error}", None
+
+
+def _case_routes(case: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every completion route of the scripts a case's edge effects name."""
+    routes: list[dict[str, Any]] = []
+    for effect in _edge_effects(case):
+        _, script_routes = _edge_script(effect)
+        routes.extend(script_routes or [])
+    return routes
+
+
+def _pages_with(routes: list[dict[str, Any]], key: str) -> list[Any]:
+    """The pages, in order, of the routes whose every page answers ``key``."""
+    return [
+        page
+        for route in routes
+        if route["pages"] and all(key in page for page in route["pages"])
+        for page in route["pages"]
+    ]
+
+
+def _edge_problems(case: Mapping[str, Any]) -> list[str]:
+    """Why a case's recorded edge hits are not exactly its script's pages, served once each."""
+    name = str(case["name"])
+    effects = _edge_effects(case)
+    if not effects:
+        return [f"{name}: no {EDGE_CHANNEL} side effect"]
+    problems: list[str] = []
+    for effect in effects:
+        label, routes = _edge_script(effect)
+        if routes is None:
+            problems.append(f"{name}: {label}")
+            continue
+        hits = [hit for hit in effect.get("recorded") or [] if isinstance(hit, Mapping)]
+        for hit in hits:
+            if hit.get("status") != 200 or hit.get("route") is None:
+                problems.append(f"{name}: unscripted or refused edge hit {dict(hit)}")
+        for route in routes:
+            served = [hit.get("page") for hit in hits if hit.get("route") == route["route"]]
+            if served != list(range(len(route["pages"]))):
+                problems.append(
+                    f"{name}: route {route['route']} served pages {served} of {len(route['pages'])}"
+                )
+    return problems
+
+
+def _norm(name: Any) -> str:
+    return normalize_entity_name(display_entity_name(str(name)))
+
+
+def _malformed_relation(item: Any) -> bool:
+    """Whether the relation extractor drops ``item``: not an object, or a field not a string."""
+    return not isinstance(item, Mapping) or not all(
+        isinstance(item.get(field), str) for field in RELATION_FIELDS
+    )
+
+
+def _expected_graph(
+    entity_pages: list[Any], relation_pages: list[Any]
+) -> tuple[set[str], set[tuple[str, str, str]], list[str]]:
+    """The entity names and typed relations the pinned pages make, with any page problems.
+
+    Page ``i`` of each route belongs to the same memory, so a relation keeps only when both of
+    its endpoints are entities of its own memory's page.
+    """
+    problems: list[str] = []
+    if len(entity_pages) != len(relation_pages):
+        problems.append(
+            f"{len(entity_pages)} entity pages and {len(relation_pages)} relation pages"
+        )
+    names: set[str] = set()
+    relations: set[tuple[str, str, str]] = set()
+    for entity_page, relation_page in zip(entity_pages, relation_pages, strict=False):
+        own = {_norm(item["entity"]) for item in entity_page["entities"]} - {""}
+        names |= own
+        for item in relation_page.get("relations") or []:
+            if _malformed_relation(item):
+                continue
+            source, destination = _norm(item["source"]), _norm(item["destination"])
+            if source not in own or destination not in own:
+                continue
+            try:
+                kind = normalize_relationship_type(item["relationship"])
+            except ValueError as error:
+                problems.append(f"relation type {item['relationship']!r}: {error}")
+                continue
+            relations.add((source, kind, destination))
+    return names, relations, problems
+
+
+def _recorded_graph(body: Mapping[str, Any]) -> tuple[set[str], set[tuple[str, str, str]]]:
+    """The entity names and typed (non-derived) relations a graph read answered."""
+    entities = [item for item in body.get("entities") or [] if isinstance(item, Mapping)]
+    by_key = {str(item.get("entity_key")): _norm(item.get("name")) for item in entities}
+    relations = {
+        (
+            by_key.get(str(item.get("source_key")), ""),
+            str(item.get("type")),
+            by_key.get(str(item.get("target_key")), ""),
+        )
+        for item in body.get("relationships") or []
+        if isinstance(item, Mapping) and item.get("type") != COOCCURRENCE_TYPE
+    }
+    return set(by_key.values()), relations
+
+
+def _changes(case: Mapping[str, Any], table: str) -> dict[tuple[str, str], Mapping[str, Any]]:
+    """The recorded changes of ``table`` keyed by (row key, column)."""
+    return {
+        (json.dumps(row.get("key"), sort_keys=True), str(row.get("column"))): row
+        for row_table, row in pilot_family.recorded_rows(case, "changed")
+        if row_table == table
+    }
+
+
+def test_memory_engines_family_declared_with_pinned_engine_startup() -> None:
+    declared = pilot_family.manifest().get("families", {}).get(ENGINES_FAMILY)
+    assert declared == {"parity": "proxy", "origin": "python"}, (
+        f"the manifest does not declare the {ENGINES_FAMILY} family as a python proxy family"
+    )
+    entry = pilot_family.startup(ENGINES_FAMILY)
+    engines = entry.get(ENGINES_KEY) or {}
+    off = [name for name in ("memory", "graph", "dream") if engines.get(name) is not True]
+    assert not off, f"the {ENGINES_FAMILY} startup leaves engines off: {off}"
+    config = entry.get("config") or {}
+    unpinned = {
+        key: config.get(key) for key, value in ENGINE_CONFIG.items() if config.get(key) != value
+    }
+    assert not unpinned, f"the {ENGINES_FAMILY} startup does not pin {ENGINE_CONFIG}: {unpinned}"
+    cases = _engine_cases()
+    wrong = [name for name in cases if not name.startswith(f"{ENGINES_FAMILY}_")]
+    assert not wrong, f"{ENGINES_FAMILY} cases outside the family prefix: {wrong}"
+
+
+def test_memory_engines_cases_record_their_surfaces_in_order() -> None:
+    cases = _engine_cases()
+    order = list(cases)
+    problems: list[str] = []
+    for name, key in ENGINE_CASES.items():
+        case = cases.get(name)
+        if case is None:
+            problems.append(f"{name}: absent")
+        elif case.get("ledger_key") != key:
+            problems.append(f"{name}: records {case.get('ledger_key')}, not {key}")
+        elif not pilot_family.succeeded(case):
+            problems.append(f"{name}: answered a failure")
+    for writer, reader in ENGINE_SEQUENCES:
+        if writer in cases and reader in cases:
+            if cases[writer].get("group") != cases[reader].get("group"):
+                problems.append(f"{reader}: not on the daemon of {writer}")
+            elif order.index(writer) > order.index(reader):
+                problems.append(f"{reader}: recorded before {writer}")
+    assert not problems, f"{ENGINES_FAMILY} cases missing or out of order: {problems}"
+
+
+def test_memory_engines_cases_serve_every_pinned_model_page() -> None:
+    cases = _engine_cases()
+    problems = [f"{name}: absent" for name in sorted(SCRIPTED_CASES - set(cases))]
+    for name, case in cases.items():
+        if name in SCRIPTED_CASES or _edge_effects(case):
+            problems.extend(_edge_problems(case))
+    assert not problems, f"{ENGINES_FAMILY} cases off their pinned model outputs: {problems}"
+
+
+def test_memory_engines_graph_records_the_pinned_extraction() -> None:
+    routes = _case_routes(_engine_case(GRAPH_REBUILD_CASE))
+    entity_pages = _pages_with(routes, "entities")
+    relation_pages = _pages_with(routes, "relations")
+    assert entity_pages and relation_pages, (
+        f"{GRAPH_REBUILD_CASE} pins no entity or no relation pages: {routes}"
+    )
+    validator = Draft202012Validator(ENTITY_EXTRACTION_SCHEMA)
+    invalid = [page for page in entity_pages if not validator.is_valid(page)]
+    assert not invalid, f"entity pages outside the extraction schema: {invalid}"
+    malformed = [
+        item
+        for page in relation_pages
+        for item in page.get("relations") or []
+        if _malformed_relation(item)
+    ]
+    assert malformed, "no pinned relation exercises the extractor's drop of a malformed relation"
+    names, relations, problems = _expected_graph(entity_pages, relation_pages)
+    assert not problems, f"the pinned graph pages are inconsistent: {problems}"
+    assert relations, "the pinned pages make no relation between entities of one memory"
+    recorded_names, recorded_relations = _recorded_graph(_body(_engine_case(GRAPH_ENTITIES_CASE)))
+    assert (recorded_names, recorded_relations) == (names, relations), (
+        f"the graph read differs from the pinned extraction: entities "
+        f"{sorted(recorded_names ^ names)}, relations {sorted(recorded_relations ^ relations)}"
+    )
+
+
+def test_memory_engines_recluster_records_a_canonical_partition() -> None:
+    answer = _answer(_engine_case(RECLUSTER_CASE))
+    assert isinstance(answer, Mapping), f"the recluster answer is {answer!r}"
+    clusters = [item for item in answer.get("clusters") or [] if isinstance(item, Mapping)]
+    count = answer.get("cluster_count")
+    assert isinstance(count, int) and count >= 2 and len(clusters) == count, (
+        f"the recluster partition needs two clusters or more: {answer}"
+    )
+    assert [item.get("cluster_id") for item in clusters] == list(range(count)), (
+        f"cluster ids are not the canonical 0..{count - 1}: {clusters}"
+    )
+    sizes = sum(int(item.get("entity_count") or 0) for item in clusters)
+    clustered, noise = answer.get("clustered_entity_count"), answer.get("noise_count")
+    assert sizes == clustered and isinstance(noise, int), (
+        f"cluster sizes {sizes} do not add up to {clustered} clustered entities: {answer}"
+    )
+    assert clustered + noise == answer.get("valid_entity_count"), (
+        f"clustered and noise entities do not cover the valid ones: {answer}"
+    )
+    metrics = answer.get("quality_metrics")
+    silhouette = metrics.get("silhouette") if isinstance(metrics, Mapping) else None
+    assert isinstance(silhouette, float), f"no silhouette is recorded: {metrics}"
+
+
+def test_memory_engines_dream_applies_the_pinned_plan() -> None:
+    case = _engine_case(DREAM_RUN_CASE)
+    body = pilot_family.request_body(case)
+    assert not (isinstance(body, Mapping) and body.get("dry_run")), f"{DREAM_RUN_CASE} is a dry run"
+    pages = _pages_with(_case_routes(case), "actions")
+    assert pages, f"{DREAM_RUN_CASE} pins no planner page"
+    validator = Draft202012Validator(DREAM_ACTIONS_SCHEMA)
+    invalid = [page for page in pages if not validator.is_valid(page)]
+    assert not invalid, f"planner pages outside the dream actions schema: {invalid}"
+    actions = [action for page in pages for action in page["actions"]]
+    near = [
+        action
+        for action in actions
+        if any(abs(action["confidence"] - limit) < CONFIDENCE_MARGIN for limit in DREAM_THRESHOLDS)
+    ]
+    assert not near, f"pinned confidences within {CONFIDENCE_MARGIN} of a threshold: {near}"
+    applied = [
+        action
+        for action in actions
+        if action["action"] != "keep" and action["confidence"] >= max(DREAM_THRESHOLDS)
+    ]
+    assert applied, "the pinned plan holds no action above every threshold"
+    assert _changes(case, "memories"), f"{DREAM_RUN_CASE} records no change to memories"
+    status = _body(_engine_case(DREAM_STATUS_CASE)).get("run")
+    assert isinstance(status, Mapping) and status.get("status") == "completed", (
+        f"the dream run status after the pinned plan is {status!r}"
+    )
+
+
+def test_memory_engines_dream_revert_restores_the_applied_rows() -> None:
+    applied = _changes(_engine_case(DREAM_RUN_CASE), "memories")
+    reverted = _changes(_engine_case(DREAM_REVERT_CASE), "memories")
+    restorable = {key: row for key, row in applied.items() if key[1] not in DREAM_STAMP_COLUMNS}
+    assert restorable, f"{DREAM_RUN_CASE} changes no memory column a revert restores"
+    unrestored = [
+        f"{key}: {row.get('before')!r} came back as {reverted[key].get('after')!r}"
+        if key in reverted
+        else f"{key}: not changed back"
+        for key, row in restorable.items()
+        if key not in reverted or reverted[key].get("after") != row.get("before")
+    ]
+    assert not unrestored, f"the dream revert does not restore the applied rows: {unrestored}"
+
+
+def test_memory_engines_dream_interrupted_run_and_restart_protected_job() -> None:
+    run = _body(_engine_case(DREAM_INTERRUPTED_CASE)).get("run")
+    assert isinstance(run, Mapping) and run.get("status") == "interrupted", (
+        f"the orphaned dream run is not reported interrupted: {run!r}"
+    )
+    jobs = _body(_engine_case(DREAM_JOB_CASE)).get("jobs") or []
+    dream_jobs = [
+        job
+        for job in jobs
+        if isinstance(job, Mapping)
+        and isinstance(job.get("action_config"), Mapping)
+        and job["action_config"].get("handler") == MEMORY_DREAM_CRON_HANDLER
+    ]
+    assert len(dream_jobs) == 1, f"the job listing holds {len(dream_jobs)} memory dream jobs"
+    job = dream_jobs[0]
+    assert job.get("is_system") is True and job["action_config"].get("restart_protected") is True, (
+        f"the memory dream job is not a restart-protected system job: {job}"
+    )
+
+
+def test_memory_engines_surface_index_lines_carry_their_when_clauses() -> None:
+    case = _engine_case(SURFACE_INDEX_CASE)
+    answer = _answer(case)
+    assert _searched(answer), f"{SURFACE_INDEX_CASE} did not search: {answer!r}"
+    memories = [item for item in answer.get("memories") or [] if isinstance(item, Mapping)]
+    assert len(memories) >= 2 and answer.get("count") == len(memories), (
+        f"{SURFACE_INDEX_CASE} surfaced {len(memories)} memories, not two or more"
+    )
+    with_reason = [memory for memory in memories if memory.get("rationale")]
+    assert with_reason and len(with_reason) < len(memories), (
+        "the surfaced hits need one with a rationale and one without"
+    )
+    lines = format_memory_index(str(answer.get("trigger")), [dict(m) for m in memories])
+    hit_lines = lines.splitlines()[1 : 1 + len(memories)]
+    problems: list[str] = []
+    for rank, (line, memory) in enumerate(zip(hit_lines, memories, strict=True), start=1):
+        via = str(memory.get("search_via") or "")
+        if not line.startswith(f"{rank}. ") or not via or via.replace("|", "+") not in line:
+            problems.append(f"rank {rank}: {line!r}")
+        if (WHEN_CLAUSE in line) != bool(memory.get("rationale")):
+            problems.append(f"rank {rank}: when clause does not follow the rationale: {line!r}")
+    assert not problems, f"surfaced index lines off their recorded hits: {problems}"
+
+
+def test_memory_engines_cases_pinned() -> None:
+    files = pilot_family.case_file_names(list(_engine_cases().values()))
+    pinned = pilot_family.pin(*ENGINES_PIN)
+    assert pinned is not None, f"the {ENGINES_FAMILY} pin module is absent"
+    assert sorted(pinned) == sorted(files), f"the {ENGINES_FAMILY} pin differs from its case files"
+    every = pilot_family.pin(None, "ALL")
+    assert every is not None and set(files) <= set(every), (
+        f"{ENGINES_FAMILY} is not in the full pin"
+    )
+
+
+def test_memory_engines_bundled_name_scan() -> None:
+    cases = list(_engine_cases().values())
+    assert pilot_family.bundled_definition_names(), "no bundled definition name was found"
+    findings = pilot_family.bundled_name_findings(cases, (ENGINES_FAMILY,))
+    assert not findings, f"{ENGINES_FAMILY} files name bundled definitions: {findings}"
