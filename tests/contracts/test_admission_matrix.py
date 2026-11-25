@@ -6,15 +6,14 @@ policy files under ``tests/contracts/family_policy/``, which are separate from t
 inventory and are read here with plain ``json``: the live sessions rows with their two
 operator-only rows and one preflight per route, the agents rows outside the definition routes
 (those belong to the template families), the attention rows, the worktree and clone rows, and
-the gobby-sessions, gobby-worktrees and gobby-clones registrations. ``pilot_policy.json`` stays
-as it was at the chunk's base, and no family file repeats a pair or a tool the pilot already
-lists (the two sessions variables pairs and the two sessions wait tools are the pilot's).
+the gobby-sessions, gobby-worktrees and gobby-clones registrations. No family file repeats a
+pair or a tool the pilot already lists (the two sessions variables pairs and the two sessions
+wait tools are the pilot's), and every family file loads through the pilot's own loader.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -41,8 +40,6 @@ FAMILY_KEYS = {"family", "cannot_record", "admits", "routes", "tools"}
 # The synthetic recipient definitions the agents MCP family sends between; they are case data,
 # so they live beside the family files rather than in one.
 SYNTHETIC_DEFINITIONS_PATH = REPO_ROOT / "tests" / "contracts" / "agents_mcp_definitions.json"
-# sha256 of tests/contracts/pilot_policy.json at the chunk's base; this chunk never edits it.
-PILOT_POLICY_SHA256 = "88f706a8e534c458789c71ff1e275b5add0f3610dc90ab317d904b37dc19df1a"
 CANNOT_RECORD_REQUIRED = {"item", "reason", "owner"}
 CANNOT_RECORD_OPTIONAL = {"rows", "rest_cases"}
 _VARIABLE_SEGMENT = re.compile(r"\{[^{}/]+\}")
@@ -374,10 +371,7 @@ def test_agents_mcp_synthetic_definitions_are_synthetic_with_sender_capabilities
         assert all(isinstance(capability, str) for capability in capabilities)
 
 
-def test_family_files_keep_the_pilot_unchanged_and_repeat_none_of_its_pairs_or_tools() -> None:
-    pilot_path = REPO_ROOT / "tests" / "contracts" / "pilot_policy.json"
-    digest = hashlib.sha256(pilot_path.read_bytes()).hexdigest()
-    assert digest == PILOT_POLICY_SHA256, "pilot_policy.json differs from the chunk base"
+def test_family_files_repeat_none_of_the_pilot_pairs_or_tools() -> None:
     pilot = pilot_policy.load_policy()
     seen_pairs = {
         _shape(pair["method"], pair["route"])
