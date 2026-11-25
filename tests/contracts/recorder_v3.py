@@ -75,10 +75,12 @@ from tests.contracts.recorder_v3_support import (
     CAPTURE_QUIET_SECONDS,
     ProviderEdgeCapture,
     ProviderEdgeLog,
+    fill_captured,
     recorded_db_delta,
     recorder_credential_headers,
     refuse_pending_captures,
     send_mcp_rest,
+    with_captured_headers,
 )
 from tests.contracts.recorder_v3_support import RecorderError as RecorderError
 from tests.contracts.recorder_v3_support import send_seed_http as send_seed_http
@@ -531,17 +533,24 @@ def _run_case(
             run, daemon, case, client=client, registry=run_registry, operator=operator
         )
         context = prepared.context
+        captured: dict[str, str] = {}
 
         def seed_http(step: Mapping[str, Any]) -> None:
+            step = fill_captured(step, captured)
             if context is None:
-                send_seed_http(client, step, operator=operator)
+                captured.update(
+                    send_seed_http(client, step, operator=operator, registry=run_registry)
+                )
                 return
             resolved = resolve_step(step, prepared, str(case.get("name")))
-            send_seed_http(
-                pool.client({**case, "credential": resolved["credential"]}),
-                resolved,
-                operator=operator,
-                context=context,
+            captured.update(
+                send_seed_http(
+                    pool.client({**case, "credential": resolved["credential"]}),
+                    resolved,
+                    operator=operator,
+                    context=context,
+                    registry=run_registry,
+                )
             )
 
         apply_seed(run, seed, send_http=seed_http)
@@ -585,10 +594,11 @@ def _run_case(
 
             def deliver(sent: Mapping[str, Any]) -> Any:
                 if context is None:
-                    return _send(kind, sent, client, daemon, operator=operator, scratch=scratch)
+                    filled = with_captured_headers(sent, captured)
+                    return _send(kind, filled, client, daemon, operator=operator, scratch=scratch)
                 return _send(
                     kind,
-                    prepared.sent,
+                    with_captured_headers(prepared.sent, captured),
                     client,
                     daemon,
                     operator=operator,
@@ -776,12 +786,14 @@ def record_template(
 
     A capture that holds a provider request still in flight is refused, never recorded. With
     ``seed_registry`` the registry first takes the run's secrets. With ``role_issuers`` the
-    roles the case newly records in the run database must match that block.
+    roles the case newly records in the run database must match that block. The after-pass
+    block and the response secret fields go to the observation; the tags it derives follow the
+    template's own tags, and a case the after-pass block names is refused unless the marker it
+    derived is the block's exception class.
     """
-    del after_pass_observation, response_secret_fields
     if seed_registry and registry is not None:
         pilot_replay._seed_registry(registry, daemon, run)
-    case, _tags = observe_template(
+    case, tags = observe_template(
         run,
         daemon,
         template,
@@ -790,8 +802,28 @@ def record_template(
         edge=edge,
         registry=registry,
         role_issuers=role_issuers,
+        after_pass_observation=after_pass_observation,
+        response_secret_fields=response_secret_fields,
     )
-    return case
+    _refuse_missing_marker(str(case.get("name")), tags, after_pass_observation)
+    if not tags:
+        return case
+    own = list(case.get("tags", []))
+    merged = {**case, "tags": [*own, *(tag for tag in tags if tag not in own)]}
+    return {key: merged[key] for key in corpus_v3.V3_KEY_ORDER if key in merged}
+
+
+def _refuse_missing_marker(
+    name: str, tags: Sequence[str], after_pass_observation: Mapping[str, Any] | None
+) -> None:
+    """Refuse an after-pass case whose derived marker is absent or names another class."""
+    if after_pass_observation is None or name not in after_pass_observation.get("cases", []):
+        return
+    expected = f"{pilot_replay.OBSERVED_TAG_PREFIX}{after_pass_observation['exception_class']}"
+    if list(tags) != [expected]:
+        raise RecorderError(
+            f"{name}: the after pass marker is {list(tags)}, not [{expected!r}]; not written"
+        )
 
 
 def observe_template(
