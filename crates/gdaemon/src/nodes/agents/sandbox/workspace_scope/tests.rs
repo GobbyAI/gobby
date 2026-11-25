@@ -5,7 +5,7 @@ use std::{fs, os::unix::fs::symlink, path::Path};
 #[test]
 fn read_grants_exclude_foreign_aliases_and_globs() -> Result<()> {
     let root = Path::new("/home/agents_workspaces").to_path_buf();
-    let own = root.join("project/developer/session-7");
+    let own = root.join("project/synthetic-seat/session-7");
     let scope = WorkspaceScope {
         root,
         reads: vec![own.clone()],
@@ -35,7 +35,7 @@ fn read_grants_exclude_foreign_aliases_and_globs() -> Result<()> {
 #[test]
 fn read_all_does_not_authorize_workspace_writes() -> Result<()> {
     let root = Path::new("/home/agents_workspaces").to_path_buf();
-    let own = root.join("project/developer/session-7");
+    let own = root.join("project/synthetic-seat/session-7");
     let scope = WorkspaceScope {
         root: root.clone(),
         reads: vec![root.clone()],

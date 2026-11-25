@@ -83,10 +83,12 @@ how the system behaves so you can work with it instead of being surprised by it.
    index returns ranked, token-cheap results. Hooks teach it once per context,
    redirect broad source reads to `gcode outline`/`gcode symbol-at`, and fail open
    when gcode cannot serve the checkout.
-10. No backward compatibility with shipped releases; during the port, rows that Rust
-    writes stay readable by Python while it exists and by each cutover's pinned
-    generation, and schema steps after the terminal-backend purge (#25486) stay
-    expand-only until CP-FINAL-CUT (D19, D22, D129).
+10. No backward compatibility with shipped releases. During the port, rows that Rust
+    writes stay readable by Python while it exists (D19). Cutovers fix forward and keep
+    no rollback target (ruling 36 in `docs/port/rulings.md`). A schema step may be
+    destructive only when nothing live reads what it changes, meaning Python while it
+    exists and the generation being promoted. Before every cutover and schema step, tasks
+    and memories are backed up and restore-tested (`docs/port/backup.md`).
 11. Agent depth limit of 5 — no deeper recursive agent chains.
 12. Cross-session messaging goes through `gobby-agents:send_message`. Reserve
     `gobby-sessions:send_keys` for terminal control. Waits are event-driven: use
@@ -151,7 +153,10 @@ how the system behaves so you can work with it instead of being surprised by it.
 16. No bundled definition names in code. A `.py` or `.rs` file never mentions the name
     of a bundled agent definition, rule, step workflow or pipeline — not in logic,
     constants, comments, docstrings, string literals, log or error messages, or tests.
-    The only exception is `default`. Any such mention is a violation. Code only
+    The only exceptions are the three system definitions: the `default` agent, the
+    `expand-task` pipeline and the `expansion-qa` agent (ruling 39 in
+    `docs/port/rulings.md`). The last two are black boxes: tests check their outcomes
+    only. Any other mention is a violation. Code only
     validates and processes their YAML through the engine; their authorities,
     exemptions and routing are declared in that YAML. Tests enumerate bundled YAML
     generically (syntax validation plus engine dry run) and use synthetic definitions

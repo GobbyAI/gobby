@@ -60,6 +60,18 @@ _PYTEST_FORBIDDEN_SKIP_REASONS = [
 _POSTGRES_COMMAND_OPTIONS = [
     "shared_preload_libraries=pg_search,pgaudit",
     f"max_locks_per_transaction={_POSTGRES_TEST_MAX_LOCKS_PER_TRANSACTION}",
+    # Per-test schema churn from many concurrent sessions bloated the system catalogs to
+    # 2.5 GB within 30 minutes at default autovacuum settings and filled the tmpfs; WAL
+    # held another 0.9 GB. Vacuum the catalogs continuously and cap the WAL.
+    "autovacuum_naptime=5s",
+    "autovacuum_vacuum_cost_delay=0",
+    "autovacuum_vacuum_scale_factor=0.02",
+    "autovacuum_vacuum_threshold=500",
+    "max_wal_size=256MB",
+    "min_wal_size=80MB",
+    "checkpoint_timeout=1min",
+    # Parallel recording lanes and six-worker replay runs exhausted the default 100 clients.
+    "max_connections=400",
 ]
 
 _POSTGRES_COMMAND = [

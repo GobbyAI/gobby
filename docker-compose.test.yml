@@ -16,6 +16,27 @@ services:
       # Eight xdist workers can drop 600+ object schemas concurrently.
       - -c
       - max_locks_per_transaction=256
+      # Per-test schema churn from many concurrent sessions bloats the system
+      # catalogs past the tmpfs at default autovacuum settings; vacuum them
+      # continuously and cap the WAL.
+      - -c
+      - autovacuum_naptime=5s
+      - -c
+      - autovacuum_vacuum_cost_delay=0
+      - -c
+      - autovacuum_vacuum_scale_factor=0.02
+      - -c
+      - autovacuum_vacuum_threshold=500
+      - -c
+      - max_wal_size=256MB
+      - -c
+      - min_wal_size=80MB
+      - -c
+      - checkpoint_timeout=1min
+      # Parallel recording lanes and six-worker replay runs exhausted the
+      # default 100 clients.
+      - -c
+      - max_connections=400
     environment:
       POSTGRES_DB: ${GOBBY_POSTGRES_TEST_DB:-gobby_test}
       POSTGRES_USER: ${GOBBY_POSTGRES_TEST_USER:-gobby_test}

@@ -62,6 +62,11 @@ from gobby.terminals.termination import TerminalKillUnprovenError
 
 MAX_SPAWN_ERROR_CODE_LENGTH = 128
 TEXT_ENTER_DELAY_SECONDS = 1.0
+# Pane output during a capture makes the host refuse it; a retry reads the
+# settled screen.
+SNAPSHOT_CAPTURE_ATTEMPTS = 5
+SNAPSHOT_CAPTURE_RETRY_SECONDS = 0.05
+_TRANSIENT_CAPTURE_ERRORS = frozenset({"capture_busy", "capture_invalidated"})
 # The host escalates to SIGKILL after grace; allow for its delivery and reap.
 GROUP_EXIT_MARGIN_SECONDS = 2.0
 GROUP_EXIT_POLL_SECONDS = 0.05
@@ -462,16 +467,24 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
         self, terminal: Terminal, max_lines: int, mode: SnapshotMode
     ) -> SnapshotResult:
         await self._ensure()
-        try:
-            payload = await self._client.snapshot(
-                self._host_id(terminal),
-                mode=mode,
-                max_lines=max_lines,
-            )
-        except HostCommandError as exc:
-            if exc.error == "not_found":
-                return SnapshotResult(text="", truncated=False, dropped_bytes=0, total_bytes=0)
-            raise
+        host_id = self._host_id(terminal)
+        attempt = 1
+        while True:
+            try:
+                payload = await self._client.snapshot(host_id, mode=mode, max_lines=max_lines)
+                break
+            except HostCommandError as exc:
+                # terminal_gone: the child exited during the capture and the host is
+                # retiring its slot; the exit tail is readable on the next read.
+                if exc.error in {"not_found", "terminal_gone"}:
+                    return SnapshotResult(text="", truncated=False, dropped_bytes=0, total_bytes=0)
+                if (
+                    exc.error not in _TRANSIENT_CAPTURE_ERRORS
+                    or attempt >= SNAPSHOT_CAPTURE_ATTEMPTS
+                ):
+                    raise
+            attempt += 1
+            await asyncio.sleep(SNAPSHOT_CAPTURE_RETRY_SECONDS)
         text = str(payload.get("text", ""))
         truncated = bool(payload.get("truncated", False))
         dropped = payload.get("dropped_bytes")
