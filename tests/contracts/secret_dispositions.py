@@ -25,7 +25,7 @@ RECORDER_VALUES = ("deny", "show")
 OTHER = "@other@"
 TEXT_PLACEHOLDER = "@text@"
 _ENTRY_KEYS = {"schema", "table", "column", "recorder", "realdata", "provenance", "reason"}
-_OPTIONAL_KEYS = {"vocabulary"}
+_OPTIONAL_KEYS = {"vocabulary", "distinct_by"}
 _DOCUMENT_KEYS = {"schema_version", "column_regex", "whole_tables", "explicit_pairs", "entries"}
 _NAME = re.compile(r"[a-z_][a-z0-9_]*")
 
@@ -90,6 +90,12 @@ def _entry(raw: Any) -> Disposition:
         raise DispositionError(f"{where}: only a vocab rule takes a vocabulary")
     if raw["recorder"] == "deny" and raw["realdata"] != "withhold":
         raise DispositionError(f"{where}: a denied column cannot be exported")
+    distinct_by = raw.get("distinct_by")
+    if distinct_by is not None:
+        if raw["realdata"] != "presence" or raw["provenance"] == "jsonb":
+            raise DispositionError(f"{where}: only a presence text rule takes distinct_by")
+        if not (isinstance(distinct_by, str) and _NAME.fullmatch(distinct_by)):
+            raise DispositionError(f"{where}: distinct_by is not an identifier")
     return Disposition(
         schema=raw["schema"],
         table=raw["table"],
@@ -99,6 +105,7 @@ def _entry(raw: Any) -> Disposition:
         provenance=raw["provenance"],
         reason=raw["reason"],
         vocabulary=tuple(vocabulary or ()),
+        distinct_by=distinct_by or "",
     )
 
 
@@ -140,6 +147,15 @@ def load_dispositions(path: Path = TABLE_PATH) -> DispositionTable:
         (n[0], n[1], n[2]) for n in _names(document.get("explicit_pairs", []), 3, "explicit_pairs")
     )
     by_name = {(entry.schema, entry.table, entry.column): entry for entry in entries}
+    for entry in entries:
+        if not entry.distinct_by:
+            continue
+        named = by_name.get((entry.schema, entry.table, entry.distinct_by))
+        if named is None or named.realdata != "typed":
+            raise DispositionError(
+                f"{entry.schema}.{entry.table}.{entry.column}: distinct_by {entry.distinct_by!r}"
+                " is not a typed column of the same table"
+            )
     for pair in pairs:
         if pair not in by_name or by_name[pair].recorder != "deny":
             raise DispositionError(f"{'.'.join(pair)}: an explicit pair has no deny entry")
@@ -194,32 +210,52 @@ def _select_expression(entry: Disposition) -> str:
             f"CASE WHEN {column} IS NULL THEN NULL WHEN {column} IN ({listed}) "
             f"THEN {column} ELSE '{OTHER}' END AS {column}"
         )
+    if entry.distinct_by:
+        return (
+            f"CASE WHEN {column} IS NULL THEN NULL"
+            f" ELSE '{TEXT_PLACEHOLDER}:' || \"{entry.distinct_by}\"::text END AS {column}"
+        )
     is_json = entry.provenance == "jsonb"
     placeholder = f"'[\"{TEXT_PLACEHOLDER}\"]'::jsonb" if is_json else f"'{TEXT_PLACEHOLDER}'"
     return f"CASE WHEN {column} IS NULL THEN NULL ELSE {placeholder} END AS {column}"
 
 
+def _selected_by_table(table: DispositionTable) -> dict[tuple[str, str], list[Disposition]]:
+    by_table: dict[tuple[str, str], list[Disposition]] = {}
+    for entry in table.entries:
+        if entry.realdata in SELECTING_RULES:
+            by_table.setdefault((entry.schema, entry.table), []).append(entry)
+    return by_table
+
+
 def export_selects(table: DispositionTable | None = None) -> dict[tuple[str, str], str]:
-    """The bare export SELECT of each table with a selected column, keyed by schema and table."""
-    return {}
+    """The bare export SELECT of each table with a selected column, keyed by schema and table.
+
+    Only ``typed``, ``vocab`` and ``presence`` columns are selected; every other column stays.
+    """
+    table = table or load_dispositions()
+    return {
+        (schema, name): (
+            f"SELECT {', '.join(_select_expression(entry) for entry in selected)}"
+            f' FROM "{schema}"."{name}"'
+        )
+        for (schema, name), selected in _selected_by_table(table).items()
+    }
 
 
 def export_script(table: DispositionTable | None = None) -> str:
     """The real-data export script generated from the table: one ``\\copy`` per exported table.
 
-    Only ``typed``, ``vocab`` and ``presence`` columns are selected; every other column stays.
+    Each line wraps the table's ``export_selects()`` SELECT and writes ``<schema>.<table>.csv``
+    in the client's working directory, the file name the loader accepts.
     """
     table = table or load_dispositions()
-    by_table: dict[tuple[str, str], list[Disposition]] = {}
-    for entry in table.entries:
-        if entry.realdata in SELECTING_RULES:
-            by_table.setdefault((entry.schema, entry.table), []).append(entry)
+    selects = export_selects(table)
     lines: list[str] = []
-    for (schema, name), selected in by_table.items():
+    for (schema, name), selected in _selected_by_table(table).items():
         columns = ", ".join(f'"{entry.column}"' for entry in selected)
-        expressions = ", ".join(_select_expression(entry) for entry in selected)
         lines.append(
-            f'\\copy (SELECT {expressions} FROM "{schema}"."{name}") TO '
-            f"'{name}.csv' WITH (FORMAT csv, HEADER true) -- columns: {columns}"
+            f"\\copy ({selects[(schema, name)]}) TO '{schema}.{name}.csv'"
+            f" WITH (FORMAT csv, HEADER true) -- columns: {columns}"
         )
     return "\n".join(lines) + "\n"
