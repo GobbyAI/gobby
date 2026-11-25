@@ -62,7 +62,10 @@ EXPECTED_AGENTS: dict[str, dict[str, Any]] = {
         "task_claim_scope": {"task_types": ["bug"]},
     },
     "synthetic-releaser": {"capabilities": ["release_own_claim"]},
-    "synthetic-team-seat": {"capabilities": ["add_team_task_labels"]},
+    "synthetic-team-seat": {
+        "workflows": {"rule_selectors": SELECTOR, "variables": {"team_manager": True}},
+        "capabilities": ["add_team_task_labels"],
+    },
     "synthetic-lander-in": {
         "capabilities": ["land_tasks"],
         "task_land_scope": {"categories": ["code"]},
