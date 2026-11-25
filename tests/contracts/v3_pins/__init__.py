@@ -10,4 +10,4 @@ from tests.contracts.v3_pins.memory import MEMORY as MEMORY
 from tests.contracts.v3_pins.tasks_http import TASKS_HTTP as TASKS_HTTP
 from tests.contracts.v3_pins.tasks_mcp import TASKS_MCP as TASKS_MCP
 
-ALL: tuple[str, ...] = (*LANDED, *TASKS_HTTP, *TASKS_MCP, *MEMORY, *HOOKS, *CLOSURE)
+ALL: tuple[str, ...] = (*LANDED, *TASKS_HTTP, *TASKS_MCP, *HOOKS, *CLOSURE, *MEMORY)
