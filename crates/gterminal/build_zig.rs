@@ -205,26 +205,6 @@ fn zon_is_lazy(table: &str) -> bool {
         .any(|value| value.starts_with("true"))
 }
 
-/// The first local Zig package dir a build of `vendored` tries:
-/// `vendored/zig-pkg`, then this machine's Zig package cache, whichever
-/// first holds every non-lazy pin. Only the tests read it; build.rs tries
-/// every attempt of `system_dir_attempts`.
-#[allow(dead_code)]
-pub fn default_system_dir(vendored: &Path) -> Option<PathBuf> {
-    let global_cache = zig_global_cache_dir(|name| env::var_os(name), cfg!(windows));
-    system_dir_among(vendored, global_cache.as_deref())
-}
-
-/// The first local dir among the automatic attempts for `vendored`. Only
-/// the tests read it.
-#[allow(dead_code)]
-pub fn system_dir_among(vendored: &Path, global_cache: Option<&Path>) -> Option<PathBuf> {
-    system_dir_attempts(None, vendored, global_cache)
-        .into_iter()
-        .flatten()
-        .next()
-}
-
 /// The Zig package dirs a build of `vendored` tries, in order, `None` being
 /// a fetch: only `explicit` when set; else every candidate of
 /// `package_dir_candidates` that resolves every non-lazy pin of

@@ -5,8 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// The macOS-only archive test is the one caller of `machine_zig` and
-// `default_system_dir`.
+// The macOS-only archive test is the one caller of `machine_zig`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[path = "../build_zig.rs"]
 mod build_zig;
@@ -184,37 +183,58 @@ fn darwin_nonsimd_archive_links_every_member() {
     let cache = temp.path().join("cache");
     let global_cache = temp.path().join("global-cache");
     let version = fs::read_to_string(vendor.join("VERSION")).expect("vendor version");
-    let mut command =
-        Command::new(build_zig::machine_zig().expect("Zig 0.16 for the vendored build"));
-    command
-        .current_dir(&root)
-        .args([
-            "build",
-            "-Demit-lib-vt",
-            "-Dsimd=false",
-            "-Doptimize=ReleaseFast",
-            "-Demit-xcframework=false",
-        ])
-        .arg(format!("-Dtarget={}-macos", std::env::consts::ARCH))
-        .arg(format!("-Dversion-string={}", version.trim()))
-        .arg("--prefix")
-        .arg(&prefix)
-        .arg("--cache-dir")
-        .arg(&cache)
-        .arg("--global-cache-dir")
-        .arg(&global_cache);
-    let system_dir = std::env::var_os("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR")
-        .map(PathBuf::from)
-        .or_else(|| build_zig::default_system_dir(&vendor));
-    if let Some(system_dir) = system_dir {
-        command.arg("--system").arg(system_dir);
-    }
-    let output = command.output().expect("build non-SIMD archive with Zig");
-    assert!(
-        output.status.success(),
-        "non-SIMD Zig build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+    let zig = build_zig::machine_zig().expect("Zig 0.16 for the vendored build");
+    // The attempts build.rs tries: an explicit dir alone, else each complete
+    // local package dir, then a fetch. `-Dsimd=false` keeps Kitty graphics,
+    // which requests a lazy pin a leading dir may lack.
+    let attempts = build_zig::system_dir_attempts(
+        std::env::var_os("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR").map(PathBuf::from),
+        &vendor,
+        build_zig::zig_global_cache_dir(|name| std::env::var_os(name), cfg!(windows)).as_deref(),
     );
+    let run_zig = |system_dir: Option<&Path>| -> Result<(), String> {
+        let mut command = Command::new(&zig);
+        command
+            .current_dir(&root)
+            .args([
+                "build",
+                "-Demit-lib-vt",
+                "-Dsimd=false",
+                "-Doptimize=ReleaseFast",
+                "-Demit-xcframework=false",
+            ])
+            .arg(format!("-Dtarget={}-macos", std::env::consts::ARCH))
+            .arg(format!("-Dversion-string={}", version.trim()))
+            .arg("--prefix")
+            .arg(&prefix)
+            .arg("--cache-dir")
+            .arg(&cache)
+            .arg("--global-cache-dir")
+            .arg(&global_cache);
+        if let Some(system_dir) = system_dir {
+            command.arg("--system").arg(system_dir);
+        }
+        let output = command.output().expect("build non-SIMD archive with Zig");
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "{}:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    };
+    if let Err(failures) = build_zig::first_success(&attempts, run_zig) {
+        let tried = failures
+            .iter()
+            .map(|(system_dir, error)| match system_dir {
+                Some(system_dir) => format!("--system {}: {error}", system_dir.display()),
+                None => format!("fetch: {error}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!("non-SIMD Zig build failed on every attempt:\n{tried}");
+    }
     let archive = prefix.join("lib/libghostty-vt.a");
     let members = Command::new("ar")
         .arg("t")
@@ -440,28 +460,32 @@ fn a_partial_package_dir_is_refused_and_the_next_candidate_wins() {
     }
 
     assert_eq!(
-        build_zig::system_dir_among(&vendored, Some(&global_cache)),
-        Some(machine_packages.clone()),
+        build_zig::system_dir_attempts(None, &vendored, Some(&global_cache)),
+        vec![Some(machine_packages.clone()), None],
         "a vendored dir missing a pin is refused for the complete machine cache"
     );
 
     unpack(&vendored_packages, "two-1", "");
     assert_eq!(
-        build_zig::system_dir_among(&vendored, Some(&global_cache)),
-        Some(vendored_packages),
+        build_zig::system_dir_attempts(None, &vendored, Some(&global_cache)),
+        vec![
+            Some(vendored_packages),
+            Some(machine_packages.clone()),
+            None
+        ],
         "a complete vendored dir comes first"
     );
 
     fs::remove_dir_all(vendored.join("zig-pkg/two-1")).expect("drop a vendored package");
     fs::remove_dir_all(machine_packages.join("two-1")).expect("drop a cached package");
     assert_eq!(
-        build_zig::system_dir_among(&vendored, Some(&global_cache)),
-        None,
+        build_zig::system_dir_attempts(None, &vendored, Some(&global_cache)),
+        vec![None],
         "no candidate holds every pin"
     );
     assert_eq!(
-        build_zig::system_dir_among(&vendored, None),
-        None,
+        build_zig::system_dir_attempts(None, &vendored, None),
+        vec![None],
         "no machine cache and a partial vendored dir"
     );
 }
@@ -697,8 +721,8 @@ fn the_zig_global_cache_dir_honors_zig_global_cache_dir_first() {
         false,
     );
     assert_eq!(
-        build_zig::system_dir_among(&vendored, honored.as_deref()),
-        Some(zig_global.join("p")),
+        build_zig::system_dir_attempts(None, &vendored, honored.as_deref()),
+        vec![Some(zig_global.join("p")), None],
         "the package dir under ZIG_GLOBAL_CACHE_DIR serves the build"
     );
 }
