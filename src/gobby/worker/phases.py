@@ -91,6 +91,14 @@ class PhaseDriver:
     def owner(self) -> object | None:
         return self._gate.owner
 
+    @property
+    def runner(self) -> object | None:
+        """The runner the create task returned once every phase ran, else None.
+
+        Signature only: it reads None in every state.
+        """
+        return None
+
     async def initialize(
         self, phase: InitPhase, steps: ContentSteps = ContentSteps()
     ) -> PhaseOutcome | _Sentinel:

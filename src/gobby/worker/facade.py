@@ -68,8 +68,11 @@ class WorkerFacade:
         create: Create | None = None,
         config_path: Path | None = None,
         verbose: bool = False,
+        on_ready: Callable[[object], None] | None = None,
     ) -> None:
         self._credential = credential
+        # Signature only: no initialize call invokes it yet.
+        self._on_ready = on_ready
         self._ops = ops
         factory = runner_create_factory(config_path, verbose) if create is None else create
         self._driver = PhaseDriver(factory)
