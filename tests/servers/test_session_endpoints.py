@@ -1,7 +1,7 @@
 """Tests for HTTP session endpoints."""
 
 from collections.abc import Iterator
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from gobby.app_context import ServiceContainer
+from gobby.autonomous.stop_registry import StopSignal
 from gobby.config.bootstrap import BootstrapConfig
 from gobby.servers.http import HTTPServer
 from gobby.storage.projects import LocalProjectManager
@@ -636,39 +637,25 @@ class TestSessionEndpoints:
         assert response.status_code == 400
 
 
-class FakeStopSignal:
-    """Fake stop signal for testing."""
-
-    def __init__(
-        self,
-        signal_id: str = "sig-123",
-        reason: str = "Test stop",
-        source: str = "http_api",
-    ) -> None:
-        from datetime import datetime
-
-        self.session_id = signal_id
-        self.reason = reason
-        self.source = source
-        self.requested_at = datetime.now(UTC)
-        self.acknowledged = False
-        self.acknowledged_at = None
-
-
 class FakeStopRegistry:
-    """Fake stop registry for testing."""
+    """In-memory stop registry that hands out the real StopSignal type."""
 
     def __init__(self) -> None:
-        self._signals: dict[str, FakeStopSignal] = {}
+        self._signals: dict[str, StopSignal] = {}
 
     def signal_stop(
         self, session_id: str, reason: str = "Test", source: str = "test"
-    ) -> FakeStopSignal:
-        signal = FakeStopSignal(reason=reason, source=source)
+    ) -> StopSignal:
+        signal = StopSignal(
+            session_id=session_id,
+            source=source,
+            reason=reason,
+            requested_at=datetime.now(UTC),
+        )
         self._signals[session_id] = signal
         return signal
 
-    def get_signal(self, session_id: str) -> FakeStopSignal | None:
+    def get_signal(self, session_id: str) -> StopSignal | None:
         return self._signals.get(session_id)
 
     def clear(self, session_id: str) -> bool:
@@ -767,6 +754,8 @@ class TestStopSignalEndpoints:
         assert data["session_id"] == "check-session"
         assert "signal_id" not in data
         assert "reason" in data
+        assert data["acknowledged"] is False
+        assert data["acknowledged_at"] is None
 
     def test_get_stop_signal_absent(self, stop_client: TestClient) -> None:
         """Test checking for non-existent stop signal."""
