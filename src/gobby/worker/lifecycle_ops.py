@@ -233,7 +233,7 @@ async def _admit(
 
 async def admit_managed_activation(
     method: str, raw_path: str, query_string: str, body: str, headers: str, budget_ms: int
-) -> dict[str, object] | dict[str, bool]:
+) -> dict[str, object]:
     """Python's managed-activation admission for one restart-intent request.
 
     ``body`` is base64 and ``headers`` a JSON list of [name, value] pairs. The signed form is
@@ -256,4 +256,4 @@ async def admit_managed_activation(
                 runner.http_server, method, raw_path, query_string, decoded, headers
             )
 
-    return await _until_shutdown(runner, admit())
+    return dict(await _until_shutdown(runner, admit()))
