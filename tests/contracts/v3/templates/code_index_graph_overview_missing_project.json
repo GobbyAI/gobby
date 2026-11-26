@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_overview_missing_project",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/code-index/graph",
+  "request": {
+    "method": "GET",
+    "path": "/api/code-index/graph",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

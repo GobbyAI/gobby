@@ -712,7 +712,29 @@
     "closure_invalid_session_blocked.json",
     "closure_task_close_scope_forbidden_blocked.json",
     "closure_task_protected_blocked.json",
-    "closure_close_state_changed_blocked.json"
+    "closure_close_state_changed_blocked.json",
+    "code_index_graph_overview_ok.json",
+    "code_index_graph_overview_missing_project.json",
+    "code_index_graph_file_ok.json",
+    "code_index_graph_file_unknown_project.json",
+    "code_index_graph_neighbors_ok.json",
+    "code_index_graph_neighbors_unknown_project.json",
+    "code_index_graph_blast_radius_ok.json",
+    "code_index_graph_blast_radius_two_targets.json",
+    "code_index_graph_path_ok.json",
+    "code_index_graph_path_missing_symbols.json",
+    "code_index_graph_search_ok.json",
+    "code_index_graph_search_missing_query.json",
+    "code_index_graph_clear_ok.json",
+    "code_index_graph_clear_missing_project.json",
+    "code_index_graph_rebuild_ok.json",
+    "code_index_graph_rebuild_unknown_project.json",
+    "code_index_invalidate_ok.json",
+    "code_index_invalidate_missing_project.json",
+    "code_index_prune_invalid_retention.json",
+    "code_index_bm25_startup_healthy.json",
+    "code_index_bm25_startup_degraded.json",
+    "code_index_bm25_startup_repaired.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -725,9 +747,10 @@
     "tasks_mcp": {"parity": "proxy", "origin": "python"},
     "hooks": {"parity": "proxy", "origin": "python"},
     "closure": {"parity": "proxy", "origin": "python"},
-    "closure_nodefault": {"parity": "proxy", "origin": "python"}
+    "closure_nodefault": {"parity": "proxy", "origin": "python"},
+    "code_index": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "code_index"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -922,6 +945,15 @@
           {"name": "synthetic-closure-children", "definition": {"event": "task_close", "when": "'synthetic-children' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])", "effects": [{"type": "block", "reason": "synthetic-closure-children"}]}}
         ]
       }
+    },
+    "code_index": {
+      "engines": {"code_index": true, "graph": true},
+      "code_index_project": {
+        "files": {
+          "main.py": "from util import tokenize\n\n\ndef count_words(text):\n    return len(tokenize(text))\n\n\ndef main():\n    return count_words(\"Hello corpus world\")\n",
+          "util.py": "def normalize(text):\n    return text.strip().lower()\n\n\ndef tokenize(text):\n    return normalize(text).split()\n"
+        }
+      }
     }
   },
   "groups": {
@@ -957,6 +989,10 @@
           ]
         }
       }
+    },
+    "code_index": {
+      "bm25_degraded": {"sql": ["code_index_bm25_startup_degraded.sql"]},
+      "bm25_repaired": {"sql": ["code_index_bm25_startup_repaired.sql"]}
     }
   }
 }

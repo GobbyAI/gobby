@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_blast_radius_ok",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/code-index/graph/blast-radius",
+  "request": {
+    "method": "GET",
+    "path": "/api/code-index/graph/blast-radius",
+    "query": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9",
+      "symbol_id": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

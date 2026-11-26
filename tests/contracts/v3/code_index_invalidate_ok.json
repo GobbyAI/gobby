@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "code_index_invalidate_ok",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "grant",
+  "daemon": "own",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP POST /api/code-index/invalidate",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/invalidate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "ok",
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9",
+      "stores": {
+        "graph": {
+          "status": "skipped"
+        },
+        "vector": {
+          "status": "skipped"
+        },
+        "hub": {
+          "status": "ok",
+          "deleted": {
+            "symbols": 0,
+            "files": 0,
+            "imports": 0,
+            "calls": 0,
+            "content_chunks": 0,
+            "projects": 1
+          }
+        }
+      },
+      "failed_stores": []
+    }
+  },
+  "mask": []
+}

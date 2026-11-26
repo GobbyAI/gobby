@@ -30,6 +30,10 @@ from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.local_token import read_managed_signing_key
 from tests.contracts import pilot_teardown
 from tests.contracts.comms.fake_edge import FakeEdge
+from tests.contracts.recorder_v3_code_index import (
+    CODE_INDEX_PROJECT_KEY,
+    index_code_index_project,
+)
 from tests.contracts.recorder_v3_isolation import (
     isolated_daemon_env,
     prebuild_native_bin,
@@ -370,6 +374,10 @@ def isolated_daemon(
                 if edge is None:
                     raise RecorderDaemonError("a startup channel needs a provider edge")
                 _await_live_channel(daemon, edge)
+            if startup is not None and startup.get(CODE_INDEX_PROJECT_KEY):
+                index_code_index_project(
+                    run_root=root, home=home, daemon_url=daemon.http_url, database_url=database_url
+                )
             yield daemon
     finally:
         if database is not None:

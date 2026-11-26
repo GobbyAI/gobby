@@ -51,6 +51,7 @@ _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 STARTUP_KEYS = frozenset(
     {
         "config",
+        "engines",  # a pilot key too: recorder_v3_engines applies it after the e2e seed
         "channels",
         "secrets",
         "definitions",
@@ -59,6 +60,8 @@ STARTUP_KEYS = frozenset(
         "git_histories",
         "sql",
         "keep_cors_origins",
+        # a pilot key too: recorder_v3_code_index seeds it before the start, indexes it after
+        "code_index_project",
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "code_index_prune_invalid_retention",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/code-index/prune",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/prune",
+    "query": {},
+    "headers": {},
+    "body": {"retention_days": 0}
+  },
+  "mask": []
+}

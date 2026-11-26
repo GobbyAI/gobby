@@ -1,0 +1,26 @@
+"""Case files of the code_index family in manifest order, written by the recorder's --pins."""
+
+CODE_INDEX: tuple[str, ...] = (
+    "code_index_graph_overview_ok.json",
+    "code_index_graph_overview_missing_project.json",
+    "code_index_graph_file_ok.json",
+    "code_index_graph_file_unknown_project.json",
+    "code_index_graph_neighbors_ok.json",
+    "code_index_graph_neighbors_unknown_project.json",
+    "code_index_graph_blast_radius_ok.json",
+    "code_index_graph_blast_radius_two_targets.json",
+    "code_index_graph_path_ok.json",
+    "code_index_graph_path_missing_symbols.json",
+    "code_index_graph_search_ok.json",
+    "code_index_graph_search_missing_query.json",
+    "code_index_graph_clear_ok.json",
+    "code_index_graph_clear_missing_project.json",
+    "code_index_graph_rebuild_ok.json",
+    "code_index_graph_rebuild_unknown_project.json",
+    "code_index_invalidate_ok.json",
+    "code_index_invalidate_missing_project.json",
+    "code_index_prune_invalid_retention.json",
+    "code_index_bm25_startup_healthy.json",
+    "code_index_bm25_startup_degraded.json",
+    "code_index_bm25_startup_repaired.json",
+)

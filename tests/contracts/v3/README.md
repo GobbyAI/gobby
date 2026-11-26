@@ -101,3 +101,49 @@ The voice WebSocket rows `tts_stop`, `voice_audio`, `voice_mode_toggle`, `voice_
 `voice_status_request` are not in any HTTP or MCP case. No case in this directory covers them. The
 VOICE chunk's oracle in `docs/port/map-v2.md` records their frame sequences in its own first
 checkpoint, under `tests/contracts/voice/`.
+
+## Code index
+
+The `code_index` family records the ten `/api/code-index/` routes, each with a success and a
+failure except the global prune, whose success is still owed (below), and the BM25 startup
+verification on `GET /api/admin/status`. Its startup turns the code
+index and the graph on (`engines`), so the daemon's FalkorDB and Qdrant are the docker test
+stack's, under run-unique names where the product takes a name. The code graph's FalkorDB name is
+fixed by gcode, so the family's project id is fixed too, and each daemon clears that project's
+code graph before it indexes.
+
+- `code_index_project` names the fixture project's files. Before the daemon starts, the recorder
+  seeds the project (a fixed id, its checkout under the run home, a git repository with no
+  commit, since gcode indexes only a git checkout). Once the daemon is up, the run's own gcode
+  build, copied into the run's `native-bin`, indexes the checkout against that daemon with its
+  graph and vector projections written synchronously. gcode gets its grant from the run's daemon
+  through the run home and an allowlisted environment.
+- The reads, the three refusals of the grant-gated POSTs and the prune refusal run on the shared
+  daemon. Each mutating success (`graph/clear`, `graph/rebuild`, `invalidate`) runs on a daemon
+  of its own. The grant-gated POSTs present the daemon's own runtime grant (`grant`).
+  `family_policy/code_index.json` lists the reads and the status route in its own routes blocks
+  and admits the four POSTs' successes for this family only.
+- The global prune's success is not recorded yet. A real prune of the indexed project opens a
+  maintenance launch, which mints a maintenance database role, and only the pilot policy names
+  the cases allowed to mint one. The success follows in a later commit, once a family policy
+  file can name those cases; until then the coverage test holds the prune route to its failure
+  alone, and no cannot-record row closes the success.
+- The file route is recorded on a one-segment file path (`main.py`). A multi-segment path depends
+  on the pilot's route segment grammar, whose placeholder matches one segment.
+- `code_index_bm25_startup_degraded` runs in the `bm25_degraded` group, whose startup `sql`
+  replaces `pdb.verify_index` in the run database with a function that raises a sentinel error.
+  The startup repair then cannot verify the indexes, so it reports `healthy: false` and marks the
+  `code_index_bm25` service degraded. The indexes stay in the catalog: the front door refuses to
+  start on a schema whose BM25 index is missing.
+- `code_index_bm25_startup_repaired` runs in the `bm25_repaired` group. Its startup `sql` keeps
+  the extension's verifier under another name and puts in its place one that answers the
+  corruption SQLSTATE `XX001` while an index still has the storage it had before the start. The
+  startup repair sees both indexes damaged, REINDEXes them (new storage), and the second
+  verification is the extension's own answer, so the status reports `healthy: true`. Which
+  indexes were rebuilt reaches only the daemon log.
+- The status cases mask every host-dependent value (`status`, `degraded_services`, process,
+  server, sessions, MCP servers, the run database name, `verified_at` and the rest) and keep the
+  PostgreSQL extensions and the code-index BM25 block; the degraded case keeps `status`.
+- The operator CLI row `gobby postgres repair-code-index` belongs to the CLI family.
+- The recorder's redaction replaces a search result's `signature` value with `@secret@`, since
+  it redacts every key of that name.

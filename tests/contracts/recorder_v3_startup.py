@@ -17,7 +17,15 @@ from typing import Any
 from gobby.storage.hub.postgres import PostgresHubDatabase
 
 PILOT_STARTUP_KEYS = frozenset(
-    {"definitions", "mcp_servers", "break_glass", "git_histories", "sql"}
+    {
+        "definitions",
+        "mcp_servers",
+        "break_glass",
+        "git_histories",
+        "sql",
+        "engines",
+        "code_index_project",
+    }
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 # Startup keys applied as daemon environment variables, never as rows: key to (variable, value).
@@ -187,6 +195,25 @@ def apply_pilot_startup(
     pipelines = PipelineDefinitionManager(database)
     for pipeline in definitions.get("pipelines", []) or []:
         pipelines.create(**_create_arguments(pipeline))
+    if "engines" in entry:
+        from tests.contracts.recorder_v3_engines import apply_engines
+
+        apply_engines(
+            entry["engines"],
+            database=database,
+            home=home,
+            project_root=project_root,
+            machine_id=machine_id,
+        )
+    if "code_index_project" in entry:
+        from tests.contracts.recorder_v3_code_index import prepare_code_index_project
+
+        prepare_code_index_project(
+            entry["code_index_project"],
+            database=database,
+            run_root=project_root,
+            machine_id=machine_id,
+        )
 
 
 def apply_family_startup(
@@ -197,7 +224,11 @@ def apply_family_startup(
     project_root: Path,
     machine_id: str,
 ) -> None:
-    """Apply one daemon's whole startup entry: the landed keys, then the pilot keys."""
+    """Apply one daemon's whole startup entry: the landed keys, then the pilot keys.
+
+    The code-index family applies its own ``sql`` seed files, last, against the database the
+    other keys have written; for any other family ``sql`` stays with the pilot applier.
+    """
     from tests.contracts.recorder_v3_support import apply_startup
 
     landed = {
@@ -205,7 +236,12 @@ def apply_family_startup(
         for key, value in entry.items()
         if key not in PILOT_STARTUP_KEYS and key not in DAEMON_VARIABLE_KEYS
     }
-    pilot = {key: value for key, value in entry.items() if key in PILOT_STARTUP_KEYS}
+    own_sql = "code_index_project" in entry
+    pilot = {
+        key: value
+        for key, value in entry.items()
+        if key in PILOT_STARTUP_KEYS and not (own_sql and key == "sql")
+    }
     apply_startup(landed, database=database, home=home, machine_id=machine_id)
     if pilot:
         apply_pilot_startup(
@@ -215,6 +251,10 @@ def apply_family_startup(
             project_root=project_root,
             machine_id=machine_id,
         )
+    if own_sql and entry.get("sql"):
+        from tests.contracts.recorder_v3_code_index import apply_startup_sql
+
+        apply_startup_sql(entry["sql"], database=database)
 
 
 def daemon_variables(entry: Mapping[str, Any] | None) -> dict[str, str]:
