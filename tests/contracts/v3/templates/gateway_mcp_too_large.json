@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_too_large",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "tool_name": "big",
+      "arguments": {
+        "n": 20000
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "4b1e80d4-8243-5e56-b62e-eac781db3049"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tool_results",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "session_id",
+        "server_name",
+        "tool_name",
+        "content_kind",
+        "total_chars",
+        "stored_chars"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}
