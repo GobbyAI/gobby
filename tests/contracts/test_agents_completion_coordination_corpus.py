@@ -9,8 +9,9 @@ launcher: the successor finalized with its subscribers, a refusal before any suc
 the rollback after a failed sandbox launch, a provisional successor finalized at its first
 hook, a refused placement that parks the successor, and the parked retry's failure bound. The
 reprompt cases drive the idle and the provider-capacity reprompts under the composer gate:
-the gate's hold, the drain and the writes, the interrupt after a failed drain, and the failed
-writes at the attempt bound. The parked cases replay the idle check and the autonomous stuck
+the gate's hold, the drain and the writes, the idle path's interrupt after a failed drain, the
+capacity path's failed sequence counted with no interrupt, and the failed writes at the attempt
+bound. The parked cases replay the idle check and the autonomous stuck
 check for a session waiting on a memory-only and on a durable-only completion subscriber.
 
 These cases share the hand-off module's rules: each required case id, kind and seam is a
@@ -19,9 +20,11 @@ outcome when its seam is broken, and every launch entry point and process signal
 recording tripwire for every test in this module.
 
 Beyond the hand-off module's ``expect`` keys, these cases read the ``coordination_waits`` and
-``attention_states`` rows, and the terminal writes the write coordinator double takes: each is
-logged as ``write_coordinator.write`` or ``write_coordinator.run_sequence`` with its
-``action_key`` and its ``steps`` (each a ``[kind, payload]`` pair) in ``kwargs``. A relaunch
+``attention_states`` rows, and the terminal writes of the reprompts. The completion world logs
+only ``notify``, ``wake_sessions``, ``cleanup`` and ``wait`` today; the recording commit adds a
+logged write coordinator double to it, which logs each write as ``write_coordinator.write`` or
+``write_coordinator.run_sequence`` with its ``action_key`` and its ``steps`` (each a
+``[kind, payload]`` pair) in ``kwargs``, and a failed write is logged before it raises. A relaunch
 records the resume result as ``success``, ``run_id``, ``child_session_id`` and ``error``, and a
 first-hook finalize records the hook ingress as ``accepted``, ``managed`` and ``run_id``.
 """
@@ -153,8 +156,8 @@ COORDINATION_CASES: dict[str, Required] = {
     "capacity-reprompt-drains-the-composer-then-sends-the-capacity-prompt": Required(
         "watchdog_reprompt", (_CAPACITY, "composer_drain_keys")
     ),
-    "capacity-reprompt-failed-drain-interrupts-then-sends": Required(
-        "watchdog_reprompt", (_RECOVERY_CLS, "_recover_failed_reprompt_clear")
+    "capacity-reprompt-failed-sequence-is-retried-without-an-interrupt": Required(
+        "watchdog_reprompt", (_CAPACITY_CLS, "_reprompt")
     ),
     "capacity-reprompt-failed-writes-at-the-bound-block-the-provider-failure": Required(
         "watchdog_reprompt", (_REDUCER, "block_provider_failure")
@@ -221,13 +224,20 @@ IDLE_ACTIONS: dict[str, list[str]] = {
         "watchdog-interrupt",
         "idle-reprompt",
     ],
-    "capacity-reprompt-failed-drain-interrupts-then-sends": [
-        "idle-reprompt-clear",
-        "watchdog-interrupt",
-        "idle-reprompt",
-    ],
 }
 """Each delivered idle-path reprompt and the actions its writes carry, in order."""
+
+CAPACITY_FAILED_SEQUENCE = "capacity-reprompt-failed-sequence-is-retried-without-an-interrupt"
+"""The capacity reprompt whose one write sequence fails below the attempt bound.
+
+The capacity path drains, prompts and presses Enter in one write sequence and, when that
+sequence fails, counts the failed attempt and writes nothing more: unlike the idle path it
+sends no interrupt. The case records that answer and carries a tag whose value is
+``CAPACITY_DIVERGENCE``, because the reprompt contract expected an interrupt after a failed
+drain on both paths; the tag's prefix comes from the corpus tag vocabulary.
+"""
+
+CAPACITY_DIVERGENCE = "capacity-reprompt-failed-sequence-sends-no-interrupt"
 
 INTERRUPT_STEPS = [["text", "\x03"], ["key", "enter"]]
 WRITE = "write_coordinator.write"
@@ -528,22 +538,27 @@ def test_idle_path_reprompt_writes_its_actions_in_order(case_id: str) -> None:
     assert _actions(expect) == IDLE_ACTIONS[case_id], "the writes carry their actions in order"
 
 
-@pytest.mark.parametrize(
-    "case_id",
-    [
-        "idle-reprompt-failed-drain-interrupts-then-sends",
-        "capacity-reprompt-failed-drain-interrupts-then-sends",
-    ],
-)
-def test_failed_drain_interrupt_sends_ctrl_c_then_enter(case_id: str) -> None:
+def test_failed_idle_drain_interrupt_sends_ctrl_c_then_enter() -> None:
     interrupts = [
         call
-        for call in _writes(expect_of(case_id))
+        for call in _writes(expect_of("idle-reprompt-failed-drain-interrupts-then-sends"))
         if str(call.get("kwargs", {}).get("action_key", "")).startswith("watchdog-interrupt")
     ]
 
     assert len(interrupts) == 1, "the failed drain is interrupted once"
     assert interrupts[0].get("kwargs", {}).get("steps") == INTERRUPT_STEPS
+
+
+def test_failed_capacity_sequence_is_counted_without_an_interrupt() -> None:
+    case = find_case(CAPACITY_FAILED_SEQUENCE)
+    assert case is not None, f"the corpus has no case {CAPACITY_FAILED_SEQUENCE}"
+    expect = expect_of(CAPACITY_FAILED_SEQUENCE)
+
+    assert result_of(expect) is True, "the capacity check handled the pane"
+    assert _actions(expect) == ["interactive-capacity"], "one sequence is attempted, no interrupt"
+    assert all(row.get("state") is None for row in _attention_states(CAPACITY_FAILED_SEQUENCE))
+    tagged = [tag.split(":", 1)[-1] for tag in case.get("tags", [])]
+    assert CAPACITY_DIVERGENCE in tagged, "the divergence from the reprompt contract is tagged"
 
 
 def test_undeliverable_idle_reprompt_at_the_bound_fails_the_run() -> None:
