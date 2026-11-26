@@ -45,8 +45,9 @@ pid answers as no such process. A row whose `parent_create_time` differs from it
 (the seat-left check and terminal binding), a declared process is the foreground group of its
 own terminal, so a row whose identity matches a declared process owns its seat. The `ps`
 foreground-group query that terminal binding runs answers the same way. A declared process's
-optional fields default to empty, so terminal binding verifies no seat unless a case declares
-the CLI's name, environment and tty.
+optional fields default to empty, and a declared process has no parents, so terminal binding
+never finds the shell among a process's ancestors: it verifies no seat, and a binding repair
+can only refuse. No case records a successful bind.
 
 `expect` is written by the recorder, never by hand: `GOBBY_CORPUS_RECORD=1` fills every case's
 `expect` block from a fresh replay; a default run leaves the case files unchanged. To
