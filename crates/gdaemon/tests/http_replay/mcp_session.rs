@@ -7,21 +7,31 @@
 //! protocol version its result negotiated. The observation is the JSON-RPC message whose id is the
 //! call's, read from a JSON body or from the `data:` lines of an event stream.
 //!
-//! The recorder sends its own credential on every message. The driver sends the credential its
-//! REST tool path sends for the same case, which is no credential header. The self-replay target
-//! is a session stub: it issues a session id, refuses a later message without it, and answers the
-//! call with the recording.
+//! The recorder sends its bootstrap key as a bearer credential on every message, whatever the
+//! case's declared credential. The driver does the same with a replay key, and every listener it
+//! starts for this transport resolves that key, so the front door admits the session as a
+//! resolved API-key caller, the class the recorded daemon admitted. The self-replay target is a
+//! session stub: it refuses a message without the replay key, issues a session id, refuses a later
+//! message without it, and answers the call with the recording. Its accept and serve errors fail
+//! the observation.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
-use gobby_daemon::front_door::FrontDoorState;
-use gobby_daemon::front_door::routes::FAMILIES;
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::compare::CompareLog;
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::heartbeat::HeartbeatHost;
+use gobby_daemon::serve::serve_doors;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::HeaderMap;
@@ -34,9 +44,11 @@ use tokio::task::JoinHandle;
 
 use crate::common::{close_read_client, serve_http1};
 
-use super::backend::{Backends, Leg, start_listener_task};
+use super::backend::{Backends, Leg};
 use super::corpus::{Case, Kind};
-use super::differential::{DifferentialError, Extras, Observation};
+use super::differential::{
+    DifferentialError, Extras, Observation, RecordedTarget, spawn_listener_target,
+};
 use super::normalize::Window;
 use super::{
     DriverError, expanded, large_body, recorded_response, self_db_delta, self_side_effects,
@@ -65,6 +77,76 @@ const CALL_ID: i64 = 2;
 
 /// The session id the self-replay stub issues.
 const STUB_SESSION_ID: &str = "replay-session";
+
+/// The secret bytes of the replay key, the API key the driver presents in place of the
+/// recorder's bootstrap key.
+const REPLAY_KEY_SECRET: [u8; 32] = [0x5a; 32];
+
+/// The identity a listener of this transport resolves the replay key to.
+pub(super) const REPLAY_USER_ID: &str = "replay-user";
+pub(super) const REPLAY_MACHINE_ID: &str = "replay-machine";
+pub(super) const REPLAY_KEY_ID: &str = "replay-key";
+
+/// The replay key.
+pub(super) fn replay_key() -> String {
+    api_key_format::encode(&REPLAY_KEY_SECRET)
+}
+
+/// The `authorization` value of every message: the replay key as a bearer credential.
+pub(super) fn replay_bearer() -> String {
+    format!("Bearer {}", replay_key())
+}
+
+/// Resolves the replay key, and no other, to the replay identity.
+struct ReplayKeyResolver {
+    replay_hash: String,
+}
+
+impl KeyResolver for ReplayKeyResolver {
+    fn resolve<'a>(&'a self, key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async move {
+            Ok((key_hash == self.replay_hash).then(|| KeyIdentity {
+                user_id: REPLAY_USER_ID.to_owned(),
+                machine_id: REPLAY_MACHINE_ID.to_owned(),
+                key_id: REPLAY_KEY_ID.to_owned(),
+            }))
+        })
+    }
+}
+
+/// A compare listener for `families` proxying to `target`, built as the driver's other listeners
+/// are, whose authentication resolves the replay key.
+async fn session_listener(
+    families: &[&'static dyn RouteFamily<FrontDoorState>],
+    backends: &Backends,
+    target: SocketAddr,
+    home: &Path,
+) -> (SocketAddr, JoinHandle<()>) {
+    let resolver = ReplayKeyResolver {
+        replay_hash: api_key_format::hash(&replay_key()),
+    };
+    let auth = Arc::new(
+        AuthState::new(
+            "driver-secret".into(),
+            Some(Arc::new(resolver)),
+            Default::default(),
+        )
+        .expect("auth"),
+    );
+    let mut state = FrontDoorState::new(target, BackendState::Down, auth);
+    state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
+    let table = RouteTable::new(families, backends.routes(), &state);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let door = FrontDoor::new(state, table);
+    let task = tokio::spawn(async move {
+        let doors = vec![(listener, door)];
+        let _ = serve_doors(doors, None, HeartbeatHost::new(), std::future::pending()).await;
+    });
+    (addr, task)
+}
 
 /// The invocation transport of a kind:mcp case, when it names one.
 pub(super) fn transport(case: &Case) -> Option<&str> {
@@ -215,12 +297,14 @@ fn rpc_message(reply: &Reply, id: i64) -> Result<Value, DifferentialError> {
 }
 
 /// Run one `tools/call` of `invocation` through an initialized session at `addr`, and return the
-/// call's JSON-RPC message, whatever its result or error.
+/// call's JSON-RPC message, whatever its result or error. Every message carries the replay key as
+/// its bearer credential, as the recorder's carry its bootstrap key.
 pub(super) async fn session_call(
     addr: SocketAddr,
     invocation: &Value,
 ) -> Result<Value, DifferentialError> {
-    let headers = [("accept", ACCEPT)];
+    let bearer = replay_bearer();
+    let headers = [("authorization", bearer.as_str()), ("accept", ACCEPT)];
     let initialized = post(addr, &headers, &initialize_message()).await?;
     if initialized.status != 200 {
         return Err(shape(format!(
@@ -240,6 +324,7 @@ pub(super) async fn session_call(
         .ok_or_else(|| shape("MCP initialize result has no protocol version"))?
         .to_owned();
     let session_headers = [
+        ("authorization", bearer.as_str()),
         ("accept", ACCEPT),
         (SESSION_HEADER, session.as_str()),
         (PROTOCOL_HEADER, protocol.as_str()),
@@ -270,7 +355,7 @@ pub(super) async fn session_leg(
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
     let backends = Backends::new([(case.family.as_str(), backend)]);
-    let (addr, listener) = start_listener_task(families, &backends, target, home).await;
+    let (addr, listener) = session_listener(families, &backends, target, home).await;
     let _listener = Leg(vec![listener]);
     Ok(Observation {
         response: session_call(addr, invocation).await?,
@@ -294,26 +379,25 @@ pub(super) async fn mcp_session_observe(
         .ok_or_else(|| DriverError::Shape(format!("{} has no invocation", case.name)))?;
     let (invocation, recording, lengths) =
         large_body::expanded_exchange(invocation, recorded_response(case)?);
-    let mut leg = Leg(Vec::new());
-    let target = if let Some(backend) = backend {
-        backend
+    let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
+    let (target, stub) = if let Some(backend) = backend {
+        (backend, None)
     } else if case.backend == "up" {
-        let (addr, stub) = session_stub(expanded(recording, window)).await;
-        leg.0.push(stub);
-        addr
+        let stub = session_stub(expanded(recording, window)).await;
+        (stub.addr, Some(stub))
     } else {
-        crate::common::refused_addr().await
+        (crate::common::refused_addr().await, None)
     };
     let addr = if case.target == "backend" {
         target
     } else {
         let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
-        let (addr, listener) = start_listener_task(FAMILIES, &backends, target, home).await;
-        leg.0.insert(0, listener); // The listener stops before the stub it proxies to.
+        let (addr, listener) = session_listener(FAMILIES, &backends, target, home).await;
+        leg.0.push(listener);
         addr
     };
     let answered = session_call(addr, &invocation).await;
-    drop(leg);
+    leg.stop(stub).await.map_err(DriverError::Io)?; // A stub's accept or serve error fails the leg.
     let response = answered.map_err(DriverError::Differential)?;
     Ok(Observation {
         response: large_body::contract(response, &lengths),
@@ -322,18 +406,25 @@ pub(super) async fn mcp_session_observe(
     })
 }
 
-/// The answer the session stub gives one message: `initialize` issues the session as an event
-/// stream, a later message without that session is refused with 400, the notification gets 202,
-/// and the call gets `call_reply` as an event stream.
-fn stub_answer(
+/// The answer the session stub gives one message: a message without the replay key as its bearer
+/// credential is refused with 401, `initialize` issues the session as an event stream, a later
+/// message without that session is refused with 400, the notification gets 202, and the call gets
+/// `call_reply` as an event stream.
+pub(super) fn stub_answer(
     message: &Value,
+    authorization: Option<&str>,
     session: Option<&str>,
     call_reply: &Value,
 ) -> Response<Full<Bytes>> {
     let event_stream = |message: &Value| format!("event: message\ndata: {message}\n\n");
     let response = Response::builder();
     let method = message["method"].as_str();
-    let answer = if method == Some("initialize") {
+    let answer = if authorization != Some(replay_bearer().as_str()) {
+        response
+            .status(401)
+            .header("content-type", "text/plain")
+            .body(Full::new(Bytes::from_static(b"missing credential")))
+    } else if method == Some("initialize") {
         let result = json!({
             "jsonrpc": "2.0",
             "id": message["id"].clone(),
@@ -370,36 +461,38 @@ fn stub_answer(
 }
 
 /// The self-replay target of an MCP case over the http transport: a session stub whose call
-/// answer is `call_reply`.
-async fn session_stub(call_reply: Value) -> (SocketAddr, JoinHandle<()>) {
+/// answer is `call_reply`. Its accept error and each connection's serve error are kept for
+/// [`RecordedTarget::stop`], so a stub fault fails the leg.
+async fn session_stub(call_reply: Value) -> RecordedTarget {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind the session stub");
-    let addr = listener.local_addr().expect("session stub addr");
-    let task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+    spawn_listener_target(listener, move |stream| {
+        let call_reply = call_reply.clone();
+        let service = service_fn(move |request: Request<Incoming>| {
             let call_reply = call_reply.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |request: Request<Incoming>| {
-                    let call_reply = call_reply.clone();
-                    async move {
-                        let (parts, body) = request.into_parts();
-                        let bytes = body
-                            .collect()
-                            .await
-                            .map(|body| body.to_bytes())
-                            .unwrap_or_default();
-                        let message: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                        let session = parts
-                            .headers
-                            .get(SESSION_HEADER)
-                            .and_then(|value| value.to_str().ok());
-                        Ok::<_, Infallible>(stub_answer(&message, session, &call_reply))
-                    }
-                });
-                let _ = serve_http1(stream, service).await;
-            });
-        }
-    });
-    (addr, task)
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = body
+                    .collect()
+                    .await
+                    .map(|body| body.to_bytes())
+                    .unwrap_or_default();
+                let message: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let header = |name: &str| {
+                    parts
+                        .headers
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                };
+                Ok::<_, Infallible>(stub_answer(
+                    &message,
+                    header("authorization"),
+                    header(SESSION_HEADER),
+                    &call_reply,
+                ))
+            }
+        });
+        serve_http1(stream, service)
+    })
 }

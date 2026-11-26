@@ -333,6 +333,19 @@ where
     }
 }
 
+/// A recorded target on a bound `listener` whose connections are each served by `serve`, with
+/// the accept and serve errors kept for [`RecordedTarget::stop`].
+pub(super) fn spawn_listener_target<F, Fut>(
+    listener: tokio::net::TcpListener,
+    serve: F,
+) -> RecordedTarget
+where
+    F: Fn(TcpStream) -> Fut + Send + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    spawn_target(listener, serve)
+}
+
 /// A stub backend that answers every request with the status, content type and body of
 /// `recorded`, a v2 or v3 `response` object. This is test scaffolding, not the behaviour under
 /// test, so it is real. The caller stops it, so a caller that starts many targets can stop each

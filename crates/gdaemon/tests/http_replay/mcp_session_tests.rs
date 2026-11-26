@@ -38,7 +38,8 @@ use tokio::task::JoinHandle;
 use super::corpus::{Case, Kind};
 use super::differential::{DifferentialError, Extras, Verdict, run_differential, run_leg};
 use super::{
-    DriverError, Replay, Transports, classify, expanded, no_waivers, observe, open_window, v3_case,
+    DriverError, Replay, Transports, classify, expanded, mcp_session, no_waivers, observe,
+    open_window, v3_case,
 };
 
 /// The session id the backend issues in its `initialize` answer.
@@ -544,5 +545,102 @@ async fn run_differential_matches_a_native_session_against_the_proxied_session()
         log.lock().expect("session log").len(),
         3,
         "only the proxied leg's three messages reach the proxy target"
+    );
+}
+
+/// The `authorization` value of every message each request in `received` carried.
+fn authorizations(received: &[Received]) -> Vec<Option<String>> {
+    received
+        .iter()
+        .map(|request| request.headers.get("authorization").cloned())
+        .collect()
+}
+
+/// The resolved identity each request in `received` carried past the front door.
+fn identities(received: &[Received]) -> Vec<[Option<String>; 3]> {
+    received
+        .iter()
+        .map(|request| {
+            ["x-gobby-user-id", "x-gobby-machine-id", "x-gobby-key-id"]
+                .map(|name| request.headers.get(name).cloned())
+        })
+        .collect()
+}
+
+/// The identity the driver's listeners resolve the replay key to.
+fn replay_identity() -> [Option<String>; 3] {
+    [
+        mcp_session::REPLAY_USER_ID,
+        mcp_session::REPLAY_MACHINE_ID,
+        mcp_session::REPLAY_KEY_ID,
+    ]
+    .map(|value| Some(value.to_owned()))
+}
+
+#[tokio::test]
+async fn every_message_carries_the_replay_key_as_its_bearer_credential() {
+    let (_, received) = observe_http_case(session_reply(), Framing::EventStream).await;
+    assert_eq!(
+        authorizations(&received),
+        vec![Some(mcp_session::replay_bearer()); 3],
+        "each message carries the bearer credential, as the recorder's carry its bootstrap key"
+    );
+}
+
+#[tokio::test]
+async fn the_front_door_admits_every_message_as_the_resolved_api_key() {
+    let (_, received) = observe_http_case(session_reply(), Framing::EventStream).await;
+    assert_eq!(
+        identities(&received),
+        vec![replay_identity(); 3],
+        "the front door resolves the bearer key and forwards its identity on every message"
+    );
+}
+
+#[tokio::test]
+async fn a_proxy_leg_admits_every_message_as_the_resolved_api_key() {
+    let case = synthetic_case("leg_admission", "mcp", Kind::Mcp, "http");
+    let (backend, log, task) = session_backend(session_reply(), Framing::EventStream).await;
+    let home = tempfile::tempdir().expect("home");
+    let leg = run_leg(
+        &case,
+        FAMILIES,
+        RouteBackend::Proxy,
+        backend,
+        home.path(),
+        Extras::default(),
+    )
+    .await;
+    task.abort();
+    assert!(leg.is_ok(), "the proxy leg observes the session: {leg:?}");
+    let received = log.lock().expect("session log").clone();
+    assert_eq!(
+        (authorizations(&received), identities(&received)),
+        (
+            vec![Some(mcp_session::replay_bearer()); 3],
+            vec![replay_identity(); 3]
+        ),
+        "a differential leg sends the bearer key and is admitted as its resolved identity"
+    );
+}
+
+#[tokio::test]
+async fn the_session_stub_refuses_a_message_without_the_replay_key() {
+    let initialize = recorder_messages(&json!({"tool": "echo", "arguments": {}}))[0].clone();
+    let bearer = mcp_session::replay_bearer();
+    let statuses = [
+        None,
+        Some("Bearer gobby_not-the-replay-key"),
+        Some(bearer.as_str()),
+    ]
+    .map(|authorization| {
+        mcp_session::stub_answer(&initialize, authorization, None, &session_reply())
+            .status()
+            .as_u16()
+    });
+    assert_eq!(
+        statuses,
+        [401, 401, 200],
+        "the stub answers initialize only for the replay key's bearer credential"
     );
 }
