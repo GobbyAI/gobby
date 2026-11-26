@@ -73,6 +73,10 @@ class RemovalRefusedError(ValueError):
     """A removal target does not lie strictly under the run root."""
 
 
+class ProviderEdgeMissingError(RuntimeError):
+    """A recording or a recorder daemon was asked to start without a provider edge."""
+
+
 class RoleProvenanceError(RuntimeError):
     """The run database names a role that the schema's own role builders could not produce."""
 
