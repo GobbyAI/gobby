@@ -45,6 +45,9 @@ pub(crate) struct BackendChild {
     pub(super) last_line: watch::Receiver<String>,
     /// The parent's attachment to the worker this child serves, or None when it serves none.
     pub(super) worker: Option<WorkerAttachment>,
+    /// Whether the leader was still unreaped at the last group sweep.
+    #[cfg(test)]
+    pub(super) leader_unreaped_at_sweep: Option<bool>,
 }
 
 impl BackendChild {
@@ -190,6 +193,8 @@ impl BackendChild {
             stderr,
             last_line,
             worker,
+            #[cfg(test)]
+            leader_unreaped_at_sweep: None,
         })
     }
 
@@ -273,13 +278,14 @@ impl BackendChild {
             return Ok(false);
         };
         match signal_group(group, signal) {
-            // Darwin reports EPERM when every group member is a zombie. Accept
-            // that completion only when the leader is reaped or has exited;
-            // a live leader keeps its permission error.
+            // Darwin reports EPERM when every group member is a zombie, and also when a live
+            // member refuses the signal. Accept that completion only when the leader is reaped
+            // or has exited and no live member remains; otherwise the permission error stands.
             Err(error)
                 if cfg!(target_os = "macos")
                     && error.raw_os_error() == Some(libc::EPERM)
-                    && (self.child.try_wait()?.is_some() || leader_has_exited(group)) =>
+                    && (self.child.try_wait()?.is_some() || leader_has_exited(group))
+                    && !group_has_live_member(group) =>
             {
                 Ok(false)
             }
@@ -287,7 +293,18 @@ impl BackendChild {
         }
     }
 
+    /// Waits for the leader's own exit, then sweeps its group and reaps it.
+    pub(super) async fn wait_and_sweep(&mut self) -> Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        self.kill_group()?;
+        Ok(status)
+    }
+
     pub(super) fn kill_group(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.group.is_some() {
+            self.leader_unreaped_at_sweep = Some(self.child.id().is_some());
+        }
         self.signal_owned_group(libc::SIGKILL)?;
         self.group = None;
         Ok(())
@@ -307,7 +324,7 @@ impl Drop for BackendChild {
 /// Darwin hides an exited leader from `proc_pidinfo` (ESRCH) before `waitpid` reports it, and a
 /// live leader is always visible to it, so this identifies a leader that has finished exiting.
 #[cfg(target_os = "macos")]
-fn leader_has_exited(pid: i32) -> bool {
+pub(super) fn leader_has_exited(pid: i32) -> bool {
     // SAFETY: proc_bsdinfo is a C POD struct; proc_pidinfo receives its exact size
     // and a writable pointer that lives through the call.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -317,10 +334,22 @@ fn leader_has_exited(pid: i32) -> bool {
     read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+/// Whether process group `group` still has a member that is not a zombie.
+#[cfg(target_os = "macos")]
+pub(super) fn group_has_live_member(_group: i32) -> bool {
+    false
+}
+
+/// Only Darwin's EPERM branch asks; elsewhere a group is never taken for complete.
+#[cfg(not(target_os = "macos"))]
+fn group_has_live_member(_group: i32) -> bool {
+    true
+}
+
 /// Whether `pid` has exited, read with `WNOWAIT` so the zombie stays unreaped and its PID
 /// keeps naming the group.
 #[cfg(not(target_os = "macos"))]
-fn leader_has_exited(pid: i32) -> bool {
+pub(super) fn leader_has_exited(pid: i32) -> bool {
     let Ok(id) = libc::id_t::try_from(pid) else {
         return false;
     };

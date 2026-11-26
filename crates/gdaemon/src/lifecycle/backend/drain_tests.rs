@@ -1,5 +1,6 @@
 //! The drains outside a stop: the Rust-mode drain over `BackendChild::drain_until`, and Python
-//! mode's unchanged sleep.
+//! mode's unchanged sleep. Also the sweep after a spontaneous exit, and when Darwin's EPERM on a
+//! group sweep may be taken for completion.
 
 use super::*;
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
@@ -91,6 +92,11 @@ async fn drain_sweeps_group_and_returns_when_leader_exits_before_deadline() -> a
     assert!(
         backend.group.is_none(),
         "the group is swept before the reap, even though the leader exited first"
+    );
+    assert_eq!(
+        backend.leader_unreaped_at_sweep,
+        Some(true),
+        "the exited leader still pins its group ID at the sweep"
     );
     Ok(())
 }
@@ -216,6 +222,85 @@ async fn python_mode_drain_keeps_seventeen_second_sleep() -> anyhow::Result<()> 
     assert!(
         elapsed >= drain_timeout,
         "Python mode sleeps its whole drain timeout even after the leader exits: {elapsed:?}"
+    );
+    Ok(())
+}
+
+/// Ignores SIGTERM and leaves a holder of its stderr in a session of its own, outside the group,
+/// so the stderr settle runs its whole bound after the sweep.
+const STDERR_ESCAPES: &str = r#"trap '' TERM; perl -e 'use POSIX; POSIX::setsid(); sleep 60' & echo $! > "$GOBBY_HOME/holder"; echo $$ > "$GOBBY_HOME/ready"; exec sleep 60"#;
+
+#[tokio::test]
+async fn reap_and_stderr_settle_share_the_kill_reap_window() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut backend = spawn_shell(home.path(), STDERR_ESCAPES).await?;
+    let holder = written_pid(&home.path().join("holder")).await?;
+    written_pid(&home.path().join("ready")).await?;
+    let wait = Duration::from_millis(300);
+    let started = Instant::now();
+    let drained = timeout(
+        DRAIN_CAP,
+        backend.drain_until(|sigterm_at| sigterm_at + wait),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    // SAFETY: the holder is the test's own descendant, in a session the test made for it.
+    unsafe { libc::kill(holder, libc::SIGKILL) };
+    assert!(matches!(drained, Ok(Ok(_))), "the drain ends: {drained:?}");
+    assert!(
+        elapsed < wait + budget::KILL_REAP + Duration::from_millis(150),
+        "the kill, the reap and the stderr settle end by reap_end: {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn spontaneous_exit_sweeps_group_before_reaping_leader() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut backend = spawn_shell(home.path(), LEAVES_DESCENDANT).await?;
+    let descendant = written_pid(&home.path().join("descendant")).await?;
+    let exited = timeout(DRAIN_CAP, backend.wait_and_sweep()).await;
+    let descendant_gone = gone_within(descendant, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&exited, Ok(Ok(status)) if status.success()),
+        "the leader's own exit is returned: {exited:?}"
+    );
+    assert_eq!(
+        backend.leader_unreaped_at_sweep,
+        Some(true),
+        "the group is swept while the exited leader still pins its group ID"
+    );
+    assert!(
+        descendant_gone,
+        "the sweep kills the descendant left in the group"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn exited_leader_group_with_live_descendant_is_not_complete() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let backend = spawn_shell(home.path(), LEAVES_DESCENDANT).await?;
+    let descendant = written_pid(&home.path().join("descendant")).await?;
+    let group = backend.group.context("the child owns its group")?;
+    let end = Instant::now() + Duration::from_secs(2);
+    while !child::leader_has_exited(group) {
+        anyhow::ensure!(Instant::now() < end, "the leader never exited");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let live_while_descendant_runs = child::group_has_live_member(group);
+    // SAFETY: the descendant is the test's own child process, still in the owned group.
+    unsafe { libc::kill(descendant, libc::SIGKILL) };
+    let descendant_gone = gone_within(descendant, Duration::from_secs(2)).await;
+    assert!(
+        live_while_descendant_runs,
+        "an exited leader does not make a group with a running member complete"
+    );
+    assert!(descendant_gone, "the descendant is killed");
+    assert!(
+        !child::group_has_live_member(group),
+        "a group whose only member is the zombie leader is complete"
     );
     Ok(())
 }

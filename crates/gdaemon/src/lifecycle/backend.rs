@@ -503,7 +503,7 @@ impl BackendSupervisor {
                     _ = shutdown_signal(shutdown) => {
                         return self.drain_for_shutdown(&mut backend, &mut markers, pulse).await;
                     }
-                    status = backend.child.wait() => break (status?, false),
+                    status = backend.wait_and_sweep() => break (status?, false),
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
