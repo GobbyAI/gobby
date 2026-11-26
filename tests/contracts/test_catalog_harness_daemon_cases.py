@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 
+from gobby.config.embedding_keys import MCP_SCOPED_PAYLOAD_VERSION_KEY
+from gobby.runner_init.mcp_stack import SCOPED_PAYLOAD_VERSION
 from tests.contracts import (
     corpus_v3,
     pilot_policy,
@@ -109,8 +111,12 @@ STARTUP: dict[str, Any] = {
 }
 LOOPBACK_STARTUP: dict[str, Any] = {
     # A group's config and fakes replace the family's, so the Qdrant sink is named again.
+    # With an embedding provider configured, the daemon's start would embed every MCP tool
+    # through the fake for minutes, and its websocket stays unready meanwhile; the marker says
+    # that backfill is done.
     "config": {
         **VECTORS_CONFIG,
+        MCP_SCOPED_PAYLOAD_VERSION_KEY: SCOPED_PAYLOAD_VERSION,
         "ai.embeddings.api_base": f"@loopback:{FAKE}@/v1",
         "ai.embeddings.model": "probe-embed",
         "ai.embeddings.dim": 2,
