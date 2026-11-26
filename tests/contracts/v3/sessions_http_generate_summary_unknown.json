@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_generate_summary_unknown",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/generate-summary",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/1d537516-8921-57b7-8fc2-58838361b188/generate-summary",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Session not found"
+    }
+  },
+  "mask": []
+}

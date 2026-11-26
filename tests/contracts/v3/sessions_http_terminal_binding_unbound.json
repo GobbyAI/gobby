@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_terminal_binding_unbound",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/native-terminal-binding",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/bbadd657-d636-5424-99d6-8df190c1bdeb/native-terminal-binding",
+    "query": {},
+    "headers": {},
+    "body": {
+      "terminal_id": "d4b7d443-fe1f-5b75-b0f0-7403f38beaa6"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_terminal_binding_unbound.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "session_id": "bbadd657-d636-5424-99d6-8df190c1bdeb",
+      "terminal_binding": {
+        "status": "unbound",
+        "reason": "No unique verified native seat; operator terminal registration is required.",
+        "terminal_id": null
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_terminal_binding_not_codex",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/native-terminal-binding",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/1d4e061c-0474-5c57-b43c-0ee067af35c9/native-terminal-binding",
+    "query": {},
+    "headers": {},
+    "body": {
+      "terminal_id": "d250d6f1-7be9-5ca0-a13a-6d79852c701e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_terminal_binding_not_codex.sql"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Native repair requires a Codex session"
+    }
+  },
+  "mask": []
+}

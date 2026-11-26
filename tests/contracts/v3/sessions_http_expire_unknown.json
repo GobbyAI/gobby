@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_expire_unknown",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/expire",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/4f8bb6ea-67cf-5554-913b-e4c6107009a0/expire",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Session not found"
+    }
+  },
+  "mask": []
+}

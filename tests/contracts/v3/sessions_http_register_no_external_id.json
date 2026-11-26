@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_register_no_external_id",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/register",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/register",
+    "query": {},
+    "headers": {},
+    "body": {
+      "source": "claude",
+      "project_id": "de616788-e179-537b-bddf-031daaffafef"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "external_id"
+          ],
+          "msg": "Field required",
+          "input": {
+            "source": "claude",
+            "project_id": "de616788-e179-537b-bddf-031daaffafef"
+          }
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "external_id",
+        "project_id",
+        "source",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

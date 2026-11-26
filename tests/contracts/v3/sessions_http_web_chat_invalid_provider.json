@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_web_chat_invalid_provider",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/web-chat",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/web-chat",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "ceb4ffa7-960a-5336-9974-7e631dcb40e4",
+      "provider": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Invalid provider. Must be one of: claude, grok, codex, droid, agy"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "source",
+        "status",
+        "session_type"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

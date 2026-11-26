@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_post",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/5da8b4b2-ee71-515d-b84c-cbd7eaa8f023/stop",
+    "query": {},
+    "headers": {},
+    "body": {
+      "reason": "Synthetic stop.",
+      "source": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_post.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "stop_signaled",
+      "session_id": "5da8b4b2-ee71-515d-b84c-cbd7eaa8f023",
+      "reason": "Synthetic stop.",
+      "source": "synthetic",
+      "signaled_at": "@mask@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_stop_signals",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "source",
+        "reason",
+        "acknowledged_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "session_id": "5da8b4b2-ee71-515d-b84c-cbd7eaa8f023",
+            "source": "synthetic",
+            "reason": "Synthetic stop.",
+            "acknowledged_at": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/signaled_at"
+  ]
+}

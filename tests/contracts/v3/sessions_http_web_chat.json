@@ -1,0 +1,148 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_web_chat",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/web-chat",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/web-chat",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "031db608-bdcd-5066-b1e0-af6e22e9a875",
+      "provider": "claude"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "created",
+      "session": {
+        "ref": "sessions_http_web_chat#1",
+        "external_id": "@mask@",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "source": "claude",
+        "project_id": "031db608-bdcd-5066-b1e0-af6e22e9a875",
+        "reasoning_effort": null,
+        "status": "active",
+        "transcript_path": null,
+        "summary_path": null,
+        "summary_markdown": null,
+        "handoff_markdown": null,
+        "summary_source_context_hash": null,
+        "summary_generation_mode": null,
+        "summary_generated_at": null,
+        "git_branch": null,
+        "parent_session_id": null,
+        "agent_depth": 0,
+        "spawned_by_agent_id": null,
+        "workflow_name": null,
+        "agent_run_id": null,
+        "context_injected": false,
+        "original_prompt": null,
+        "usage_input_tokens": 0,
+        "usage_output_tokens": 0,
+        "usage_cache_creation_tokens": 0,
+        "usage_cache_read_tokens": 0,
+        "context_window": null,
+        "context_used_tokens": null,
+        "context_usage_ratio": null,
+        "context_usage_source": null,
+        "context_usage_confidence": null,
+        "context_usage_updated_at": null,
+        "last_prompt_input_tokens": null,
+        "last_prompt_uncached_input_tokens": null,
+        "last_prompt_cache_read_tokens": null,
+        "last_prompt_cache_creation_tokens": null,
+        "last_completion_output_tokens": null,
+        "model": null,
+        "is_local": false,
+        "terminal_context": null,
+        "had_edits": false,
+        "chat_mode": "plan",
+        "message_count": 0,
+        "turn_count": 0,
+        "tool_call_count": 0,
+        "last_assistant_content": null,
+        "approved_tools_json": null,
+        "session_type": "web_chat",
+        "sandbox_enabled": false,
+        "sandbox_policy_hash": "@mask@",
+        "workspace_path": null,
+        "workspace_generation": 0,
+        "startup_claim_generation": 0,
+        "startup_claim_owner": null,
+        "startup_claim_state": "idle",
+        "can_proxy_attach": false,
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "last_activity": "@mask@",
+        "seq_num": 1,
+        "claimed_task_refs": null,
+        "created_task_refs": null,
+        "closed_task_refs": null,
+        "id": "@uuid:1@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "source",
+        "status",
+        "session_type"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "031db608-bdcd-5066-b1e0-af6e22e9a875",
+            "source": "claude",
+            "status": "active",
+            "session_type": "web_chat"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/session/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/session/external_id",
+    "/response/body/session/sandbox_policy_hash",
+    "/response/body/session/created_at",
+    "/response/body/session/updated_at",
+    "/response/body/session/last_activity"
+  ]
+}

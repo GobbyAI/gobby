@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_dirty_path_unknown_session",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/dirty-path-approvals",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/5cdd9778-009e-54a2-82d4-9c5b886580d9/dirty-path-approvals",
+    "query": {},
+    "headers": {},
+    "body": {
+      "checkout_root": "@checkout@",
+      "paths": [
+        "README.md"
+      ],
+      "reason": "Synthetic approval."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Session '5cdd9778-009e-54a2-82d4-9c5b886580d9' not found"
+    }
+  },
+  "mask": []
+}
