@@ -333,6 +333,9 @@ class GobbyRunner:
         # dispatch uses it to keep fire-and-forget work off short-lived loops.
         self.main_loop: asyncio.AbstractEventLoop | None = None
         self.http_bound_at_ms: int | None = None
+        # Set by a marked worker's message_processor start op. Until then a worker-form
+        # activate() leaves the processor constructed and stopped.
+        self.processor_start_admitted: bool = False
 
     def _initialize_storage(self, config_path: Path | None, verbose: bool) -> None:
         from gobby.runner_init import init_storage_and_config
@@ -432,8 +435,19 @@ async def run_gobby(
     if worker is not None:
         # A marked start serves the worker and owns no lifecycle: no PID claim, no runner.
         from gobby.worker.channel import serve_worker
+        from gobby.worker.services import listener_lost
 
-        await serve_worker(worker, config_path=config_path, verbose=verbose)
+        try:
+            await serve_worker(worker, config_path=config_path, verbose=verbose)
+        except asyncio.CancelledError:
+            # http_serve cancels this task when its bound listener ends unannounced. That
+            # cancel exits the worker 1, as Python mode exits on listener loss; any other
+            # cancel stays a cancel.
+            serving = asyncio.current_task()
+            if serving is None or not listener_lost(serving):
+                raise
+            serving.uncancel()
+            raise SystemExit(1) from None
         return
     if ownership_resolution is None:
         if supervisor_fd() is not None:

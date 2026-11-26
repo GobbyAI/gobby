@@ -1,0 +1,36 @@
+{
+  "description": "The compiled worker start list: entries in start order, and the lifespan starts that http_serve's params can switch off, in lifespan order. gdaemon's compiled start order is pinned to entries.",
+  "entries": [
+    "message_processor",
+    "owner_loop_bindings",
+    "coordination_waits",
+    "http_serve",
+    "web_chat_runtime",
+    "generation_endpoint_health",
+    "terminal_host",
+    "websocket_server",
+    "mcp_connections",
+    "code_index_bm25",
+    "embedding_check",
+    "expansion_cleanup",
+    "vector_store",
+    "code_index_tasks",
+    "ui_development_server",
+    "transcript_pool_prewarm",
+    "startup_ready"
+  ],
+  "lifespan": [
+    "pending_interaction_expire",
+    "vision_temp_sweep",
+    "interactive_attention_monitor",
+    "session_liveness_monitor"
+  ],
+  "hub_only": [
+    "code_index_bm25",
+    "expansion_cleanup",
+    "vector_store"
+  ],
+  "runs_only_when_true": {
+    "code_index_tasks": "code_index_bm25"
+  }
+}

@@ -12,6 +12,7 @@ pub mod native_pools;
 pub mod node_commands;
 pub mod nodes;
 pub mod pane_detection;
+pub mod periodic;
 mod retention;
 pub mod serve;
 pub mod startup;

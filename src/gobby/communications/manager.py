@@ -533,6 +533,7 @@ class CommunicationsManager:
         self, channel_name: str, messages: list[CommsMessage]
     ) -> list[CommsMessage]:
         """Process, resolve identity, and store inbound messages."""
+        await self._lifecycle.wait_inbound_open()
         return await self._inbound.handle_messages(channel_name, messages)
 
     async def handle_inbound(
