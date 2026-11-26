@@ -20,6 +20,7 @@ mod differential;
 #[cfg(test)]
 mod driver_tests;
 mod large_body;
+mod mcp_session;
 #[cfg(test)]
 mod mcp_session_tests;
 mod normalize;
@@ -140,16 +141,20 @@ pub async fn observe(
             let recording = recorded_response(case)?;
             observe_request(case, &request, recording, home, window, backend).await
         }
-        Kind::Mcp => {
-            let request = mcp_request(case)?;
-            // The MCP recording is the JSON-RPC body alone, served with a 200 JSON answer.
-            let recording = json!({
-                "status": 200,
-                "headers": {"content-type": "application/json"},
-                "body": recorded_response(case)?,
-            });
-            observe_request(case, &request, recording, home, window, backend).await
-        }
+        Kind::Mcp => match mcp_session::transport(case) {
+            Some("http") => mcp_session::mcp_session_observe(case, home, window, backend).await,
+            Some("stdio") => Err(DriverError::Differential(mcp_session::unsupported(case))),
+            _ => {
+                let request = mcp_request(case)?;
+                // The MCP recording is the JSON-RPC body alone, served with a 200 JSON answer.
+                let recording = json!({
+                    "status": 200,
+                    "headers": {"content-type": "application/json"},
+                    "body": recorded_response(case)?,
+                });
+                observe_request(case, &request, recording, home, window, backend).await
+            }
+        },
         Kind::Ws => observe_ws(case, window, transports).await,
         Kind::Cli => observe_cli(case, home, &transports.gobby),
     }
@@ -791,19 +796,42 @@ async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
 async fn v3_cases_proxy_self_replay() {
     let cases = corpus::load_manifest(&v3_manifest()).expect("v3 manifest");
     let listed = manifest_len(&v3_manifest());
+    // The stdio MCP cases are not replayed yet: the driver refuses them rather than replay them
+    // over another transport. Adding or removing one moves this list and its count.
+    const STDIO_NOT_YET_REPLAYED: [&str; 1] = ["mcp_stdio_gobby_list_tools"];
     let home = tempfile::tempdir().expect("home");
     let mut replayed = 0;
+    let mut stdio = Vec::new();
     for case in &cases {
-        let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
-            .await
-            .expect("observe");
+        let observed = observe(case, home.path(), &open_window(), &Transports::recorded()).await;
+        if case.kind == Kind::Mcp && mcp_session::transport(case) == Some("stdio") {
+            assert!(
+                matches!(
+                    &observed,
+                    Err(DriverError::Differential(
+                        DifferentialError::Unsupported { .. }
+                    ))
+                ),
+                "{} is refused as unsupported: {observed:?}",
+                case.name
+            );
+            stdio.push(case.name.as_str());
+            continue;
+        }
+        let observed = observed.expect("observe");
         let replay = classify(case, &no_waivers(), &observed, &open_window()).expect("classify");
         assert_eq!(replay, Replay::Match, "{} (proxy self-replay)", case.name);
         replayed += 1;
     }
     assert_eq!(
-        replayed, listed,
-        "every manifest case replays through the driver"
+        stdio, STDIO_NOT_YET_REPLAYED,
+        "the stdio cases not yet replayed are the pinned set"
+    );
+    assert_eq!(stdio.len(), 1, "one stdio case is not yet replayed");
+    assert_eq!(
+        replayed + stdio.len(),
+        listed,
+        "every manifest case replays through the driver or is a pinned stdio case"
     );
 }
 

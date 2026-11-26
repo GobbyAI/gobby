@@ -41,6 +41,7 @@ use super::backend::{
 };
 use super::compare::{first_difference, normalized_document};
 use super::corpus::{Case, Kind};
+use super::mcp_session;
 use super::normalize::{NormalizeError, Window};
 
 /// The longest a leg may take to answer.
@@ -166,11 +167,14 @@ pub async fn run_leg(
     home: &Path,
     extras: Extras,
 ) -> Result<Observation, DifferentialError> {
-    if case.kind != Kind::Http {
+    if !mcp_session::differential_admits(case) {
         return Err(DifferentialError::Unsupported {
             case: case.name.clone(),
             kind: case.kind,
         });
+    }
+    if case.kind == Kind::Mcp {
+        return mcp_session::session_leg(case, families, backend, target, home, extras).await;
     }
     let request = case
         .request
@@ -198,7 +202,7 @@ pub async fn run_differential(
     proxy: Extras,
     native: Extras,
 ) -> Result<Verdict, DifferentialError> {
-    if case.kind != Kind::Http {
+    if !mcp_session::differential_admits(case) {
         return Err(DifferentialError::Unsupported {
             case: case.name.clone(),
             kind: case.kind,
