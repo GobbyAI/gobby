@@ -60,6 +60,10 @@ class MCPAuthorizationRequired(MCPError):
         super().__init__(f"MCP server needs authorization; run {command}")
 
 
+class MCPConnectFailed(MCPError):
+    """Every connect attempt in one call's retry budget failed."""
+
+
 class TemplateOwnedFieldsError(ValueError):
     """A PATCH named template-owned runtime fields on a templated instance."""
 

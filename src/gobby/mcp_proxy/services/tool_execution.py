@@ -13,7 +13,7 @@ from typing import Any, cast
 from mcp.types import CallToolResult
 
 from gobby.hooks.tool_error_tracker import track_proxy_outcome
-from gobby.mcp_proxy.models import MCPError, ToolProxyErrorCode
+from gobby.mcp_proxy.models import MCPConnectFailed, MCPError, ToolProxyErrorCode
 from gobby.mcp_proxy.services.output_repair import maybe_repair_output
 from gobby.mcp_proxy.services.result_handling import build_after_tool_event
 from gobby.mcp_proxy.services.server_resolution import (
@@ -51,6 +51,16 @@ class _CallToolOutcome:
     server_name: str
     tool_name: str
     arguments: dict[str, Any]
+
+
+def _connect_failure_cause(error: BaseException) -> MCPConnectFailed | None:
+    """Return the connect failure a schema lookup error was raised from, if any."""
+    current: BaseException | None = error
+    while current is not None:
+        if isinstance(current, MCPConnectFailed):
+            return current
+        current = current.__cause__
+    return None
 
 
 def _identity_arguments(arguments: str | dict[str, Any] | None) -> dict[str, Any]:
@@ -497,12 +507,17 @@ async def _call_tool_impl(
             )
 
     should_check_schema = service._validate_arguments
+    connect_failure: MCPConnectFailed | None = None
     if should_check_schema:
         validation_schema_result: dict[str, Any] | None = None
         try:
             validation_schema_result = await service.get_tool_schema(server_name, tool_name)
         except Exception as schema_error:
-            logger.debug("Could not fetch schema for pre-validation: %s", schema_error)
+            # The lookup's connect attempts are this call's own; the dispatch answers
+            # their failure rather than connecting again against the breaker.
+            connect_failure = _connect_failure_cause(schema_error)
+            if connect_failure is None:
+                logger.debug("Could not fetch schema for pre-validation: %s", schema_error)
         if validation_schema_result and validation_schema_result.get("success"):
             input_schema = validation_schema_result.get("tool", {}).get("inputSchema", {})
             if input_schema:
@@ -556,6 +571,7 @@ async def _call_tool_impl(
         intent=intent,
         offload=offload,
         completion_input=completion_input,
+        connect_failure=connect_failure,
     )
     return _CallToolOutcome(
         result,
@@ -582,6 +598,7 @@ async def _execute_tool_dispatch(
     offload: bool = True,
     dispatch_id: str | None = None,
     completion_input: dict[str, Any] | None = None,
+    connect_failure: MCPConnectFailed | None = None,
 ) -> Any:
     completion_event = None
     if emit_after_workflow and effective_session_id:
@@ -605,6 +622,7 @@ async def _execute_tool_dispatch(
         project_id=project_id,
         timeout=timeout,
         dispatch_id=dispatch_id,
+        connect_failure=connect_failure,
     )
     result = await maybe_repair_output(
         service=service,
@@ -684,6 +702,7 @@ async def _execute_tool(
     project_id: str | None,
     timeout: float | None,
     dispatch_id: str | None = None,
+    connect_failure: MCPConnectFailed | None = None,
 ) -> Any:
     is_internal = bool(
         service._internal_manager and service._internal_manager.is_internal(server_name)
@@ -722,6 +741,8 @@ async def _execute_tool(
                     success=success,
                 )
 
+        if connect_failure is not None:
+            raise connect_failure
         call_kwargs: dict[str, Any] = {"session_id": effective_session_id}
         if timeout is not None:
             call_kwargs["timeout"] = timeout
