@@ -42,7 +42,7 @@ A daemon is either the hub, which owns `files_home`, or a node, whose bootstrap
 | Surface | Served where | On a node, Python today |
 |---|---|---|
 | `/api/files/projects`, `tree`, `read`, `image`, `write`, `git-status`, `git-diff` | The checkout registered for this daemon's own machine | Served locally from the node's own checkout. These routes never read remote files mode and never relay. |
-| GET, PUT `/api/files/user-md` | The hub's `files_home/USER.md` | The route answers 409 `{"error": "remote_target", "message": "this daemon is not the files owner"}`. Node Python code (the session-start profile seed and profile writes) calls the hub's `/api/files/user-md` directly with the `X-Gobby-Files-Proxy-Hop: 1` header. |
+| GET, PUT `/api/files/user-md` | The hub's `files_home/USER.md` | The node's own GET and PUT answer 409 `{"error": "remote_target", "message": "this daemon is not the files owner"}` before reading or writing anything (`hub_files_proxy.py:36-77`). Only the session-start profile seed relays: it GETs the hub's `/api/files/user-md` with the `X-Gobby-Files-Proxy-Hop: 1` header (`profile.py:30-51`, `:91-109`). The PUT relay in `profile.py:54-63` is reached only through the PUT route, which refuses first, so no node daemon code writes USER.md. |
 | POST `/api/chat/attachments`, GET `.../{attachment_id}/content`, DELETE `.../{attachment_id}` | The hub's `files_home` | Relayed to the hub by `proxy_owner_request`. Upload streams its body. Content accepts 200, 206 and 304 from the hub. |
 | GET `/api/chat/attachments/limits` | Local configuration | Answered from the local daemon's limits, with no relay. |
 | `/api/projects` routes and `list_all_projects` | The hub database | The hub answers. Its project list for a foreign machine shows only the projects that machine has a checkout for, and reads none of that checkout's files. |
@@ -65,10 +65,30 @@ Python today:
   unauthenticated probe of a removed path answers 401, not 404.
 - A browser-testing cookie is confined. It may use only GET, HEAD and OPTIONS (plus
   GET `/api/auth/status` and POST `/api/auth/logout`), so it cannot upload, write or
-  delete. JSON-body `project_id`/`projectId` and session selectors must match its
-  bound project and session at every nesting depth. For `/api/projects/{x}` the path
-  segment `x` joins its project selectors, except `init`. A mismatched
-  `x-gobby-session-id` answers 403 `Browser session mismatch`.
+  delete.
+- Project selectors: the query `project_id`/`projectId` and the headers
+  `x-gobby-project-id` and `x-gobby-caller-project-id` must equal the cookie's bound
+  project, or the request answers 403 `Browser project mismatch`. For
+  `/api/projects/{x}` the path segment `x` joins them, except `init` and `register`
+  (`src/gobby/servers/middleware/auth.py:120-129`, `:150-151`). `register` is not a
+  route: `/api/projects/register` reaches the `{project_id}` routes with `register` as
+  the id, unchecked against the bound project.
+- A mismatched `x-gobby-session-id` header answers 403 `Browser session mismatch`
+  (`auth.py:130-134`).
+- JSON bodies differ by transport.
+  - HTTP (`auth.py:135-149`): a non-empty body must be a JSON object with a JSON
+    media type, or the request answers 403 `Browser body refused`. Its `project_id`
+    and `projectId` keys must match the bound project at every nesting depth. Body
+    session selectors are not checked, because the middleware calls
+    `browser_selectors_match` with the project only.
+  - Websocket (`src/gobby/servers/websocket/server.py:500-510`): a message must be one
+    of the browser message types, and its `project_id`/`projectId` and
+    `session_id`/`sessionId`/`conversation_id` keys must match the bound project and
+    session at every nesting depth, or it answers `Browser message refused`.
+  - Declared divergence: the HTTP body session-selector gap is recorded as Python
+    answers it and carries no waiver id. The native port (PROJ-2, with the shared
+    cookie verifier #24967) decides whether a native HTTP handler checks body session
+    selectors as the websocket does.
 - An ordinary sign-in cookie keeps the per-route permissions of its user.
 - Recorded cases use the anonymous credential (`none`) or the harness operator key.
   No browser-cookie case is recorded for these families.
@@ -88,7 +108,7 @@ verifiers are installed, cookie traffic stays proxied to Python.
 | A checkout file (`POST /api/files/write`) | The daemon whose machine owns the checkout, on its own disk | Local only. `.git` targets answer 403, the parent must exist, and the body is written as UTF-8. |
 | A node's checkout registration | The node, through its machine-bound key | `POST /api/nodes/checkouts`: the hub derives `machine_id` from the verified key, refuses a local-machine caller with 403 `machine_is_local`, and never opens the node's filesystem. This row is owned by the node endpoint chunk (D11). Its handler calls PROJ-2's native checkout service. |
 | Register or rebind a checkout through `/api/projects/{project_id}/checkouts...` | The hub, for its own machine only | A foreign `machine_id` answers 409 `MachineOwnershipMismatchError` before the root is validated. |
-| USER.md | The hub only | A node's PUT goes to the hub's route. The node creates no local profile copy. |
+| USER.md | The hub only | A node's own GET and PUT `/api/files/user-md` answer 409 `remote_target` (`hub_files_proxy.py:49-51`, `:68-77`). Only the node's session-start profile code reaches the hub's route, and it only reads (`profile.py:30-51`). The node creates no local profile copy. |
 | Chat attachments | The hub only | A node's upload and delete are relayed to the hub. |
 
 A node never writes another machine's checkout rows, and a hub never reads a node's
@@ -259,5 +279,19 @@ fixture manifests.
   native test of `POST /api/nodes/admission` is its readiness evidence
   (`docs/port/plan-drift.md`).
 - Plan 3.5's Python consumer edits are not built (D48).
+- Plan 4.6 (:1192-1199) has its leaf add four entries: two cross-store-recovery and
+  two metadata-refusal. The two cross-store-recovery entries land in CP-FINAL-CUT's
+  activation commit (D47), and D64 retires the two metadata-refusal entries, so the
+  cases are exact (the first two rows of the divergence table;
+  `docs/port/plan-drift.md:103`).
+- Plan S1 and 3.5 (:95-109, :655-671, :679) have the leaf add the six namespace
+  entries and prove them in the leaf. They land in CP-WAVE3-CUT's activation commit
+  (attachments) and POST-CLEAN's (USER.md), and PROJ-2's 3.5.4 validates a fixture
+  copy (`docs/port/plan-drift.md:104`).
+- Plan S1 (:105) has each owning leaf add its entries: 3.3 (:556), 4.2 (:761-762,
+  :771-772, :776), 4.3 (:818-833) and 4.4 (:863-864). The twelve file and attachment
+  entries in the divergence table land in CP-WAVE1-CUT's activation commit, and 3.4's
+  `projects.files-migrate.final-layout` (:592) in CP-PREDELETE-CUT's commit A. Leaf
+  proofs read a fixture copy (`docs/port/plan-drift.md:105`).
 - Plan 1.1.4 and 1.1.5 run over a fixture copy of the waiver manifest, not the shared
   manifest (map-v2.md:281, :402).
