@@ -619,6 +619,9 @@ async def _context(server: HTTPServer, request: Request) -> Response:
 
 async def _list(server: HTTPServer, request: Request) -> Response:
     payload = await _read_payload(request)
+    if not isinstance(payload.get("brief", True), bool):
+        raise _Refused(400, _INVALID_REQUEST)
+    # Python's list_tools has one form, already brief, so either value answers that dict.
     service = _service(server)
     listed = await service.list_tools(
         _str_field(payload, "server_name") or "gobby",

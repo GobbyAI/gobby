@@ -32,7 +32,6 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import gobby.runner_backend as runner_backend
-import gobby.servers.auth_service as auth_service
 from gobby.communications.models import ChannelConfig
 from gobby.config.app import DaemonConfig
 from gobby.hooks.hook_manager import HookManager
@@ -49,12 +48,12 @@ from gobby.mcp_proxy.wait_tools import (
     MCP_WRAPPER_PROTOCOL_VERSION_HEADER,
 )
 from gobby.servers.auth_service import AuthService
-from gobby.servers.browser_sessions import browser_route_allowed
 from gobby.servers.grant_auth import AuthDecision
 from gobby.servers.http import HTTPServer
 from gobby.servers.routes.mcp.endpoints import compat
 from gobby.servers.routes.mcp.endpoints.request_context import bind_request_principal
 from gobby.storage.agents import LocalAgentRunManager
+from gobby.storage.auth import AuthStore
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.pipelines import LocalPipelineExecutionManager
 from gobby.storage.projects import LocalProjectManager
@@ -655,8 +654,18 @@ def _authority(**fields: Any) -> dict[str, Any]:
     }
 
 
-async def _browser_cookie(world: World) -> str:
-    """A class-A browser cookie confined to the world's project, minted by its agent."""
+def _browser_cookie(world: World) -> str:
+    """A class-A browser cookie: the operator user's ordinary signed-in session."""
+    token, _expires = AuthStore(world.db).create_session(TEST_USER_ID)
+    return f"gobby_session={token}"
+
+
+async def _confined_cookie(world: World) -> str:
+    """A browser-testing cookie confined to the world's project, minted by its agent.
+
+    It is BrowserConfined, not class A: it has no outbound form, so gdaemon relays its
+    requests whole and never presents it to the compat endpoint.
+    """
     minted = await _asgi(world.app, "/api/auth/sign-in-link", headers=world.agent)
     assert minted.status == 200, minted.body
     link = urlsplit(minted.json()["url"])
@@ -791,7 +800,7 @@ _BAD_PROOFS: list[Any] = [
 ]
 
 
-@pytest.mark.parametrize("credential_kind", ["cookie", "bearer", "none"])
+@pytest.mark.parametrize("credential_kind", ["cookie", "confined-cookie", "bearer", "none"])
 @pytest.mark.parametrize(("proof", "peer"), _BAD_PROOFS)
 async def test_without_the_proof_every_request_answers_an_empty_404_reading_no_body(
     world: World,
@@ -801,7 +810,9 @@ async def test_without_the_proof_every_request_answers_an_empty_404_reading_no_b
 ) -> None:
     credential: dict[str, str | bytes] = {}
     if credential_kind == "cookie":
-        credential = {"cookie": await _browser_cookie(world)}
+        credential = {"cookie": _browser_cookie(world)}
+    elif credential_kind == "confined-cookie":
+        credential = {"cookie": await _confined_cookie(world)}
     elif credential_kind == "bearer":
         credential = dict(world.agent)
     body = _json({"surface": "rest", "arguments": {}, "body": {"project_id": world.project_id}})
@@ -859,16 +870,10 @@ async def test_a_chunked_body_within_the_bound_reaches_auth_and_the_endpoint_who
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(compat, "COMPAT_BODY_MAX_BYTES", 4_096)
-    cookie = await _browser_cookie(world)
-    # A browser session may POST no tool route, so its authority is widened to this one
-    # path here only, to reach the body checks AuthMiddleware runs behind it.
-    monkeypatch.setattr(
-        auth_service,
-        "browser_route_allowed",
-        lambda method, path: path == f"{PREFIX}/tools/context"
-        or browser_route_allowed(method, path),
-    )
-    headers: dict[str, str | bytes] = {"content-type": "application/json", "cookie": cookie}
+    headers: dict[str, str | bytes] = {
+        "content-type": "application/json",
+        "cookie": _browser_cookie(world),
+    }
     headers.update(PROOF)
 
     def chunked(project_id: str) -> list[bytes]:
@@ -883,14 +888,30 @@ async def test_a_chunked_body_within_the_bound_reaches_auth_and_the_endpoint_who
     assert matched.json()["project_id"] == world.project_id
     assert matched.json()["dispatch_project_id"] == world.project_id
 
-    mismatched = await _asgi(
+    # AuthMiddleware checks body selectors only for a confined cookie, so a class-A cookie's
+    # other project reaches the endpoint as it reaches Python's own routes.
+    other = await _asgi(
         world.app,
         f"{PREFIX}/tools/context",
         headers=headers,
         chunks=chunked(world.other_project_id),
     )
-    assert mismatched.status == 403
-    assert mismatched.json() == {"error": "Browser body refused"}
+    assert other.status == 200, other.body
+    assert other.json()["project_id"] == world.other_project_id
+
+    # A confined cookie may POST no route, so AuthMiddleware refuses it before its body
+    # checks, exactly as it refuses Python's own tool route.
+    confined = {"cookie": await _confined_cookie(world)}
+    refused = await _asgi(
+        world.app,
+        f"{PREFIX}/tools/context",
+        headers={**headers, **confined},
+        chunks=chunked(world.project_id),
+    )
+    python = await _python_route(world, _call(FIXTURE_SERVER, "echo", {"value": "x"}), confined)
+    assert python.status == 403
+    assert refused.status == 403
+    assert refused.json() == python.json()
 
 
 async def test_a_chunked_operator_body_within_the_bound_reaches_the_endpoint_whole(
@@ -1269,6 +1290,29 @@ async def test_list_and_schema_answer_pythons_dicts(world: World) -> None:
     assert schema.json() == json.loads(json.dumps(expected_schema))
 
 
+async def test_list_reads_brief_and_answers_pythons_one_list_form_for_either_value(
+    world: World,
+) -> None:
+    expected = await world.tools.tool_proxy.list_tools(FIXTURE_SERVER, project_id=world.project_id)
+    request = {"server_name": FIXTURE_SERVER, "project_id": world.project_id}
+
+    replies = [
+        await _compat(world, "tools/list", {**request, **extra}, world.operator)
+        for extra in ({"brief": True}, {"brief": False}, {})
+    ]
+    refused = [
+        await _compat(world, "tools/list", {**request, "brief": brief}, world.operator)
+        for brief in (None, "true", 1)
+    ]
+
+    for reply in replies:
+        assert reply.status == 200, reply.body
+        assert reply.json() == json.loads(json.dumps(expected))
+    for reply in refused:
+        assert reply.status == 400
+        assert reply.json() == {"error": "invalid request"}
+
+
 async def test_an_over_threshold_result_answers_inline_and_writes_no_tool_results_row(
     world: World,
 ) -> None:
@@ -1512,7 +1556,7 @@ async def test_an_authority_from_an_ordinary_caller_answers_400_with_no_handler_
         "agent": world.agent,
     }.get(credential_kind, {})
     if credential_kind == "browser":
-        credential = {"cookie": await _browser_cookie(world)}
+        credential = {"cookie": _browser_cookie(world)}
     payload = _call(
         FIXTURE_SERVER,
         "echo",
@@ -1523,15 +1567,8 @@ async def test_an_authority_from_an_ordinary_caller_answers_400_with_no_handler_
 
     reply = await _compat(world, "tools/call", payload, credential)
 
-    if credential_kind == "browser":
-        # A browser session may POST no tool route, so it is refused as Python refuses it.
-        python = await _python_route(world, payload, credential)
-        assert python.status == 403
-        assert reply.status == 403
-        assert reply.json() == python.json()
-    else:
-        assert reply.status == 400
-        assert reply.json() == {"error": "daemon_owned_not_allowed"}
+    assert reply.status == 400
+    assert reply.json() == {"error": "daemon_owned_not_allowed"}
     assert world.probes.echo == []
 
 
