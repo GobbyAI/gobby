@@ -236,9 +236,9 @@ def test_dataclass_string_target_resolves_lazily() -> None:
     assert spec.decode({"name": "lazy"}) == Strict(name="lazy", count=0)
 
 
-def test_op_table_empty_in_r0() -> None:
+def test_op_table_lists_only_allowlisted_ops() -> None:
     assert isinstance(ops.OPS, MappingProxyType)
-    assert len(ops.OPS) == 0
+    assert set(ops.OPS) == {"mcp_tool_policy"}
 
 
 def test_import_is_lazy() -> None:
