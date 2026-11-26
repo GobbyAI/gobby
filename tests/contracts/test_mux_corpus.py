@@ -6,12 +6,16 @@ connections, so what the daemon will launch is what is tested. The corpus checks
 committed mux family and first require its cases to exist, so none passes on an absent corpus.
 They cover the external MCP pool's ledger rows (the registry routes and tools, status, refresh,
 the bridge routes and the WS tool call), the pool over both transports, the lazy first connect and
-the open circuit breaker. Output repair has its own checks. The pilot's proxied gateway rows on
-its own fixture server stay the pilot's; this family names none of its servers.
+the open circuit breaker. The output repair checks come last: instances of the template repair is
+gated on, served by the stdio fixture and proved by a recorded server listing, each called under
+strict, repair and off with the drop and empty null policies, plus a fall-open and an error
+result that repair skips. The pilot's proxied gateway rows on its own fixture server stay the
+pilot's; this family names none of its servers.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import re
@@ -19,14 +23,17 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import anyio
 import pytest
+from mcp.types import CallToolResult
 
 from gobby.mcp_proxy.models import MCPServerConfig
+from gobby.mcp_proxy.services import output_repair
 from gobby.mcp_proxy.transports.http import HTTPTransportConnection
 from gobby.mcp_proxy.transports.stdio import StdioTransportConnection
 from tests.contracts import pilot_family
@@ -134,6 +141,23 @@ SCRIPT: dict[str, Any] = {
 SCRIPTED_SCHEMAS = {str(tool["name"]): tool["input_schema"] for tool in SCRIPT["tools"]}
 CALL_TIMEOUT_SECONDS = 30.0
 READY_CAP_SECONDS = 20.0
+# Output repair: the committed API spec document the repair instances name as their spec, the
+# output_validation choices of the gated template and the two null policies.
+REPAIR_SPEC = FIXTURE_DIR / "repair_spec.json"
+STRICT_MODE = "strict"
+OFF_MODE = "off"
+VALIDATION_MODES = (STRICT_MODE, output_repair.REPAIR_MODE, OFF_MODE)
+NULL_POLICIES = (output_repair.NULL_POLICY_DROP, output_repair.NULL_POLICY_EMPTY)
+# The deviation action each null policy reports for a null where the schema wants a value.
+NULL_ACTIONS = {
+    output_repair.NULL_POLICY_DROP: "dropped",
+    output_repair.NULL_POLICY_EMPTY: "replaced_with_empty",
+}
+LISTING_ROW = "HTTP GET /api/mcp/servers"
+REPAIR_CALL_ROWS = frozenset(
+    {"HTTP POST /api/mcp/tools/call", "HTTP POST /api/mcp/{server_name}/tools/{tool_name}"}
+)
+NAMED_CALL_PATH = re.compile(r"/api/mcp/(?P<server>[^/]+)/tools/(?P<tool>[^/]+)")
 
 
 def _load(path: Path) -> ModuleType:
@@ -561,3 +585,240 @@ def test_mux_bundled_name_scan() -> None:
     assert pilot_family.bundled_definition_names(), "no bundled definition name was found"
     findings = pilot_family.bundled_name_findings(cases, (FAMILY,))
     assert not findings, f"{FAMILY} files name bundled definitions: {findings}"
+
+
+@dataclass(frozen=True)
+class RepairInstance:
+    """A server of the gated template, as a recorded listing shows it."""
+
+    mode: str
+    policy: str
+    transport: str
+
+
+@dataclass(frozen=True)
+class RepairCall:
+    """A recorded tool call to a repair instance, with that instance's mode and null policy."""
+
+    case: str
+    tool: str
+    mode: str
+    policy: str
+    result: dict[str, Any]
+
+    @property
+    def is_error(self) -> bool:
+        return self.result.get("isError") is True
+
+
+def _repair_index() -> output_repair.ResponseSchemaIndex:
+    assert REPAIR_SPEC.is_file(), f"the repair instances' spec {REPAIR_SPEC.name} is not committed"
+    document = json.loads(REPAIR_SPEC.read_text(encoding="utf-8"))
+    assert isinstance(document, dict), f"{REPAIR_SPEC.name} is not a JSON object"
+    return output_repair.build_schema_index(document)
+
+
+def _repair_instances() -> dict[str, RepairInstance]:
+    """The servers of the gated template that a recorded server listing shows, by name."""
+    instances: dict[str, RepairInstance] = {}
+    for case in _cases():
+        body = _body(case)
+        if case.get("ledger_key") != LISTING_ROW or not isinstance(body, Mapping):
+            continue
+        for server in body.get("servers") or []:
+            if not isinstance(server, Mapping):
+                continue
+            values = server.get("template_values")
+            if server.get("template") != output_repair.OPENAPI_TEMPLATE:
+                continue
+            if not isinstance(values, Mapping):
+                continue
+            instances[str(server.get("name"))] = RepairInstance(
+                mode=str(values.get(output_repair.OUTPUT_VALIDATION_PARAM)),
+                policy=str(values.get(output_repair.NULL_POLICY_PARAM)),
+                transport=str(server.get("transport")),
+            )
+    return instances
+
+
+def _call_target(case: Mapping[str, Any]) -> tuple[str, str] | None:
+    request = case.get("request")
+    path = str(request.get("path", "")) if isinstance(request, Mapping) else ""
+    if hit := NAMED_CALL_PATH.fullmatch(path):
+        return hit["server"], hit["tool"]
+    body = pilot_family.request_body(case)
+    if isinstance(body, Mapping):
+        server, tool = body.get("server_name"), body.get("tool_name")
+        if isinstance(server, str) and isinstance(tool, str):
+            return server, tool
+    return None
+
+
+def _repair_calls() -> list[RepairCall]:
+    """Every recorded REST tool call to a repair instance that answers with a call result."""
+    instances = _repair_instances()
+    calls: list[RepairCall] = []
+    for case in _cases():
+        target = _call_target(case)
+        body = _body(case)
+        result = body.get("result") if isinstance(body, Mapping) else None
+        if case.get("ledger_key") not in REPAIR_CALL_ROWS or target is None:
+            continue
+        instance = instances.get(target[0])
+        if instance is None or not isinstance(result, Mapping):
+            continue
+        calls.append(
+            RepairCall(str(case["name"]), target[1], instance.mode, instance.policy, dict(result))
+        )
+    return calls
+
+
+def _json_text(text: Any) -> Any:
+    if not isinstance(text, str):
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _reported_deviations(result: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The schema deviations a recorded call result reports, structured or as a text item."""
+    structured = result.get("structuredContent")
+    holders = [structured] if isinstance(structured, Mapping) else []
+    for item in result.get("content") or []:
+        parsed = _json_text(item.get("text") if isinstance(item, Mapping) else None)
+        if isinstance(parsed, Mapping):
+            holders.append(parsed)
+    found: list[Mapping[str, Any]] = []
+    for holder in holders:
+        reported = holder.get(output_repair.DEVIATIONS_KEY)
+        if isinstance(reported, list):
+            found.extend(entry for entry in reported if isinstance(entry, Mapping))
+    return found
+
+
+def _offline_repair(
+    call: RepairCall, index: output_repair.ResponseSchemaIndex
+) -> list[dict[str, str]] | None:
+    """The deviations repair reports for the call's recorded result, or None when it raises."""
+    output = index.tools.get(call.tool)
+    if output is None:
+        return []
+    result = CallToolResult.model_validate(copy.deepcopy(call.result))
+    try:
+        _repaired, deviations = output_repair.repair_call_result(
+            result, output, index, null_policy=call.policy
+        )
+    except Exception:  # the raise is what the fall-open case needs repair to hit
+        return None
+    return deviations
+
+
+def _actions(deviations: list[dict[str, str]] | list[Mapping[str, Any]] | None) -> set[str]:
+    return {str(entry.get("action")) for entry in deviations or []}
+
+
+@pytest.mark.parametrize(
+    ("mode", "policy"), [(mode, policy) for mode in VALIDATION_MODES for policy in NULL_POLICIES]
+)
+def test_listing_records_each_gated_template_instance(mode: str, policy: str) -> None:
+    instances = _repair_instances()
+    named = sorted(
+        name
+        for name, instance in instances.items()
+        if (instance.mode, instance.policy) == (mode, policy) and instance.transport == "stdio"
+    )
+    assert named, (
+        f"no recorded {LISTING_ROW} case lists a stdio {output_repair.OPENAPI_TEMPLATE} instance "
+        f"with output_validation {mode} and null policy {policy}: {instances}"
+    )
+
+
+@pytest.mark.parametrize("policy", NULL_POLICIES)
+def test_repair_mode_records_its_null_policy_action(policy: str) -> None:
+    index = _repair_index()
+    action = NULL_ACTIONS[policy]
+    repaired = [
+        call.case
+        for call in _repair_calls()
+        if (call.mode, call.policy) == (output_repair.REPAIR_MODE, policy)
+        and not call.is_error
+        and call.tool in index.tools
+        and action in _actions(_reported_deviations(call.result))
+    ]
+    assert repaired, (
+        f"no {FAMILY} call to a repair-mode instance with null policy {policy} records a "
+        f"{action} deviation"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "policy"),
+    [(mode, policy) for mode in (STRICT_MODE, OFF_MODE) for policy in NULL_POLICIES],
+)
+def test_strict_and_off_pass_a_nonconforming_result_unchanged(mode: str, policy: str) -> None:
+    index = _repair_index()
+    action = NULL_ACTIONS[policy]
+    unchanged = [
+        call.case
+        for call in _repair_calls()
+        if (call.mode, call.policy) == (mode, policy)
+        and not call.is_error
+        and call.tool in index.tools
+        and not _reported_deviations(call.result)
+        and action in _actions(_offline_repair(call, index))
+    ]
+    assert unchanged, (
+        f"no {FAMILY} call to a {mode} instance with null policy {policy} records a result that "
+        f"repair would change with {action}, passed through with no deviations"
+    )
+
+
+def test_repair_falls_open_on_a_result_that_makes_repair_raise() -> None:
+    index = _repair_index()
+    fell_open = [
+        call.case
+        for call in _repair_calls()
+        if call.mode == output_repair.REPAIR_MODE
+        and not call.is_error
+        and call.tool in index.tools
+        and not _reported_deviations(call.result)
+        and _offline_repair(call, index) is None
+    ]
+    assert fell_open, (
+        f"no {FAMILY} call to a repair-mode instance records the unrepaired result of a tool whose "
+        f"spec schema makes repair raise"
+    )
+
+
+def test_repair_skips_an_error_result() -> None:
+    index = _repair_index()
+    skipped = [
+        call.case
+        for call in _repair_calls()
+        if call.mode == output_repair.REPAIR_MODE
+        and call.is_error
+        and call.tool in index.tools
+        and not _reported_deviations(call.result)
+        and _offline_repair(call, index)
+    ]
+    assert skipped, (
+        f"no {FAMILY} call to a repair-mode instance records an error result, nonconforming to its "
+        f"spec schema, left unrepaired"
+    )
+
+
+def test_family_file_declares_the_repair_instances_tools() -> None:
+    instances = _repair_instances()
+    assert instances, (
+        f"no recorded {LISTING_ROW} case lists an instance of the "
+        f"{output_repair.OPENAPI_TEMPLATE} template"
+    )
+    declared = {
+        str(entry.get("server"))
+        for block in (_family_policy().get("tools") or {}).values()
+        for entry in block
+    }
+    missing = sorted(set(instances) - declared)
+    assert not missing, f"the family file lists no tools of the repair instances {missing}"
