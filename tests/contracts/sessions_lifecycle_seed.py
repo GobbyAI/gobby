@@ -17,8 +17,9 @@ after every row exists, so a seeded parent cycle is possible. In ``terminal_cont
 ``gobby_terminal`` names a seeded terminal and ``parent_pid`` is a synthetic pid above any
 host's largest pid; the seed refuses any other value, so no row can name a real process.
 
-A case's ``processes`` (``pid`` and ``create_time``) are the live synthetic processes the
-recorded-process and foreground-ownership probes see while the case runs
+A case's ``processes`` (``pid`` and ``create_time``, optional ``name``, ``cmdline``,
+``environ`` and ``tty``) are the live synthetic processes the recorded-process and
+foreground-ownership probes and terminal binding see while the case runs
 (``synthetic_process_table``): a row whose ``parent_create_time`` differs from its process's
 ``create_time`` is a live pid with a mismatching identity, and a declared process holds its
 own terminal's foreground. Any other pid answers as no such process, and no real process is
@@ -33,7 +34,7 @@ import json
 import sys
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -139,8 +140,14 @@ def synthetic_pid(value: object) -> int:
 
 @dataclass
 class _SyntheticProcess:
+    """A declared process: every attribute the probes and terminal binding read of one."""
+
     pid: int
     started: float
+    process_name: str = ""
+    arguments: tuple[str, ...] = ()
+    environment: Mapping[str, str] = field(default_factory=dict)
+    tty: str | None = None
 
     def create_time(self) -> float:
         return self.started
@@ -148,14 +155,40 @@ class _SyntheticProcess:
     def parents(self) -> list[Any]:
         return []
 
+    def name(self) -> str:
+        return self.process_name
+
+    def cmdline(self) -> list[str]:
+        return list(self.arguments)
+
+    def environ(self) -> dict[str, str]:
+        return dict(self.environment)
+
+    def terminal(self) -> str | None:
+        return self.tty
+
+
+def _declared_process(entry: Mapping[str, Any]) -> _SyntheticProcess:
+    return _SyntheticProcess(
+        synthetic_pid(entry["pid"]),
+        float(entry["create_time"]),
+        str(entry.get("name", "")),
+        tuple(str(argument) for argument in entry.get("cmdline", [])),
+        {str(key): str(value) for key, value in entry.get("environ", {}).items()},
+        entry.get("tty"),
+    )
+
 
 # The modules that bind the foreground-ownership probes by name, imported before the probes are
 # replaced so that no module first binds a replacement that outlives the case.
 _PROBE_BINDERS = (
     "gobby.sessions.liveness_monitor",
-    "gobby.sessions.terminal_binding",
     "gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery",
 )
+# The modules that call ``psutil.Process`` through their own ``psutil`` name: the ownership
+# probes, and terminal binding, which also reads the probes as ``terminal_ownership``
+# attributes and so needs no rebinding of them.
+_PSUTIL_READERS = ("gobby.terminal_ownership", "gobby.sessions.terminal_binding")
 
 
 def _bindings(original: object) -> list[tuple[ModuleType, str]]:
@@ -171,26 +204,30 @@ def _bindings(original: object) -> list[tuple[ModuleType, str]]:
 
 @contextlib.contextmanager
 def synthetic_process_table(case: Mapping[str, Any]) -> Iterator[None]:
-    """Answer the recorded-process and foreground-ownership probes from ``processes`` only.
+    """Answer the process probes and terminal binding from ``processes`` only.
 
-    The recorded-process probe's ``psutil`` name is replaced by a view whose ``Process`` serves
-    each declared synthetic process and raises ``NoSuchProcess`` for every other pid. The
+    The ``psutil`` name of the recorded-process probe and of terminal binding is replaced by a
+    view whose ``Process`` serves each declared synthetic process and raises ``NoSuchProcess``
+    for every other pid. A declared process answers its optional ``name``, ``cmdline``,
+    ``environ`` and ``tty`` (default empty, so terminal binding finds no seat it can verify).
+    The ``ps`` foreground-group query is replaced in every loaded module that binds it. The
     foreground-ownership probe and the seat-left check bind ``psutil.Process``, ``os.getpgid``
-    and the ``ps`` foreground-group query as defaults, and callers pass them explicitly, so
-    each is replaced in every loaded module that binds it by one that ignores the factories it
-    is given. There a declared process is the foreground group of its own terminal (its group
-    is its pid), and every other pid is no such process, so a replay never inspects a real
-    process or runs ``ps``.
+    and that query as defaults, and callers pass them explicitly, so each is replaced in every
+    loaded module that binds it by one that ignores the factories it is given. There a
+    declared process is the foreground group of its own terminal (its group is its pid), and
+    every other pid is no such process, so a replay never inspects a real process or runs
+    ``ps``.
     """
     table = {
-        synthetic_pid(entry["pid"]): float(entry["create_time"])
-        for entry in case.get("processes", [])
+        declared.pid: declared
+        for declared in (_declared_process(entry) for entry in case.get("processes", []))
     }
 
     def process(pid: int) -> _SyntheticProcess:
         if pid not in table:
             raise psutil.NoSuchProcess(pid)
-        return _SyntheticProcess(pid, table[pid])
+        # A fresh object per call, as ``psutil.Process`` returns: callers may normalize ``pid``.
+        return replace(table[pid])
 
     def process_group(pid: int) -> int:
         if pid not in table:
@@ -199,6 +236,7 @@ def synthetic_process_table(case: Mapping[str, Any]) -> Iterator[None]:
 
     probe = terminal_ownership.inspect_foreground_ownership
     seat_left = terminal_ownership.recorded_seat_left
+    foreground_group = terminal_ownership.foreground_process_group
 
     def synthetic_inspect(
         session: object, **_factories: object
@@ -215,17 +253,21 @@ def synthetic_process_table(case: Mapping[str, Any]) -> Iterator[None]:
 
     view = SimpleNamespace(
         Process=process,
+        Error=psutil.Error,
         NoSuchProcess=psutil.NoSuchProcess,
         ZombieProcess=psutil.ZombieProcess,
         AccessDenied=psutil.AccessDenied,
     )
+    readers = [importlib.import_module(reader) for reader in _PSUTIL_READERS]
     for binder in _PROBE_BINDERS:
         importlib.import_module(binder)
     with contextlib.ExitStack() as stack:
-        stack.enter_context(mock.patch.object(terminal_ownership, "psutil", view))
+        for reader in readers:
+            stack.enter_context(mock.patch.object(reader, "psutil", view))
         for original, replacement in (
             (probe, synthetic_inspect),
             (seat_left, synthetic_seat_left),
+            (foreground_group, process_group),
         ):
             for module, name in _bindings(original):
                 stack.enter_context(mock.patch.object(module, name, replacement))

@@ -30,7 +30,7 @@ import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 from unittest import mock
 
 import psutil
@@ -38,9 +38,11 @@ import pytest
 
 import gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery as handoff_delivery
 import gobby.sessions.liveness_monitor as liveness_monitor
+import gobby.sessions.terminal_binding as terminal_binding
 import gobby.terminal_ownership as terminal_ownership
 from gobby.sessions.handoff_shutdown import HANDOFF_IN_FLIGHT_MINUTES
 from gobby.storage.sessions._constants import SESSION_REVIVAL_HORIZON_HOURS
+from gobby.storage.terminals import Terminal
 from scripts import parity_waivers
 from tests.contracts import sessions_lifecycle_corpus
 from tests.contracts.sessions_lifecycle_seed import synthetic_process_table
@@ -604,6 +606,67 @@ def test_synthetic_process_table_answers_the_foreground_probe_at_every_binding(
     }, f"foreground answers {answers} off the synthetic table"
     assert terminal_ownership.inspect_foreground_ownership is original, (
         "the foreground probe must be restored when the table closes"
+    )
+
+
+# A declared process with no optional fields.
+BARE_PID = MAX_HOST_PID + 103
+
+
+def _foreground_process(session: SimpleNamespace) -> Any:
+    """The process the ownership probe returns as OWNED, as terminal binding asks for it."""
+    inspection = terminal_ownership.inspect_foreground_ownership(
+        session,
+        process_factory=psutil.Process,
+        process_group_factory=os.getpgid,
+        foreground_group_factory=terminal_ownership.foreground_process_group,
+    )
+    assert inspection.state == terminal_ownership.OwnershipState.OWNED, (
+        f"declared seat {session.terminal_context} is not owned: {inspection}"
+    )
+    return inspection.process
+
+
+def test_synthetic_process_table_answers_terminal_binding() -> None:
+    original = terminal_ownership.foreground_process_group
+    seat = {
+        "pid": SEAT_PID,
+        "create_time": SEAT_STARTED,
+        "name": "synthetic-cli",
+        "cmdline": ["synthetic-cli", "--resume"],
+        "environ": {"GOBBY_TERMINAL_ID": "synthetic-terminal"},
+        "tty": "/dev/ttys-synthetic",
+    }
+    case = {"processes": [seat, {"pid": BARE_PID, "create_time": SEAT_STARTED}]}
+    shell = cast(Terminal, SimpleNamespace(process={"pgid": SEAT_PID}))
+    undeclared_shell = cast(Terminal, SimpleNamespace(process={"pgid": UNDECLARED_PID}))
+    with synthetic_process_table(case):
+        # Terminal binding reads the CLI it binds from the ownership probe, with real factories.
+        owned = _foreground_process(_seat(SEAT_PID, SEAT_STARTED))
+        bare = _foreground_process(_seat(BARE_PID, SEAT_STARTED))
+        answers = {
+            "foreground_group": terminal_ownership.foreground_process_group(SEAT_PID),
+            "identity": (owned.name(), owned.cmdline(), owned.create_time()),
+            "environ": owned.environ(),
+            "bare": (bare.name(), bare.cmdline(), bare.environ(), bare.terminal()),
+            "shared_tty": terminal_binding.cli_tty_refusal(SEAT_PID, shell),
+            "undeclared_shell": terminal_binding.cli_tty_refusal(SEAT_PID, undeclared_shell),
+        }
+        with pytest.raises(ProcessLookupError):
+            terminal_ownership.foreground_process_group(UNDECLARED_PID)
+    assert answers == {
+        "foreground_group": SEAT_PID,
+        "identity": ("synthetic-cli", ["synthetic-cli", "--resume"], SEAT_STARTED),
+        "environ": {"GOBBY_TERMINAL_ID": "synthetic-terminal"},
+        "bare": ("", [], {}, None),
+        "shared_tty": None,
+        "undeclared_shell": "tty inspection failed (NoSuchProcess)",
+    }, f"terminal binding answers {answers} off the synthetic table"
+    assert terminal_ownership.foreground_process_group is original, (
+        "the foreground-group query must be restored when the table closes"
+    )
+    assert vars(terminal_binding)["psutil"] is psutil, (
+        "terminal binding's psutil must be restored when the table closes"
     )
 
 
