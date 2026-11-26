@@ -122,10 +122,33 @@ pub type ReplyFuture = Pin<Box<dyn Future<Output = Result<Delivered, ExchangeErr
 
 type Outcome = Result<Delivered, ExchangeError>;
 
+/// Where one request's outcome goes.
+///
+/// Until the request begins, a dropped `Reply` answers [`ExchangeError::Closed`]: a request
+/// still queued when its driver task dies or is aborted sent no frame. Once it begins, the
+/// raw sender is held instead, and a sender dropped unanswered reads
+/// [`ExchangeError::Unknown`] at the client.
+struct Reply(Option<oneshot::Sender<Outcome>>);
+
+impl Reply {
+    /// The request begins: from here an unanswered drop is ambiguous.
+    fn begin(mut self) -> Option<oneshot::Sender<Outcome>> {
+        self.0.take()
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.0.take() {
+            let _ = reply.send(Err(ExchangeError::Closed));
+        }
+    }
+}
+
 /// One queued request and where its outcome goes.
 struct Item<C> {
     request: Request<C>,
-    reply: oneshot::Sender<Outcome>,
+    reply: Reply,
 }
 
 type SharedState = Arc<Mutex<ExchangeState>>;
@@ -136,6 +159,15 @@ fn read(state: &SharedState) -> ExchangeState {
 
 fn write(state: &SharedState, next: ExchangeState) {
     *state.lock().unwrap_or_else(PoisonError::into_inner) = next;
+}
+
+/// Marks the exchange retired. Returns whether this call did it, so the generation's one
+/// [`Retire`] is sent by whichever path retires it first.
+fn mark_retired(state: &SharedState) -> bool {
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let first = *state != ExchangeState::Retired;
+    *state = ExchangeState::Retired;
+    first
 }
 
 /// A cloneable handle to one generation's exchange.
@@ -161,6 +193,7 @@ impl<C: WorkerChannel + Send + 'static> ExchangeClient<C> {
             return Err(ExchangeError::Closed);
         }
         let (reply, outcome) = oneshot::channel();
+        let reply = Reply(Some(reply));
         match self.queue.try_send(Item { request, reply }) {
             // A reply sender dropped unanswered means the driver task died mid-request.
             Ok(()) => Ok(Box::pin(async move {
@@ -299,16 +332,20 @@ impl<C> Core<C> {
         write(&self.state, next);
         self.queue.close();
         while let Ok(item) = self.queue.try_recv() {
-            let _ = item.reply.send(Err(ExchangeError::Closed));
+            // An unbegun item's reply answers `Closed` as it drops.
+            drop(item);
         }
     }
 
     /// Ends the generation: admission closes and one [`Retire`] is sent.
     fn retire_generation(&mut self) -> ExchangeState {
+        let first = mark_retired(&self.state);
         self.close_admission(ExchangeState::Retired);
-        let _ = self.retire.send(Retire {
-            generation: self.generation,
-        });
+        if first {
+            let _ = self.retire.send(Retire {
+                generation: self.generation,
+            });
+        }
         ExchangeState::Retired
     }
 
@@ -393,6 +430,7 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
             core,
         } = self;
         let Item { request, reply } = item;
+        let reply = reply.begin()?;
         // The budget check and the frame's write share this instant, with no await between.
         let dispatched_at = Instant::now();
         let periodic = matches!(request, Request::Periodic(_));
@@ -543,12 +581,9 @@ impl ExchangeDriver {
     }
 
     /// Marks a driver task that died or was aborted retired, and sends its one [`Retire`]
-    /// unless the task already did.
+    /// unless the task already did. Requests still queued in it answer `Closed` as they drop.
     fn abandon(&self) -> ExchangeState {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if *state != ExchangeState::Retired {
-            *state = ExchangeState::Retired;
-            drop(state);
+        if mark_retired(&self.state) {
             let _ = self.retire.send(Retire {
                 generation: self.generation,
             });
@@ -558,10 +593,14 @@ impl ExchangeDriver {
 }
 
 impl Drop for ExchangeDriver {
-    /// A driver dropped without `drain` or `lease_lost` stops its task at once.
+    /// A driver dropped without `drain` or `lease_lost` aborts its task and retires the
+    /// generation: queued requests answer `Closed`, the in-flight one `Unknown`, and one
+    /// [`Retire`] goes to the supervisor best effort, so the worker is still replaced. A driver
+    /// that already ended through `drain` or `lease_lost` has no task left and sends nothing.
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
+            self.abandon();
         }
     }
 }

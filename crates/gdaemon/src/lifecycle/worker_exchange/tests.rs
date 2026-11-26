@@ -1317,3 +1317,200 @@ async fn lease_loss_retires_aborts_the_in_flight_request_and_joins_within_five_s
         "after lease loss the client answers Closed"
     );
 }
+
+/// How far one starving poll moves the paused clock.
+const STARVE_STEP: Duration = Duration::from_millis(100);
+/// The starving polls after which a lent sequence gives up and finishes, so a backstop that
+/// never fires fails an assertion instead of hanging the test.
+const STARVE_POLL_LIMIT: u32 = 10_000;
+
+/// A lent sequence that, once `armed`, keeps its driver task from ever seeing a control
+/// change. Each poll spends the task's whole cooperative budget, so the driver's select
+/// answers `Pending` on every other arm, and moves the paused clock on by [`STARVE_STEP`],
+/// since a task that never idles leaves the paused clock still. Before it is armed it waits
+/// for the control change that wakes the driver. It never finishes before
+/// [`STARVE_POLL_LIMIT`] polls.
+fn starve_the_driver(
+    armed: Arc<AtomicBool>,
+    polls: Arc<AtomicU32>,
+) -> impl std::future::Future<Output = Result<Value, WorkerCallError>> + Send {
+    std::future::poll_fn(move |cx| {
+        if !armed.load(Ordering::SeqCst) {
+            return std::task::Poll::Pending;
+        }
+        if polls.fetch_add(1, Ordering::SeqCst) >= STARVE_POLL_LIMIT {
+            return std::task::Poll::Ready(Ok(Value::Null));
+        }
+        for _ in 0..1_000 {
+            let mut spend = std::pin::pin!(tokio::task::consume_budget());
+            if spend.as_mut().poll(cx).is_pending() {
+                break;
+            }
+        }
+        let mut advance = std::pin::pin!(tokio::time::advance(STARVE_STEP));
+        let _ = advance.as_mut().poll(cx);
+        std::task::Poll::Pending
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_loss_aborts_an_unresponsive_task_and_answers_queued_requests_closed() {
+    let worker = FakeWorker::new(GENERATION);
+    let mut rig = rig(&worker);
+    let armed = Arc::new(AtomicBool::new(false));
+    let polls = Arc::new(AtomicU32::new(0));
+    let starving = (Arc::clone(&armed), Arc::clone(&polls));
+    let sequence = lend(move |_: &mut FakeWorker, _: &mut WorkerSession| {
+        Box::pin(starve_the_driver(starving.0, starving.1)) as LendFuture<'_>
+    });
+    let in_flight = spawn_reply(accept(&rig.client, Request::Lend(sequence), "the lend"));
+    run_ready().await;
+    let queued = [
+        spawn_reply(accept(
+            &rig.client,
+            start("7:alpha:1", None),
+            "a queued start",
+        )),
+        spawn_reply(accept(&rig.client, invoke(PROBE_OP), "a queued invoke")),
+    ];
+    run_ready().await;
+    armed.store(true, Ordering::SeqCst);
+
+    let lost_at = Instant::now();
+    let state = timeout(SETTLE, rig.driver.lease_lost())
+        .await
+        .expect("lease loss ends");
+    let waited = Instant::now() - lost_at;
+    assert!(
+        polls.load(Ordering::SeqCst) < STARVE_POLL_LIMIT,
+        "the lent sequence was cut before it gave up"
+    );
+    assert!(
+        waited >= LEASE_LOSS_BOUND,
+        "the unresponsive task is aborted only once the lease-loss bound passes: {waited:?}"
+    );
+    assert_eq!(state, ExchangeState::Retired, "an aborted task is retired");
+    let (outcome, _) = settled(in_flight).await;
+    assert_eq!(
+        outcome.err(),
+        Some(ExchangeError::Unknown),
+        "the request aborted in flight is Unknown"
+    );
+    for reply in queued {
+        let (outcome, _) = settled(reply).await;
+        assert_eq!(
+            outcome.err(),
+            Some(ExchangeError::Closed),
+            "a request queued in an aborted task never began, so it is Closed"
+        );
+    }
+    assert!(worker.frames().is_empty(), "nothing queued is written");
+    assert_eq!(worker.effects(), 0, "neither queued request had an effect");
+    assert_eq!(retires(&mut rig.retires), [retire(GENERATION)]);
+    assert!(closed(&rig.client), "the aborted exchange answers Closed");
+}
+
+/// A lent sequence that waits for `fired`, then panics and takes its driver task with it.
+async fn die_when_fired(
+    fired: tokio::sync::oneshot::Receiver<()>,
+) -> Result<Value, WorkerCallError> {
+    let _ = fired.await;
+    panic!("the lent sequence dies");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_driver_task_that_dies_answers_queued_requests_closed_and_retires_once() {
+    let worker = FakeWorker::new(GENERATION);
+    let mut rig = rig(&worker);
+    let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+    let sequence = lend(move |_: &mut FakeWorker, _: &mut WorkerSession| {
+        Box::pin(die_when_fired(fired)) as LendFuture<'_>
+    });
+    let in_flight = spawn_reply(accept(&rig.client, Request::Lend(sequence), "the lend"));
+    run_ready().await;
+    let queued = [
+        spawn_reply(accept(
+            &rig.client,
+            start("7:alpha:1", None),
+            "a queued start",
+        )),
+        spawn_reply(accept(&rig.client, invoke(PROBE_OP), "a queued invoke")),
+    ];
+    let _ = fire.send(());
+    run_ready().await;
+
+    let state = timeout(SETTLE, rig.driver.lease_lost())
+        .await
+        .expect("lease loss ends");
+    assert_eq!(state, ExchangeState::Retired, "a dead task is retired");
+    let (outcome, _) = settled(in_flight).await;
+    assert_eq!(
+        outcome.err(),
+        Some(ExchangeError::Unknown),
+        "the request that died in flight is Unknown"
+    );
+    for reply in queued {
+        let (outcome, _) = settled(reply).await;
+        assert_eq!(
+            outcome.err(),
+            Some(ExchangeError::Closed),
+            "a request queued in a dead task never began, so it is Closed"
+        );
+    }
+    assert!(worker.frames().is_empty(), "nothing queued is written");
+    assert_eq!(worker.effects(), 0, "neither queued request had an effect");
+    assert_eq!(retires(&mut rig.retires), [retire(GENERATION)]);
+    assert!(closed(&rig.client), "the dead exchange answers Closed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_live_driver_retires_the_generation_once() {
+    let worker = FakeWorker::new(GENERATION);
+    worker.script(PROBE_OP, &[Answer::Wedged]);
+    let Rig {
+        driver,
+        client,
+        retires: mut retire_requests,
+    } = rig(&worker);
+    let in_flight = spawn_reply(accept(&client, invoke(PROBE_OP), "the in-flight invoke"));
+    assert!(began(&worker, 1).await, "the invoke is in flight");
+    let queued = [
+        spawn_reply(accept(&client, start("7:alpha:1", None), "a queued start")),
+        spawn_reply(accept(&client, invoke(PROBE_OP), "a queued invoke")),
+    ];
+
+    drop(driver);
+    assert!(closed(&client), "a dropped driver admits nothing more");
+    let (outcome, _) = settled(in_flight).await;
+    assert_eq!(
+        outcome.err(),
+        Some(ExchangeError::Unknown),
+        "the aborted in-flight request is Unknown"
+    );
+    for reply in queued {
+        let (outcome, _) = settled(reply).await;
+        assert_eq!(outcome.err(), Some(ExchangeError::Closed));
+    }
+    assert!(worker.dropped(), "the in-flight exchange is aborted");
+    assert_eq!(worker.ops(), [PROBE_OP], "nothing queued is written");
+    assert_eq!(
+        retires(&mut retire_requests),
+        [retire(GENERATION)],
+        "the supervisor is asked to replace the worker exactly once"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_drained_driver_sends_no_retire() {
+    let worker = FakeWorker::new(GENERATION);
+    let mut rig = rig(&worker);
+    let state = timeout(SETTLE, rig.driver.drain())
+        .await
+        .expect("the drain ends");
+    assert_eq!(state, ExchangeState::Closed);
+    run_ready().await;
+    assert!(
+        retires(&mut rig.retires).is_empty(),
+        "a drained driver's drop retires nothing"
+    );
+}

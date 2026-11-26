@@ -32,6 +32,9 @@ Reply = dict[str, object]
 
 TIMED_OUT = "segment exceeded its iteration deadline"
 
+# An attempt's generation and seq are the driver's u64 values: at most 20 decimal digits.
+MAX_DECIMAL_DIGITS = 20
+
 
 @dataclass(frozen=True, slots=True)
 class StepContext:
@@ -110,7 +113,10 @@ class _Group:
 
 
 def _decimal(text: str) -> int | None:
-    """``text`` as a canonical ASCII decimal: no sign, no leading zero, no other digit set."""
+    """``text`` as a canonical ASCII decimal: no sign, no leading zero, no other digit set,
+    and at most ``MAX_DECIMAL_DIGITS`` digits, so ``int`` never meets its digit limit."""
+    if len(text) > MAX_DECIMAL_DIGITS:
+        return None
     if not text.isascii() or not text.isdigit() or (len(text) > 1 and text[0] == "0"):
         return None
     return int(text)

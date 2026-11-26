@@ -22,6 +22,8 @@ use crate::periodic::{AdmissionDeps, DriverHandle, Registry, start};
 
 const SECOND: Duration = Duration::from_secs(1);
 const REAL_LIMIT: Duration = Duration::from_secs(5);
+/// A synthetic database URL the launcher pins; nothing connects to it.
+const DAEMON_DATABASE_URL: &str = "postgresql://sweep-test@127.0.0.1:1/sweep_test";
 
 /// A stand-in sweep that appends its pid to `pids` and then runs `tail`.
 fn stand_in(pids: &Path, tail: &str) -> SweepLauncher {
@@ -31,6 +33,7 @@ fn stand_in(pids: &Path, tail: &str) -> SweepLauncher {
             OsString::from("-c"),
             OsString::from(format!("echo $$ >> '{}'; {tail}", pids.display())),
         ],
+        database_url: DAEMON_DATABASE_URL.to_owned(),
     }
 }
 
@@ -124,7 +127,7 @@ fn sweep_program_is_current_exe_with_the_sweep_argv() {
         "the sweep CLI with Python's 24 h retention"
     );
 
-    let launcher = SweepLauncher::production().ok();
+    let launcher = SweepLauncher::production(DAEMON_DATABASE_URL).ok();
     let command = launcher.as_ref().map(SweepLauncher::command);
     let std_command = command.as_ref().map(tokio::process::Command::as_std);
     assert_eq!(
@@ -136,6 +139,34 @@ fn sweep_program_is_current_exe_with_the_sweep_argv() {
         std_command.map(|command| command.get_args().map(OsString::from).collect::<Vec<_>>()),
         Some(argv.to_vec()),
         "the child command carries the sweep argv"
+    );
+}
+
+#[test]
+fn sweep_child_is_pinned_to_the_daemon_database_url_and_drops_the_identity_override() {
+    let launcher = SweepLauncher::production(DAEMON_DATABASE_URL).ok();
+    let command = launcher.as_ref().map(SweepLauncher::command);
+    let envs: Vec<(OsString, Option<OsString>)> = command
+        .as_ref()
+        .map(|command| {
+            command
+                .as_std()
+                .get_envs()
+                .map(|(key, value)| (key.to_owned(), value.map(OsString::from)))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        envs.contains(&(
+            OsString::from(DATABASE_URL_ENV),
+            Some(OsString::from(DAEMON_DATABASE_URL))
+        )),
+        "the child gets the daemon's own database URL, as Python's caller pins it: {:?}",
+        envs.iter().map(|(key, _)| key).collect::<Vec<_>>()
+    );
+    assert!(
+        envs.contains(&(OsString::from(EXPECTED_SCHEMA_IDENTITY_ENV), None)),
+        "the expected-identity override is removed, as Python's caller removes it"
     );
 }
 
@@ -152,7 +183,7 @@ fn native_steps_list_the_sweep_once_with_no_family_gate() {
     );
     let built = NATIVE_STEPS
         .first()
-        .map(|entry| (entry.construct)().is_ok());
+        .map(|entry| (entry.construct)(DAEMON_DATABASE_URL).is_ok());
     assert_eq!(built, Some(true), "the production sweep step builds");
 }
 
