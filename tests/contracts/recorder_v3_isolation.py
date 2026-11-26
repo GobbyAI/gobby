@@ -77,6 +77,15 @@ class ProviderEdgeMissingError(RuntimeError):
     """A recording or a recorder daemon was asked to start without a provider edge."""
 
 
+def require_provider_edge(edge: object, what: str) -> None:
+    """Refuse ``what`` when it was given no provider edge; no default edge is made up.
+
+    A daemon without an edge would send its outbound HTTPS to the public internet.
+    """
+    if edge is None:
+        raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
+
+
 class RoleProvenanceError(RuntimeError):
     """The run database names a role that the schema's own role builders could not produce."""
 
@@ -364,9 +373,12 @@ def isolated_recorder_daemon(
     """A recorder daemon on ``run`` with its home under ``run_root``, started by the launcher.
 
     ``audit_root`` aims the daemon's write audit; by default it watches the real ``~/.gobby``.
+    ``edge`` is the provider edge the daemon's outbound HTTPS goes through; without one the
+    daemon is refused before it starts.
     """
     from tests.contracts.recorder_daemon_v3 import isolated_daemon
 
+    require_provider_edge(edge, "a recorder daemon")
     with isolated_daemon(
         run.url,
         run.base_url,

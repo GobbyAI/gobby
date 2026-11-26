@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -427,7 +428,8 @@ def record_family(
     """Record every template of one family, group by group, in manifest or reverse order.
 
     With ``cases`` only the named cases are recorded, and no daemon starts for a group none of
-    whose cases is named. ``edge`` is the provider edge the group daemons route through.
+    whose cases is named. ``edge`` is the provider edge the group daemons route through; a
+    recording without one is refused before any run database or daemon starts.
 
     The roles each case newly records in the run database must match the role issuer block.
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
@@ -435,6 +437,7 @@ def record_family(
     """
     from tests.contracts import pilot_policy, recorder_v3, recorder_v3_isolation
 
+    recorder_v3_isolation.require_provider_edge(edge, "a family recording")
     hooks = hooks or RecordHooks()
     policy = pilot_policy.load_policy()
     manifest = json.loads((corpus_dir / "manifest.json").read_text())
@@ -636,6 +639,24 @@ class GroupDaemon:
         self._stack.close()
 
 
+def start_edge(root: Path) -> FakeEdge:
+    """A started provider edge whose test authority lives under ``root``."""
+    root.mkdir(parents=True, exist_ok=True)
+    edge = FakeEdge(root)
+    edge.start()
+    return edge
+
+
+@contextmanager
+def provider_edge(root: Path) -> Iterator[FakeEdge]:
+    """A provider edge started under ``root`` for the scope and stopped at its end."""
+    edge = start_edge(root)
+    try:
+        yield edge
+    finally:
+        edge.stop()
+
+
 class ReplayGroups:
     """A module-scoped cache of group daemons for one replay target.
 
@@ -652,11 +673,7 @@ class ReplayGroups:
 
     def _started_edge(self) -> FakeEdge:
         if self._edge is None:
-            root = self.scratch / "edge"
-            root.mkdir(parents=True, exist_ok=True)
-            edge = FakeEdge(root)
-            edge.start()
-            self._edge = edge
+            self._edge = start_edge(self.scratch / "edge")
         return self._edge
 
     def daemon_for(self, case: Mapping[str, Any]) -> CaseDaemon:

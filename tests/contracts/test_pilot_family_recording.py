@@ -51,22 +51,35 @@ def shared_corpus(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="module")
+def shared_edge(tmp_path_factory: pytest.TempPathFactory) -> Iterator[pilot_replay.FakeEdge]:
+    """One started provider edge for both recording orders, stopped after the module."""
+    with pilot_replay.provider_edge(tmp_path_factory.mktemp("edge")) as edge:
+        yield edge
+
+
+@pytest.fixture(scope="module")
 def forward_recording(
-    shared_corpus: Path, tmp_path_factory: pytest.TempPathFactory
+    shared_corpus: Path,
+    shared_edge: pilot_replay.FakeEdge,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> pilot_replay.FamilyRecording:
     """The shared family recorded in manifest order, on a daemon of its own."""
     scratch = tmp_path_factory.mktemp("forward")
-    return pilot_replay.record_family(FAMILY, corpus_dir=shared_corpus, scratch=scratch)
+    return pilot_replay.record_family(
+        FAMILY, corpus_dir=shared_corpus, scratch=scratch, edge=shared_edge
+    )
 
 
 @pytest.fixture(scope="module")
 def reverse_recording(
-    shared_corpus: Path, tmp_path_factory: pytest.TempPathFactory
+    shared_corpus: Path,
+    shared_edge: pilot_replay.FakeEdge,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> pilot_replay.FamilyRecording:
     """The shared family recorded in reverse order, on a daemon of its own."""
     scratch = tmp_path_factory.mktemp("reverse")
     return pilot_replay.record_family(
-        FAMILY, corpus_dir=shared_corpus, scratch=scratch, reverse=True
+        FAMILY, corpus_dir=shared_corpus, scratch=scratch, reverse=True, edge=shared_edge
     )
 
 
@@ -108,7 +121,7 @@ def test_family_flags_drive_the_shared_family_recorder(
         scratch: Path,
         reverse: bool,
         cases: Sequence[str] | None,
-        edge: object = None,
+        edge: object,
     ) -> Any:
         assert cases is None, "a run without --cases named cases"
         calls.append((family, out, corpus_dir, reverse))
@@ -146,7 +159,13 @@ def test_family_writes_go_through_the_writer_with_the_group_registry(
     monkeypatch.setattr(pilot_replay, "record_family", fake)
     out = tmp_path / "out"
     with pytest.raises(pilot_writer.WriteRefusedError, match="registered probe_token"):
-        pilot_replay.record_family_to(FAMILY, out=out, corpus_dir=tmp_path, scratch=tmp_path)
+        pilot_replay.record_family_to(
+            FAMILY,
+            out=out,
+            corpus_dir=tmp_path,
+            scratch=tmp_path,
+            edge=pilot_replay.FakeEdge(tmp_path / "edge"),
+        )
     written = json.loads((out / "pilot_probe_clean.json").read_text())
     assert written == cases[0], "a clean case is not written as recorded"
     assert not (out / "pilot_probe_leaky.json").exists(), (
@@ -179,9 +198,14 @@ def test_group_key_and_group_daemons(tmp_path: Path) -> None:
     def remember(case: RecordedCase, daemon: RecorderDaemon) -> None:
         pids[case.name] = case.daemon_pid
 
-    pilot_replay.record_family(
-        FAMILY, corpus_dir=corpus, scratch=tmp_path / "s", hooks=RecordHooks(on_case=remember)
-    )
+    with pilot_replay.provider_edge(tmp_path / "edge") as edge:
+        pilot_replay.record_family(
+            FAMILY,
+            corpus_dir=corpus,
+            scratch=tmp_path / "s",
+            hooks=RecordHooks(on_case=remember),
+            edge=edge,
+        )
     assert pids["pilot_probe_g1"] == pids["pilot_probe_g2"], "a group's cases use two daemons"
     assert pids["pilot_probe_main"] != pids["pilot_probe_g1"], "the group shares the main daemon"
 
@@ -217,7 +241,7 @@ def _fake_family_run(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
     @contextmanager
     def fake_daemon(
-        run: object, *, run_root: Path, startup: object = None, edge: object = None
+        run: object, *, run_root: Path, startup: object = None, edge: object
     ) -> Iterator[Any]:
         yield _NoDaemon()
 
@@ -259,6 +283,7 @@ def test_family_recorder_passes_the_after_pass_block_and_secret_fields(
         corpus_dir=_probe_corpus(tmp_path / "corpus", SHARED),
         scratch=tmp_path / "scratch",
         real_home=tmp_path / "home",
+        edge=pilot_replay.FakeEdge(tmp_path / "edge"),
     )
     assert len(calls) == len(SHARED), f"{len(calls)} cases recorded of {len(SHARED)}"
     observations = [call.get("after_pass_observation") for call in calls]

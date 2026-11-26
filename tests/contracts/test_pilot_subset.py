@@ -123,7 +123,7 @@ def _fake_group_run(
 
     @contextmanager
     def fake_daemon(
-        run: object, *, run_root: Path, startup: object = None, edge: object = None
+        run: object, *, run_root: Path, startup: object = None, edge: object
     ) -> Iterator[Any]:
         started.append(run_root.name)
         yield _FakeDaemon()
@@ -163,6 +163,7 @@ def test_family_recorder_starts_only_the_named_cases_groups(
         scratch=tmp_path / "scratch",
         real_home=tmp_path / "home",
         cases=[THIRD, FIRST],
+        edge=pilot_replay.FakeEdge(tmp_path / "edge"),
     )
     assert len(started) == 1, f"{len(started)} group daemons started for one named group"
     assert recorded == [FIRST, THIRD], "the recorder ran cases that were not named"
@@ -182,6 +183,7 @@ def test_family_recorder_records_a_reversed_subset_in_reverse(
         real_home=tmp_path / "home",
         cases=[FIRST, FOURTH, THIRD],
         reverse=True,
+        edge=pilot_replay.FakeEdge(tmp_path / "edge"),
     )
     assert recorded == [FOURTH, THIRD, FIRST], "the reverse subset was not recorded in reverse"
     assert [case.name for case in result.cases] == [FIRST, THIRD, FOURTH], (
@@ -206,6 +208,7 @@ def test_family_writer_forwards_the_named_cases(
         scratch=tmp_path / "scratch",
         reverse=True,
         cases=[SECOND],
+        edge=pilot_replay.FakeEdge(tmp_path / "edge"),
     )
     assert [(call["family"], call["cases"], call["reverse"]) for call in calls] == [
         (FAMILY, [SECOND], True)

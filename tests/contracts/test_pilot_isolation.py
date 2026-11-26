@@ -245,9 +245,13 @@ def test_recording_writes_nothing_under_real_gobby_home(tmp_path: Path) -> None:
     assert _e2e_listing(fake_home) != listed, "the listing misses a write in the e2e subtree"
     assert audit is not None and not audit.writes, "the audit records the exempt subtree"
     before = _e2e_listing(REAL_HOME)
-    recording = pilot_replay.record_family(
-        FAMILY, corpus_dir=_probe_corpus(tmp_path / "corpus"), scratch=tmp_path / "scratch"
-    )
+    with pilot_replay.provider_edge(tmp_path / "edge") as edge:
+        recording = pilot_replay.record_family(
+            FAMILY,
+            corpus_dir=_probe_corpus(tmp_path / "corpus"),
+            scratch=tmp_path / "scratch",
+            edge=edge,
+        )
     assert [case.name for case in recording.cases] == ["pilot_probe_status"], "nothing recorded"
     assert recording.in_process_writes == (), "the recorder wrote under the real .gobby"
     assert recording.daemon_writes == (), "the daemon wrote under the real .gobby"
@@ -545,12 +549,14 @@ def test_recording_leaves_os_environ_unchanged_and_sibling_clean(tmp_path: Path)
         )
         seen.append((json.loads(result.stdout), daemon))
 
-    recording = pilot_replay.record_family(
-        FAMILY,
-        corpus_dir=_probe_corpus(tmp_path / "corpus"),
-        scratch=tmp_path / "scratch",
-        hooks=RecordHooks(on_case=spawn_sibling),
-    )
+    with pilot_replay.provider_edge(tmp_path / "edge") as provider:
+        recording = pilot_replay.record_family(
+            FAMILY,
+            corpus_dir=_probe_corpus(tmp_path / "corpus"),
+            scratch=tmp_path / "scratch",
+            hooks=RecordHooks(on_case=spawn_sibling),
+            edge=provider,
+        )
     assert recording.cases and seen, "no case was recorded with a sibling spawned"
     assert _differing(dict(os.environ), before) == [], "the recording changed this environment"
     for sibling, daemon in seen:
@@ -578,9 +584,10 @@ def test_launcher_backend_runs_readiness_bootstrap_with_live_audit(tmp_path: Pat
     run_root = tmp_path / "run"
     home = run_root / ".gobby-home"
     with (
+        pilot_replay.provider_edge(tmp_path / "edge") as edge,
         recorder_v3.open_run_database() as run,
         recorder_v3_isolation.isolated_recorder_daemon(
-            run, run_root=run_root, audit_root=home
+            run, run_root=run_root, audit_root=home, edge=edge
         ) as daemon,
     ):
         assert daemon is not None and daemon.home == home, "the launcher started no daemon"
@@ -760,16 +767,21 @@ def test_role_issuer_scope_reads_only_names_recorded_inside_it() -> None:
 def test_recording_fails_when_a_listed_issuer_issues_no_role(tmp_path: Path) -> None:
     # A status probe under a name the policy's block lists as an issuer issues no role.
     listed = pilot_policy.load_policy()["role_issuers"]["gobby_ix_"][0]
-    with pytest.raises(recorder_v3_isolation.RoleIssuerError) as failure:
-        pilot_replay.record_family(
+    with pilot_replay.provider_edge(tmp_path / "edge") as edge:
+        with pytest.raises(recorder_v3_isolation.RoleIssuerError) as failure:
+            pilot_replay.record_family(
+                FAMILY,
+                corpus_dir=_probe_corpus(tmp_path / "corpus", names=(listed,)),
+                scratch=tmp_path / "scratch",
+                edge=edge,
+            )
+        assert listed in str(failure.value), "the refusal does not name the case"
+        recording = pilot_replay.record_family(
             FAMILY,
-            corpus_dir=_probe_corpus(tmp_path / "corpus", names=(listed,)),
-            scratch=tmp_path / "scratch",
+            corpus_dir=_probe_corpus(tmp_path / "again"),
+            scratch=tmp_path / "scratch-2",
+            edge=edge,
         )
-    assert listed in str(failure.value), "the refusal does not name the case"
-    recording = pilot_replay.record_family(
-        FAMILY, corpus_dir=_probe_corpus(tmp_path / "again"), scratch=tmp_path / "scratch-2"
-    )
     assert [case.name for case in recording.cases] == ["pilot_probe_status"], "nothing recorded"
 
 
@@ -790,11 +802,13 @@ def test_launcher_passes_no_pipe_and_captures_hold_no_proof_shaped_value(tmp_pat
             text = registries[-1].redact(path.read_text(errors="replace"))
             hits.extend(pilot_scan.proof_shape_hits(text, file=path.name, allowed=()))
 
-    recording = pilot_replay.record_family(
-        FAMILY,
-        corpus_dir=_probe_corpus(tmp_path / "corpus"),
-        scratch=tmp_path / "scratch",
-        hooks=RecordHooks(on_started=lambda _d, reg: registries.append(reg), on_case=inspect),
-    )
+    with pilot_replay.provider_edge(tmp_path / "edge") as edge:
+        recording = pilot_replay.record_family(
+            FAMILY,
+            corpus_dir=_probe_corpus(tmp_path / "corpus"),
+            scratch=tmp_path / "scratch",
+            hooks=RecordHooks(on_started=lambda _d, reg: registries.append(reg), on_case=inspect),
+            edge=edge,
+        )
     assert recording.cases, "no synthetic case was served"
     assert hits == [], "a capture file holds an unregistered proof-shaped value"

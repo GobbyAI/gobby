@@ -767,7 +767,9 @@ def test_grant_file_leaves_are_registered_before_a_replay_compares(
     capture_grant_file(recording, home / GRANT_FILE, leaves=_leaves())
     committed = {**case, "response": recording.redact(case["response"])}
     _fake_run(monkeypatch, daemon, [])
-    group = pilot_replay.GroupDaemon(FAMILY, FAMILY, {"startup": {}}, tmp_path / "group")
+    group = pilot_replay.GroupDaemon(
+        FAMILY, FAMILY, {"startup": {}}, tmp_path / "group", edge=_Edge(tmp_path / "edge")
+    )
     refusal: str | None = None
     try:
         pilot_replay.replay_case(committed, daemon=group)
