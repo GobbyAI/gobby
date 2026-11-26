@@ -268,7 +268,6 @@ def test_a_removal_that_cannot_run_is_reported_as_the_named_failure(
     except RuntimeError as raised:
         refusal = str(raised)
     except (OSError, subprocess.TimeoutExpired) as raw:
-        refusal = None
-        assert False, f"the removal escaped as a raw {type(raw).__name__}"
+        raise AssertionError(f"the removal escaped as a raw {type(raw).__name__}") from raw
     assert refusal is not None, "a removal that could not run was not reported"
     assert container.name in refusal, f"the report does not name the container: {refusal}"
