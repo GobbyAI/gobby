@@ -27,6 +27,16 @@ struct ExactKeySpec {
     machine_export: bool,
     #[serde(default)]
     secrecy: Secrecy,
+    /// The registry default; a present `null` is `Some(Value::Null)`, an absent field `None`.
+    #[serde(default, deserialize_with = "present_value")]
+    default: Option<serde_json::Value>,
+}
+
+fn present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,9 +133,13 @@ pub fn is_secret_reference_key(key: &str) -> bool {
 }
 
 /// The contract's default value for the exact key `key`, or `None` when `key` is not an
-/// exact key of the contract.
-pub fn exact_key_default(_key: &str) -> Option<&'static serde_json::Value> {
-    None
+/// exact key of the contract (or the contract records no default for it).
+pub fn exact_key_default(key: &str) -> Option<&'static serde_json::Value> {
+    contract()
+        .exact_keys
+        .iter()
+        .find(|spec| spec.key == key)
+        .and_then(|spec| spec.default.as_ref())
 }
 
 pub fn runtime_contract_codec_vectors() -> &'static [CodecVector] {
