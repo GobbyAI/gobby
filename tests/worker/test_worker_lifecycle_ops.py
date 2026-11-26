@@ -494,6 +494,27 @@ async def test_start_proof_second_begin_waits_for_the_older_proof_to_join(
     assert probe.calls == 2
 
 
+async def test_start_proof_waits_for_a_running_proof_past_a_replacement_cancelled_unstarted(
+    owner: SimpleNamespace,
+    shutdown_request: _ShutdownRequest,
+    probe: _Probe,
+) -> None:
+    await _begin(owner)
+    await _until(probe.started.is_set, 1.0)
+    assert probe.started.is_set(), "the first proof never started"
+
+    # The second begin is replaced before its task takes a step.
+    await _begin(owner)
+    newest = await _begin(owner)
+    await _until(lambda: probe.calls > 1, OVERLAP_WINDOW_SECONDS)
+    assert probe.calls == 1, "the newest proof started while the first one still ran"
+
+    probe.release.set()
+
+    assert await _poll_until_settled(owner, newest) == {"done": True, "refusal": None}
+    assert probe.calls == 2
+
+
 # Managed activation admission: Python's own verifier and claims_may_activate, run in the worker.
 
 MACHINE_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
