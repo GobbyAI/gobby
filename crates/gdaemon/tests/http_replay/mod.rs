@@ -13,6 +13,9 @@
 
 mod adapters;
 mod backend;
+mod cited_fixture;
+#[cfg(test)]
+mod cited_fixture_tests;
 #[cfg(test)]
 mod cli_files_tests;
 #[cfg(test)]
