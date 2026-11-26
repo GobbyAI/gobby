@@ -1,6 +1,6 @@
 //! `gobby_core::tool_outcomes` replays Python's `src/gobby/hooks/tool_outcomes.py`.
 //!
-//! Three sources pin the port:
+//! These sources pin the port:
 //! - the vectors in `tests/contracts/rules/normalize_vectors.json` whose entry is a
 //!   function of the module (this test reads the file and never writes it);
 //! - [`PARITY_CASES`]: every case of `tests/hooks/test_tool_outcomes.py` plus the
@@ -10,12 +10,15 @@
 //!   under `python3 -I -B` and called with the case's `args` and `kwargs`;
 //! - [`DEBT_CASES`] and the deep-JSON test: the native answers where Python crashes or
 //!   answers differently (deep JSON, a null camelCase `isError`, Python's whitespace
-//!   set, exit codes outside i64, a non-string canonical provenance, and a non-finite
+//!   set, exit codes outside i64, a mapping canonical provenance, and a non-finite
 //!   number read as null);
 //! - [`PARSE_CASES`] and the nesting-depth test: JSON text Python's `json.loads` reads
 //!   and `serde_json` refuses. Bare `NaN`, `Infinity` and `-Infinity` and lone surrogate
 //!   escapes classify as Python does, look-alikes inside string literals stay intact,
-//!   and bracket-leading text `serde_json` refuses for its nesting depth fails closed.
+//!   and bracket-leading text `serde_json` refuses for its nesting depth fails closed;
+//! - [`SPELLING_CASES`]: Python's answers where its reading of a number or its `str()`
+//!   spelling decides the outcome. A float literal in JSON text is no exit code, and a
+//!   truthy scalar canonical provenance is spelled as Python's `str()` spells it.
 //!
 //! A case is `{name, fn, args, kwargs, expect}`, with `args` and `kwargs` in Python's
 //! call shape and `expect` in the `dataclasses.asdict` form of `ToolOutcome`.
@@ -130,14 +133,17 @@ const PARITY_CASES: &str = r#"[
 /// Integer text from -(2^63 + 1) down to -(2^63 + 1024) rounds to the `f64` -2^63 (the
 /// tie at -(2^63 + 1024), -9223372036854776832, rounds to even) and counts as out of
 /// range by that magnitude. -9223372036854776833 is the first integer below that rounding
-/// band and rounds to -(2^63 + 2048). Both band edges are pinned. A float
-/// literal of magnitude at least 2^63 (`1e21`, `9223372036854775808.0`,
+/// band and rounds to -(2^63 + 2048). Both band edges are pinned. In an already parsed
+/// value, a float of magnitude at least 2^63 (`1e21`, `9223372036854775808.0`,
 /// `-9223372036854775808.0`), which Python reads as a float and so as no exit code, also
-/// reads as an out-of-range exit code and fails, where Python succeeds. A float of smaller
-/// magnitude stays no exit code, as in Python.
+/// reads as an out-of-range exit code and fails, where Python succeeds: a parsed value
+/// keeps no raw text, and `1e21` and `-9223372036854775808.0` parse to the same kind of
+/// `f64` as integer text beyond u64 and in the rounding band. The same literals in JSON
+/// text are [`SPELLING_CASES`]. A float of smaller magnitude stays no exit code, as in
+/// Python.
 ///
-/// A `canonical_provenance` status whose `provenance` is truthy and not a string takes
-/// `<path>.status`, where Python writes `str()` of the value ("7", "{'a': 1}"). A
+/// A `canonical_provenance` status whose `provenance` is a mapping takes `<path>.status`,
+/// where Python writes `str()` of the value ("{'a': 1}"). A
 /// `non_finite_null` token reads as null, so `"error": NaN` is no error, where Python's
 /// float NaN is a present error and fails the wrapper as `raw_result.wrapped_failure`.
 ///
@@ -163,7 +169,6 @@ const DEBT_CASES: &str = r#"[
 {"name": "canonical_status_drops_an_out_of_range_exit_code", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "exit_code": 9223372036854775808}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
 {"name": "out_of_range_first_exit_code_alias_still_decides", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": {"exitCode": 1180591620717411303424, "exit_code": 0}}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.exitCode"}, "writes": {"tool_outcome": {"status": "failed", "provenance": "tool_output.exitCode"}}},
 {"name": "stored_out_of_range_exit_code_reads_as_none", "fn": "tool_outcome_from_data", "args": [{"tool_outcome": {"status": "failed", "exit_code": 9223372036854775808, "provenance": "p"}}], "kwargs": {}, "group": "exit_code_range", "expect": {"status": "failed", "exit_code": null, "provenance": "p"}},
-{"name": "canonical_status_with_an_integer_provenance_takes_the_path", "fn": "classify_raw_tool_result", "args": [{"status": "succeeded", "provenance": 7}], "kwargs": {}, "group": "canonical_provenance", "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.status"}},
 {"name": "canonical_status_with_a_mapping_provenance_takes_the_path", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": {"a": 1}}], "kwargs": {}, "group": "canonical_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
 {"name": "nan_error_in_a_wrapped_text_block_reads_as_no_error", "fn": "classify_raw_tool_result", "args": [{"isError": false, "content": [{"type": "text", "text": "{\"error\": NaN}"}]}], "kwargs": {}, "group": "non_finite_null", "expect": {"status": "succeeded", "exit_code": null, "provenance": "tool_output.isError"}}
 ]"#;
@@ -195,6 +200,47 @@ const PARSE_CASES: &str = r#"[
 {"name": "lone_low_surrogate_alone", "fn": "classify_raw_tool_result", "args": ["{\"status\": \"failed\", \"provenance\": \"\\uDC00\"}"], "kwargs": {}, "group": "lone_surrogate", "expect": {"status": "failed", "exit_code": null, "provenance": "\ufffd"}},
 {"name": "high_surrogate_before_a_surrogate_pair", "fn": "classify_raw_tool_result", "args": ["{\"status\": \"failed\", \"provenance\": \"\\ud800\\ud83d\\ude00\"}"], "kwargs": {}, "group": "lone_surrogate", "expect": {"status": "failed", "exit_code": null, "provenance": "\ufffd\ud83d\ude00"}},
 {"name": "escaped_backslash_then_a_lone_surrogate", "fn": "classify_raw_tool_result", "args": ["{\"status\": \"failed\", \"provenance\": \"\\\\\\ud800\"}"], "kwargs": {}, "group": "lone_surrogate", "expect": {"status": "failed", "exit_code": null, "provenance": "\\\ufffd"}}
+]"#;
+
+/// Python's answers where its reading of a number or its `str()` spelling decides the
+/// outcome, grouped by `group`; every `expect` is Python's.
+///
+/// A `float_exit_code` case holds its exit code as JSON text. Python's `json.loads` reads
+/// a number token with `.`, `e` or `E` as a float, and a float is no exit code however
+/// large, so the text below fails only on a flag beside it. The token's raw text is what
+/// tells such a float from integer text beyond i64, which still fails.
+///
+/// A `scalar_provenance` case is a canonical status whose `provenance` is a truthy
+/// integer, bool or float, which Python writes as `str()` of the value: decimal for an
+/// integer, `True` for a bool, and Python's float repr (shortest round trip, `1.0`,
+/// `1e+16`, `1e-05`). A float provenance in JSON text keeps its own value, so `1e21` and
+/// `9223372036854775808.0` spell as Python spells those floats.
+const SPELLING_CASES: &str = r#"[
+{"name": "float_literal_1e21_in_text_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"exit_code\": 1e21}"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "upper_case_exponent_literal_in_text_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"exit_code\": 1E21}"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "float_literal_two_to_the_63_in_text_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"exit_code\": 9223372036854775808.0}"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "float_literal_minus_two_to_the_63_in_text_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"exit_code\": -9223372036854775808.0}"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "float_literal_under_the_camel_case_alias_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"exitCode\": -9223372036854775808.0}"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "float_literal_under_returncode_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"returncode\": 1e21}"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "float_literal_under_an_escaped_key_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"exit\\u005fcode\": 1e21}"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "float_literal_in_a_nested_mapping_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"result\": {\"exit_code\": 1e21}}"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "float_literal_in_a_list_item_is_no_exit_code", "fn": "classify_raw_tool_result", "args": ["[{\"exit_code\": 1e21}]"], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"}},
+{"name": "float_literal_in_event_output_text_is_no_signal", "fn": "normalize_tool_outcome", "args": [{"tool_name": "Bash", "tool_output": "{\"exit_code\": 9223372036854775808.0}"}], "kwargs": {}, "group": "float_exit_code", "expect": {"status": "unknown", "exit_code": null, "provenance": null}},
+{"name": "integer_provenance_takes_its_decimal_spelling", "fn": "classify_raw_tool_result", "args": [{"status": "succeeded", "provenance": 7}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "succeeded", "exit_code": null, "provenance": "7"}},
+{"name": "negative_integer_provenance_keeps_its_sign", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": -3}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "-3"}},
+{"name": "true_provenance_is_spelled_true", "fn": "classify_raw_tool_result", "args": [{"status": "succeeded", "provenance": true}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "succeeded", "exit_code": null, "provenance": "True"}},
+{"name": "integral_float_provenance_keeps_its_point_zero", "fn": "classify_raw_tool_result", "args": [{"status": "succeeded", "provenance": 1.0}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "succeeded", "exit_code": null, "provenance": "1.0"}},
+{"name": "fractional_float_provenance", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": 1.5}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "1.5"}},
+{"name": "shortest_round_trip_float_provenance", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": 0.1}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "0.1"}},
+{"name": "float_provenance_below_1e16_stays_positional", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": 1e15}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "1000000000000000.0"}},
+{"name": "float_provenance_from_1e16_takes_an_exponent", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": 1e16}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "1e+16"}},
+{"name": "float_provenance_of_1e21_takes_an_exponent", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": 1e21}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "1e+21"}},
+{"name": "float_provenance_of_0_0001_stays_positional", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": 0.0001}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "0.0001"}},
+{"name": "float_provenance_below_0_0001_takes_a_two_digit_exponent", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": 1e-05}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "1e-05"}},
+{"name": "negative_float_provenance_with_a_fractional_mantissa", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": -2.5e-20}], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "-2.5e-20"}},
+{"name": "float_provenance_in_text_takes_an_exponent", "fn": "classify_raw_tool_result", "args": ["{\"status\": \"failed\", \"provenance\": 1e16}"], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "1e+16"}},
+{"name": "float_literal_1e21_provenance_in_text_keeps_its_value", "fn": "classify_raw_tool_result", "args": ["{\"status\": \"failed\", \"provenance\": 1e21}"], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "1e+21"}},
+{"name": "float_literal_two_to_the_63_provenance_in_text_keeps_its_value", "fn": "classify_raw_tool_result", "args": ["{\"status\": \"failed\", \"provenance\": 9223372036854775808.0}"], "kwargs": {}, "group": "scalar_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "9.223372036854776e+18"}}
 ]"#;
 
 fn cases(table: &str) -> Vec<Value> {
@@ -554,6 +600,41 @@ fn lone_surrogate_escapes_classify_as_python_does() {
     assert!(
         mismatches.is_empty(),
         "lone surrogate escape cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+fn spelling_cases(group: &str) -> Vec<Value> {
+    let found: Vec<Value> = cases(SPELLING_CASES)
+        .into_iter()
+        .filter(|case| case["group"] == group)
+        .collect();
+    assert!(!found.is_empty(), "no spelling cases in group {group}");
+    found
+}
+
+#[test]
+fn float_exit_code_literals_in_json_text_read_as_no_exit_code() {
+    let table = spelling_cases("float_exit_code");
+    let mismatches = outcome_mismatches(&table);
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} float exit-code literal cases differ:\n{}",
+        mismatches.len(),
+        table.len(),
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn scalar_canonical_provenance_takes_pythons_str_spelling() {
+    let table = spelling_cases("scalar_provenance");
+    let mismatches = outcome_mismatches(&table);
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} scalar provenance cases differ:\n{}",
+        mismatches.len(),
+        table.len(),
         mismatches.join("\n")
     );
 }
