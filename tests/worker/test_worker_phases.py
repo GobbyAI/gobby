@@ -527,7 +527,11 @@ def _bundled_definition_names() -> set[str]:
 
 def _product_words(path: Path = PRODUCT_WORDS_FILE) -> dict[str, object]:
     """The `product_words` mapping in `path`: each exempt word and its product reason."""
-    return {}
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(document, dict), f"{path.name}: the document is not an object"
+    words = document.get("product_words")
+    assert isinstance(words, dict), f"{path.name}: product_words is not an object"
+    return dict(words)
 
 
 def _product_word_problems(words: dict[str, object], names: set[str]) -> list[str]:
@@ -536,7 +540,14 @@ def _product_word_problems(words: dict[str, object], names: set[str]) -> list[st
     A word that is not a collected bundled name is stale. A reason that is not a non-empty string
     is missing. An empty list means every entry is valid.
     """
-    return []
+    problems: list[str] = []
+    for word in sorted(words):
+        if word not in names:
+            problems.append(f"{word}: not a collected bundled name")
+        reason = words[word]
+        if not isinstance(reason, str) or not reason.strip():
+            problems.append(f"{word}: no reason")
+    return problems
 
 
 def _bundled_name_matcher(names: set[str], exempt: set[str]) -> re.Pattern[str]:
@@ -546,7 +557,8 @@ def _bundled_name_matcher(names: set[str], exempt: set[str]) -> re.Pattern[str]:
     names are kebab-case, so a hyphen joins a token: a name inside a longer hyphenated word (a
     URL slug such as webhooks-<name>) is another token, not a mention of the definition.
     """
-    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    matched = names - exempt
+    alternatives = "|".join(re.escape(name) for name in sorted(matched, key=len, reverse=True))
     return re.compile(rf"(?<![A-Za-z0-9_-])(?:{alternatives})(?![A-Za-z0-9_-])")
 
 
