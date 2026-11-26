@@ -64,6 +64,7 @@ def apply_files_seed(
     if not isinstance(entries, list) or not entries:
         raise FilesSeedError(f"{case_name}: a files seed lists at least one entry")
     planned = [_plan(entry, root=root, run_root=run_root, case_name=case_name) for entry in entries]
+    _refuse_entries_under_links(planned, case_name=case_name)
     written: list[str] = []
     for relative, target, entry in planned:
         _write(target, entry, root=root, case_name=case_name)
@@ -108,6 +109,19 @@ def _plan(
         if not _inside(target.parent / link, run_root):
             raise FilesSeedError(f"{case_name}: files seed symlink {link!r} leaves the run root")
     return relative, target, entry
+
+
+def _refuse_entries_under_links(
+    planned: list[tuple[str, Path, Mapping[str, Any]]], *, case_name: str
+) -> None:
+    """Refuse an entry that lies beneath a symlink entry of the same step, in any order."""
+    links = [PurePosixPath(relative).parts for relative, _, entry in planned if "symlink" in entry]
+    for relative, _target, _entry in planned:
+        parts = PurePosixPath(relative).parts
+        if any(len(link) < len(parts) and parts[: len(link)] == link for link in links):
+            raise FilesSeedError(
+                f"{case_name}: files seed path {relative!r} lies under a symlink entry"
+            )
 
 
 def _inside(path: Path, root: Path) -> bool:
