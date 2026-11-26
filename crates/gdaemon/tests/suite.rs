@@ -20,6 +20,9 @@ mod admission_cookie;
 #[path = "admission_cors.rs"]
 mod admission_cors;
 
+#[path = "admission_wiring.rs"]
+mod admission_wiring;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 

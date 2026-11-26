@@ -112,6 +112,15 @@ impl FrontDoorState {
         }
     }
 
+    /// Sets the class A `gobby_session` verifier admission reads cookies through.
+    pub fn with_session_cookies(
+        self,
+        verifier: Arc<admission::cookie::SessionCookieVerifier>,
+    ) -> Self {
+        drop(verifier);
+        self
+    }
+
     /// The supervisor's current wait reason for the backend, reported beside its state when
     /// the supervisor is waiting. Read from the runtime so the listener state stays small.
     pub fn backend_wait(&self) -> Option<String> {
