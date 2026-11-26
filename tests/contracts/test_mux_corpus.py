@@ -7,7 +7,8 @@ committed mux family and first require its cases to exist, so none passes on an 
 They cover the external MCP pool's ledger rows (the registry routes and tools, status, refresh,
 the bridge routes and the WS tool call), the pool over both transports, the lazy first connect and
 the open circuit breaker. The output repair checks come last: instances of the template repair is
-gated on, served by the stdio fixture and proved by a recorded server listing, each called under
+gated on, served by the stdio fixture, declared with their mode and null policy in the manifest's
+fixture seed and proved to be of that template by a recorded server listing, each called under
 strict, repair and off with the drop and empty null policies, plus a fall-open and an error
 result that repair skips. The pilot's proxied gateway rows on its own fixture server stay the
 pilot's; this family names none of its servers.
@@ -22,9 +23,10 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import Any
 
@@ -38,6 +40,7 @@ from gobby.mcp_proxy.transports.http import HTTPTransportConnection
 from gobby.mcp_proxy.transports.stdio import StdioTransportConnection
 from tests.contracts import pilot_family
 from tests.contracts.comms.credential_scan import find_credential_shapes
+from tests.contracts.recorder_v3_mcp_fixtures import MCP_FIXTURES_KEY
 from tests.contracts.rules_corpus import find_bundled_name_mentions_in_texts
 
 FAMILY = "mux"
@@ -142,8 +145,13 @@ SCRIPTED_SCHEMAS = {str(tool["name"]): tool["input_schema"] for tool in SCRIPT["
 CALL_TIMEOUT_SECONDS = 30.0
 READY_CAP_SECONDS = 20.0
 # Output repair: the committed API spec document the repair instances name as their spec, the
-# output_validation choices of the gated template and the two null policies.
-REPAIR_SPEC = FIXTURE_DIR / "repair_spec.json"
+# output_validation choices of the gated template and the two null policies. The listing route
+# shows only secret references in template_values, so each instance's mode and null policy are
+# read from its fixture seed entry, which names the template and its template_values.
+REPAIR_SPEC = FIXTURE_DIR / f"{output_repair.OPENAPI_TEMPLATE}_spec.json"
+SEED_TEMPLATE_KEY = "template"
+SEED_VALUES_KEY = "template_values"
+SPEC_PATH_PARAM = "spec_path"
 STRICT_MODE = "strict"
 OFF_MODE = "off"
 VALIDATION_MODES = (STRICT_MODE, output_repair.REPAIR_MODE, OFF_MODE)
@@ -618,8 +626,34 @@ def _repair_index() -> output_repair.ResponseSchemaIndex:
     return output_repair.build_schema_index(document)
 
 
+def _seeded_repair_values() -> dict[str, Mapping[str, Any]]:
+    """The template_values of each gated template fixture the family's seed declares, by name.
+
+    Only an entry whose spec is the committed repair spec counts, so repair re-run here uses the
+    schemas the daemon repairs against.
+    """
+    startup = (pilot_family.manifest().get("startup") or {}).get(FAMILY) or {}
+    seeded: dict[str, Mapping[str, Any]] = {}
+    for entry in startup.get(MCP_FIXTURES_KEY) or []:
+        if not isinstance(entry, Mapping):
+            continue
+        values = entry.get(SEED_VALUES_KEY)
+        if entry.get(SEED_TEMPLATE_KEY) != output_repair.OPENAPI_TEMPLATE:
+            continue
+        if not isinstance(values, Mapping):
+            continue
+        spec = values.get(SPEC_PATH_PARAM)
+        if isinstance(spec, str) and PurePosixPath(spec).name == REPAIR_SPEC.name:
+            seeded[str(entry.get("name"))] = values
+    return seeded
+
+
 def _repair_instances() -> dict[str, RepairInstance]:
-    """The servers of the gated template that a recorded server listing shows, by name."""
+    """The seeded gated template fixtures a recorded server listing shows of that template.
+
+    The mode and null policy come from the seed entry, the transport from the listing.
+    """
+    seeded = _seeded_repair_values()
     instances: dict[str, RepairInstance] = {}
     for case in _cases():
         body = _body(case)
@@ -628,10 +662,8 @@ def _repair_instances() -> dict[str, RepairInstance]:
         for server in body.get("servers") or []:
             if not isinstance(server, Mapping):
                 continue
-            values = server.get("template_values")
-            if server.get("template") != output_repair.OPENAPI_TEMPLATE:
-                continue
-            if not isinstance(values, Mapping):
+            values = seeded.get(str(server.get("name")))
+            if server.get("template") != output_repair.OPENAPI_TEMPLATE or values is None:
                 continue
             instances[str(server.get("name"))] = RepairInstance(
                 mode=str(values.get(output_repair.OUTPUT_VALIDATION_PARAM)),
@@ -698,25 +730,48 @@ def _reported_deviations(result: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return found
 
 
-def _offline_repair(
-    call: RepairCall, index: output_repair.ResponseSchemaIndex
-) -> list[dict[str, str]] | None:
-    """The deviations repair reports for the call's recorded result, or None when it raises."""
+@dataclass(frozen=True)
+class OfflineRepair:
+    """What repair does to a recorded call result when re-run here: its deviations, or a raise."""
+
+    deviations: tuple[Mapping[str, Any], ...] = ()
+    raised: str | None = None
+
+    @property
+    def actions(self) -> set[str]:
+        return {str(entry.get("action")) for entry in self.deviations}
+
+
+def _raised_inside_repair(error: Exception) -> bool:
+    """Whether ``error`` was raised by output_repair's own code, not at or around the call."""
+    frames = traceback.extract_tb(error.__traceback__)
+    repair_file = Path(output_repair.__file__).resolve()
+    return bool(frames) and Path(frames[-1].filename).resolve() == repair_file
+
+
+def _offline_repair(call: RepairCall, index: output_repair.ResponseSchemaIndex) -> OfflineRepair:
+    """Repair re-run on the call's recorded result against the committed spec.
+
+    A raise counts only when output_repair's own code raised it. Any other exception, such as a
+    call that no longer matches repair_call_result's signature, propagates and fails the check.
+    """
     output = index.tools.get(call.tool)
     if output is None:
-        return []
+        return OfflineRepair()
     result = CallToolResult.model_validate(copy.deepcopy(call.result))
     try:
         _repaired, deviations = output_repair.repair_call_result(
             result, output, index, null_policy=call.policy
         )
-    except Exception:  # the raise is what the fall-open case needs repair to hit
-        return None
-    return deviations
+    except Exception as error:  # the raise is what the fall-open case needs repair to hit
+        if not _raised_inside_repair(error):
+            raise
+        return OfflineRepair(raised=type(error).__name__)
+    return OfflineRepair(deviations=tuple(deviations))
 
 
-def _actions(deviations: list[dict[str, str]] | list[Mapping[str, Any]] | None) -> set[str]:
-    return {str(entry.get("action")) for entry in deviations or []}
+def _actions(deviations: list[Mapping[str, Any]]) -> set[str]:
+    return {str(entry.get("action")) for entry in deviations}
 
 
 @pytest.mark.parametrize(
@@ -730,8 +785,9 @@ def test_listing_records_each_gated_template_instance(mode: str, policy: str) ->
         if (instance.mode, instance.policy) == (mode, policy) and instance.transport == "stdio"
     )
     assert named, (
-        f"no recorded {LISTING_ROW} case lists a stdio {output_repair.OPENAPI_TEMPLATE} instance "
-        f"with output_validation {mode} and null policy {policy}: {instances}"
+        f"no {MCP_FIXTURES_KEY} seed entry declares a stdio {output_repair.OPENAPI_TEMPLATE} "
+        f"instance on {REPAIR_SPEC.name} with output_validation {mode} and null policy {policy} "
+        f"that a recorded {LISTING_ROW} case lists of that template: {instances}"
     )
 
 
@@ -767,7 +823,7 @@ def test_strict_and_off_pass_a_nonconforming_result_unchanged(mode: str, policy:
         and not call.is_error
         and call.tool in index.tools
         and not _reported_deviations(call.result)
-        and action in _actions(_offline_repair(call, index))
+        and action in _offline_repair(call, index).actions
     ]
     assert unchanged, (
         f"no {FAMILY} call to a {mode} instance with null policy {policy} records a result that "
@@ -777,18 +833,26 @@ def test_strict_and_off_pass_a_nonconforming_result_unchanged(mode: str, policy:
 
 def test_repair_falls_open_on_a_result_that_makes_repair_raise() -> None:
     index = _repair_index()
-    fell_open = [
-        call.case
+    repair_mode = [
+        call
         for call in _repair_calls()
-        if call.mode == output_repair.REPAIR_MODE
-        and not call.is_error
-        and call.tool in index.tools
-        and not _reported_deviations(call.result)
-        and _offline_repair(call, index) is None
+        if call.mode == output_repair.REPAIR_MODE and not call.is_error and call.tool in index.tools
     ]
+    outcomes = {call.case: _offline_repair(call, index) for call in repair_mode}
+    fell_open = sorted(
+        call.case
+        for call in repair_mode
+        if not _reported_deviations(call.result) and outcomes[call.case].raised is not None
+    )
+    # A control: repair re-run on some other repair-mode result returns, so the raise belongs to
+    # the fall-open result and not to every call.
+    returned = sorted(case for case, outcome in outcomes.items() if outcome.raised is None)
     assert fell_open, (
         f"no {FAMILY} call to a repair-mode instance records the unrepaired result of a tool whose "
         f"spec schema makes repair raise"
+    )
+    assert returned, (
+        f"repair raises on every recorded repair-mode result {fell_open}, so none shows a fall-open"
     )
 
 
@@ -801,7 +865,7 @@ def test_repair_skips_an_error_result() -> None:
         and call.is_error
         and call.tool in index.tools
         and not _reported_deviations(call.result)
-        and _offline_repair(call, index)
+        and _offline_repair(call, index).actions
     ]
     assert skipped, (
         f"no {FAMILY} call to a repair-mode instance records an error result, nonconforming to its "
@@ -812,8 +876,8 @@ def test_repair_skips_an_error_result() -> None:
 def test_family_file_declares_the_repair_instances_tools() -> None:
     instances = _repair_instances()
     assert instances, (
-        f"no recorded {LISTING_ROW} case lists an instance of the "
-        f"{output_repair.OPENAPI_TEMPLATE} template"
+        f"no {MCP_FIXTURES_KEY} seed entry declares an {output_repair.OPENAPI_TEMPLATE} "
+        f"instance that a recorded {LISTING_ROW} case lists of that template"
     )
     declared = {
         str(entry.get("server"))
