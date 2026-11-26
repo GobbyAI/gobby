@@ -8,8 +8,9 @@
 //! reach it.
 //!
 //! The order is Python's (auth_service.py `authenticate` and `_legacy_rejection`): the
-//! class B decision, then a resolved API key, then a bearer, then the class A
-//! `gobby_session` cookie. Python's `AuthMiddleware` never authenticates its public paths,
+//! class B decision, then the session-selector refusal, then the grant-route refusal, then
+//! a resolved API key, break-glass, a bearer and the class A `gobby_session` cookie.
+//! Python's `AuthMiddleware` never authenticates its public paths,
 //! so they read as `Unauthenticated` with no lookup. A request with no credential on a
 //! protected prefix is refused with 401 `missing_auth`; anywhere else a missing or refused
 //! credential reads as `Unauthenticated`, as the middleware passes it through.
@@ -23,15 +24,20 @@ pub mod local;
 pub mod matrix;
 mod session_ref;
 
-use axum::http::{Extensions, HeaderMap, Request, StatusCode};
+use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};
 use gobby_core::admission::{Admission, Caller, Refusal};
 
 use super::FrontDoorState;
 use super::auth::ResolvedKey;
-use super::browser_testing::decided_confinement;
-use super::request_path;
+use super::browser_testing::{ObservedPeer, decided_confinement};
+use super::{request_path, ws};
 use browser::class_b_candidate;
 use cookie::{bearer_scheme, class_a_candidate, verify_cookie};
+use grant_route::match_grant_route;
+use local::{
+    BreakGlassRequest, break_glass_admits, presents_session_selector,
+    session_requires_bound_credential,
+};
 
 /// Python's `_PROTECTED_PREFIXES`, matched with a `startswith` on the decoded path.
 const PROTECTED_PREFIXES: [&str; 3] = ["/api/", "/mcp", "/memory"];
@@ -76,7 +82,13 @@ fn is_public(path: &str) -> bool {
 pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Option<Refusal> {
     let admission = {
         let path = request_path::of(request);
-        admission(state, &path, request.headers(), request.extensions()).await
+        let request = AdmissionRequest {
+            method: request.method(),
+            path: &path,
+            headers: request.headers(),
+            extensions: request.extensions(),
+        };
+        admission(state, &request).await
     };
     let refusal = match &admission {
         Admission::Rejected(refusal) => Some(refusal.clone()),
@@ -86,12 +98,22 @@ pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Opti
     refusal
 }
 
-async fn admission(
-    state: &FrontDoorState,
-    path: &str,
-    headers: &HeaderMap,
-    extensions: &Extensions,
-) -> Admission {
+/// The parts of a request admission reads.
+struct AdmissionRequest<'a> {
+    method: &'a Method,
+    /// The decoded path.
+    path: &'a str,
+    headers: &'a HeaderMap,
+    extensions: &'a Extensions,
+}
+
+async fn admission(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Admission {
+    let AdmissionRequest {
+        path,
+        headers,
+        extensions,
+        ..
+    } = *request;
     if let Some(decided) = decided_confinement(extensions) {
         return match decided {
             Some(confinement) => Admission::Admitted(Caller::BrowserConfined(confinement.clone())),
@@ -102,7 +124,7 @@ async fn admission(
     if !candidate && is_public(path) {
         return Admission::Unauthenticated;
     }
-    let Some(decision) = credential(state, headers, extensions, candidate).await else {
+    let Some(decision) = credential(state, request, candidate).await else {
         return if is_protected(path) {
             Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
         } else {
@@ -118,8 +140,7 @@ async fn admission(
 /// The decision for the credential the request presents, or `None` when it presents none.
 async fn credential(
     state: &FrontDoorState,
-    headers: &HeaderMap,
-    extensions: &Extensions,
+    request: &AdmissionRequest<'_>,
     candidate: bool,
 ) -> Option<Admission> {
     if candidate {
@@ -130,12 +151,72 @@ async fn credential(
             Some("session_invalid"),
         )));
     }
-    if let Some(ResolvedKey(identity)) = extensions.get::<ResolvedKey>() {
+    let key = request.extensions.get::<ResolvedKey>();
+    let break_glass = presents_break_glass(state, request);
+    // Neither a key nor break-glass names a session, so a session selector beside either
+    // is refused before any other credential is read.
+    if (key.is_some() || break_glass) && presents_session_selector(request.headers) {
+        return Some(Admission::Rejected(session_requires_bound_credential()));
+    }
+    let legacy = legacy(state, request.headers, key, break_glass).await;
+    if match_grant_route(request.method, request.path).is_some() {
+        return Some(Admission::Rejected(grant_refusal(legacy)));
+    }
+    legacy
+}
+
+/// Python's refusal on a grant route with no grant service: 401 `missing_auth` when the
+/// credential itself is missing or refused, and 401 `missing_grant` otherwise. A lookup
+/// that cannot be made keeps its own answer.
+fn grant_refusal(legacy: Option<Admission>) -> Refusal {
+    match legacy {
+        Some(Admission::Admitted(_)) => {
+            Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_grant"))
+        }
+        Some(Admission::Rejected(refusal)) if refusal.status == StatusCode::SERVICE_UNAVAILABLE => {
+            refusal
+        }
+        _ => Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")),
+    }
+}
+
+/// Whether the request is break-glass: the credential home is set, and the decision
+/// reads the socket peer the front door observed, never a forwarding header.
+fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> bool {
+    let Some(home) = state.credential_home.as_deref() else {
+        return false;
+    };
+    let peer = request
+        .extensions
+        .get::<ObservedPeer>()
+        .map(|ObservedPeer(peer)| peer.ip());
+    break_glass_admits(
+        home,
+        &BreakGlassRequest {
+            peer,
+            websocket: ws::is_upgrade(request.headers),
+            headers: request.headers,
+        },
+    )
+}
+
+/// Python's legacy precedence: a resolved API key names the caller, then break-glass,
+/// then a bearer, then the class A cookie.
+async fn legacy(
+    state: &FrontDoorState,
+    headers: &HeaderMap,
+    key: Option<&ResolvedKey>,
+    break_glass: bool,
+) -> Option<Admission> {
+    if let Some(ResolvedKey(identity)) = key {
         return Some(Admission::Admitted(Caller::ApiKey {
             user_id: identity.user_id.clone(),
             machine_id: identity.machine_id.clone(),
             key_id: identity.key_id.clone(),
         }));
+    }
+    if break_glass {
+        return Some(Admission::Admitted(Caller::BreakGlass));
     }
     if bearer_scheme(headers) {
         // A bearer that is not a resolved API key is an agent token, which no native

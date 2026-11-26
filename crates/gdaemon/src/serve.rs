@@ -459,6 +459,7 @@ where
                 context,
                 start_form: Some(form),
                 session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
+                credential_home: Some(Arc::from(home)),
             },
             async {
                 tokio::select! {
@@ -747,6 +748,8 @@ struct ListenerShared {
     start_form: Option<StartForm>,
     /// The class A cookie verifier over the serve pool; `None` refuses class A cookies.
     session_cookies: Option<Arc<SessionCookieVerifier>>,
+    /// The Gobby home holding the break-glass credential; `None` never admits break-glass.
+    credential_home: Option<Arc<Path>>,
 }
 
 async fn serve_with_runtime(
@@ -771,6 +774,7 @@ async fn serve_with_runtime(
             compare_log: shared.compare_log.clone(),
             ws_listener,
             session_cookies: shared.session_cookies.clone(),
+            credential_home: shared.credential_home.clone(),
             ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
         };
         if let Some(native_ws) = &shared.native_ws {

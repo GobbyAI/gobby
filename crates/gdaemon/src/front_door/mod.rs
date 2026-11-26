@@ -61,6 +61,9 @@ pub struct FrontDoorState {
     /// The class A `gobby_session` verifier; without one a class A cookie is refused as a
     /// lookup that cannot be made.
     pub session_cookies: Option<Arc<admission::cookie::SessionCookieVerifier>>,
+    /// The Gobby home holding the `break_glass` credential; without one break-glass never
+    /// admits.
+    pub credential_home: Option<Arc<std::path::Path>>,
 }
 
 impl FrontDoorState {
@@ -84,6 +87,7 @@ impl FrontDoorState {
             browser_testing: admission::browser::BrowserTesting::Python,
             cors: Arc::new(cors::CorsPolicy::default()),
             session_cookies: None,
+            credential_home: None,
         }
     }
 
@@ -131,8 +135,10 @@ impl FrontDoorState {
     /// Sets the Gobby home whose `break_glass` credential admission compares the
     /// break-glass header against. Without one, break-glass never admits.
     pub fn with_credential_home(self, home: std::path::PathBuf) -> Self {
-        let _ = home;
-        self
+        Self {
+            credential_home: Some(Arc::from(home)),
+            ..self
+        }
     }
 
     /// The supervisor's current wait reason for the backend, reported beside its state when

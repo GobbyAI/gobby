@@ -16,11 +16,43 @@ pub struct GrantRoute {
     pub route: &'static str,
 }
 
+const fn grant(method: &'static str, route: &'static str) -> GrantRoute {
+    GrantRoute { method, route }
+}
+
 /// The grant routes, in Python's order.
-pub const GRANT_ROUTES: &[GrantRoute] = &[];
+pub const GRANT_ROUTES: &[GrantRoute] = &[
+    grant("POST", "/api/embeddings"),
+    grant("GET", "/api/embeddings/status"),
+    grant("GET", "/api/embeddings/doctor"),
+    grant("GET", "/api/llm/status"),
+    grant("POST", "/api/llm/generate"),
+    grant("POST", "/api/llm/chat/completions"),
+    grant("GET", "/api/llm/vision/status"),
+    grant("POST", "/api/llm/vision/extract"),
+    grant("GET", "/api/voice/status"),
+    grant("POST", "/api/voice/transcribe"),
+    grant("POST", "/api/code-index/graph/clear"),
+    grant("POST", "/api/code-index/graph/rebuild"),
+    grant("POST", "/api/code-index/invalidate"),
+];
 
 /// The grant route `method` and the decoded `path` name, if any.
 pub fn match_grant_route(method: &Method, path: &str) -> Option<&'static GrantRoute> {
-    let _ = (method, path);
-    None
+    // `path.strip("/").split("/")`, refused when any segment is empty.
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    let method = method.as_str().to_ascii_uppercase();
+    GRANT_ROUTES.iter().find(|entry| {
+        entry.method == method && {
+            let template: Vec<&str> = entry.route.trim_matches('/').split('/').collect();
+            template.len() == segments.len()
+                && template
+                    .iter()
+                    .zip(&segments)
+                    .all(|(part, segment)| *part == "*" || part == segment)
+        }
+    })
 }
