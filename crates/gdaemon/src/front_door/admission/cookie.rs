@@ -152,7 +152,9 @@ fn session_invalid() -> Admission {
     ))
 }
 
-fn lookup_unavailable() -> Admission {
+/// The 503 refusal for an authority lookup that could not be made: the front door's
+/// existing form for an unavailable hub pool.
+pub(super) fn lookup_unavailable() -> Admission {
     Admission::Rejected(Refusal {
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: Some(LOOKUP_UNAVAILABLE_CODE),
@@ -170,7 +172,7 @@ pub(super) fn latin1(value: &HeaderValue) -> String {
 }
 
 /// Python's `str.isspace` over the latin-1 range a decoded header can hold.
-fn is_py_space(c: char) -> bool {
+pub(super) fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 

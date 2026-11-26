@@ -19,6 +19,7 @@ pub mod browser;
 pub mod confine;
 pub mod cookie;
 pub mod matrix;
+mod session_ref;
 
 use axum::http::{Extensions, HeaderMap, Request, StatusCode};
 use gobby_core::admission::{Admission, Caller, Refusal};

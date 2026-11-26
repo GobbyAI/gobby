@@ -10,13 +10,53 @@
 //! query that fails reads as not live, as Python reads it; a hub that cannot be reached at
 //! all is a 503, never an admission.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::http::{HeaderMap, Method};
-use gobby_core::admission::{Admission, AgentClaims};
-use gobby_core::postgres_pool::Pool;
+use axum::http::{HeaderMap, Method, StatusCode};
+use deadpool_postgres::tokio_postgres::Client;
+use gobby_core::admission::{Admission, AgentClaims, Caller, Refusal};
+use gobby_core::capability_signing_key::read_capability_signing_key;
+use gobby_core::capability_token::{SESSION_TOKEN_KIND, TokenClaims, classify_agent_token};
+use gobby_core::postgres_pool::{Pool, quote_identifier};
 use gobby_core::route_family::BoxFut;
+use gobby_core::schema::auth_schema_for;
+
+use super::cookie::{latin1, lookup_unavailable};
+use super::matrix::capability_allows;
+use super::session_ref;
+
+/// The caller's project header, which wins over the target project when it is non-empty.
+const CALLER_PROJECT_HEADER: &str = "x-gobby-caller-project-id";
+/// The target project header.
+const TARGET_PROJECT_HEADER: &str = "x-gobby-project-id";
+/// The session header: the session id, or any reference that resolves to it.
+const SESSION_HEADER: &str = "x-gobby-session-id";
+/// The agent run owner header.
+const AGENT_RUN_HEADER: &str = "x-gobby-agent-run-id";
+/// The managed execution owner header.
+const MANAGED_EXECUTION_HEADER: &str = "x-gobby-managed-execution-id";
+
+/// Python's `LIVE_SESSION_STATUSES`.
+const LIVE_SESSION_STATUSES: [&str; 8] = [
+    "active",
+    "paused",
+    "waiting",
+    "idle",
+    "interrupted",
+    "awaiting_input",
+    "awaiting_approval",
+    "awaiting_handoff",
+];
+
+/// Python's `ACTIVE_AGENT_RUN_STATUSES`.
+const ACTIVE_AGENT_RUN_STATUSES: [&str; 3] = ["queued", "pending", "running"];
+
+/// The deadline on each hub read, as the front door's API key resolver uses. A read that
+/// passes it reads as a failing query.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// No hub connection could be made, so the authority could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +100,107 @@ pub async fn classify(
     authority: &dyn AgentAuthority,
     request: &AgentRequest<'_>,
 ) -> Admission {
-    let _ = (token, gobby_home, now, authority, request);
-    Admission::Unauthenticated
+    let key = read_capability_signing_key(gobby_home).ok();
+    let verified = match classify_agent_token(token, key.as_ref(), now) {
+        Ok(verified) => verified,
+        Err(refusal) => return refused(refusal.code()),
+    };
+    let Some(entry) = capability_allows(request.method, request.path) else {
+        return refused("route_not_permitted");
+    };
+    let claims = agent_claims(verified);
+    match authority.is_live(&claims).await {
+        Err(AuthorityUnavailable) => return lookup_unavailable(),
+        Ok(false) => return refused("run_inactive"),
+        Ok(true) => {}
+    }
+    match identity_matches(authority, &claims, request.headers, entry.bind_identity).await {
+        Err(AuthorityUnavailable) => lookup_unavailable(),
+        Ok(false) => refused("identity_mismatch"),
+        Ok(true) => Admission::Admitted(Caller::Agent(claims)),
+    }
+}
+
+/// The admitted claims of a verified token. A token with no kind carries the empty kind:
+/// the verifier refuses an empty one, so it can only mean absent, and it never reads as a
+/// session token.
+fn agent_claims(verified: TokenClaims) -> AgentClaims {
+    AgentClaims {
+        kind: verified.kind.unwrap_or_default(),
+        session_id: verified.session_id,
+        project_id: verified.project_id,
+        machine_id: verified.machine_id,
+        agent_run_id: verified.agent_run_id,
+        managed_execution_id: verified.managed_execution_id,
+        iat: verified.iat,
+        exp: verified.exp,
+    }
+}
+
+fn refused(code: &'static str) -> Admission {
+    Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some(code)))
+}
+
+/// Python's `a or b`: `a` unless it is absent or empty, else `b` as it is.
+fn or_else<'a>(first: Option<&'a str>, second: Option<&'a str>) -> Option<&'a str> {
+    first.filter(|value| !value.is_empty()).or(second)
+}
+
+/// Python's `_agent_identity_matches`: the identity headers against the claims. A header
+/// that is present but empty is still present for the presence checks.
+async fn identity_matches(
+    authority: &dyn AgentAuthority,
+    claims: &AgentClaims,
+    headers: &HeaderMap,
+    bind_identity: bool,
+) -> Result<bool, AuthorityUnavailable> {
+    let header = |name: &str| headers.get(name).map(latin1);
+    let caller_project_header = header(CALLER_PROJECT_HEADER);
+    let target_project_header = header(TARGET_PROJECT_HEADER);
+    let caller_project = or_else(
+        caller_project_header.as_deref(),
+        target_project_header.as_deref(),
+    );
+    let session_ref = header(SESSION_HEADER);
+    let run_id = header(AGENT_RUN_HEADER);
+    let managed_execution_id = header(MANAGED_EXECUTION_HEADER);
+    if bind_identity && (caller_project.is_none() || session_ref.is_none()) {
+        return Ok(false);
+    }
+    if caller_project.is_some_and(|project| project != claims.project_id) {
+        return Ok(false);
+    }
+    if let Some(reference) = session_ref.as_deref()
+        && reference != claims.session_id
+    {
+        // A `#N`, a prefix or an external id is a legal spelling of the claimed session, so
+        // the resolved id is compared, never the raw reference.
+        let resolved = authority
+            .resolve_session(reference, &claims.project_id)
+            .await?;
+        if resolved.as_deref() != Some(claims.session_id.as_str()) {
+            return Ok(false);
+        }
+    }
+    let expected_owner = or_else(
+        claims.agent_run_id.as_deref(),
+        claims.managed_execution_id.as_deref(),
+    );
+    let supplied_owner = or_else(run_id.as_deref(), managed_execution_id.as_deref());
+    if run_id.is_some() && claims.agent_run_id.is_none() {
+        return Ok(false);
+    }
+    if managed_execution_id.is_some() && claims.managed_execution_id.is_none() {
+        return Ok(false);
+    }
+    if claims.kind == SESSION_TOKEN_KIND {
+        // A session token has no owner, and an owner header was refused above.
+        return Ok(true);
+    }
+    Ok(match supplied_owner {
+        Some(supplied) => Some(supplied) == expected_owner,
+        None => !bind_identity,
+    })
 }
 
 /// The agent authority read from the hub through its pool.
@@ -74,6 +213,14 @@ impl HubAgentAuthority {
     pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
     }
+
+    /// A pooled connection, or `AuthorityUnavailable` when none can be had.
+    async fn client(&self) -> Result<deadpool_postgres::Client, AuthorityUnavailable> {
+        self.pool.get().await.map_err(|error| {
+            tracing::warn!(error = %error, "agent authority pool unavailable");
+            AuthorityUnavailable
+        })
+    }
 }
 
 impl AgentAuthority for HubAgentAuthority {
@@ -81,8 +228,39 @@ impl AgentAuthority for HubAgentAuthority {
         &'a self,
         claims: &'a AgentClaims,
     ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
-        let _ = (&self.pool, claims);
-        Box::pin(async { Ok(false) })
+        Box::pin(async move {
+            if claims.kind != SESSION_TOKEN_KIND
+                && claims.agent_run_id.is_none()
+                && claims.managed_execution_id.is_none()
+            {
+                return Ok(false);
+            }
+            let client = self.client().await?;
+            let live = if claims.kind == SESSION_TOKEN_KIND {
+                bounded(status_in(
+                    &client,
+                    "SELECT status FROM sessions WHERE id = $1::text::uuid",
+                    &claims.session_id,
+                    &LIVE_SESSION_STATUSES,
+                ))
+                .await
+            } else if let Some(run_id) = claims.agent_run_id.as_deref() {
+                bounded(status_in(
+                    &client,
+                    "SELECT status FROM agent_runs WHERE id = $1::text::uuid",
+                    run_id,
+                    &ACTIVE_AGENT_RUN_STATUSES,
+                ))
+                .await
+            } else {
+                let execution_id = claims.managed_execution_id.as_deref().unwrap_or_default();
+                bounded(login_capable(&client, execution_id)).await
+            };
+            Ok(live.unwrap_or_else(|error| {
+                tracing::warn!(error = %error, "agent liveness query failed; read as not live");
+                false
+            }))
+        })
     }
 
     fn resolve_session<'a>(
@@ -90,7 +268,57 @@ impl AgentAuthority for HubAgentAuthority {
         reference: &'a str,
         project_id: &'a str,
     ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
-        let _ = (&self.pool, reference, project_id);
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            let client = self.client().await?;
+            let resolved = bounded(async {
+                session_ref::resolve(&client, reference, project_id)
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await;
+            Ok(resolved.unwrap_or_else(|error| {
+                tracing::warn!(error = %error, "session reference lookup failed; unresolved");
+                None
+            }))
+        })
     }
+}
+
+/// `read` under the statement deadline, a passed deadline reading as an error.
+async fn bounded<T>(read: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    tokio::time::timeout(STATEMENT_TIMEOUT, read).await?
+}
+
+/// Whether the one-row `status` that `sql` reads for `id` is one of `statuses`. A missing
+/// row or a NULL status is not.
+async fn status_in(
+    client: &Client,
+    sql: &str,
+    id: &str,
+    statuses: &[&str],
+) -> anyhow::Result<bool> {
+    let row = client.query_opt(sql, &[&id]).await?;
+    let status: Option<String> = match row {
+        Some(row) => row.try_get(0)?,
+        None => None,
+    };
+    Ok(status.is_some_and(|status| statuses.contains(&status.as_str())))
+}
+
+/// Whether the managed execution's principal can log in, through the hub's own
+/// `managed_execution_is_login_capable` in the auth schema that serves this hub.
+async fn login_capable(client: &Client, execution_id: &str) -> anyhow::Result<bool> {
+    let schema: String = client
+        .query_one("SELECT current_schema()::text", &[])
+        .await?
+        .try_get(0)?;
+    let auth_schema = quote_identifier(&auth_schema_for(&schema))?;
+    let row = client
+        .query_one(
+            &format!("SELECT {auth_schema}.managed_execution_is_login_capable($1::text::uuid)"),
+            &[&execution_id],
+        )
+        .await?;
+    let capable: Option<bool> = row.try_get(0)?;
+    Ok(capable == Some(true))
 }
