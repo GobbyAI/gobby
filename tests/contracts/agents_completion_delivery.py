@@ -11,6 +11,12 @@ A ``terminal_delivery`` case delivers the seeded run's terminal result (``input.
   result is both answers.
 - ``owner_loop_stopped``: ``run_terminal_delivery`` of that delivery while the configured
   owner loop is not running.
+- ``foreign_loop``: that delivery called on a worker thread's own loop while the case loop
+  is the configured owner loop, so the delivery hands itself over to the owner loop.
+- ``cancelled_caller``: ``shielded_terminal_delivery`` of that delivery, its caller cancelled
+  while the first wake is held; the case records the caller's ``CancelledError``.
+- ``removal_fails`` (with ``concurrent``): the first durable row removal fails, so the
+  second caller reruns the attempt it joined.
 - ``existing``: ``deliver_existing_terminal_run``, with ``admission: "closed"`` after the
   delivery admission is closed.
 - ``complete_and_notify``: ``complete_and_notify_agent_run`` with ``input.notify_result``.
@@ -99,6 +105,40 @@ async def _owner_loop_stopped(world: World) -> dict[str, bool] | None:
         stopped.close()
 
 
+async def _foreign_loop(world: World) -> dict[str, bool] | None:
+    """The delivery called on a worker thread's own loop, with the case loop as the owner."""
+
+    async def offload(callback: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(callback, *args, **kwargs)
+
+    owner = asyncio.get_running_loop()
+    terminal_delivery.configure_terminal_delivery_offload(async_offload=offload, owner_loop=owner)
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(asyncio.run, _deliver(world)), timeout=30)
+    finally:
+        terminal_delivery.reset_terminal_delivery_offload()
+
+
+async def _cancelled_caller(world: World) -> dict[str, bool] | None:
+    """The owned delivery's caller, cancelled while its first wake is held."""
+    gate = world.gate
+    if gate is None:
+        raise AssertionError("a cancelled-caller case holds its first wake")
+    caller = asyncio.create_task(
+        terminal_delivery.shielded_terminal_delivery(RUN_ID, lambda: _deliver(world))
+    )
+    entered = asyncio.create_task(gate.entered.wait())
+    try:
+        await asyncio.wait((caller, entered), return_when=asyncio.FIRST_COMPLETED)
+        caller.cancel()
+        # The cancellation reaches the caller before the held wake is released.
+        await asyncio.sleep(0)
+    finally:
+        gate.release.set()
+        entered.cancel()
+    return await asyncio.wait_for(caller, timeout=30)
+
+
 async def _existing(world: World) -> bool:
     case_input = world.case_input
     if case_input.get("admission") == "closed":
@@ -135,6 +175,10 @@ async def run_terminal_delivery(world: World, case_input: Mapping[str, Any]) -> 
         return await _concurrent(world)
     if entry == "owner_loop_stopped":
         return await _owner_loop_stopped(world)
+    if entry == "foreign_loop":
+        return await _foreign_loop(world)
+    if entry == "cancelled_caller":
+        return await _cancelled_caller(world)
     if entry == "existing":
         return await _existing(world)
     if entry == "complete_and_notify":

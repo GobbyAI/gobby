@@ -3,8 +3,10 @@
 A case is one terminal hand-off (a delivery of a run's terminal result to its in-memory and
 durable subscribers, or a completion of a run that notifies them), one completion wait (on the
 registry or through a pipeline wait step), one ``wait_for_agent`` call, one run lifecycle
-transition in agent run storage, or one stale-run, session-expiry or startup subscriber sweep,
-recorded in process by ``agents_completion_recorder``. Its ``expect`` block is recorded from
+transition in agent run storage, one stale-run, session-expiry or startup subscriber sweep,
+one coordination wait or delivery worker step, one relaunch of a parked run, or one watchdog
+reprompt, parked verdict or watchdog transition, recorded in process by
+``agents_completion_recorder``. Its ``expect`` block is recorded from
 Python, never written by hand. Every name a case gives an agent, workflow, definition,
 pipeline, rule or team starts with ``synthetic-``.
 """

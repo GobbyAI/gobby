@@ -16,13 +16,36 @@ terminal or a provider CLI, and none signals a process.
   the persisted content for a signoff message, a continuation prompt and a plain message; a
   repeated delivery; concurrent callers that coalesce or rerun; a stopped owner loop; the
   `deliver_existing_terminal_run` answers for a missing, a running, a failed-wake and a
-  closed-admission run; and `complete_and_notify_agent_run` for a running and a missing run.
+  closed-admission run; `complete_and_notify_agent_run` for a running and a missing run; a
+  delivery handed over from a foreign loop to the owner loop; a cancelled caller whose owned
+  delivery still settles; and a rerun after a failed subscriber-row removal.
 - `cases/completion_wait.json`: a wait answered by a later or an earlier notification, a
   timeout, a result evicted before the waiter resumes, an unregistered id, a wait resolved by
   a terminal delivery, and a pipeline wait step with a valid and an invalid timeout.
 - `cases/wait_for_agent.json`: a terminal run, an active run (once, twice, and bound to a live
   terminal), a run that settles while the subscription is written, an unknown run, no calling
-  session, no completion registry, a failed subscription write and a headless caller.
+  session, no completion registry, a failed subscription write and a headless caller; a
+  consumed daemon-stop original followed to its running successor; and a parked original
+  that registers a recovery-pending wait.
+- `cases/coordination_wait.json`: durable coordination waits on another session (a keyed
+  release, a status set, a status matched at registration, a reply owner defaulting to the
+  spawning parent, a deadline, an owner end, a waiter's cancel and a repeated registration)
+  and the delivery worker (an unacknowledged first wake retried, a wait settled while the
+  listener was disconnected, the start-up re-arm of a lapsed wait and a waiting wait's
+  scheduled deadline).
+- `cases/relaunch.json`: resuming a daemon-stop parked run on the fake launcher: a finalized
+  successor that takes its subscribers, a refusal before any successor, the rollback after a
+  failed sandbox preparation, a provisional successor finalized at its first hook, a refused
+  placement that parks the successor, and the parked retry's failure bound.
+- `cases/watchdog_reprompt.json`: the idle and the provider-capacity reprompts under the
+  composer gate: held by an operator draft, the drain then the prompt, the idle interrupt
+  after a failed drain, the capacity path's failed sequence counted with no interrupt, and
+  failed writes at the attempt bound.
+- `cases/parked_verdict.json`: the idle check and the autonomous stuck check for a session
+  waiting on a memory-only and on a durable-only completion subscriber.
+- `cases/watchdog_transition.json`: the initialization timeout for a run with a live and with
+  an exited terminal, the recovery-window reap of a parked original, the reconciliation of a
+  pending fail and the cleanup chain that fails a running run.
 - `cases/run_transition.json`: agent run storage transitions on a run written straight to
   storage: start from pending and from running; complete, fail, timeout and a daemon-stop
   cancel with the child session each one expires or idles and the terminal complete exits; a
@@ -41,8 +64,12 @@ Each case's `expect` block holds the call's `result` (or its `error`), the colla
 `calls` (the logged registry's `notify`, `wake_sessions`, `cleanup` and `wait`, each wake,
 each durable subscriber removal, each managed credential revoke and each sandbox reap step),
 the `registry` state for the case's ids and the `rows` of `agent_runs`, `sessions`,
-`terminals`, `completion_subscribers` and `inter_session_messages`; a run's
-`resume_metadata_json` is decoded from the text the database returns.
+`terminals`, `completion_subscribers` and `inter_session_messages`, plus
+`coordination_waits` for the coordination cases and `attention_states` for the reprompt and
+parked verdict cases; a run's `resume_metadata_json` is decoded from the text the database
+returns, with its timestamps read as `<datetime>`. The reprompt and watchdog cases also log
+each terminal write as `write_coordinator.write` or `write_coordinator.run_sequence` with its
+`action_key` and `steps`, and each fake terminal kill.
 
 Re-record with:
 

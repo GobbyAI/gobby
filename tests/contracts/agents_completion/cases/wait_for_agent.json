@@ -767,6 +767,287 @@
           "inter_session_messages": []
         }
       }
+    },
+    {
+      "id": "wait-for-agent-consumed-original-waits-on-its-successor",
+      "kind": "wait_for_agent",
+      "provenance": "synthetic",
+      "description": "A wait on a daemon-stop original that a running successor consumed follows the chain: the durable subscription and the notification name the successor, and nothing is recovery pending.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            },
+            "other-child": {
+              "status": "active"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "consumed_by": "other",
+            "bind": false,
+            "age_minutes": null
+          },
+          {
+            "run": "other",
+            "child": "other-child",
+            "status": "running",
+            "resumed_from": "original",
+            "age_minutes": null
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "completed": false,
+          "recovery_pending": false,
+          "notification_registered": true,
+          "notification_session_id": "@parent@",
+          "child_status": "active",
+          "wait_kind": null,
+          "blocked_on_parent": false,
+          "last_progress_at": "2026-11-23T12:00:00+00:00",
+          "progress_age_seconds": 0.0,
+          "stall_suspected": false,
+          "run_id": "@other-run@",
+          "status": "running",
+          "result": null,
+          "error": null,
+          "provider": "claude",
+          "model": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "started_at": "2026-11-23T12:00:00+00:00",
+          "completed_at": null,
+          "result_at": null,
+          "child_session_id": "@session:other-child@",
+          "terminal_reason": null,
+          "live_output": {
+            "available": false,
+            "source": "terminal_snapshot",
+            "ordering": "oldest_to_newest",
+            "line_limit": 200,
+            "char_limit": 4096,
+            "retrieval_tool": "get_agent_live_output",
+            "reason": "terminal_unavailable"
+          }
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "daemon_stop_resume_consumed_at": "<datetime>",
+                "daemon_stop_resume_consumed_by_run_id": "@other-run@",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            },
+            {
+              "id": "@other-run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:other-child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "resumed_from_run_id": "@run@",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:other-child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@other-run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@other-run@",
+              "session_id": "@parent@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "wait-for-agent-parked-run-registers-a-recovery-pending-wait",
+      "kind": "wait_for_agent",
+      "provenance": "synthetic",
+      "description": "A wait on a daemon-stop original still parked for recovery registers a durable subscription on the parked run and answers that the wait is recovery pending.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "age_minutes": null
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "completed": false,
+          "recovery_pending": true,
+          "notification_registered": true,
+          "notification_session_id": "@parent@",
+          "child_status": "active",
+          "wait_kind": null,
+          "blocked_on_parent": false,
+          "last_progress_at": "2026-11-23T12:00:00+00:00",
+          "progress_age_seconds": 0.0,
+          "stall_suspected": false,
+          "run_id": "@run@",
+          "status": "cancelled",
+          "result": null,
+          "error": null,
+          "provider": "claude",
+          "model": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "started_at": "2026-11-23T12:00:00+00:00",
+          "completed_at": "2026-11-23T12:00:00+00:00",
+          "result_at": null,
+          "child_session_id": "@session:child@",
+          "terminal_reason": "daemon_stop",
+          "live_output": {
+            "available": false,
+            "source": "terminal_snapshot",
+            "ordering": "oldest_to_newest",
+            "line_limit": 200,
+            "char_limit": 4096,
+            "retrieval_tool": "get_agent_live_output",
+            "reason": "run_terminal"
+          }
+        },
+        "calls": [],
+        "registry": {
+          "registered": [
+            "@run@"
+          ],
+          "results": {},
+          "subscribers": {
+            "@run@": [
+              "@parent@"
+            ]
+          }
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@parent@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
     }
   ]
 }

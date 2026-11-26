@@ -30,7 +30,11 @@ local and a remote machine, one project and an active parent session, plus the c
 The registry logs ``notify``, ``wake_sessions``, ``cleanup`` and ``wait`` through a subclass
 that calls the real methods, the wake callback logs each wake as ``wake``, and the durable
 subscriber removals are logged as ``remove_agent_completion_subscribers`` around whatever
-function the module holds when the case starts.
+function the module holds when the case starts; the first ``removal_fails`` removals are
+logged with outcome ``failed`` and raise.
+
+``tables`` adds rows of the tables a kind also reads (``coordination_waits``,
+``attention_states``), and resume metadata timestamps read as ``<datetime>``.
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -72,6 +77,8 @@ from tests.contracts.agents_launch_terminate import (
 from tests.contracts.vector_support import CallLog
 from tests.terminals.fakes import FakeRuntime
 
+DATETIME_TOKEN = "<datetime>"
+_ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}:\d{2}|Z)?")
 COMPLETION_ID = "a1a00000-0000-4000-8006-000000000001"
 ABSENT_SESSION_BASE = "a1a00000-0000-4000-8007-0000000000"
 REGISTRY = "completion_registry"
@@ -94,12 +101,45 @@ _RUN_COLUMNS = (
 _SESSION_COLUMNS = ("id", "parent_session_id", "status", "agent_run_id")
 _TERMINAL_COLUMNS = ("id", "state", "session_id", "agent_run_id")
 _MESSAGE_COLUMNS = ("from_session", "to_session", "content", "message_type", "priority")
+_EXTRA_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
+    "coordination_waits": (
+        (
+            "id",
+            "waiter_session_id",
+            "owner_session_id",
+            "coordination_key",
+            "statuses",
+            "reply",
+            "outcome",
+            "matched_status",
+            "message_id",
+            "expires_at",
+            "completed_at",
+            "delivered_at",
+        ),
+        "created_at, id",
+    ),
+    "attention_states": (
+        ("entry_id", "run_id", "session_id", "state", "reason", "kind", "fingerprint"),
+        "entry_id",
+    ),
+}
+"""Tables a kind adds to its rows, with their columns and their order."""
 
 
 def _decoded(column: str, value: object) -> object:
-    """A run column's value, with the resume metadata the database returns as text decoded."""
+    """A run column's value, with the resume metadata the database returns as text decoded.
+
+    A resume protocol timestamp (consumed, finalized, reap requested, reaped) is written
+    from the wall clock, so each one is recorded as the datetime token.
+    """
     if column == "resume_metadata_json" and isinstance(value, str):
-        return json.loads(value)
+        value = json.loads(value)
+    if column == "resume_metadata_json" and isinstance(value, Mapping):
+        return {
+            key: DATETIME_TOKEN if isinstance(item, str) and _ISO_TIME.fullmatch(item) else item
+            for key, item in value.items()
+        }
     return value
 
 
@@ -187,6 +227,7 @@ class World:
     gate: WakeGate | None = None
     registry: RecordingRegistry | None = None
     runner: Any = None
+    tables: tuple[str, ...] = ()
 
     @property
     def db(self) -> Any:
@@ -283,6 +324,10 @@ class World:
                 json.dumps(row["metadata"], sort_keys=True, default=str),
             ),
         )
+        for table in self.tables:
+            columns, order = _EXTRA_TABLES[table]
+            rows = db.fetchall(f"SELECT {', '.join(columns)} FROM {table} ORDER BY {order}", ())
+            snapshot[table] = [{column: row[column] for column in columns} for row in rows]
         return snapshot
 
 
@@ -411,13 +456,18 @@ def wake_callback(world: World) -> WakeCallback:
     case_input = world.case_input
     calls = world.calls
     if case_input.get("wake", "dispatcher") == "scripted":
+        # A session's outcome is one answer for every wake, or a list answered in order whose
+        # last entry answers every later wake.
         outcomes = {
-            world.session(str(name)): dict(outcome)
+            world.session(str(name)): [
+                dict(entry) for entry in (outcome if isinstance(outcome, list) else [outcome])
+            ]
             for name, outcome in dict(case_input.get("wake_outcomes", {})).items()
         }
 
         async def inner(session_id: str, message: str, result: dict[str, Any]) -> object:
-            return dict(outcomes.get(session_id, {"ism_persisted": True}))
+            answers = outcomes.get(session_id, [{"ism_persisted": True}])
+            return dict(answers.pop(0) if len(answers) > 1 else answers[0])
 
     else:
         messages: InterSessionMessageManager
@@ -472,8 +522,12 @@ def build_world(context: CaseContext, case_input: Mapping[str, Any], completion_
 
 
 @contextlib.contextmanager
-def removals_logged(calls: CallLog) -> Iterator[None]:
-    """Log each durable subscriber removal around the functions the modules hold now."""
+def removals_logged(calls: CallLog, failures: int = 0) -> Iterator[None]:
+    """Log each durable subscriber removal around the functions the modules hold now.
+
+    The first ``failures`` removals are logged with outcome ``failed`` and raise instead.
+    """
+    left = [failures]
     with contextlib.ExitStack() as stack:
         for module in (completion_subscribers, agents_query_tools):
             original = module.remove_agent_completion_subscribers
@@ -485,12 +539,12 @@ def removals_logged(calls: CallLog) -> Iterator[None]:
                 session_ids: list[str] | None = None,
                 _inner: Any = original,
             ) -> None:
-                calls.record(
-                    "subscribers",
-                    REMOVE_SUBSCRIBERS,
-                    (),
-                    {"run_id": run_id, "session_ids": session_ids},
-                )
+                kwargs = {"run_id": run_id, "session_ids": session_ids}
+                if left[0] > 0:
+                    left[0] -= 1
+                    calls.record("subscribers", REMOVE_SUBSCRIBERS, (), kwargs, outcome="failed")
+                    raise RuntimeError("synthetic subscriber removal failure")
+                calls.record("subscribers", REMOVE_SUBSCRIBERS, (), kwargs)
                 _inner(db=db, run_id=run_id, session_ids=session_ids)
 
             stack.enter_context(

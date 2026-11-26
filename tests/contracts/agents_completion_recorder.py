@@ -6,8 +6,10 @@ clock, the fake launcher's no-subprocess guard, the node double and the launch w
 process globals are reset (the terminal delivery offload and in-flight maps among them) and the
 delivery admission is reopened before and after every case. ``agents_completion_world`` seeds
 the run and subscribers and builds the logged completion registry; the runners live in
-``agents_completion_delivery``, ``agents_completion_waits`` and
-``agents_completion_lifecycle``.
+``agents_completion_delivery``, ``agents_completion_waits``, ``agents_completion_lifecycle``,
+``agents_completion_coordination``, ``agents_completion_relaunch``,
+``agents_completion_reprompt``, ``agents_completion_parked`` and
+``agents_completion_watchdog``. ``KIND_TABLES`` names the extra tables a kind's rows add.
 
 The observed output is the call's ``result``, or its ``error`` (``type`` and ``message``)
 when it raised; the collaborator ``calls``; the ``registry`` state; and the ``rows`` of the
@@ -56,9 +58,14 @@ def hub_schema() -> Iterator[None]:
 def _runner(kind: str) -> tuple[Runner, str]:
     """The runner for ``kind`` and the completion id its cases subscribe to."""
     from tests.contracts import (
+        agents_completion_coordination,
         agents_completion_delivery,
         agents_completion_lifecycle,
+        agents_completion_parked,
+        agents_completion_relaunch,
+        agents_completion_reprompt,
         agents_completion_waits,
+        agents_completion_watchdog,
     )
 
     runners: dict[str, tuple[Runner, str]] = {
@@ -67,8 +74,21 @@ def _runner(kind: str) -> tuple[Runner, str]:
         "wait_for_agent": (agents_completion_waits.run_wait_for_agent, RUN_ID),
         "run_transition": (agents_completion_lifecycle.run_transition, RUN_ID),
         "watchdog_sweep": (agents_completion_lifecycle.run_watchdog_sweep, RUN_ID),
+        "coordination_wait": (agents_completion_coordination.run_coordination_wait, COMPLETION_ID),
+        "relaunch": (agents_completion_relaunch.run_relaunch, RUN_ID),
+        "watchdog_reprompt": (agents_completion_reprompt.run_watchdog_reprompt, RUN_ID),
+        "parked_verdict": (agents_completion_parked.run_parked_verdict, COMPLETION_ID),
+        "watchdog_transition": (agents_completion_watchdog.run_watchdog_transition, RUN_ID),
     }
     return runners[kind]
+
+
+KIND_TABLES: dict[str, tuple[str, ...]] = {
+    "coordination_wait": ("coordination_waits",),
+    "watchdog_reprompt": ("attention_states",),
+    "parked_verdict": ("attention_states",),
+}
+"""The tables a kind's rows add to the ones every completion case records."""
 
 
 def _reset_globals() -> None:
@@ -93,27 +113,34 @@ def replay_case(case: dict[str, Any]) -> dict[str, Any]:
             frozen_clock(utc_now_modules=agents_launch_recorder.CLOCK_MODULES),
             fake_launcher(calls=calls) as launcher,
             node.installed(),
-            removals_logged(calls),
+            removals_logged(calls, int(case_input.get("removal_fails", 0))),
         ):
             seeded = seed_case(db, root, case_input.get("seed", {}))
             seeded.alias(COMPLETION_ID, "completion")
             context = CaseContext(
                 db=db, root=root, seeded=seeded, launcher=launcher, node=node, calls=calls
             )
-            observed = asyncio.run(_observe(runner, context, case_input, completion_id))
+            tables = KIND_TABLES.get(str(case["kind"]), ())
+            observed = asyncio.run(_observe(runner, context, case_input, completion_id, tables))
             return agents_launch_recorder._normalize(observed, root, seeded)
     finally:
         _reset_globals()
 
 
 async def _observe(
-    runner: Runner, context: CaseContext, case_input: Mapping[str, Any], completion_id: str
+    runner: Runner,
+    context: CaseContext,
+    case_input: Mapping[str, Any],
+    completion_id: str,
+    tables: tuple[str, ...],
 ) -> dict[str, Any]:
     world = build_world(context, case_input, completion_id)
+    world.tables = tables
     observed: dict[str, Any]
     try:
         observed = {"result": await runner(world, case_input)}
-    except Exception as error:
+    except (Exception, asyncio.CancelledError) as error:
+        # A caller cancelled mid-call sees its cancellation, which is recorded as its answer.
         observed = {"error": {"type": type(error).__name__, "message": str(error)}}
     observed["calls"] = context.calls.entries()
     observed["registry"] = world.registry_state()

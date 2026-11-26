@@ -18,8 +18,9 @@ agents registry over the case database with the logged registry (none with
 ``registry: false``) as the session ``input.caller`` names (``null`` for no session context),
 for the seeded run or, with ``run_ref: "missing"``, an id no run has. ``calls`` repeats the
 call; ``settle_during_subscription`` completes the run as soon as the subscription is
-written; ``subscription_write: "fails"`` fails the durable subscription write. The result is
-the last call's answer.
+written; ``subscription_write: "fails"`` fails the durable subscription write; ``parked``
+seeds daemon-stop runs as ``agents_completion_parking`` describes, in place of ``run``. The
+result is the last call's answer.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from gobby.storage.sessions import SessionManager
 from gobby.utils.session_context import SessionContext, reset_session_context, set_session_context
 from gobby.workflows.pipeline_executor_steps import PipelineExecutorStepMixin
 from gobby.workflows.pipeline_models import PipelineStep
+from tests.contracts.agents_completion_parking import seed_parked
 from tests.contracts.agents_completion_world import World
 from tests.contracts.agents_launch_results import LIVENESS_MODULE
 from tests.contracts.agents_launch_terminate import RUN_ID
@@ -160,6 +162,7 @@ async def run_wait_for_agent(world: World, case_input: Mapping[str, Any]) -> Any
         db=world.db,
         completion_registry=world.registry,
     )
+    seed_parked(world, list(case_input.get("parked", [])))
     run_id = RUN_ID
     if case_input.get("run_ref") == "missing":
         run_id = world.context.seeded.alias(MISSING_RUN_ID, "missing-run")
