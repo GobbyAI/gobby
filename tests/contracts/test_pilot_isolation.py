@@ -870,6 +870,30 @@ def test_restart_recovery_wait_fails_at_its_deadline_naming_the_pending_state(
     assert served, "the wait never asked the health route"
 
 
+def _exited_daemon_failure(port: int, process: subprocess.Popen[bytes]) -> str:
+    """The exit error's message, or a marker naming the deadline error or a return instead."""
+    try:
+        recorder_v3_isolation.await_restart_recovery(port, process=process, timeout=30.0)
+    except RestartRecoveryPendingError as error:
+        return f"<the deadline error instead: {error}>"
+    except RuntimeError as error:
+        return str(error)
+    return "<the wait returned>"
+
+
+def test_restart_recovery_wait_fails_at_once_when_the_daemon_exits_mid_wait() -> None:
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait(timeout=30.0)
+    with _scripted_health([(200, {"status": "ok", RESTART_RECOVERY_KEY: True})]) as (port, _):
+        begun = time.monotonic()
+        failure = _exited_daemon_failure(port, process)
+        elapsed = time.monotonic() - begun
+    assert "exited" in failure and RESTART_RECOVERY_KEY in failure and "true" in failure, (
+        f"a wait on an exited daemon did not fail naming the exit and the pending state: {failure}"
+    )
+    assert elapsed < 10.0, "the wait kept polling after the daemon had exited"
+
+
 def _seed_pending_cron_run(run: Any, home: Path) -> str:
     """A disabled synthetic cron job with one pending run owned by the daemon's machine."""
     machine_id = (home / "machine_id").read_text().strip()
