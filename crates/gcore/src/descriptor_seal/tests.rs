@@ -109,11 +109,21 @@ fn an_unproven_bound_refuses_the_fallback_scan() {
     assert_eq!(error.raw_os_error(), Some(libc::ENOTRECOVERABLE), "{error}");
 }
 
+/// A plan made as production makes it, after every descriptor the test opens, then marked
+/// unproven. Its listing holds the open descriptors plus the headroom, so the few the spawn
+/// itself adds (std's exec-error pipe) fit; nextest runs this test alone in its process, so no
+/// other thread opens descriptors meanwhile.
+fn unproven_plan() -> SealPlan {
+    let mut plan = seal_plan().expect("seal plan");
+    plan.proven = false;
+    plan
+}
+
 /// Whether this host offers the fast path: on macOS, a descriptor listing of this process that
-/// succeeds and fits the buffer of the unproven plan the test hands its child.
+/// succeeds within `plan`'s buffer size.
 #[cfg(target_os = "macos")]
-fn fast_path_available() -> bool {
-    let mut listing = plan_without_descriptor_directory().listing;
+fn fast_path_available(plan: &SealPlan) -> bool {
+    let mut listing = plan.listing.clone();
     let Ok(room) = libc::c_int::try_from(std::mem::size_of_val(listing.as_slice())) else {
         return false;
     };
@@ -133,7 +143,7 @@ fn fast_path_available() -> bool {
 /// Whether this host offers the fast path: Linux `close_range` only where the kernel and any
 /// seccomp filter allow it, probed on a range that holds no descriptor.
 #[cfg(target_os = "linux")]
-fn fast_path_available() -> bool {
+fn fast_path_available(_plan: &SealPlan) -> bool {
     // SAFETY: the range holds only the highest descriptor number, which nothing has open, so the
     // call changes no descriptor's flags.
     let outcome = unsafe {
@@ -149,19 +159,20 @@ fn fast_path_available() -> bool {
 
 /// Whether this host offers the fast path: no other Unix has one.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn fast_path_available() -> bool {
+fn fast_path_available(_plan: &SealPlan) -> bool {
     false
 }
 
-/// The fast path needs no bound, so an unreadable descriptor directory still seals through it.
+/// The fast path needs no bound, so an unproven plan still seals through it.
 #[test]
 fn an_unproven_bound_still_seals_through_the_fast_path() {
-    if !fast_path_available() {
+    let fd = leaked_descriptor();
+    let plan = unproven_plan();
+    if !fast_path_available(&plan) {
         eprintln!("this host refuses the fast path; the refusal test covers the unproven bound");
         return;
     }
-    let fd = leaked_descriptor();
-    let outcome = run_sealed(&fd, plan_without_descriptor_directory(), FastPath::Use);
+    let outcome = run_sealed(&fd, plan, FastPath::Use);
     assert!(!outcome.expect("fast-path child"));
 }
 
