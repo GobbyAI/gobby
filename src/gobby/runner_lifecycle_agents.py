@@ -85,11 +85,13 @@ async def _rehydrate_active_agent_completion_subscribers(runner: GobbyRunner) ->
 
 
 def _worker_form_wake_reached_subscriber(outcome: object) -> bool:
-    """Return whether a worker-form wake outcome resolves a subscriber row.
+    """Return whether a worker-form startup redelivery outcome resolves a subscriber row.
 
-    A persisted notification that found no live transport has not reached the subscriber,
-    so the row stays and a later pass delivers it. Python mode keeps
-    ``wake_result_is_delivered``, which also accepts ``ism_persisted``.
+    This governs only the startup redelivery pass below. A persisted notification that found
+    no live transport has not reached the subscriber, so this pass keeps the row and the next
+    startup pass wakes it again. Python mode keeps ``wake_result_is_delivered``, which also
+    accepts ``ism_persisted``. The live terminal-completion path is unchanged: it still resolves
+    rows with ``wake_result_is_delivered`` in either form.
     """
     if not isinstance(outcome, Mapping):
         return False
