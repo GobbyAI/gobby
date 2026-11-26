@@ -76,7 +76,7 @@ fn children_cpu_time() -> io::Result<Duration> {
 }
 
 /// The fork child's sealing work follows the descriptors it holds, not the soft descriptor
-/// limit. A daemon started from a shell keeps that shell's limit, a million on a developer
+/// limit. A daemon started from a shell keeps that shell's limit, a million on a typical
 /// Mac, and a scan of every number below it costs the child about 0.3 s of CPU before exec on
 /// each backend spawn, which host load stretches to seconds of wall time. The measure is the
 /// child's own CPU time, which load does not stretch; a spawn at a 4096 limit spends about 6 ms.
