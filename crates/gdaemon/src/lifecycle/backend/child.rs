@@ -277,14 +277,17 @@ impl BackendChild {
         };
         match signal_group(group, signal) {
             // Darwin reports EPERM when every group member is a zombie, and also when a live
-            // member refuses the signal. Accept that completion only when the leader is reaped
-            // or has exited and no live member remains; otherwise the permission error stands.
+            // member refuses the signal. Accept that completion only when the leader has exited
+            // and no live member remains; otherwise the permission error stands. Both checks
+            // leave the leader unreaped, so its PID pins the group ID throughout, and a group
+            // taken for complete is disowned before any caller reaps the leader.
             Err(error)
                 if cfg!(target_os = "macos")
                     && error.raw_os_error() == Some(libc::EPERM)
-                    && (self.child.try_wait()?.is_some() || leader_has_exited(group))
+                    && leader_has_exited(group)
                     && group_is_complete(group) =>
             {
+                self.group = None;
                 Ok(false)
             }
             result => result,
@@ -317,9 +320,11 @@ impl BackendChild {
         if self.group.is_some() {
             self.leader_unreaped_at_sweep = Some(self.child.id().is_some());
         }
-        self.signal_owned_group(libc::SIGKILL)?;
+        // The group is disowned even when the signal fails, so nothing signals its ID again,
+        // Drop included, once a caller may have reaped the leader.
+        let signalled = self.signal_owned_group(libc::SIGKILL);
         self.group = None;
-        Ok(())
+        signalled.map(drop)
     }
 }
 
@@ -355,17 +360,32 @@ pub(super) fn group_is_complete(group: i32) -> bool {
 }
 
 /// The completion rule over an injected group `list` and member liveness probe `is_live`.
+///
+/// - The unreaped zombie leader is always listed, so a listing without it is unreadable. That
+///   covers libproc's zero, which it returns both for a failed call and for an empty group.
+/// - Every member of the checked listing must be non-live.
+/// - A confirming listing must name only checked members. A member live at the first listing
+///   could fork after it, but a member found non-live stays non-live, so a confirming listing
+///   inside the checked set proves every member it names was non-live when it was taken. This
+///   assumes no PID is reused inside the group between the two listings.
 #[cfg(target_os = "macos")]
 pub(super) fn group_is_complete_from(
-    _leader: i32,
+    leader: i32,
     mut list: impl FnMut() -> Option<Vec<libc::pid_t>>,
     is_live: impl Fn(libc::pid_t) -> bool,
 ) -> bool {
-    list().is_some_and(|members| !members.iter().any(|&member| is_live(member)))
+    let Some(checked) = list() else {
+        return false;
+    };
+    if !checked.contains(&leader) || checked.iter().any(|&member| is_live(member)) {
+        return false;
+    }
+    list().is_some_and(|confirmed| confirmed.iter().all(|member| checked.contains(member)))
 }
 
-/// The positive PIDs `proc_listpgrppids` lists for `group`, or `None` when the call fails or
-/// fills every slot. libproc returns the member count, not a byte count.
+/// The positive PIDs `proc_listpgrppids` lists for `group`, or `None` for a negative return or
+/// a full buffer. libproc returns the member count, not a byte count, and returns zero for a
+/// failed call; `group_is_complete_from` rejects that empty listing by its leader rule.
 #[cfg(target_os = "macos")]
 fn list_group(group: i32) -> Option<Vec<libc::pid_t>> {
     const SLOTS: usize = 256;
