@@ -1038,7 +1038,7 @@ async def test_no_production_code_assigns_the_tool_filter() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Typed authority (M2, N2, N9.A)
+# Typed authority
 # ---------------------------------------------------------------------------
 
 
@@ -1322,7 +1322,7 @@ async def test_argument_session_and_project_change_no_scope(world: PolicyWorld) 
 
 
 # ---------------------------------------------------------------------------
-# The dispatch project (N2)
+# The dispatch project
 # ---------------------------------------------------------------------------
 
 
@@ -1385,7 +1385,7 @@ async def test_a_rewritten_allow_keeps_the_sessions_dispatch_project(
 
 
 # ---------------------------------------------------------------------------
-# Post-pass target resolution and tickets (M3, M3a, N3)
+# Post-pass target resolution and tickets
 # ---------------------------------------------------------------------------
 
 
@@ -1557,3 +1557,329 @@ async def test_a_native_rewrite_to_a_python_tool_issues_a_ticket(world: PolicyWo
     assert isinstance(taken.target, compat.InternalTarget)
     assert taken.target.registry is world.internal.get_registry(TASKS)
     assert world.probes.create_task == []
+
+
+# ---------------------------------------------------------------------------
+# The registered op under an injected context: phase routing, authority and tickets
+# ---------------------------------------------------------------------------
+
+
+async def test_the_op_routes_a_before_request_to_the_before_pass_only(
+    injected: PolicyWorld,
+) -> None:
+    reply = await mcp_policy.mcp_tool_policy(
+        _before(
+            NOTES,
+            "note",
+            {"value": "route-before"},
+            authority=_api_key(),
+            session_id=injected.cli_session,
+            project_id=injected.project_id,
+        )
+    )
+
+    assert reply.get("decision") == "allow", reply
+    assert (reply.get("server_name"), reply.get("tool_name")) == (NOTES, "note")
+    assert reply.get("effective_session_id") == injected.cli_session
+    assert "after_ran" not in reply
+    assert len(injected.handler.before) == 1
+    assert injected.handler.after == []
+
+
+@pytest.mark.parametrize("kind", ["api_key", "session-bound-agent"])
+async def test_the_op_routes_an_after_request_to_the_after_pass_and_tracker(
+    injected: PolicyWorld, kind: str
+) -> None:
+    sid = injected.spawned_session
+    authority = (
+        _api_key() if kind == "api_key" else _agent(injected, sid, agent_run_id=injected.run_id)
+    )
+    caller = _identity(NOTES, "note", {"value": "route-after"})
+    final = _identity(TASKS, "create_task", {"title": "routed"})
+
+    reply = await mcp_policy.mcp_tool_policy(
+        _after(
+            caller,
+            final,
+            {"success": False, "error": "synthetic failure"},
+            authority=authority,
+            session_id=sid,
+            project_id=injected.project_id,
+        )
+    )
+
+    assert reply.get("after_ran") is True, reply
+    assert reply.get("tracked") is True
+    assert "decision" not in reply
+    assert injected.handler.before == []
+    assert len(injected.handler.after) == 1
+    event = injected.handler.after[0]
+    assert event.data["tool_input"]["server_name"] == TASKS
+    assert event.metadata.get("_mcp_proxy_completion_input") == caller
+    assert injected.handler.scope_users == [TEST_USER_ID]
+    assert injected.open_errors(sid) == [f"{TASKS}/create_task"]
+    assert current_caller() is None
+
+
+@pytest.mark.parametrize(
+    "authority",
+    [
+        pytest.param(None, id="absent"),
+        pytest.param(
+            {"class": "api_key", "scope_user_id": TEST_USER_ID, "token": "x"}, id="unknown-key"
+        ),
+        pytest.param({"class": "api_key", "scope_user_id": None}, id="api-key-null-scope-user"),
+        pytest.param(
+            {
+                "class": "daemon_owned",
+                "pipeline_execution_id": None,
+                "launcher_bound": False,
+                "launcher_user_id": None,
+            },
+            id="daemon-owned",
+        ),
+    ],
+)
+async def test_the_op_refuses_a_malformed_before_authority_and_writes_nothing(
+    injected: PolicyWorld, authority: object
+) -> None:
+    injected.handler.before_rule = _set_variable_rule(injected)
+
+    reply = await mcp_policy.mcp_tool_policy(
+        _before(NOTES, "note", {"value": "m"}, authority=authority, session_id=injected.cli_session)
+    )
+
+    assert reply.get("decision") == "refused", reply
+    assert reply.get("reason") == MISSING
+    _assert_wrote_nothing(injected, injected.cli_session)
+
+
+@pytest.mark.parametrize("case", ["foreign-session", "no-decided-session"])
+async def test_the_op_refuses_a_conflicting_session_bound_before_authority(
+    injected: PolicyWorld, case: str
+) -> None:
+    injected.handler.before_rule = _set_variable_rule(injected)
+    pair: dict[str, Any] = (
+        {"session_id": injected.other_session}
+        if case == "foreign-session"
+        else {"project_id": injected.project_id}
+    )
+
+    reply = await mcp_policy.mcp_tool_policy(
+        _before(
+            NOTES,
+            "note",
+            {"value": "c"},
+            authority=_agent(injected, injected.cli_session, agent_run_id=injected.run_id),
+            **pair,
+        )
+    )
+
+    assert reply.get("decision") == "refused", reply
+    assert reply.get("reason") == CONFLICT
+    _assert_wrote_nothing(injected, injected.other_session, injected.cli_session)
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        pytest.param("absent", MISSING, id="absent"),
+        pytest.param("daemon-owned", MISSING, id="daemon-owned"),
+        pytest.param("foreign-session", CONFLICT, id="foreign-session"),
+    ],
+)
+async def test_the_op_refuses_an_after_authority_keeps_the_result_and_writes_nothing(
+    injected: PolicyWorld, kind: str, reason: str
+) -> None:
+    authorities: dict[str, object] = {
+        "absent": None,
+        "daemon-owned": {
+            "class": "daemon_owned",
+            "pipeline_execution_id": None,
+            "launcher_bound": False,
+            "launcher_user_id": None,
+        },
+        "foreign-session": _agent(injected, injected.cli_session),
+    }
+    identity = _identity(NOTES, "note", {"value": "after-refused"})
+
+    reply = await mcp_policy.mcp_tool_policy(
+        _after(
+            identity,
+            identity,
+            {"success": False, "error": "x"},
+            authority=authorities[kind],
+            session_id=injected.spawned_session,
+            project_id=injected.project_id,
+        )
+    )
+
+    assert reply.get("refused") == reason, reply
+    assert reply.get("after_ran") is False
+    assert reply.get("tracked") is False
+    _assert_wrote_nothing(injected, injected.spawned_session, injected.cli_session)
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        pytest.param("api_key", TEST_USER_ID, id="api-key"),
+        pytest.param("browser", OTHER_USER_ID, id="browser"),
+        pytest.param("agent-no-machine-row", None, id="agent-missing-machine-row"),
+    ],
+)
+async def test_the_op_runs_the_pass_under_the_authority_scope_user(
+    injected: PolicyWorld, kind: str, expected: str | None
+) -> None:
+    authorities: dict[str, dict[str, Any]] = {
+        "api_key": _api_key(TEST_USER_ID),
+        "browser": _browser(OTHER_USER_ID),
+        "agent-no-machine-row": _agent(injected, injected.cli_session, scope_user_id=None),
+    }
+
+    reply = await mcp_policy.mcp_tool_policy(
+        _before(
+            NOTES,
+            "note",
+            {"value": "scope"},
+            authority=authorities[kind],
+            session_id=injected.cli_session,
+        )
+    )
+
+    assert reply.get("decision") == "allow", reply
+    assert injected.handler.scope_bound == [True]
+    assert injected.handler.scope_users == [expected]
+    assert current_caller() is None
+
+
+async def test_the_op_answers_the_dispatch_project_for_a_foreign_decided_project(
+    injected: PolicyWorld,
+) -> None:
+    reply = await mcp_policy.mcp_tool_policy(
+        _before(
+            NOTES,
+            "note",
+            {"value": "p"},
+            authority=_agent(injected, injected.cli_session),
+            session_id=injected.cli_session,
+            project_id=injected.other_project_id,
+        )
+    )
+
+    assert reply.get("decision") == "allow", reply
+    assert reply.get("project_id") == injected.other_project_id
+    assert reply.get("dispatch_project_id") == injected.project_id
+
+
+async def test_the_op_issues_an_internal_ticket_for_its_tuple_pair_and_registry(
+    injected: PolicyWorld,
+) -> None:
+    arguments = {"value": "op-ticket"}
+
+    reply = await mcp_policy.mcp_tool_policy(
+        _before(
+            NOTES,
+            "note",
+            arguments,
+            authority=_api_key(),
+            session_id=injected.cli_session,
+            project_id=injected.project_id,
+        )
+    )
+
+    assert reply.get("decision") == "allow", reply
+    ticket = reply.get("ticket")
+    taken = _redeem(reply)
+    assert taken is not None
+    assert (taken.server_name, taken.tool_name) == (NOTES, "note")
+    assert (taken.session_id, taken.project_id) == (injected.cli_session, injected.project_id)
+    assert isinstance(taken.target, compat.InternalTarget)
+    assert taken.target.registry is injected.internal.get_registry(NOTES)
+    assert isinstance(ticket, str) and compat._take_policy_ticket(ticket) is None
+
+
+async def test_the_op_answers_an_external_alias_rewrite_by_its_canonical_config(
+    injected: PolicyWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _add_external(injected, EXTERNAL, "https://policy-op-routed.example.test")
+    aliases = {**injected.service._SERVER_SUGGESTIONS, EXTERNAL_ALIAS: EXTERNAL}
+    monkeypatch.setattr(injected.service, "_SERVER_SUGGESTIONS", aliases)
+    injected.handler.before_rule = _rewrite(EXTERNAL_ALIAS, "lookup", {"query": "q"})
+
+    reply = await mcp_policy.mcp_tool_policy(
+        _before(
+            NOTES,
+            "note",
+            {"value": "op-alias"},
+            authority=_api_key(),
+            session_id=injected.cli_session,
+            project_id=injected.project_id,
+        )
+    )
+
+    assert reply.get("decision") == "allow", reply
+    assert reply.get("server_name") == config.name
+    taken = _redeem(reply)
+    assert taken is not None
+    assert taken.server_name == config.name
+    assert taken.target == compat.ExternalTarget(config.id)
+    assert injected.probes.external == []
+
+
+async def test_the_op_answers_a_proxy_namespace_rewrite_as_unresolved_without_a_ticket(
+    injected: PolicyWorld,
+) -> None:
+    injected.handler.before_rule = _rewrite("gobby", "note", {"value": "ns"})
+
+    reply = await mcp_policy.mcp_tool_policy(
+        _before(
+            NOTES, "note", {"value": "g"}, authority=_api_key(), session_id=injected.cli_session
+        )
+    )
+
+    assert reply.get("decision") == "allow", reply
+    assert reply.get("ticket") is None
+    unresolved = reply.get("unresolved")
+    assert isinstance(unresolved, dict), reply
+    assert unresolved.get("error_code") == ToolProxyErrorCode.SERVER_NOT_FOUND.value
+    assert compat._POLICY_TICKETS == {}
+
+
+def _native_before(world: PolicyWorld) -> dict[str, Any]:
+    return _before(
+        NATIVE,
+        "probe",
+        {"value": "n"},
+        authority=_api_key(),
+        resolve=False,
+        session_id=world.cli_session,
+        project_id=world.project_id,
+    )
+
+
+async def test_the_op_issues_no_ticket_for_an_unchanged_native_allow(
+    injected: PolicyWorld,
+) -> None:
+    reply = await mcp_policy.mcp_tool_policy(_native_before(injected))
+
+    assert reply.get("decision") == "allow", reply
+    assert (reply.get("server_name"), reply.get("tool_name")) == (NATIVE, "probe")
+    assert reply.get("ticket") is None
+    assert compat._POLICY_TICKETS == {}
+
+
+async def test_the_op_tickets_a_native_allow_the_pass_rewrites_to_a_python_tool(
+    injected: PolicyWorld,
+) -> None:
+    injected.handler.before_rule = _rewrite(TASKS, "create_task", {"title": "op-cross"})
+
+    reply = await mcp_policy.mcp_tool_policy(_native_before(injected))
+
+    assert reply.get("decision") == "allow", reply
+    assert (reply.get("server_name"), reply.get("tool_name")) == (TASKS, "create_task")
+    taken = _redeem(reply)
+    assert taken is not None
+    assert isinstance(taken.target, compat.InternalTarget)
+    assert taken.target.registry is injected.internal.get_registry(TASKS)
+    assert injected.probes.create_task == []

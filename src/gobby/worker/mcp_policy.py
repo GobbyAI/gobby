@@ -1,11 +1,11 @@
-"""The ``mcp_tool_policy`` worker op: the gateway's before and after phases (GW-2 plan 3.4).
+"""The ``mcp_tool_policy`` worker op: the gateway's before and after phases.
 
 The before phase runs Python's pre-dispatch steps and the before pass for one call and
 never dispatches it. The after phase runs the after pass and the outcome tracker for a
 call the gateway already dispatched. Both phases read only the typed ``authority`` and
 the decided pair as scope.
 
-This module is the red stub of plan commit 17: every phase answers ``{}`` and the
+This module is a stub: every phase answers ``{}`` and the
 context accessor is unbound.
 """
 
