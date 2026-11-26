@@ -29,6 +29,9 @@ mod cli_contract;
 #[path = "compare.rs"]
 mod compare;
 
+#[path = "decoded_path.rs"]
+mod decoded_path;
+
 #[path = "family_lifecycle.rs"]
 mod family_lifecycle;
 

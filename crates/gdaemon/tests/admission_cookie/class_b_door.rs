@@ -812,6 +812,82 @@ async fn a_class_b_request_without_host_reads_the_connection_local_address() {
     assert_eq!(forwarded(&seen), []);
 }
 
+/// Under the native owner the class B decision, its route gate and the confinement project
+/// segment read the decoded path, as Python's do: an encoded spelling of a path is answered
+/// as its plain spelling is, and one that is admitted reaches Python with its raw path.
+#[tokio::test]
+async fn a_class_b_decision_reads_the_decoded_path_under_the_native_owner() {
+    let (backend, seen) = recording_backend().await;
+    let registry = native_registry();
+    let liveness = Arc::new(Liveness::new(true));
+    let valid = format!("gobby_session={}", registry.mint(USER, &claims()));
+    let forged = format!("gobby_session={FORGED}");
+    let door = native_door(backend, None, &[], &registry, &liveness);
+    let mismatch = "403 ".to_owned();
+    let status_refused = r#"{"authenticated":false}"#.to_owned();
+    // Each plain path, its encoded spellings, and the answer every spelling gets.
+    let rows: [(&str, &[&str], &str, String); 5] = [
+        (
+            "/api/users",
+            &["/api/%75sers", "/api/user%73"],
+            valid.as_str(),
+            AUTHORITY_REFUSED.to_owned(),
+        ),
+        (
+            "/api/users/user-1",
+            &["/api/%75sers/user-1"],
+            valid.as_str(),
+            AUTHORITY_REFUSED.to_owned(),
+        ),
+        (
+            "/api/projects/other-project/tasks",
+            &[
+                "/api/%70rojects/other-project/tasks",
+                "/api/projects/%6Fther-project/tasks",
+            ],
+            valid.as_str(),
+            mismatch,
+        ),
+        (
+            "/api/projects/proj-a/tasks",
+            &[
+                "/api/projects/proj%2Da/tasks",
+                "/api/%70rojects/proj-a/tasks",
+            ],
+            valid.as_str(),
+            "backend".to_owned(),
+        ),
+        (
+            "/api/auth/status",
+            &["/api/auth/%73tatus", "/api/%61uth/status"],
+            forged.as_str(),
+            status_refused,
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    let mut expected_paths = Vec::new();
+    for (plain, spellings, cookie, answer) in &rows {
+        for path in std::iter::once(plain).chain(spellings.iter()) {
+            let pairs = [HOST, ("cookie", *cookie)];
+            actual.push((
+                (*path).to_owned(),
+                outcome(&door, request(Method::GET, path, &pairs)).await,
+            ));
+            expected.push(((*path).to_owned(), answer.clone()));
+            if answer == "backend" {
+                expected_paths.push((*path).to_owned());
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+    let paths: Vec<String> = forwarded(&seen)
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(paths, expected_paths);
+}
+
 /// A forged cookie, and an expired one minted by `registry` an hour and more before `NOW`
 /// on its movable clock, which is left at `NOW`.
 fn refused_cookies(clock: &Mutex<f64>, registry: &BrowserTestingRegistry) -> [String; 2] {
