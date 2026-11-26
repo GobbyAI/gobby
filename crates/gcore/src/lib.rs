@@ -82,6 +82,8 @@ pub mod graph_analytics;
 #[cfg(feature = "route-family")]
 pub mod admission;
 #[cfg(feature = "route-family")]
+pub mod capability_signing_key;
+#[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]
 pub mod route_family;
