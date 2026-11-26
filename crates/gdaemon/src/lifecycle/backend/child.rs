@@ -28,8 +28,13 @@ use tokio::{
     process::{Child, Command},
     sync::watch,
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
+
+use crate::lifecycle::stop::budget::KILL_REAP;
+
+/// How often the Rust-mode drain checks whether the group leader has exited.
+const LEADER_POLL: Duration = Duration::from_millis(50);
 
 pub(crate) struct BackendChild {
     pub(super) child: Child,
@@ -210,15 +215,6 @@ impl BackendChild {
     }
 
     pub(super) async fn drain(&mut self, deadline: Duration) -> Result<ExitStatus> {
-        self.drain_until(|sigterm_at| sigterm_at + deadline).await
-    }
-
-    /// The Rust-mode drain: SIGTERM to the owned group, a wait for the leader until
-    /// `worker_deadline(sigterm_at)`, then always a sweep of the group and a bounded reap.
-    pub(super) async fn drain_until(
-        &mut self,
-        worker_deadline: impl FnOnce(Instant) -> Instant,
-    ) -> Result<ExitStatus> {
         if !self.signal_owned_group(libc::SIGTERM)? {
             self.group = None;
             let status = self.child.wait().await?;
@@ -228,9 +224,46 @@ impl BackendChild {
         // Keep the group leader unreaped through the grace window: its PID
         // cannot be reused for an unrelated group even if a launcher exits
         // before its TERM-ignoring descendant. Then kill and reap the command.
-        sleep_until(worker_deadline(Instant::now())).await;
+        sleep_until(Instant::now() + deadline).await;
         self.kill_group()?;
         let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
+        self.finish_stderr().await;
+        Ok(status)
+    }
+
+    /// The Rust-mode drain: SIGTERM to the owned group, a wait for the leader until
+    /// `worker_deadline(sigterm_at)`, then always a sweep of the group and a reap bounded by
+    /// `KILL_REAP`.
+    pub(super) async fn drain_until(
+        &mut self,
+        worker_deadline: impl FnOnce(Instant) -> Instant,
+    ) -> Result<ExitStatus> {
+        let signalled = self.signal_owned_group(libc::SIGTERM)?;
+        let deadline = worker_deadline(Instant::now());
+        let Some(leader) = self.group.filter(|_| signalled) else {
+            // No owned group: wait for the leader alone up to the deadline, then kill it.
+            self.group = None;
+            let status = match timeout_at(deadline, self.child.wait()).await {
+                Ok(status) => status?,
+                Err(_) => {
+                    self.child.start_kill()?;
+                    timeout(KILL_REAP, self.child.wait()).await??
+                }
+            };
+            self.finish_stderr().await;
+            return Ok(status);
+        };
+        // Poll the leader without reaping it, so its PID still names the group at the sweep: a
+        // descendant it leaves behind dies with the group even when the leader exits first.
+        while !leader_has_exited(leader) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            sleep_until(deadline.min(now + LEADER_POLL)).await;
+        }
+        self.kill_group()?;
+        let status = timeout(KILL_REAP, self.child.wait()).await??;
         self.finish_stderr().await;
         Ok(status)
     }
@@ -284,9 +317,26 @@ fn leader_has_exited(pid: i32) -> bool {
     read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+/// Whether `pid` has exited, read with `WNOWAIT` so the zombie stays unreaped and its PID
+/// keeps naming the group.
 #[cfg(not(target_os = "macos"))]
-fn leader_has_exited(_pid: i32) -> bool {
-    false
+fn leader_has_exited(pid: i32) -> bool {
+    let Ok(id) = libc::id_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: siginfo_t is a C POD struct; waitid receives a writable pointer that lives
+    // through the call, and WNOWAIT leaves the child waitable for its reap.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            id,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // SAFETY: waitid filled `info`; with WNOHANG an unexited child leaves si_pid zero.
+    waited == 0 && unsafe { info.si_pid() } != 0
 }
 
 fn signal_group(group: i32, signal: i32) -> io::Result<bool> {

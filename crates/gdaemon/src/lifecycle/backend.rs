@@ -3,6 +3,7 @@
 use super::{
     pid_file::PidFileClaim,
     shutdown_intent::{ExitReadHold, Intent, IntentMarker},
+    stop::budget,
     worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode},
 };
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
@@ -219,7 +220,10 @@ impl BackendSupervisor {
     /// Every such drain goes through here. Rust mode waits for the leader up to 28 s from SIGTERM
     /// and always sweeps the group; Python mode keeps its whole `drain_timeout` sleep.
     async fn drain_child(&self, backend: &mut BackendChild) -> Result<ExitStatus> {
-        backend.drain(self.config.drain_timeout).await
+        match self.mode {
+            RunnerMode::Rust => backend.drain_until(budget::from_sigterm).await,
+            RunnerMode::Python => backend.drain(self.config.drain_timeout).await,
+        }
     }
 
     /// The installed recovery driver, in Rust mode only. Every supervisor use of the driver goes

@@ -61,33 +61,38 @@ impl StopBudget {
     pub fn starting(t0: Instant) -> Self {
         Self {
             t0,
-            sigterm_cap: t0,
-            teardown: t0,
+            sigterm_cap: t0 + MARKER_IO + SIGNAL_DISPATCH,
+            teardown: t0 + TEARDOWN_END,
         }
     }
 
     /// The marker write's deadline: t0 + MARKER_IO, or MARKER_IO from a driver that started
     /// after that point (a stop during a spawn).
-    pub fn marker_deadline(&self, _driver_start: Instant) -> Instant {
-        self.t0
+    pub fn marker_deadline(&self, driver_start: Instant) -> Instant {
+        let in_time = self.t0 + MARKER_IO;
+        if driver_start < in_time {
+            in_time
+        } else {
+            driver_start + MARKER_IO
+        }
     }
 
     /// The worker wait's end: WORKER_WAIT from SIGTERM, with SIGTERM counted no later than
     /// `sigterm_cap`, so it is at most t0 + 28.5 s.
     pub fn worker_deadline(&self, sigterm_at: Instant) -> Instant {
-        sigterm_at
+        sigterm_at.min(self.sigterm_cap) + WORKER_WAIT
     }
 
     /// The reap's end: KILL_REAP after the worker deadline.
     pub fn reap_end(&self, sigterm_at: Instant) -> Instant {
-        sigterm_at
+        self.worker_deadline(sigterm_at) + KILL_REAP
     }
 }
 
 /// The worker deadline of a drain outside a stop (lease loss, a lost reply): WORKER_WAIT from
 /// SIGTERM.
 pub fn from_sigterm(sigterm_at: Instant) -> Instant {
-    sigterm_at
+    sigterm_at + WORKER_WAIT
 }
 
 #[cfg(test)]
