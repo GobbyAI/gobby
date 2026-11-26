@@ -1,4 +1,6 @@
-"""Worker ops for the Rust-mode daemon lifecycle: the DAEMON BACK notice.
+"""Worker ops for the Rust-mode daemon lifecycle.
+
+They cover the DAEMON BACK notice, the restart start proof and managed activation admission.
 
 Each op races its work against the worker's shutdown request, so a SIGTERM frees the serial
 facade's frame at once and Python's shutdown sequence keeps its whole budget. Domain imports
@@ -8,10 +10,14 @@ happen at call time inside each op.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
 import math
+import uuid
 from collections.abc import Coroutine
 from typing import Any
+from urllib.parse import unquote
 
 __all__ = ["admit_managed_activation", "restart_notice", "restart_start_proof"]
 
@@ -19,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 # The Rust wait for a notice is 5 s; the op replies inside it.
 NOTICE_CAP_SECONDS = 4.5
+# The Rust wait for managed activation admission is 5 s; the op bounds itself inside it.
+ADMISSION_CAP_SECONDS = 4.5
 ABORTED: dict[str, bool] = {"aborted": True}
 
 
@@ -80,15 +88,172 @@ async def restart_notice(notice: str, timeout_seconds: str) -> dict[str, bool] |
     return await _until_shutdown(runner, send())
 
 
+# Worker-owned proof tasks by proof_id. At most one lives: begin cancels and drops older ones.
+_PROOFS: dict[str, asyncio.Task[str | None]] = {}
+
+
+async def _run_start_proof() -> str | None:
+    """Python's restart start proof under its own bound; a timeout is a refusal string."""
+    from gobby.servers.routes.admin import _lifecycle
+    from gobby.utils.spawn import run_cancellable_probe
+
+    bound = _lifecycle.RESTART_START_PROOF_TIMEOUT_SECONDS
+    try:
+        return await run_cancellable_probe(_lifecycle._restart_start_refusal, timeout=bound)
+    except TimeoutError:
+        return f"start proof did not finish within {bound:.0f}s"
+
+
 async def restart_start_proof(action: str, proof_id: str) -> dict[str, object]:
-    """Begin Python's restart start proof as a worker task, or poll it. Not yet built."""
-    del action, proof_id
-    return {}
+    """Begin Python's restart start proof as a worker task, or poll it. Both return at once.
+
+    ``begin`` answers ``{"proof_id": ...}``. ``poll`` answers ``{"done": False}`` while the
+    proof runs, ``{"aborted": True}`` once the worker's shutdown request is set, and
+    ``{"done": True, "refusal": ...}`` once it settled, after which the id is unknown.
+    An unknown id raises ``ValueError``; a raise inside the proof escapes from its poll.
+    """
+    from gobby.worker.gate import current_owner
+    from gobby.worker.stop import shutdown_requested_event
+
+    if action == "begin":
+        for older in _PROOFS.values():
+            older.cancel()
+        _PROOFS.clear()
+        new_id = uuid.uuid4().hex
+        _PROOFS[new_id] = asyncio.create_task(_run_start_proof())
+        return {"proof_id": new_id}
+    task = _PROOFS.get(proof_id)
+    if task is None:
+        raise ValueError("unknown proof_id")
+    if shutdown_requested_event(current_owner()).is_set():
+        return dict(ABORTED)
+    if not task.done():
+        return {"done": False}
+    del _PROOFS[proof_id]
+    return {"done": True, "refusal": task.result()}
+
+
+def _forwarded_headers(headers: str) -> list[tuple[bytes, bytes]]:
+    """The scope headers built from Rust's JSON pairs, keeping only the managed credential.
+
+    Kept: the three signed-request headers, an Authorization bearer carrying a managed agent
+    token, and the identity headers Python's identity check reads. Anything else, such as a
+    cookie or break-glass header, is dropped, so only the managed credential is judged.
+    """
+    from gobby.runtime_grants.signed_request import (
+        SIGNED_MAC_HEADER,
+        SIGNED_NONCE_HEADER,
+        SIGNED_PAYLOAD_HEADER,
+    )
+    from gobby.servers import auth_service
+    from gobby.utils.local_token import _AGENT_TOKEN_VERSION
+
+    kept = {
+        name.casefold()
+        for name in (
+            SIGNED_PAYLOAD_HEADER,
+            SIGNED_NONCE_HEADER,
+            SIGNED_MAC_HEADER,
+            auth_service._CALLER_PROJECT_HEADER,
+            auth_service._TARGET_PROJECT_HEADER,
+            auth_service._SESSION_HEADER,
+            auth_service._AGENT_RUN_HEADER,
+            auth_service._MANAGED_EXECUTION_HEADER,
+        )
+    }
+    pairs = json.loads(headers)
+    if not isinstance(pairs, list):
+        raise ValueError("headers must be a JSON list of [name, value] pairs")
+    scope_headers: list[tuple[bytes, bytes]] = []
+    for pair in pairs:
+        if not (
+            isinstance(pair, list) and len(pair) == 2 and all(isinstance(p, str) for p in pair)
+        ):
+            raise ValueError("headers must be a JSON list of [name, value] pairs")
+        name, value = pair[0].casefold(), pair[1]
+        if name == "authorization":
+            parts = value.split(maxsplit=1)
+            if not (
+                len(parts) == 2
+                and parts[0].casefold() == "bearer"
+                and parts[1].startswith(f"{_AGENT_TOKEN_VERSION}.")
+            ):
+                continue
+        elif name not in kept:
+            continue
+        scope_headers.append((name.encode("latin-1"), value.encode("latin-1")))
+    return scope_headers
+
+
+async def _admit(
+    server: Any, method: str, raw_path: str, query_string: str, body: bytes, headers: str
+) -> dict[str, object]:
+    """Python's middleware decision for the managed credential, then the restart route's check."""
+    from starlette.requests import Request
+
+    from gobby.runtime_grants.signed_request import has_signed_headers
+    from gobby.servers.middleware import auth as middleware_auth
+    from gobby.servers.routes.admin import _lifecycle
+
+    request = Request(
+        {
+            "type": "http",
+            "method": method,
+            "path": unquote(raw_path),
+            "raw_path": raw_path.encode("latin-1"),
+            "query_string": query_string.encode("latin-1"),
+            "headers": _forwarded_headers(headers),
+            "client": ("127.0.0.1", 0),
+            "server": ("127.0.0.1", 0),
+            "scheme": "http",
+        }
+    )
+    auth = server.auth_service
+    if has_signed_headers(request.headers):
+        decision = await server.run_db(auth.admit_signed_request, request, body)
+    else:
+        decision = await server.run_db(auth.authenticate, request)
+    if not decision.allowed:
+        # The middleware's answer for a protected route (middleware/auth.py).
+        message = decision.message or (
+            middleware_auth._LOGIN_GUIDANCE
+            if decision.code in middleware_auth._LOGIN_GUIDANCE_CODES
+            else middleware_auth._GRANT_REJECTION_MESSAGE
+        )
+        content: dict[str, object] = {"error": message}
+        if decision.code:
+            content["code"] = decision.code
+        return {"admitted": False, "status": decision.status_code or 401, "body": content}
+    refusal = await _lifecycle._managed_activation_refusal(server, request, "restart")
+    if refusal is not None:
+        # The restart route's HTTPException(403, detail=refusal) body.
+        return {"admitted": False, "status": 403, "body": {"detail": refusal}}
+    return {"admitted": True}
 
 
 async def admit_managed_activation(
     method: str, raw_path: str, query_string: str, body: str, headers: str, budget_ms: int
-) -> dict[str, object]:
-    """Python's managed-activation admission for one restart-intent request. Not yet built."""
-    del method, raw_path, query_string, body, headers, budget_ms
-    return {"admitted": False}
+) -> dict[str, object] | dict[str, bool]:
+    """Python's managed-activation admission for one restart-intent request.
+
+    ``body`` is base64 and ``headers`` a JSON list of [name, value] pairs. The signed form is
+    checked by Python's signed-request verifier, the bearer form by its middleware decision;
+    either then passes the restart route's managed-activation check. Bounded by
+    ``budget_ms`` (capped at 4.5 s), whose ``TimeoutError`` escapes; answers
+    ``{"aborted": True}`` once the worker's shutdown request is set.
+    """
+    from gobby.worker.gate import current_owner
+
+    if budget_ms <= 0:
+        raise ValueError(f"budget_ms must be positive: {budget_ms}")
+    budget = min(budget_ms / 1000, ADMISSION_CAP_SECONDS)
+    decoded = base64.b64decode(body, validate=True)
+    runner = current_owner()
+
+    async def admit() -> dict[str, object]:
+        async with asyncio.timeout(budget):
+            return await _admit(
+                runner.http_server, method, raw_path, query_string, decoded, headers
+            )
+
+    return await _until_shutdown(runner, admit())

@@ -197,6 +197,23 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         func="gobby.worker.lifecycle_ops:restart_notice",
         params={"notice": Literal(values=("back",)), "timeout_seconds": Str()},
     ),
+    DomainOp(
+        name="restart_start_proof",
+        func="gobby.worker.lifecycle_ops:restart_start_proof",
+        params={"action": Literal(values=("begin", "poll")), "proof_id": Str()},
+    ),
+    DomainOp(
+        name="admit_managed_activation",
+        func="gobby.worker.lifecycle_ops:admit_managed_activation",
+        params={
+            "method": Str(),
+            "raw_path": Str(),
+            "query_string": Str(),
+            "body": Str(),
+            "headers": Str(),
+            "budget_ms": Int(),
+        },
+    ),
 )
 
 OPS: Mapping[str, DomainOp] = _build(_REGISTRATIONS)
