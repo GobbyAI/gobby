@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_create_memory_missing_rationale",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:create_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "create_memory",
+    "arguments": {
+      "content": "Corpus memory with no rationale."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Missing required parameter 'rationale'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Missing required parameter 'rationale'"
+    ],
+    "server_name": "gobby-memory",
+    "tool_name": "create_memory",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string",
+          "maxLength": 3000,
+          "description": "Memory body, at most 3000 characters. Longer content is rejected with content_too_long, never truncated: condense it, or update or supersede a narrower existing memory instead."
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Durable-value claim: one or two sentences on why a future, unrelated session should be served this memory (at most 500 characters). Always required."
+        },
+        "memory_type": {
+          "type": "string",
+          "default": "fact"
+        },
+        "tags": {
+          "type": "array"
+        },
+        "supersedes": {
+          "type": "array"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "source_task_id": {
+          "type": "string"
+        },
+        "created_by_agent": {
+          "type": "string"
+        },
+        "is_global": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "content",
+        "rationale"
+      ]
+    }
+  },
+  "mask": []
+}

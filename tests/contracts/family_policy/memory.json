@@ -41,5 +41,43 @@
       {"method": "POST", "route": "/memory/dream/{run_id}/revert"},
       {"method": "PUT", "route": "/api/memories/{memory_id}"}
     ]
+  },
+  "tools": {
+    "gobby-memory": [
+      {"server": "gobby-memory", "tool": "backup_memories"},
+      {"server": "gobby-memory", "tool": "create_memory"},
+      {"server": "gobby-memory", "tool": "delete_memory"},
+      {"server": "gobby-memory", "tool": "demote_memory_from_global"},
+      {"server": "gobby-memory", "tool": "densify_knowledge_graph_cooccurrence"},
+      {"server": "gobby-memory", "tool": "get_memory"},
+      {"server": "gobby-memory", "tool": "get_related_memories"},
+      {"server": "gobby-memory", "tool": "list_memories"},
+      {"server": "gobby-memory", "tool": "memory_dream"},
+      {"server": "gobby-memory", "tool": "memory_dream_decisions"},
+      {"server": "gobby-memory", "tool": "memory_dream_revert"},
+      {"server": "gobby-memory", "tool": "memory_dream_status"},
+      {"server": "gobby-memory", "tool": "memory_stats"},
+      {"server": "gobby-memory", "tool": "move_memory"},
+      {"server": "gobby-memory", "tool": "promote_memory_to_global"},
+      {"server": "gobby-memory", "tool": "rebuild_crossrefs"},
+      {"server": "gobby-memory", "tool": "rebuild_knowledge_graph"},
+      {"server": "gobby-memory", "tool": "recluster_knowledge_graph_entities"},
+      {"server": "gobby-memory", "tool": "reindex_embeddings"},
+      {"server": "gobby-memory", "tool": "restore_memories"},
+      {"server": "gobby-memory", "tool": "restore_memory"},
+      {"server": "gobby-memory", "tool": "review_task_memories"},
+      {"server": "gobby-memory", "tool": "search_knowledge_graph"},
+      {"server": "gobby-memory", "tool": "search_memories"},
+      {"server": "gobby-memory", "tool": "surface_memories"},
+      {"server": "gobby-memory", "tool": "update_memory"}
+    ],
+    "gobby-review-learning": [
+      {"server": "gobby-review-learning", "tool": "list_check_keys"},
+      {"server": "gobby-review-learning", "tool": "recall_review_context"},
+      {"server": "gobby-review-learning", "tool": "recall_review_lessons_by_class"},
+      {"server": "gobby-review-learning", "tool": "recall_review_lessons_for_files"},
+      {"server": "gobby-review-learning", "tool": "record_review_lesson"},
+      {"server": "gobby-review-learning", "tool": "retire_review_lesson"}
+    ]
   }
 }

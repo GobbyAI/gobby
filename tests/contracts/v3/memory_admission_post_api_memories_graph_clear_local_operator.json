@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:455e4a1cce425b439edc67217744304e81fd9854"
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
   ],
   "ledger_key": "HTTP POST /api/memories/graph/clear",
   "request": {

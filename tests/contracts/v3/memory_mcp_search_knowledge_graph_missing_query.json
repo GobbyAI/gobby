@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_search_knowledge_graph_missing_query",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:search_knowledge_graph",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "search_knowledge_graph",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Missing required parameter 'query'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Missing required parameter 'query'"
+    ],
+    "server_name": "gobby-memory",
+    "tool_name": "search_knowledge_graph",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "default": 10
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  "mask": []
+}

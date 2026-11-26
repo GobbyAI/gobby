@@ -1,0 +1,2 @@
+-- One completed dream run of the case project with no snapshot, which the case reverts.
+INSERT INTO memory_dream_runs (id, project_id, status, dry_run, options, started_at, completed_at, created_at, updated_at) VALUES ('d298c8bb-9a48-5e96-a206-6c2800c5b19c', 'ebd9e555-e1ae-5421-926c-beeb39c45cf3', 'completed', false, '{}'::jsonb, '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00');

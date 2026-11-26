@@ -505,16 +505,14 @@ def test_every_memory_mcp_row_has_a_success_and_a_failure_case() -> None:
 
 def test_memory_mcp_tools_are_in_the_effective_send_policy() -> None:
     rows = _mcp_rows()
-    policy = pilot_policy.load_policy()
+    pilot = pilot_policy.load_policy()
+    families = pilot_policy.load_family_policies(policy=pilot)
+    assert FAMILY in families, f"no family policy file names the {FAMILY} family"
+    policy = pilot_policy.effective_policy(pilot, families)
     entries = [item for block in policy.get("tools", {}).values() for item in block]
-    loader = getattr(pilot_policy, "load_family_policies", None)
-    if loader is not None:
-        family = loader(policy=policy).get(FAMILY, {})
-        entries.extend(item for block in family.get("tools", {}).values() for item in block)
     listed = {(str(item["server"]), str(item["tool"])) for item in entries}
     missing = sorted(f"{server}:{tool}" for server, tool in rows if (server, tool) not in listed)
     assert not missing, f"memory MCP tools the effective send policy does not list: {missing}"
-    assert loader is not None, "the send policy reads no family policy file"
 
 
 def test_memory_mcp_listings_record_the_registry_briefs() -> None:

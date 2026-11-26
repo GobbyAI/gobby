@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_rebuild_crossrefs_invalid_limit",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:rebuild_crossrefs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "rebuild_crossrefs",
+    "arguments": {
+      "limit": "many"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "mask": []
+}

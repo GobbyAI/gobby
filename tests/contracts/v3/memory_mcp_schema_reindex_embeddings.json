@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_reindex_embeddings",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "reindex_embeddings",
+      "project_id": "53330521-1c45-5699-a3e2-ed3224611be8"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"reindex_embeddings\",\n    \"description\": \"Regenerate embedding vectors for all stored memories. Useful after changing embedding models or for initial setup.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {},\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "reindex_embeddings",
+          "description": "Regenerate embedding vectors for all stored memories. Useful after changing embedding models or for initial setup.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

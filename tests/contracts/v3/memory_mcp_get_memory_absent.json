@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_get_memory_absent",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:get_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "get_memory",
+    "arguments": {
+      "memory_id": "00000000-0000-4000-8000-00000000dead",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Memory 00000000-0000-4000-8000-00000000dead not found"
+  },
+  "mask": []
+}

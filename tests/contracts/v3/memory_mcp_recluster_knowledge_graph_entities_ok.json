@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_recluster_knowledge_graph_entities_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:recluster_knowledge_graph_entities",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "recluster_knowledge_graph_entities",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "project_id": "881884c1-7905-5930-80d5-74f1dee94e55",
+      "entity_count": 0,
+      "valid_entity_count": 0,
+      "clustered_entity_count": 0,
+      "cluster_count": 0,
+      "noise_count": 0,
+      "invalid_count": 0,
+      "clusters": [],
+      "quality_metrics": {
+        "silhouette": null,
+        "clustered_ratio": 0.0,
+        "noise_ratio": 0.0,
+        "invalid_ratio": 0.0,
+        "valid_ratio": 0.0
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_rebuild_crossrefs_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:rebuild_crossrefs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "rebuild_crossrefs",
+    "arguments": {
+      "project_id": "87067d4c-38e2-5760-ba7d-4977516907aa"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_rebuild_crossrefs_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memories_processed": 1,
+      "crossrefs_created": 0
+    }
+  },
+  "mask": []
+}

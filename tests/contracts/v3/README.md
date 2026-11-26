@@ -138,3 +138,32 @@ the absent project's (empty) indices and starts a background index rebuild; no o
 shared daemon observes it, and the two recording schedules agree. Agent tokens are admitted only on the agent capability
 matrix rows (graph counts and graph rebuild status), and a managed cookie gets 403 on every
 mutation.
+
+## Memory MCP cases
+
+The `memory` family also covers the 32 `gobby-memory` and `gobby-review-learning` MCP rows of the
+ledger. The tools are listed in the family policy file's `tools` blocks. Each tool has a success
+case and a failure case on the REST tool route, sent with a session token of a seeded session.
+The session's agent is the synthetic seat the family startup defines, which selects no rule. Each
+case seeds its own project (`{"project": {}}`), and its memories, dream runs and tasks are SQL
+rows of that project with fixed ids and timestamps, so cases that share a daemon never observe
+each other. The failure is the tool's own refusal where one exists: an absent memory or run id,
+an invalid memory type, the graph turned off (the `no_graph` group), or a review-learning value
+the service rejects. A tool with no reachable failure (the backups, the embedding reindex, the
+dream trigger, the statistics and `surface_memories`, which answers empty rather than failing)
+records the argument refusal of an unknown parameter or an unlisted value.
+
+The behaviour cases run on the `mcp` group's daemon. Three groups hold the cases whose answers
+or effects cross projects: `mcp_global` (the promote and demote successes, which make a memory
+global or project-only), `mcp_reindex` (the embedding reindex, which counts every memory of the
+database) and `mcp_stats` (the statistics success, whose vector count is the whole run
+collection's). One listing case per server records `list_tools`, and one `get_tool_schema` case per
+tool records its description and input schema, on the family's main daemon.
+
+`surface_memories` is recorded at the turn prompt floor: a one-word and a five-word prompt answer
+empty without a search, a substantive six-word prompt is searched, and a six-word skill-load
+prompt and a missing prompt search the session's last agent reply. That reply is seeded as the
+embedded text (content and rationale) of the memory the case's http step creates, so the fallback
+search finds it at the surface score floor. `review_task_memories` is recorded on a task closed by
+the caller and by its spawned child (accepted), and by its parent, by an unrelated session of the
+project and with no recorded session (`foreign_session_closure`).

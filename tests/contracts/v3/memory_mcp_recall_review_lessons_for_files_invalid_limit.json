@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_recall_review_lessons_for_files_invalid_limit",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-review-learning:recall_review_lessons_for_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "recall_review_lessons_for_files",
+    "arguments": {
+      "file_paths": [
+        "src/synthetic.py"
+      ],
+      "limit": "many"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid type for parameter 'limit': expected integer, got string\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid type for parameter 'limit': expected integer, got string"
+    ],
+    "server_name": "gobby-review-learning",
+    "tool_name": "recall_review_lessons_for_files",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "file_paths": {
+          "type": "array"
+        },
+        "file_paths_json": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "default": 3
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}
