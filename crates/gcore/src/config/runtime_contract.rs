@@ -122,6 +122,12 @@ pub fn is_secret_reference_key(key: &str) -> bool {
             .any(|spec| spec.matches(key) && spec.reference_secrecy_for(key))
 }
 
+/// The contract's default value for the exact key `key`, or `None` when `key` is not an
+/// exact key of the contract.
+pub fn exact_key_default(_key: &str) -> Option<&'static serde_json::Value> {
+    None
+}
+
 pub fn runtime_contract_codec_vectors() -> &'static [CodecVector] {
     &contract().codec.vectors
 }

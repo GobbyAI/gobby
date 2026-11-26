@@ -38,3 +38,6 @@ mod route_claims;
 
 #[path = "tool_error_text_vectors.rs"]
 mod tool_error_text_vectors;
+
+#[path = "tool_results_config.rs"]
+mod tool_results_config;
