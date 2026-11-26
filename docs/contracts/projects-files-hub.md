@@ -42,13 +42,14 @@ A daemon is either the hub, which owns `files_home`, or a node, whose bootstrap
 | Surface | Served where | On a node, Python today |
 |---|---|---|
 | `/api/files/projects`, `tree`, `read`, `image`, `write`, `git-status`, `git-diff` | The checkout registered for this daemon's own machine | Served locally from the node's own checkout. These routes never read remote files mode and never relay. |
-| GET, PUT `/api/files/user-md` | The hub's `files_home/USER.md` | The node's own GET and PUT answer 409 `{"error": "remote_target", "message": "this daemon is not the files owner"}` before reading or writing anything (`hub_files_proxy.py:36-77`). Only the session-start profile seed relays: it GETs the hub's `/api/files/user-md` with the `X-Gobby-Files-Proxy-Hop: 1` header (`profile.py:30-51`, `:91-109`). The PUT relay in `profile.py:54-63` is reached only through the PUT route, which refuses first, so no node daemon code writes USER.md. |
+| GET, PUT `/api/files/user-md` | The hub's `files_home/USER.md` | The node's own GET and PUT answer 409 `{"detail": {"error": "remote_target", "message": "this daemon is not the files owner"}}` before reading or writing anything (`hub_files_proxy.py:36-77`; the route raises `HTTPException` with a dict `detail`, which FastAPI's default handler wraps). Two node-side callers reach the hub's `/api/files/user-md`, and both send only a GET with the `X-Gobby-Files-Proxy-Hop: 1` header: the daemon's session-start profile seed (`profile.py:30-51`, `:91-109`), and the installer's remote preflight probe (`src/gobby/cli/installers/remote_preflight.py:369-393`, sent with the machine's API key from `run_remote_preflight` at `:506` whenever `hub_daemon_url` is set, during a full remote install, `src/gobby/cli/_install_daemon.py:94-101`). The PUT relay in `profile.py:54-63` is reached only through the PUT route, which refuses first, so no node code writes USER.md. |
 | POST `/api/chat/attachments`, GET `.../{attachment_id}/content`, DELETE `.../{attachment_id}` | The hub's `files_home` | Relayed to the hub by `proxy_owner_request`. Upload streams its body. Content accepts 200, 206 and 304 from the hub. |
 | GET `/api/chat/attachments/limits` | Local configuration | Answered from the local daemon's limits, with no relay. |
 | `/api/projects` routes and `list_all_projects` | The hub database | The hub answers. Its project list for a foreign machine shows only the projects that machine has a checkout for, and reads none of that checkout's files. |
 
 A relay refuses a repeated hop: a request that already carries the hop header on a
-node answers 409 `{"error": "hop_refused", "message": "repeated files proxy hop"}`. The
+node answers 409 `{"detail": {"error": "hop_refused", "message": "repeated files proxy hop"}}`
+(`src/gobby/files_home_proxy.py:35-39`). The
 hub accepts the hop header. A relay authentication failure answers 401, and any other
 relay client error answers 502.
 
@@ -85,10 +86,10 @@ Python today:
     of the browser message types, and its `project_id`/`projectId` and
     `session_id`/`sessionId`/`conversation_id` keys must match the bound project and
     session at every nesting depth, or it answers `Browser message refused`.
-  - Declared divergence: the HTTP body session-selector gap is recorded as Python
-    answers it and carries no waiver id. The native port (PROJ-2, with the shared
-    cookie verifier #24967) decides whether a native HTTP handler checks body session
-    selectors as the websocket does.
+  - Declared divergence: the HTTP body session-selector gap is documented here from
+    the source, with no corpus case, and carries no waiver id. The native port
+    (PROJ-2, with the shared cookie verifier #24967) decides whether a native HTTP
+    handler checks body session selectors as the websocket does.
 - An ordinary sign-in cookie keeps the per-route permissions of its user.
 - Recorded cases use the anonymous credential (`none`) or the harness operator key.
   No browser-cookie case is recorded for these families.
@@ -107,8 +108,8 @@ verifiers are installed, cookie traffic stays proxied to Python.
 |---|---|---|
 | A checkout file (`POST /api/files/write`) | The daemon whose machine owns the checkout, on its own disk | Local only. `.git` targets answer 403, the parent must exist, and the body is written as UTF-8. |
 | A node's checkout registration | The node, through its machine-bound key | `POST /api/nodes/checkouts`: the hub derives `machine_id` from the verified key, refuses a local-machine caller with 403 `machine_is_local`, and never opens the node's filesystem. This row is owned by the node endpoint chunk (D11). Its handler calls PROJ-2's native checkout service. |
-| Register or rebind a checkout through `/api/projects/{project_id}/checkouts...` | The hub, for its own machine only | A foreign `machine_id` answers 409 `MachineOwnershipMismatchError` before the root is validated. |
-| USER.md | The hub only | A node's own GET and PUT `/api/files/user-md` answer 409 `remote_target` (`hub_files_proxy.py:49-51`, `:68-77`). Only the node's session-start profile code reaches the hub's route, and it only reads (`profile.py:30-51`). The node creates no local profile copy. |
+| Register or rebind a checkout through `/api/projects/{project_id}/checkouts...` | The hub, for its own machine only | Register (`POST /api/projects/{project_id}/checkouts`) takes only `root_path` and always registers this daemon's own machine, so it has no foreign-machine answer; a daemon with no machine id answers 409 `MissingMachineContextError` (`src/gobby/servers/routes/projects.py:79-82`, `:387-426`). Rebind (`POST /api/projects/{project_id}/checkouts/{machine_id}/rebind`) names a machine in its path, and a foreign `machine_id` answers 409 `MachineOwnershipMismatchError` before the root is validated (`projects.py:428-459`, `src/gobby/storage/workspace_machine_scope.py:54-69`). |
+| USER.md | The hub only | A node's own GET and PUT `/api/files/user-md` answer 409 `remote_target` (`hub_files_proxy.py:36-38`, `:49-51`, `:68-77`). Two node-side callers reach the hub's route, and both only read with a GET: the daemon's session-start profile seed (`profile.py:30-51`) and the installer's remote preflight probe (`src/gobby/cli/installers/remote_preflight.py:369-393`). The node creates no local profile copy. |
 | Chat attachments | The hub only | A node's upload and delete are relayed to the hub. |
 
 A node never writes another machine's checkout rows, and a hub never reads a node's
@@ -211,15 +212,19 @@ sources, destinations and rows unchanged.
 | `unrecognized` | `files_home` holds content other than `USER.md` and `_personal/**`. This includes an already relocated `attachments/` tree, so a rerun after the relocation refuses before any publish. | None |
 | `identity` | A held source's device or inode changed before the first publish | None |
 | `divergent` | A source and an existing destination both exist with different bytes | None before the first publish. During publication it stops the run with earlier classes already published. |
-| `verify`, `copy` | A cross-device copy failed verification or I/O. The partial destination is removed. | Earlier classes stay published |
-| `partial` | A held source changed identity after a class published | Earlier classes stay published |
+| `verify`, `copy` | A cross-device copy failed I/O (`copy`), or a cross-device file copy's bytes differ from its source (`verify`). A directory copy is never compared, so outside the test hooks `verify` comes only from a file source. The partial destination is removed. | Earlier classes stay published |
+| `partial` | Raised only by the test hooks (`after_class`, `before_locator_rewrite`, and the identity recheck that `swap_after_class` turns on, `src/gobby/files_migrate.py:186-190`, `:412-425`, `:585-587`). The production CLI sets no hook, so it never answers `partial` and never rechecks a source's identity after the first publish. | Earlier classes stay published |
 
 Retry states: classes publish in the order `profile`, `personal_marker`, `leftover`,
 `attachments`, then baseline seeding. A rerun converges on content equality. A
 destination already holding the same bytes as its source retires the source and is
 reported under `skipped`. Duplicate equal sources retire too. Divergent bytes are
-never overwritten. Publication is a rename, or on `EXDEV` a copy, verify and delete,
-and the source is retired only after its destination holds the same bytes. The report
+never overwritten. Publication is a rename. On `EXDEV` a file source is copied, its
+destination bytes are compared with the source, and the source is retired only when
+they match. A directory source on `EXDEV` is copied file by file and then retired with
+no byte comparison (`src/gobby/files_migrate.py:470-511`). Debt not to port: Python
+does not recheck a source's identity after its first publish, and does not verify a
+cross-device directory copy before it deletes the source. The report
 fields are `status`, `published`, `skipped`, `seeded`, `rewritten_attachments` and
 `unrewritten_attachments`.
 
