@@ -304,6 +304,8 @@ SHORT_PROOF_TIMEOUT_SECONDS = 0.05
 # The longest a test's probe thread may block, so a failing test never strands it.
 PROBE_CEILING_SECONDS = 10.0
 PROOF_SETTLE_SECONDS = 5.0
+# How long a test watches for a second proof that must not start.
+OVERLAP_WINDOW_SECONDS = 0.2
 TIMEOUT_REFUSAL_PREFIX = "start proof did not finish within"
 
 
@@ -314,6 +316,7 @@ class _Probe:
         self.started = threading.Event()
         self.release = threading.Event()
         self.refusal: str | None = None
+        self.calls = 0
         self._started_at: float | None = None
 
     def ran_past(self, seconds: float) -> bool:
@@ -322,6 +325,7 @@ class _Probe:
         return started_at is not None and time.monotonic() - started_at > seconds
 
     def __call__(self) -> str | None:
+        self.calls += 1
         self._started_at = time.monotonic()
         self.started.set()
         # A plain wait ignores the probe scope's cancellation, as a stuck proof would.
@@ -442,7 +446,7 @@ async def test_start_proof_join_never_blocks_a_poll(
     assert isinstance(refusal, str) and refusal.startswith(TIMEOUT_REFUSAL_PREFIX), settled
 
 
-async def test_start_proof_poll_answers_aborted_on_shutdown_request(
+async def test_start_proof_shutdown_request_aborts_poll_begin_and_the_proof(
     owner: SimpleNamespace,
     shutdown_request: _ShutdownRequest,
     probe: _Probe,
@@ -452,14 +456,42 @@ async def test_start_proof_poll_answers_aborted_on_shutdown_request(
 
     shutdown_request.event.set()
     aborted, elapsed = await _timed_proof(owner, "poll", proof_id)
+    refused, begin_elapsed = await _timed_proof(owner, "begin")
 
     assert aborted == {"aborted": True}
     assert elapsed < AT_ONCE_SECONDS, f"poll took {elapsed:.3f} s"
     assert owner in shutdown_request.owners
-    # The aborted poll leaves the proof itself alone; it still settles once released.
+    # Once shutdown is requested no new proof starts.
+    assert refused == {"aborted": True}
+    assert begin_elapsed < AT_ONCE_SECONDS, f"begin took {begin_elapsed:.3f} s"
+    assert probe.calls == 1
+    # The shutdown event itself cancelled the running proof, so it settles as aborted even
+    # after the event is cleared and the probe thread returns its answer.
     shutdown_request.event.clear()
     probe.release.set()
-    assert await _poll_until_settled(owner, proof_id) == {"done": True, "refusal": None}
+    assert await _poll_until_settled(owner, proof_id) == {"aborted": True}
+
+
+async def test_start_proof_second_begin_waits_for_the_older_proof_to_join(
+    owner: SimpleNamespace,
+    shutdown_request: _ShutdownRequest,
+    probe: _Probe,
+) -> None:
+    older = await _begin(owner)
+    await _until(probe.started.is_set, 1.0)
+    assert probe.started.is_set(), "the older proof never started"
+
+    newer = await _begin(owner)
+    # The older proof's thread still runs, so at most one proof is live: the newer waits.
+    await _until(lambda: probe.calls > 1, OVERLAP_WINDOW_SECONDS)
+    assert probe.calls == 1, "the newer proof started while the older one still ran"
+    with pytest.raises(ValueError, match="unknown proof_id"):
+        await _proof(owner, "poll", older)
+
+    probe.release.set()
+
+    assert await _poll_until_settled(owner, newer) == {"done": True, "refusal": None}
+    assert probe.calls == 2
 
 
 # Managed activation admission: Python's own verifier and claims_may_activate, run in the worker.
@@ -754,6 +786,22 @@ async def test_managed_activation_bearer_ignores_unforwarded_headers(
     assert result == _middleware_refusal("missing_auth", middleware_auth._LOGIN_GUIDANCE)
 
 
+async def test_managed_activation_signed_headers_off_a_signed_route_take_the_bearer_path(
+    admission_owner: SimpleNamespace,
+    shutdown_request: _ShutdownRequest,
+    holds: dict[str, Any],
+) -> None:
+    # The shutdown route takes no signed request, so the middleware judges its bearer instead.
+    headers = [*_signed_headers(_fresh_nonce()), BEARER, *IDENTITY_HEADERS]
+
+    result = await _admit(
+        admission_owner, headers, raw_path=SHUTDOWN, query_string="restart_supervisor=true"
+    )
+
+    assert result == {"admitted": True}
+    assert holds["checked"] == ["synthetic-session"]
+
+
 async def test_managed_activation_returns_inside_budget(
     admission_owner: SimpleNamespace,
     server: _AdmissionServer,
@@ -789,6 +837,27 @@ async def test_managed_activation_aborts_on_shutdown_request(
         assert admission_owner in shutdown_request.owners
     finally:
         task.cancel()
+
+
+async def test_managed_activation_answers_aborted_when_shutdown_lands_as_it_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+    admission_owner: SimpleNamespace,
+    server: _AdmissionServer,
+    shutdown_request: _ShutdownRequest,
+) -> None:
+    finish = server.run_db
+
+    async def run_db_then_shutdown(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        result = await finish(func, *args, **kwargs)
+        shutdown_request.event.set()
+        return result
+
+    monkeypatch.setattr(server, "run_db", run_db_then_shutdown)
+
+    result = await _admit(admission_owner, [BEARER, *IDENTITY_HEADERS])
+
+    # A shutdown request set before the op replies wins over the finished admission.
+    assert result == {"aborted": True}
 
 
 def test_proof_and_admission_registrations_decode_their_params() -> None:
