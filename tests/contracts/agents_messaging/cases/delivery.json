@@ -1,0 +1,2485 @@
+{
+  "cases": [
+    {
+      "id": "delivery_direct_send_wakes_idle_and_waiting_sessions",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-sender",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-idle",
+          "source": "claude",
+          "status": "idle"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-waiting",
+          "source": "claude",
+          "status": "waiting"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-idle",
+          "session": "synthetic-idle"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-waiting",
+          "session": "synthetic-waiting"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-idle",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-waiting",
+          "state": "empty"
+        },
+        {
+          "op": "send",
+          "target": "session",
+          "to": "synthetic-idle",
+          "content": "synthetic hello"
+        },
+        {
+          "op": "send",
+          "target": "session",
+          "to": "synthetic-waiting",
+          "wake": true,
+          "content": "synthetic hello"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:1@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-idle@"
+              ],
+              "broadcast_id": null,
+              "target": "session",
+              "target_id": "@synthetic-idle@",
+              "selector_metadata": {
+                "target": "session",
+                "session_id": "@synthetic-idle@"
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-idle@",
+                  "delivered": true,
+                  "method": "terminal",
+                  "session_status": "idle",
+                  "message_id": "@uuid:1@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-idle@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-idle@",
+                  "@synthetic-terminal-idle@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-idle@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-idle@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_text",
+                "args": [
+                  "[Gobby] Check messages"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_key",
+                "args": [
+                  "enter"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-idle@",
+                  "content": "synthetic hello",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ],
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-idle@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:01+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-idle@ message=@uuid:1@ delivered=True method=terminal skipped=None error_code=None duration_ms=1000.0"
+              ]
+            ]
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:2@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-waiting@"
+              ],
+              "broadcast_id": null,
+              "target": "session",
+              "target_id": "@synthetic-waiting@",
+              "selector_metadata": {
+                "target": "session",
+                "session_id": "@synthetic-waiting@"
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-waiting@",
+                  "delivered": true,
+                  "method": "terminal",
+                  "session_status": "waiting",
+                  "message_id": "@uuid:2@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-waiting@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-waiting@",
+                  "@synthetic-terminal-waiting@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-waiting@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-waiting@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_text",
+                "args": [
+                  "[Gobby] Check messages"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_key",
+                "args": [
+                  "enter"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:2@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-waiting@",
+                  "content": "synthetic hello",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:01+00:00",
+                  "delivered_at": null
+                }
+              ],
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-waiting@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:02+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-waiting@ message=@uuid:2@ delivered=True method=terminal skipped=None error_code=None duration_ms=1000.0"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_direct_send_queued_for_protected_sessions",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-sender",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-interrupted",
+          "status": "interrupted"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-awaiting-input",
+          "status": "awaiting_input"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-awaiting-approval",
+          "status": "awaiting_approval"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-awaiting-handoff",
+          "status": "awaiting_handoff"
+        },
+        {
+          "op": "send",
+          "target": "session",
+          "to": "synthetic-interrupted"
+        },
+        {
+          "op": "send",
+          "target": "session",
+          "to": "synthetic-awaiting-input"
+        },
+        {
+          "op": "send",
+          "target": "session",
+          "to": "synthetic-awaiting-approval"
+        },
+        {
+          "op": "send_message",
+          "target": "session",
+          "to": "synthetic-awaiting-handoff"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:1@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-interrupted@"
+              ],
+              "broadcast_id": null,
+              "target": "session",
+              "target_id": "@synthetic-interrupted@",
+              "selector_metadata": {
+                "target": "session",
+                "session_id": "@synthetic-interrupted@"
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-interrupted@",
+                  "session_status": "interrupted",
+                  "delivered": false,
+                  "method": null,
+                  "skipped": "session_interrupted",
+                  "error_code": "session_interrupted",
+                  "decline_reason": "session_interrupted",
+                  "message_id": "@uuid:1@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-interrupted@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-interrupted@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-interrupted@ message=@uuid:1@ delivered=False method=None skipped=session_interrupted error_code=session_interrupted duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-interrupted@ message @uuid:1@: session_interrupted"
+              ]
+            ]
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:2@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-awaiting-input@"
+              ],
+              "broadcast_id": null,
+              "target": "session",
+              "target_id": "@synthetic-awaiting-input@",
+              "selector_metadata": {
+                "target": "session",
+                "session_id": "@synthetic-awaiting-input@"
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-awaiting-input@",
+                  "session_status": "awaiting_input",
+                  "delivered": false,
+                  "method": null,
+                  "skipped": "session_awaiting_input",
+                  "error_code": "session_awaiting_input",
+                  "decline_reason": "session_awaiting_input",
+                  "message_id": "@uuid:2@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-awaiting-input@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:2@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-awaiting-input@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-awaiting-input@ message=@uuid:2@ delivered=False method=None skipped=session_awaiting_input error_code=session_awaiting_input duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-awaiting-input@ message @uuid:2@: session_awaiting_input"
+              ]
+            ]
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:3@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-awaiting-approval@"
+              ],
+              "broadcast_id": null,
+              "target": "session",
+              "target_id": "@synthetic-awaiting-approval@",
+              "selector_metadata": {
+                "target": "session",
+                "session_id": "@synthetic-awaiting-approval@"
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-awaiting-approval@",
+                  "session_status": "awaiting_approval",
+                  "delivered": false,
+                  "method": null,
+                  "skipped": "session_awaiting_approval",
+                  "error_code": "session_awaiting_approval",
+                  "decline_reason": "session_awaiting_approval",
+                  "message_id": "@uuid:3@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-awaiting-approval@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:3@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-awaiting-approval@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-awaiting-approval@ message=@uuid:3@ delivered=False method=None skipped=session_awaiting_approval error_code=session_awaiting_approval duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-awaiting-approval@ message @uuid:3@: session_awaiting_approval"
+              ]
+            ]
+          },
+          {
+            "op": "send_message",
+            "result": {
+              "success": true,
+              "target": "session",
+              "recipient_count": 1,
+              "delivery_status": "sent_with_declined_wakes",
+              "message_ids": [
+                "@uuid:4@"
+              ],
+              "target_id": "@synthetic-awaiting-handoff@"
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-awaiting-handoff@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:4@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-awaiting-handoff@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-awaiting-handoff@ message=@uuid:4@ delivered=False method=None skipped=session_awaiting_handoff error_code=session_awaiting_handoff duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-awaiting-handoff@ message @uuid:4@: session_awaiting_handoff"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_send_to_expired_session_stays_queued",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-sender",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-expired",
+          "status": "expired"
+        },
+        {
+          "op": "send",
+          "target": "session",
+          "to": "synthetic-expired"
+        },
+        {
+          "op": "send_message",
+          "target": "session",
+          "to": "synthetic-expired"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:1@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-expired@"
+              ],
+              "broadcast_id": null,
+              "target": "session",
+              "target_id": "@synthetic-expired@",
+              "selector_metadata": {
+                "target": "session",
+                "session_id": "@synthetic-expired@"
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-expired@",
+                  "session_status": "expired",
+                  "delivered": false,
+                  "method": null,
+                  "skipped": "session_expired",
+                  "error_code": "session_expired",
+                  "decline_reason": "session_expired",
+                  "message_id": "@uuid:1@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-expired@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-expired@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-expired@ message=@uuid:1@ delivered=False method=None skipped=session_expired error_code=session_expired duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-expired@ message @uuid:1@: session_expired"
+              ]
+            ]
+          },
+          {
+            "op": "send_message",
+            "result": {
+              "success": true,
+              "target": "session",
+              "recipient_count": 1,
+              "delivery_status": "sent_recipient_not_live",
+              "message_ids": [
+                "@uuid:2@"
+              ],
+              "target_id": "@synthetic-expired@",
+              "recipient_status": "expired",
+              "message": "The recipient session is not live. The message is stored and waits until that session resumes; no live wake was delivered."
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-expired@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:2@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-expired@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-expired@ message=@uuid:2@ delivered=False method=None skipped=session_expired error_code=session_expired duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-expired@ message @uuid:2@: session_expired"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_wake_false_stays_queued",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-sender",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-idle",
+          "status": "idle"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-idle",
+          "session": "synthetic-idle"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-idle",
+          "state": "empty"
+        },
+        {
+          "op": "send",
+          "target": "session",
+          "to": "synthetic-idle",
+          "wake": false
+        },
+        {
+          "op": "send_message",
+          "target": "session",
+          "to": "synthetic-idle",
+          "wake": false
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:1@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-idle@"
+              ],
+              "broadcast_id": null,
+              "target": "session",
+              "target_id": "@synthetic-idle@",
+              "selector_metadata": {
+                "target": "session",
+                "session_id": "@synthetic-idle@"
+              },
+              "wake_results": [],
+              "failed_broadcasts": []
+            },
+            "calls": [],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-idle@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": false
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "send_message",
+            "result": {
+              "success": true,
+              "target": "session",
+              "recipient_count": 1,
+              "delivery_status": "sent",
+              "message_ids": [
+                "@uuid:2@"
+              ],
+              "target_id": "@synthetic-idle@"
+            },
+            "calls": [],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:2@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-idle@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": false
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_project_fanout_default_queued_and_explicit_wake",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-sender",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-peer-a",
+          "status": "idle"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-peer-b",
+          "status": "idle"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-outsider",
+          "status": "idle",
+          "project": "synthetic-other-project"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-a",
+          "session": "synthetic-peer-a"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-b",
+          "session": "synthetic-peer-b"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-a",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-b",
+          "state": "empty"
+        },
+        {
+          "op": "send",
+          "target": "project",
+          "content": "synthetic project note"
+        },
+        {
+          "op": "send",
+          "target": "project",
+          "wake": true,
+          "content": "synthetic project wake"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:1@",
+                "@uuid:2@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-peer-a@",
+                "@synthetic-peer-b@"
+              ],
+              "broadcast_id": "@uuid:3@",
+              "target": "project",
+              "target_id": null,
+              "selector_metadata": {
+                "scope": {
+                  "kind": "project",
+                  "machine_id": "@local-machine@",
+                  "project_id": "@synthetic-project@"
+                },
+                "recipient_states": [
+                  {
+                    "session_id": "@synthetic-peer-a@",
+                    "status": "idle"
+                  },
+                  {
+                    "session_id": "@synthetic-peer-b@",
+                    "status": "idle"
+                  }
+                ]
+              },
+              "wake_results": [],
+              "failed_broadcasts": []
+            },
+            "calls": [],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-peer-a@",
+                  "content": "synthetic project note",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer-a@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-peer-b@",
+                            "status": "idle"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "project",
+                          "machine_id": "@local-machine@",
+                          "project_id": "@synthetic-project@"
+                        }
+                      },
+                      "target": "project",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:3@",
+                    "wake_requested": false
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                },
+                {
+                  "id": "@uuid:2@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-peer-b@",
+                  "content": "synthetic project note",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer-a@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-peer-b@",
+                            "status": "idle"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "project",
+                          "machine_id": "@local-machine@",
+                          "project_id": "@synthetic-project@"
+                        }
+                      },
+                      "target": "project",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:3@",
+                    "wake_requested": false
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:4@",
+                "@uuid:5@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-peer-a@",
+                "@synthetic-peer-b@"
+              ],
+              "broadcast_id": "@uuid:6@",
+              "target": "project",
+              "target_id": null,
+              "selector_metadata": {
+                "scope": {
+                  "kind": "project",
+                  "machine_id": "@local-machine@",
+                  "project_id": "@synthetic-project@"
+                },
+                "recipient_states": [
+                  {
+                    "session_id": "@synthetic-peer-a@",
+                    "status": "idle"
+                  },
+                  {
+                    "session_id": "@synthetic-peer-b@",
+                    "status": "idle"
+                  }
+                ]
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-peer-a@",
+                  "delivered": true,
+                  "method": "terminal",
+                  "submit_dispatched_at": "2026-11-23T12:00:00+00:00",
+                  "session_status": "idle",
+                  "message_id": "@uuid:4@"
+                },
+                {
+                  "session_id": "@synthetic-peer-b@",
+                  "delivered": true,
+                  "method": "terminal",
+                  "submit_dispatched_at": "2026-11-23T12:00:00+00:00",
+                  "session_status": "idle",
+                  "message_id": "@uuid:5@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wakes",
+                "args": [
+                  [
+                    "@synthetic-peer-a@",
+                    "@synthetic-peer-b@"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-peer-a@",
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-peer-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-peer-b@",
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-peer-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "native_batch_sender",
+                "method": "send",
+                "args": [
+                  [
+                    {
+                      "session_id": "@synthetic-peer-a@",
+                      "terminal_id": "@synthetic-terminal-a@",
+                      "cli_source": "codex",
+                      "drain": false
+                    },
+                    {
+                      "session_id": "@synthetic-peer-b@",
+                      "terminal_id": "@synthetic-terminal-b@",
+                      "cli_source": "codex",
+                      "drain": false
+                    }
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:4@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-peer-a@",
+                  "content": "synthetic project wake",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer-a@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-peer-b@",
+                            "status": "idle"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "project",
+                          "machine_id": "@local-machine@",
+                          "project_id": "@synthetic-project@"
+                        }
+                      },
+                      "target": "project",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:6@",
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                },
+                {
+                  "id": "@uuid:5@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-peer-b@",
+                  "content": "synthetic project wake",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer-a@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-peer-b@",
+                            "status": "idle"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "project",
+                          "machine_id": "@local-machine@",
+                          "project_id": "@synthetic-project@"
+                        }
+                      },
+                      "target": "project",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:6@",
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ],
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-peer-a@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                },
+                {
+                  "session_id": "@synthetic-peer-b@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=2"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer-a@ message=@uuid:4@ delivered=True method=terminal skipped=None error_code=None duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer-b@ message=@uuid:5@ delivered=True method=terminal skipped=None error_code=None duration_ms=0.0"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_global_send_reaches_live_sessions_across_projects",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-sender",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-peer",
+          "status": "idle"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-foreign",
+          "status": "paused",
+          "project": "synthetic-other-project"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-gone",
+          "status": "expired"
+        },
+        {
+          "op": "send",
+          "target": "global",
+          "content": "synthetic machine note"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:1@",
+                "@uuid:2@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-peer@",
+                "@synthetic-foreign@"
+              ],
+              "broadcast_id": "@uuid:3@",
+              "target": "global",
+              "target_id": null,
+              "selector_metadata": {
+                "scope": {
+                  "kind": "global",
+                  "machine_id": "@local-machine@",
+                  "project_id": null
+                },
+                "recipient_states": [
+                  {
+                    "session_id": "@synthetic-peer@",
+                    "status": "idle"
+                  },
+                  {
+                    "session_id": "@synthetic-foreign@",
+                    "status": "paused"
+                  }
+                ]
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-peer@",
+                  "delivered": false,
+                  "method": null,
+                  "error": "no_live_wake_channel",
+                  "error_code": "no_live_wake_channel",
+                  "error_message": "Session has no live terminal binding for wake",
+                  "session_status": "idle",
+                  "message_id": "@uuid:1@"
+                },
+                {
+                  "session_id": "@synthetic-foreign@",
+                  "delivered": false,
+                  "method": null,
+                  "error": "no_live_wake_channel",
+                  "error_code": "no_live_wake_channel",
+                  "error_message": "Session has no live terminal binding for wake",
+                  "session_status": "paused",
+                  "message_id": "@uuid:2@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wakes",
+                "args": [
+                  [
+                    "@synthetic-peer@",
+                    "@synthetic-foreign@"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-peer@",
+                  "content": "synthetic machine note",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-foreign@",
+                            "status": "paused"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "global",
+                          "machine_id": "@local-machine@",
+                          "project_id": null
+                        }
+                      },
+                      "target": "global",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:3@",
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                },
+                {
+                  "id": "@uuid:2@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-foreign@",
+                  "content": "synthetic machine note",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-foreign@",
+                            "status": "paused"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "global",
+                          "machine_id": "@local-machine@",
+                          "project_id": null
+                        }
+                      },
+                      "target": "global",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:3@",
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=2"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer@ message=@uuid:1@ delivered=False method=None skipped=None error_code=no_live_wake_channel duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-foreign@ message=@uuid:2@ delivered=False method=None skipped=None error_code=no_live_wake_channel duration_ms=0.0"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_parent_and_agent_targets",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-parent",
+        "source": "claude",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-child",
+          "status": "idle",
+          "agent_depth": 1,
+          "parent": "synthetic-parent"
+        },
+        {
+          "op": "seed_agent_run",
+          "run_id": "synthetic-run",
+          "parent": "synthetic-parent",
+          "child": "synthetic-child"
+        },
+        {
+          "op": "send_message",
+          "from": "synthetic-child",
+          "target": "parent",
+          "content": "synthetic report"
+        },
+        {
+          "op": "send",
+          "target": "agent",
+          "to": "synthetic-run",
+          "content": "synthetic reply"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_agent_run"
+          },
+          {
+            "op": "send_message",
+            "result": {
+              "success": true,
+              "target": "parent",
+              "recipient_count": 1,
+              "delivery_status": "sent_with_failures",
+              "message_ids": [
+                "@uuid:1@"
+              ],
+              "wake_failures": [
+                {
+                  "session_id": "@synthetic-parent@",
+                  "delivered": false,
+                  "method": null,
+                  "error": "no_live_wake_channel",
+                  "error_code": "no_live_wake_channel",
+                  "error_message": "Session has no live terminal binding for wake",
+                  "session_status": "idle",
+                  "message_id": "@uuid:1@"
+                }
+              ]
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-parent@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-child@",
+                  "to_session": "@synthetic-parent@",
+                  "content": "synthetic report",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ],
+              "agent_runs": [
+                {
+                  "id": "@synthetic-run@",
+                  "status": "running",
+                  "result": "synthetic report"
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-parent@ message=@uuid:1@ delivered=False method=None skipped=None error_code=no_live_wake_channel duration_ms=0.0"
+              ]
+            ]
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:2@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-child@"
+              ],
+              "broadcast_id": null,
+              "target": "agent",
+              "target_id": "@synthetic-run@",
+              "selector_metadata": {
+                "target": "agent",
+                "agent_run_id": "@synthetic-run@",
+                "agent_run_status": "running",
+                "task_id": null
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-child@",
+                  "delivered": true,
+                  "method": "sdk",
+                  "session_status": "idle",
+                  "message_id": "@uuid:2@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-child@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "sdk_resumer",
+                "method": "resume",
+                "args": [
+                  "synthetic-child",
+                  "[Gobby] Check messages\n"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:2@",
+                  "from_session": "@synthetic-parent@",
+                  "to_session": "@synthetic-child@",
+                  "content": "synthetic reply",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ],
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-child@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-child@ message=@uuid:2@ delivered=True method=sdk skipped=None error_code=None duration_ms=0.0"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_wake_dispatch_failure_keeps_committed_rows",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-sender",
+        "source": "droid",
+        "status": "active"
+      },
+      "failure": {
+        "collaborator": "wake_dispatcher",
+        "method": "dispatch_live_wake"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-idle",
+          "status": "idle"
+        },
+        {
+          "op": "send",
+          "target": "session",
+          "to": "synthetic-idle"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "send",
+            "result": {
+              "success": true,
+              "message_ids": [
+                "@uuid:1@"
+              ],
+              "recipient_session_ids": [
+                "@synthetic-idle@"
+              ],
+              "broadcast_id": null,
+              "target": "session",
+              "target_id": "@synthetic-idle@",
+              "selector_metadata": {
+                "target": "session",
+                "session_id": "@synthetic-idle@"
+              },
+              "wake_results": [
+                {
+                  "session_id": "@synthetic-idle@",
+                  "delivered": false,
+                  "method": null,
+                  "error": "injected wake_dispatcher.dispatch_live_wake failure",
+                  "error_code": "wake_dispatch_failed",
+                  "error_message": "injected wake_dispatcher.dispatch_live_wake failure",
+                  "session_status": "idle",
+                  "message_id": "@uuid:1@"
+                }
+              ],
+              "failed_broadcasts": []
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-idle@"
+                ],
+                "kwargs": {},
+                "outcome": "failed"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-idle@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "WARNING",
+                "Mailbox wake dispatch failed for session @synthetic-idle@: injected wake_dispatcher.dispatch_live_wake failure"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-idle@ message=@uuid:1@ delivered=False method=None skipped=None error_code=wake_dispatch_failed duration_ms=0.0"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_status_for_one_and_two_declined_recipients",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-sender",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-peer-a",
+          "status": "idle"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-peer-b",
+          "status": "idle"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-a",
+          "session": "synthetic-peer-a"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-b",
+          "session": "synthetic-peer-b"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-a",
+          "state": "draft",
+          "line": "synthetic draft"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-b",
+          "state": "draft",
+          "line": "synthetic draft"
+        },
+        {
+          "op": "send_message",
+          "target": "session",
+          "to": "synthetic-peer-a",
+          "wake": true
+        },
+        {
+          "op": "send_message",
+          "target": "project",
+          "wake": true
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "send_message",
+            "result": {
+              "success": true,
+              "target": "session",
+              "recipient_count": 1,
+              "delivery_status": "sent_with_declined_wakes",
+              "message_ids": [
+                "@uuid:1@"
+              ],
+              "target_id": "@synthetic-peer-a@"
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-peer-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-peer-a@",
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-peer-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-peer-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-peer-a@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "WARNING",
+                "wake for session @synthetic-peer-a@ deferred: composer holds an operator draft"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer-a@ message=@uuid:1@ delivered=False method=terminal skipped=composer_occupied error_code=None duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-peer-a@ message @uuid:1@: composer_occupied"
+              ]
+            ]
+          },
+          {
+            "op": "send_message",
+            "result": {
+              "success": true,
+              "target": "project",
+              "recipient_count": 2,
+              "delivery_status": "sent_with_declined_wakes",
+              "message_ids": [
+                "@uuid:2@",
+                "@uuid:3@"
+              ],
+              "broadcast_id": "@uuid:4@"
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wakes",
+                "args": [
+                  [
+                    "@synthetic-peer-a@",
+                    "@synthetic-peer-b@"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-peer-a@",
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-peer-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-peer-b@",
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-peer-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-peer-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-peer-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:2@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-peer-a@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer-a@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-peer-b@",
+                            "status": "idle"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "project",
+                          "machine_id": "@local-machine@",
+                          "project_id": "@synthetic-project@"
+                        }
+                      },
+                      "target": "project",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:4@",
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                },
+                {
+                  "id": "@uuid:3@",
+                  "from_session": "@synthetic-sender@",
+                  "to_session": "@synthetic-peer-b@",
+                  "content": "synthetic message",
+                  "priority": "normal",
+                  "message_type": "message",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer-a@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-peer-b@",
+                            "status": "idle"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "project",
+                          "machine_id": "@local-machine@",
+                          "project_id": "@synthetic-project@"
+                        }
+                      },
+                      "target": "project",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:4@",
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=2"
+              ],
+              [
+                "WARNING",
+                "wake for session @synthetic-peer-a@ deferred: composer holds an operator draft"
+              ],
+              [
+                "WARNING",
+                "wake for session @synthetic-peer-b@ deferred: composer holds an operator draft"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer-a@ message=@uuid:2@ delivered=False method=terminal skipped=composer_occupied error_code=None duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-peer-a@ message @uuid:2@: composer_occupied"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer-b@ message=@uuid:3@ delivered=False method=terminal skipped=composer_occupied error_code=None duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "mailbox wake declined for session @synthetic-peer-b@ message @uuid:3@: composer_occupied"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery_daemon_notice_and_committed_row_wake",
+      "kind": "delivery",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-peer-a",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-peer-b",
+          "status": "paused"
+        },
+        {
+          "op": "send_daemon_notice",
+          "content": "synthetic daemon notice"
+        },
+        {
+          "op": "seed_message",
+          "name": "synthetic-committed",
+          "from": "synthetic-peer-a",
+          "to": "synthetic-peer-b",
+          "content": "synthetic committed row"
+        },
+        {
+          "op": "wake_committed",
+          "message": "synthetic-committed"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "send_daemon_notice",
+            "result": null,
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wakes",
+                "args": [
+                  [
+                    "@synthetic-peer-a@",
+                    "@synthetic-peer-b@"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "inter_session_messages": [
+                {
+                  "id": "@uuid:1@",
+                  "from_session": "@system-session@",
+                  "to_session": "@synthetic-peer-a@",
+                  "content": "synthetic daemon notice",
+                  "priority": "normal",
+                  "message_type": "daemon_notice",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer-a@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-peer-b@",
+                            "status": "paused"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "global",
+                          "machine_id": "@local-machine@",
+                          "project_id": null
+                        }
+                      },
+                      "target": "global",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:2@",
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                },
+                {
+                  "id": "@uuid:3@",
+                  "from_session": "@system-session@",
+                  "to_session": "@synthetic-peer-b@",
+                  "content": "synthetic daemon notice",
+                  "priority": "normal",
+                  "message_type": "daemon_notice",
+                  "metadata_json": {
+                    "broadcast": {
+                      "selector": {
+                        "recipient_states": [
+                          {
+                            "session_id": "@synthetic-peer-a@",
+                            "status": "idle"
+                          },
+                          {
+                            "session_id": "@synthetic-peer-b@",
+                            "status": "paused"
+                          }
+                        ],
+                        "scope": {
+                          "kind": "global",
+                          "machine_id": "@local-machine@",
+                          "project_id": null
+                        }
+                      },
+                      "target": "global",
+                      "target_id": null
+                    },
+                    "broadcast_id": "@uuid:2@",
+                    "wake_requested": true
+                  },
+                  "sent_at": "2026-11-23T12:00:00+00:00",
+                  "delivered_at": null
+                }
+              ]
+            },
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=2"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer-a@ message=@uuid:1@ delivered=False method=None skipped=None error_code=no_live_wake_channel duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer-b@ message=@uuid:3@ delivered=False method=None skipped=None error_code=no_live_wake_channel duration_ms=0.0"
+              ],
+              [
+                "INFO",
+                "Daemon notice sent: recipients=2 error_code=None"
+              ]
+            ]
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "wake_committed",
+            "result": [
+              {
+                "session_id": "@synthetic-peer-b@",
+                "delivered": false,
+                "method": null,
+                "error": "no_live_wake_channel",
+                "error_code": "no_live_wake_channel",
+                "error_message": "Session has no live terminal binding for wake",
+                "session_status": "paused",
+                "message_id": "@synthetic-committed@"
+              }
+            ],
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-peer-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "DEBUG",
+                "Mailbox wake dispatch started: recipients=1"
+              ],
+              [
+                "INFO",
+                "Mailbox wake dispatch: session=@synthetic-peer-b@ message=@synthetic-committed@ delivered=False method=None skipped=None error_code=no_live_wake_channel duration_ms=0.0"
+              ]
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,375 @@
+{
+  "cases": [
+    {
+      "id": "node_terminal_empty_report_withheld_without_frames",
+      "kind": "node",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal",
+          "machine_id": "synthetic-node"
+        },
+        {
+          "op": "report_pane",
+          "machine_id": "synthetic-node",
+          "terminal_id": "synthetic-terminal",
+          "composer": "empty"
+        },
+        {
+          "op": "dispatch_live_wake"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "node_terminal_withheld",
+              "decline_reason": "node_terminal_withheld",
+              "ism_persisted": true
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ],
+        "frames": []
+      }
+    },
+    {
+      "id": "node_terminal_draft_report_occupied",
+      "kind": "node",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal",
+          "machine_id": "synthetic-node"
+        },
+        {
+          "op": "report_pane",
+          "machine_id": "synthetic-node",
+          "terminal_id": "synthetic-terminal",
+          "composer": "draft",
+          "line": "synthetic draft"
+        },
+        {
+          "op": "dispatch_live_wake"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "composer_occupied",
+              "decline_reason": "composer_occupied",
+              "ism_persisted": true
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": []
+          }
+        ],
+        "frames": []
+      }
+    },
+    {
+      "id": "node_terminal_unknown_missing_or_stopped_report_unconfirmed",
+      "kind": "node",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal",
+          "machine_id": "synthetic-node"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "report_pane",
+          "machine_id": "synthetic-node",
+          "terminal_id": "synthetic-terminal",
+          "composer": "unknown"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "report_pane",
+          "machine_id": "synthetic-node",
+          "terminal_id": "synthetic-terminal",
+          "composer": "empty",
+          "pane": false
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "report_pane",
+          "machine_id": "synthetic-node",
+          "terminal_id": "synthetic-terminal",
+          "composer": "empty",
+          "stopped": true
+        },
+        {
+          "op": "dispatch_live_wake"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "composer_unconfirmed",
+              "decline_reason": "composer_unconfirmed",
+              "ism_persisted": true
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "composer_unconfirmed",
+              "decline_reason": "composer_unconfirmed",
+              "ism_persisted": true
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "composer_unconfirmed",
+              "decline_reason": "composer_unconfirmed",
+              "ism_persisted": true
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "composer_unconfirmed",
+              "decline_reason": "composer_unconfirmed",
+              "ism_persisted": true
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": []
+          }
+        ],
+        "frames": []
+      }
+    },
+    {
+      "id": "node_terminal_ignores_ledger_draft_and_foreign_reports",
+      "kind": "node",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal",
+          "machine_id": "synthetic-node"
+        },
+        {
+          "op": "report_pane",
+          "machine_id": "synthetic-other-node",
+          "terminal_id": "synthetic-terminal",
+          "composer": "empty"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "draft",
+          "line": "synthetic ledger draft"
+        },
+        {
+          "op": "report_pane",
+          "machine_id": "synthetic-node",
+          "terminal_id": "synthetic-terminal",
+          "composer": "empty"
+        },
+        {
+          "op": "dispatch_live_wake"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "composer_unconfirmed",
+              "decline_reason": "composer_unconfirmed",
+              "ism_persisted": true
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "node_terminal_withheld",
+              "decline_reason": "node_terminal_withheld",
+              "ism_persisted": true
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ],
+        "frames": []
+      }
+    }
+  ]
+}
