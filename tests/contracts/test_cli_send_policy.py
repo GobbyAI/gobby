@@ -188,6 +188,8 @@ def test_run_placeholders_expand_to_the_sandbox_home_cwd_and_run_database(
         ["daemon", "ping", "--url", "http://127.0.0.1:61234/api/health"],
         ["memory", "export", "-o", "exports/memories.json"],
         ["tasks", "list", "-n10"],
+        ["daemon", "ping", "--port=61234"],
+        ["config", "get", "daemon:port"],
     ],
     ids=[
         "no-path",
@@ -197,6 +199,8 @@ def test_run_placeholders_expand_to_the_sandbox_home_cwd_and_run_database(
         "loopback-family-port",
         "short-option-with-a-separate-path",
         "short-option-with-an-attached-number",
+        "option-equals-port-number",
+        "colon-word-with-an-unlisted-scheme",
     ],
 )
 def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
@@ -227,6 +231,14 @@ def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
         ["memory", "export", "-vo/etc/hosts"],
         ["daemon", "ping", "-uhttp://192.0.2.10:61234/api/health"],
         ["daemon", "ping", "--url", "http://[::1/api/health"],
+        ["memory", "export", "-o.."],
+        ["memory", "export", "-o../x"],
+        ["postgres", "restore", "postgresql:gobby_test@127.0.0.1:60892/gobby_test"],
+        ["daemon", "ping", "--url", "http:127.0.0.1:60887"],
+        ["postgres", "restore", "host=127.0.0.1 port=60892 dbname=gobby_test"],
+        ["postgres", "restore", "--dsn=host=127.0.0.1 dbname=gobby_test"],
+        ["postgres", "restore", "-dhost=127.0.0.1"],
+        ["postgres", "restore", "-upostgresql:gobby_test@127.0.0.1"],
     ],
     ids=[
         "absolute-outside",
@@ -246,6 +258,14 @@ def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
         "flag-cluster-attached-path",
         "short-option-attached-url",
         "unparseable-url",
+        "short-option-attached-parent-segment",
+        "short-option-attached-relative-escape",
+        "database-url-scheme-without-slashes",
+        "loopback-scheme-without-slashes",
+        "keyword-dsn",
+        "option-equals-keyword-dsn",
+        "short-option-attached-keyword-dsn",
+        "short-option-attached-scheme-without-slashes",
     ],
 )
 def test_an_argv_that_reaches_outside_the_run_home_and_cwd_is_refused(
@@ -275,6 +295,27 @@ def test_a_test_hub_case_may_name_only_the_runs_own_database(tmp_path: Path) -> 
         _check(
             tmp_path / "shared",
             _case(["postgres", "restore", f"{HUB}/gobby_test"], mode="test_hub"),
+        )
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "postgresql:gobby_test:gobby_test@127.0.0.1:60892/{name}",
+        "host=127.0.0.1 port=60892 user=gobby_test dbname={name}",
+        "--dsn=dbname={name} host=127.0.0.1",
+    ],
+    ids=["scheme-without-slashes", "keyword-dsn", "option-equals-keyword-dsn"],
+)
+def test_a_test_hub_case_names_its_run_database_only_by_the_exact_run_url(
+    tmp_path: Path, spelling: str
+) -> None:
+    home, cwd, database_url = _roots(tmp_path)
+    name = database_url.rsplit("/", 1)[1]
+    case = _case(["postgres", "restore", spelling.format(name=name)], mode="test_hub")
+    with pytest.raises(CliSendRefusedError, match="database"):
+        cli_send_policy.check_cli_send(
+            case, home=home, cwd=cwd, database_url=database_url, policy=_policy()
         )
 
 
@@ -337,8 +378,9 @@ def test_a_row_the_policy_lists_runs_only_in_a_mode_it_declares(tmp_path: Path) 
         "https://svc:hunter2@203.0.113.9/x",
         "http://svc:hunter2@127.0.0.1:60887/api/health",
         "ftp://svc:hunter2@127.0.0.1/x",
+        "postgresql:svc:hunter2@127.0.0.1:60892/gobby_test",
     ],
-    ids=["off-loopback", "reserved-port", "unlisted-scheme"],
+    ids=["off-loopback", "reserved-port", "unlisted-scheme", "scheme-without-slashes"],
 )
 def test_a_refusal_masks_the_urls_user_and_password(tmp_path: Path, url: str) -> None:
     with pytest.raises(CliSendRefusedError) as refused:
@@ -355,6 +397,40 @@ def test_a_database_url_refusal_masks_its_password(tmp_path: Path) -> None:
     with pytest.raises(CliSendRefusedError, match="database") as refused:
         _check(tmp_path, _case(["postgres", "restore", other], mode="test_hub"))
     assert "s3cret-pass" not in str(refused.value)
+
+
+@pytest.mark.parametrize("mode", ["live", "test_hub"])
+def test_a_keyword_dsn_refusal_never_shows_the_dsn(tmp_path: Path, mode: str) -> None:
+    dsn = "host=127.0.0.1 user=svc password=s3cret-pass dbname=gobby_test"
+    with pytest.raises(CliSendRefusedError, match="DSN") as refused:
+        _check(tmp_path, _case(["postgres", "restore", dsn], mode=mode))
+    message = str(refused.value)
+    assert "s3cret-pass" not in message
+    assert "svc" not in message
+
+
+@pytest.mark.parametrize(
+    "ledger_key",
+    [["CLI gobby status"], 7],
+    ids=["list-valued", "number-valued"],
+)
+def test_a_ledger_key_that_is_not_a_string_is_refused(tmp_path: Path, ledger_key: Any) -> None:
+    case = _case(["status"])
+    case["ledger_key"] = ledger_key
+    with pytest.raises(CliSendRefusedError, match="ledger_key"):
+        _check(tmp_path, case, _policy({STUB_ONLY_ROW: ["stub"]}))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    ["tasks import /etc/hosts", ["status", 3], None],
+    ids=["string-argv", "non-string-element", "null-argv"],
+)
+def test_an_argv_that_is_not_a_list_of_strings_is_refused(tmp_path: Path, argv: Any) -> None:
+    case = _case([])
+    case["invocation"]["argv"] = argv
+    with pytest.raises(CliSendRefusedError, match="argv"):
+        _check(tmp_path, case)
 
 
 @pytest.mark.parametrize(

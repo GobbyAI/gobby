@@ -7,6 +7,13 @@
 //! the CLI to the operator daemon's default port. With no daemon named (the self-replay), the case
 //! is answered from its recording, as the HTTP stub target answers an HTTP case, and nothing runs.
 //!
+//! Before the child starts, the case passes the CLI send policy (`cli_send_policy`), the same
+//! policy file and rules the Python recorder applies, and the child runs the policy's expanded
+//! argv: `@root:home@` and `@root:cwd@` become the sealed home and cwd. The replay target names no
+//! run database, so `@run:database_url@` expands to the empty string, as the Python `send_cli`
+//! gives it, and every database URL or DSN argument is refused. A refused case starts no child and
+//! is a shape error that names the case and the reason.
+//!
 //! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
 //! either leg come from the recording, as they do for an HTTP observation.
 //!
@@ -20,13 +27,15 @@ use std::process::{Command, Stdio};
 
 use serde_json::json;
 
+use super::cli_send_policy::{
+    POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
+};
 use super::corpus::Case;
 use super::differential::Observation;
 use super::normalize::Window;
 use super::text_alias::{alias_response, run_text};
 use super::{
     DriverError, Transports, expanded, recorded_response, self_db_delta, self_side_effects, shape,
-    text_list,
 };
 
 /// The operator daemon's default port, which no replay may name.
@@ -103,8 +112,9 @@ fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value
         .invocation
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
-    let argv = text_list(&invocation["argv"], &case.name)?;
     let stdin = invocation["stdin"].as_str().map(str::to_owned);
+    let policy = load_cli_policy(Path::new(POLICY_PATH))
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let (host, port) = daemon_endpoint(url)?;
     let binary = resolved_binary(binary)?;
     let sandbox = tempfile::Builder::new()
@@ -122,6 +132,14 @@ fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value
         format!("bind_host: {host}\ndaemon_port: {port}\n"),
     )
     .map_err(DriverError::Io)?;
+    // The replay target names no run database: the empty string, as Python's `send_cli` gives.
+    let roots = SendRoots {
+        home: &home,
+        cwd: &cwd,
+        database_url: "",
+    };
+    let sent = check_cli_send(&case_document(case), &roots, &policy)
+        .map_err(|refused| shape(refused.to_string()))?;
     let run = run_text(
         &json!({
             "sandbox": root.to_string_lossy(),
@@ -133,7 +151,7 @@ fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value
     .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let mut command = Command::new(&binary);
     command
-        .args(&argv)
+        .args(&sent.argv)
         .env_clear()
         .current_dir(&cwd)
         .env("HOME", &home)

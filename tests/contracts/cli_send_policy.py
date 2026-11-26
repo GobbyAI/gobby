@@ -6,25 +6,33 @@ case's argv (``@root:home@`` and ``@root:cwd@`` to the family sandbox's home and
 
 - the invocation gives only the keys a cli invocation has (``argv``, ``stdin``, ``timeout_s``
   and ``sandbox``), so a misspelled mode key never falls back to the default mode;
-- every path-like argument (one that is not a URL argument and starts with ``/``, ``~`` or ``.``,
-  or holds a ``/``, and the value of a ``--option=value`` argument) resolves, symlinks followed,
-  under the sandbox's home or cwd, with no ``..`` segment and no ``~`` prefix; a relative path
-  resolves against the cwd;
-- no short option carries a path-like or URL value attached to it (``-o/etc/hosts``): click
-  reads everything after the option letter, or after a cluster of flag letters, as the value,
-  so such a value is given as its own argument instead;
-- every URL argument (one that holds ``://``; the URL rule alone checks it, never the path rule)
+- the case's ``ledger_key``, when it gives one, is a string, and its argv is a list of strings;
+- every path-like argument (one that is not a URL or DSN argument and starts with ``/``, ``~``
+  or ``.``, or holds a ``/``, and the value of a ``--option=value`` argument) resolves, symlinks
+  followed, under the sandbox's home or cwd, with no ``..`` segment and no ``~`` prefix; a
+  relative path resolves against the cwd;
+- no short option carries a path-like, URL or DSN value attached to it (``-o/etc/hosts``):
+  click reads everything after the option letter, or after a cluster of flag letters, as the
+  value, so such a value is given as its own argument instead;
+- every URL argument (one that holds ``://``, or whose ``urlsplit`` scheme is one the policy
+  lists, as in ``postgresql:user@host/db``; the URL rule alone checks it, never the path rule)
   uses a scheme the policy lists: an ``http`` or ``https`` URL names a
   loopback host on no reserved port, and a ``postgres`` or ``postgresql`` URL is exactly the
   run's own database URL, admitted only in a mode whose ``database_url_argv`` is true;
+- every keyword-style DSN argument (one holding a ``dbname=``, ``host=``, ``port=``, ``user=``
+  or ``password=`` token) is likewise exactly the run's own database URL in such a mode, so no
+  DSN ever names a database;
 - the case's declared mode (``invocation.sandbox``, else the policy's ``default_mode``) is one
   the policy defines and, when the policy lists the case's ledger row, one that row declares;
 - the mode's own rules hold: ``external_argv`` says whether the case must, may or must not
   declare an ``external_argv`` side effect, and ``help_flag`` requires ``--help`` in the argv.
 
 An argument that still holds a run placeholder after expansion names one the policy does not
-declare, and is refused. A refusal names a URL with its user and password masked. The policy
-lives in cli_send_policy.json beside this module. Family commits add rows to it.
+declare, and is refused. A refusal shows a URL with everything between its scheme and its last
+``@`` masked, and never shows a DSN's text. The policy lives in cli_send_policy.json beside this
+module. The Rust replay's sealed CLI observer reads the same file and applies the same rules
+(crates/gdaemon/tests/http_replay/cli_send_policy.rs), so a replay runs the argv recording ran.
+Family commits add rows to it.
 """
 
 from __future__ import annotations
@@ -35,7 +43,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import urlsplit
 
 from tests.contracts.corpus_v3 import _KEY_PATTERNS
 from tests.contracts.pilot_policy import SendRefusedError
@@ -57,7 +65,9 @@ PLACEHOLDER_VALUES = frozenset({"home", "cwd", "database_url"})
 URL_SCHEME_RULES = frozenset({"loopback", "run_database"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 PLACEHOLDER_PATTERN = re.compile(r"@[a-z_]+:[a-z_]+@")
-# A refusal shows a URL's user and password as this.
+# A token that makes an argument a keyword-style libpq DSN (``host=127.0.0.1 dbname=x``).
+DSN_TOKEN = re.compile(r"(?:^|\s)(?:dbname|host|port|user|password)\s*=")
+# A refusal shows a URL's userinfo, everything between its scheme and its last ``@``, as this.
 MASKED_USERINFO = "***"
 # Raises CliSendRefusedError naming the case and the reason.
 Refuse = Callable[[str], NoReturn]
@@ -166,12 +176,39 @@ def expand_argv(
     return expanded
 
 
-def _masked(parts: SplitResult) -> str:
-    """The URL ``parts`` spell, with any user and password replaced by MASKED_USERINFO."""
-    _userinfo, at, host = parts.netloc.rpartition("@")
-    if not at:
-        return parts.geturl()
-    return parts._replace(netloc=f"{MASKED_USERINFO}@{host}").geturl()
+def _masked(url: str) -> str:
+    """``url`` with everything between its scheme (and any ``//``) and its last ``@`` masked.
+
+    This covers a netloc's userinfo and the userinfo of a URL with no ``//``
+    (``postgresql:user:pw@host/db``), which ``urlsplit`` leaves in the path.
+    """
+    at = url.rfind("@")
+    if at < 0:
+        return url
+    marker = url.find("://")
+    start = marker + 3 if marker >= 0 else url.find(":") + 1
+    if at < start:
+        return url
+    return f"{url[:start]}{MASKED_USERINFO}{url[at:]}"
+
+
+def _is_url(value: str, policy: Mapping[str, Any]) -> bool:
+    """``value`` takes the URL rule: it holds ``://`` or its ``urlsplit`` scheme is listed.
+
+    A value ``urlsplit`` cannot parse is taken as a URL too, so the URL rule refuses it.
+    """
+    if "://" in value:
+        return True
+    try:
+        scheme = urlsplit(value).scheme
+    except ValueError:
+        return True
+    return scheme in policy["url_schemes"]
+
+
+def _is_dsn(value: str) -> bool:
+    """``value`` holds a keyword-style DSN token (``host=``, ``dbname=`` and the like)."""
+    return DSN_TOKEN.search(value) is not None
 
 
 def _check_url(
@@ -183,11 +220,11 @@ def _check_url(
     policy: Mapping[str, Any],
 ) -> None:
     """Refuse ``url`` unless its scheme's rule admits it. A refusal masks the URL's userinfo."""
+    shown = _masked(url)
     try:
         parts = urlsplit(url)
     except ValueError:
         refuse("names a URL that does not parse")
-    shown = _masked(parts)
     rule = policy["url_schemes"].get(parts.scheme)
     if rule is None:
         refuse(f"names the URL {shown!r}, whose scheme the policy does not list")
@@ -207,6 +244,17 @@ def _check_url(
         refuse(f"names the URL {shown!r}, which is on the reserved port {port}")
 
 
+def _check_dsn(dsn: str, *, refuse: Refuse, database_url: str, rules: Mapping[str, Any]) -> None:
+    """Refuse the keyword-style DSN ``dsn`` unless it is the run's own database URL.
+
+    A refusal never shows the DSN, whose ``password=`` token would print the secret.
+    """
+    if not rules["database_url_argv"]:
+        refuse("names a keyword-style database DSN outside a mode that admits a database URL")
+    if dsn != database_url:
+        refuse("names a keyword-style database DSN, which is not the run's own database URL")
+
+
 def _check_path(value: str, *, refuse: Refuse, home: Path, cwd: Path) -> None:
     """Refuse the path ``value`` unless it resolves under ``home`` or ``cwd``."""
     if value.startswith("~"):
@@ -223,12 +271,12 @@ def _is_path_like(value: str) -> bool:
     return value.startswith(("/", "~", ".")) or "/" in value
 
 
-def _attaches_a_path_or_url(arg: str) -> bool:
-    """``arg`` is a short option (or flag cluster) with a path-like or URL value attached."""
+def _attaches_a_value(arg: str, policy: Mapping[str, Any]) -> bool:
+    """``arg`` is a short option (or flag cluster) with a path-like, URL or DSN value attached."""
     if not arg.startswith("-") or arg.startswith("--") or len(arg) <= 2:
         return False
     attached = arg[2:]
-    return "://" in attached or _is_path_like(attached)
+    return _is_url(attached, policy) or _is_dsn(attached) or _is_path_like(attached)
 
 
 def check_cli_send(
@@ -258,16 +306,17 @@ def check_cli_send(
     rules = checked["modes"].get(mode)
     if rules is None:
         refuse(f"declares the sandbox mode {mode!r}, which the policy does not define")
-    declared = checked["rows"].get(case.get("ledger_key"))
+    ledger_key = case.get("ledger_key")
+    if ledger_key is not None and not isinstance(ledger_key, str):
+        refuse(f"gives a ledger_key of type {type(ledger_key).__name__}, which is not a string")
+    declared = checked["rows"].get(ledger_key) if ledger_key is not None else None
     if declared is not None and mode not in declared:
-        refuse(f"runs in mode {mode!r}, but its row {case['ledger_key']!r} declares {declared}")
-    argv = expand_argv(
-        list(invocation.get("argv") or []),
-        home=home,
-        cwd=cwd,
-        database_url=database_url,
-        policy=checked,
-    )
+        refuse(f"runs in mode {mode!r}, but its row {ledger_key!r} declares {declared}")
+    raw_argv = invocation.get("argv")
+    if not isinstance(raw_argv, list) or not all(isinstance(arg, str) for arg in raw_argv):
+        # The argv is not shown: a URL inside it would print its userinfo unmasked.
+        refuse("gives an argv that is not a list of strings")
+    argv = expand_argv(raw_argv, home=home, cwd=cwd, database_url=database_url, policy=checked)
     captures = any(
         effect.get("channel") == "external_argv" for effect in case.get("side_effects") or []
     )
@@ -281,14 +330,16 @@ def check_cli_send(
         leftover = PLACEHOLDER_PATTERN.search(arg)
         if leftover is not None:
             refuse(f"names the placeholder {leftover.group()!r}, which the policy does not declare")
-        if _attaches_a_path_or_url(arg):
+        if _attaches_a_value(arg, checked):
             refuse(
-                f"attaches a path or URL value to the short option {arg[:2]!r}; "
+                f"attaches a path, URL or DSN value to the short option {arg[:2]!r}; "
                 "a case gives that value as its own argument"
             )
         value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
-        if "://" in value:
+        if _is_url(value, checked):
             _check_url(value, refuse=refuse, database_url=database_url, rules=rules, policy=checked)
+        elif _is_dsn(value):
+            _check_dsn(value, refuse=refuse, database_url=database_url, rules=rules)
         elif _is_path_like(value):
             _check_path(value, refuse=refuse, home=home, cwd=cwd)
     return CliSend(argv=argv, mode=mode)
