@@ -409,6 +409,77 @@ def test_pct23_task_ref_matches_its_route_and_a_literal_hash_is_refused(tmp_path
     assert error is None and len(counting.requests) == 1, "a %23 task ref does not match its route"
 
 
+# A route segment ``{name:converter}``: ``path`` takes one or more remaining segments, every
+# other converter takes exactly one.
+_CONVERTER = re.compile(r"\{[a-z_]+:[a-z]+\}")
+CONVERTER_VECTORS = (
+    ("/api/synthetic/{rest:path}", "/api/synthetic/one", True),
+    ("/api/synthetic/{rest:path}", "/api/synthetic/one/two/three.md", True),
+    ("/api/synthetic/{item:int}", "/api/synthetic/7", True),
+    ("/api/synthetic/{item:str}/tail", "/api/synthetic/one/tail", True),
+    ("/api/synthetic/{rest:path}", "/api/synthetic", False),
+    ("/api/synthetic/{rest:path}", "/api/synthetic/", False),
+    ("/api/synthetic/{rest:path}", "/api/other/one", False),
+    ("/api/synthetic/{item:int}", "/api/synthetic/7/8", False),
+    ("/api/synthetic/{item:str}/tail", "/api/synthetic/one/two/tail", False),
+)
+
+
+def _converter_pairs() -> list[tuple[str, str]]:
+    """Every inventory pair, the family files' included, whose route has a converter segment."""
+    policy = pilot_policy.load_policy()
+    merged = pilot_policy.effective_policy(policy, pilot_policy.load_family_policies(policy=policy))
+    return sorted(
+        {
+            (str(pair["method"]), str(pair["route"]))
+            for pairs in merged["routes"].values()
+            for pair in pairs
+            if _CONVERTER.search(str(pair["route"]))
+        }
+    )
+
+
+CONVERTER_PAIRS = _converter_pairs()
+
+
+def _concrete(route: str, rest: str) -> str:
+    """``route`` with each placeholder filled: a path converter by ``rest``, others by one word."""
+    filled = []
+    for segment in route.split("/"):
+        if segment.startswith("{") and segment.endswith(":path}"):
+            filled.append(rest)
+        elif segment.startswith("{"):
+            filled.append("synthetic")
+        else:
+            filled.append(segment)
+    return "/".join(filled)
+
+
+def test_converter_segment_matches_by_its_converter() -> None:
+    assert CONVERTER_PAIRS, "no inventory pair uses a converter segment"
+    wrong = {
+        f"{template} ~ {path}": expected
+        for template, path, expected in CONVERTER_VECTORS
+        if pilot_policy.route_matches(template, path) is not expected
+    }
+    assert wrong == {}, f"route_matches disagrees with the converter rule (expected shown): {wrong}"
+
+
+@pytest.mark.parametrize("pair", CONVERTER_PAIRS, ids=[f"{m} {r}" for m, r in CONVERTER_PAIRS])
+def test_inventory_converter_pair_admits_a_concrete_path(
+    tmp_path: Path, pair: tuple[str, str]
+) -> None:
+    method, route = pair
+    refused: dict[str, str] = {}
+    for label, rest in (("one", "synthetic.md"), ("nested", "synthetic-dir/synthetic.md")):
+        path = _concrete(route, rest)
+        case = _case("synthetic_converter", "operator", method, path)
+        counting, error = _send(tmp_path / label, case)
+        if error is not None or len(counting.requests) != 1:
+            refused[path] = str(error)
+    assert refused == {}, f"{method} {route} refuses its concrete paths: {refused}"
+
+
 def test_landed_block_regenerates_and_landed_cases_pass_policy(tmp_path: Path) -> None:
     policy = pilot_policy.load_policy()
     assert policy["landed"], "the landed block is empty"

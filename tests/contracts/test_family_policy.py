@@ -337,6 +337,26 @@ def test_family_route_covering_an_activation_route_is_a_load_error(
         pilot_policy.load_family_policies(directory)
 
 
+@pytest.mark.parametrize("where", ["routes", "admits"])
+@pytest.mark.parametrize(
+    "route",
+    ["/api/{rest:path}", "/api/admin/{action:str}"],
+    ids=["path_converter", "segment_converter"],
+)
+def test_converter_route_covering_an_activation_route_is_a_load_error(
+    tmp_path: Path, route: str, where: str
+) -> None:
+    directory = tmp_path / "family_policy"
+    policy = pilot_policy.load_policy()
+    if where == "routes":
+        _write_family(directory, FAMILY, routes={"echo": [{"method": "POST", "route": route}]})
+    else:
+        policy = _pilot_restricting("POST", route)
+        _write_family(directory, FAMILY, admits=[f"POST {route}"])
+    with pytest.raises(FamilyPolicyError, match="activation"):
+        pilot_policy.load_family_policies(directory, policy=policy)
+
+
 def test_family_route_never_overrides_the_activation_rule(tmp_path: Path) -> None:
     families: dict[str, dict[str, Any]] = {
         FAMILY: {
