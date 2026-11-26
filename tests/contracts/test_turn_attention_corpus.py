@@ -34,9 +34,11 @@ from gobby.agents.attention_metadata import AttentionMetadataStore
 from gobby.agents.prompt_detector import PromptDetector
 from gobby.servers.routes import attention as attention_routes
 from gobby.sessions.terminal_turn_observer import TerminalTurnObserver
+from gobby.sessions.transcript_cursor import TranscriptObservationError
 from gobby.sessions.turn_lifecycle import TurnLifecycleReducer
 from gobby.storage.attention import AttentionStateManager
-from tests.contracts import turn_attention_corpus
+from tests.contracts import turn_attention_corpus, turn_attention_recorder
+from tests.contracts.vector_support import CallLog
 
 CORPUS_DIR = Path(__file__).resolve().parent / "turn_attention"
 SCHEMA_VERSION = 1
@@ -267,7 +269,7 @@ def test_manifest_declares_the_turn_attention_family() -> None:
     assert manifest.get("schema_version") == SCHEMA_VERSION, "the manifest's schema version"
     assert manifest.get("layer") == "turn_attention", "the manifest names its layer"
     kinds = tuple(manifest.get("case_kinds", ()))
-    assert kinds[: len(CASE_KINDS)] == CASE_KINDS, "the manifest's case kinds"
+    assert kinds == CASE_KINDS + ATTENTION_CASE_KINDS, "the manifest's case kinds, in order"
 
 
 def test_manifest_names_every_reducer_observer_and_seed_operation() -> None:
@@ -384,6 +386,27 @@ def test_lock_order_case_records_the_barrier_sequence() -> None:
     assert result.get("generation") == case.get("holder", {}).get("generation", -1) + 1, (
         "the contender builds on the holder's committed row"
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "logged"),
+    [
+        ("at_eof", [("at_eof", "failed")]),
+        ("latest_queued_prompt", [("at_eof", "ok"), ("latest_queued_prompt", "failed")]),
+    ],
+)
+def test_an_injected_transcript_failure_is_the_cursors_observation_error(
+    tmp_path: Path, method: str, logged: list[tuple[str, str]]
+) -> None:
+    transcript = tmp_path / "synthetic-transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    log = CallLog()
+    log.fail("transcript_cursor", method, "synthetic transcript failure")
+    transcripts = turn_attention_recorder.LoggedTranscripts(log)
+    with pytest.raises(TranscriptObservationError, match="synthetic transcript failure"):
+        transcripts.at_eof(str(transcript)).latest_queued_prompt()
+    calls = [(entry["method"], entry["outcome"]) for entry in log.entries()]
+    assert calls == logged, "the failing read is logged and raised as the reducer reads it"
 
 
 def test_observer_cases_record_an_interrupt_and_each_refusal() -> None:
@@ -503,6 +526,8 @@ RESTART_CASE = "event_sequence_restarts_with_new_manager"
 CLAIM_CASE = "respond_option_claims_then_writes"
 CACHE_CASE = "roster_cache_serves_cursor_keyed_payload"
 PUBLISH_CASE = "event_published_before_outer_commit"
+# A roster entry id built from the case's sorted id pool, whose order survives normalization.
+POOLED_ENTRY_ID = re.compile(r"(run|session):@id-\d{2}@")
 # Every answer code and accepted status the respond vectors record.
 RESPOND_CODES = (
     "accepted",
@@ -755,7 +780,8 @@ def test_publish_case_emits_an_event_for_a_rolled_back_transition() -> None:
     assert entries, f"{PUBLISH_CASE} records an attention op"
     published = [payload for entry in entries for payload in _published(entry, "attention_events")]
     assert published, "the transition publishes inside the outer transaction"
-    assert entries[-1].get("attention_row") is None, "the outer rollback leaves no row"
+    assert "attention_row" in entries[-1], "the transition records the row after the rollback"
+    assert entries[-1]["attention_row"] is None, "the outer rollback leaves no row"
 
 
 def test_roster_reads_carry_cursor_and_sorted_entries() -> None:
@@ -768,6 +794,10 @@ def test_roster_reads_carry_cursor_and_sorted_entries() -> None:
                 problems.append(f"{case['id']}: a roster read returns epoch, seq and entries")
                 continue
             ids = [str(item.get("entry_id")) for item in result["entries"]]
+            # Only pooled ids are drawn in sorted order, so only they keep the route's order.
+            unpooled = [entry_id for entry_id in ids if not POOLED_ENTRY_ID.fullmatch(entry_id)]
+            if unpooled:
+                problems.append(f"{case['id']}: entry ids outside the sorted id pool {unpooled}")
             if ids != sorted(ids):
                 problems.append(f"{case['id']}: entries sorted by entry id")
             prefixes.update(entry_id.split(":", 1)[0] for entry_id in ids)

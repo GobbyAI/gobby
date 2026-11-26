@@ -12,8 +12,9 @@ through a synthetic team pipeline (`src/gobby/agents/team_lifecycle.py`,
   `node`, `batch`, `replay`, `team`), the step ops per kind, the collaborators a case may
   fail, the synthetic team pipeline, the families this one references instead of recording,
   what is deliberately not recorded, and the platform record.
-- `cases/*.json` each hold `{"cases": [...]}`. The loader (`tests/contracts/agents_messaging_corpus.py`)
-  reads every file; a missing `cases/` directory loads as no cases.
+- `cases/*.json` each hold `{"cases": [...]}`. The loader
+  (`tests/contracts/agents_messaging_corpus.py`) reads every file; a missing `cases/` directory
+  loads as no cases.
 
 ## Case shape
 
@@ -37,9 +38,9 @@ through a synthetic team pipeline (`src/gobby/agents/team_lifecycle.py`,
 - Seed steps record only their op. Every other step records its return as `result` (or
   `raised` with the error type and message), the collaborator calls it made in order
   (`calls`: terminal writes, batch sender calls, web-chat registry and SDK resumer calls,
-  attention reads and writes, composer retry scheduling), the table deltas it caused (`db`: message rows,
-  session variables, agent run results, team rows) and its log lines (`logs`). Generated ids
-  are written as `@uuid:<n>@` ordinals.
+  attention reads and writes, composer retry scheduling), the table deltas it caused (`db`:
+  message rows, session variables, agent run results, team rows) and its log lines (`logs`).
+  Generated ids are written as `@uuid:<n>@` ordinals.
 - A `node` case also records the node double's outbound frames (`frames`); a node terminal is
   never typed into, so a withheld wake sends none.
 - A case's optional `failure` (`{"collaborator", "method"}`) makes that collaborator raise for

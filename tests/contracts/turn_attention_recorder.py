@@ -16,8 +16,10 @@ as an unreadable transcript.
 
 A ``lock_order`` case opens a second database on the same schema, takes the session's attention
 row with ``SELECT ... FOR UPDATE`` there, starts the contending reducer call on a worker thread,
-waits until that call is blocked on the holder's transaction, then commits the holder and
-records the order of the four barrier points with the contender's result.
+waits until that call is blocked on the holder's transaction, writes the ``holder_committed``
+point and commits the holder, and records the order of the four barrier points with the
+contender's result. The holder's point is written inside its transaction, before the commit
+releases the row, so the order does not depend on thread scheduling.
 
 ``GOBBY_CORPUS_RECORD=1`` writes the observed blocks back into the case files. A default run
 replays and compares.
@@ -193,27 +195,32 @@ class _LoggedWaits:
         return self._waits.has_active_wait(session_id)
 
 
+def _log_transcript_read(log: CallLog, method: str, *args: Any) -> None:
+    """Log one transcript read; an injected failure is raised as the cursor's own error."""
+    try:
+        log.recorder("transcript_cursor", method)(*args)
+    except InjectedFailure as error:
+        raise TranscriptObservationError(str(error)) from error
+
+
 class _LoggedCursor:
     def __init__(self, cursor: ClaudeTranscriptCursor, log: CallLog) -> None:
         self._cursor = cursor
         self._log = log
 
     def latest_queued_prompt(self) -> tuple[str, datetime] | None:
-        self._log.recorder("transcript_cursor", "latest_queued_prompt")()
+        _log_transcript_read(self._log, "latest_queued_prompt")
         return self._cursor.latest_queued_prompt()
 
 
-class _LoggedTranscripts:
+class LoggedTranscripts:
     """Stands in for the cursor class: ``at_eof`` logs, then opens the real cursor."""
 
     def __init__(self, log: CallLog) -> None:
         self._log = log
 
     def at_eof(self, transcript_path: str | None) -> _LoggedCursor:
-        try:
-            self._log.recorder("transcript_cursor", "at_eof")(transcript_path)
-        except InjectedFailure as error:
-            raise TranscriptObservationError(str(error)) from error
+        _log_transcript_read(self._log, "at_eof", transcript_path)
         return _LoggedCursor(ClaudeTranscriptCursor.at_eof(transcript_path), self._log)
 
 
@@ -597,7 +604,9 @@ def _lock_order(run: _Run) -> dict[str, Any]:
             thread.start()
             if _wait_for_waiter(transaction, run.db.application_name, thread):
                 barrier.append("contender_waiting_on_holder")
-        barrier.append("holder_committed")
+            # Written just before the commit releases the row, so a contender blocked on that
+            # row always returns after it; a contender returning first would not have waited.
+            barrier.append("holder_committed")
     finally:
         if thread.ident is not None:
             thread.join(_CONTENDER_JOIN_SECONDS)
@@ -713,7 +722,7 @@ def replay_case(case: dict[str, Any]) -> dict[str, Any]:
             )
         )
         stack.enter_context(
-            _patched(turn_lifecycle, "ClaudeTranscriptCursor", _LoggedTranscripts(run.log))
+            _patched(turn_lifecycle, "ClaudeTranscriptCursor", LoggedTranscripts(run.log))
         )
         expect: dict[str, Any] = {"steps": [_run_step(run, step) for step in case["steps"]]}
         if case["kind"] == "lock_order":

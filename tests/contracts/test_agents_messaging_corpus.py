@@ -1,10 +1,11 @@
 """Agents messaging vector family: manifest, loader, required cases, replay and broken paths.
 
 The committed corpus is read through ``agents_messaging_corpus``. The required case ids, the
-case kinds and their step ops are constants in this file, and the outcome codes, session
-statuses and composer states each kind must cover are read from the production modules, so
-editing the committed JSON cannot relax them. Every check that walks the corpus first asserts
-that each required case is present.
+case kinds and their step ops are constants in this file. The session statuses and composer
+states each kind must cover are read from the production modules; the outcome codes are built
+from production constants where a module exports them and are written here as literals
+where production spells the code inline. Either way, editing the committed JSON cannot relax
+them. Every check that walks the corpus first asserts that each required case is present.
 
 A case must change outcome when the production path it exercises is broken. The path is
 derived here from the case's kind (and, for delivery and team cases, its final step), never

@@ -15,8 +15,9 @@ roster and respond endpoints (`src/gobby/servers/routes/attention.py`,
   record.
 - `waivers_fixture.json` is the fixture copy of the two attention roster waivers (see
   "Waiver fixture" below).
-- `cases/*.json` each hold `{"cases": [...]}`. The loader (`tests/contracts/turn_attention_corpus.py`)
-  reads every file; a missing `cases/` directory loads as no cases.
+- `cases/*.json` each hold `{"cases": [...]}`. The loader
+  (`tests/contracts/turn_attention_corpus.py`) reads every file; a missing `cases/` directory
+  loads as no cases.
 
 ## Case shape
 
@@ -67,12 +68,15 @@ roster and respond endpoints (`src/gobby/servers/routes/attention.py`,
   written as `@home@`.
 - A case's optional `failure` (`{"collaborator", "method"}`) makes that collaborator raise; the
   reducer's coordination-wait read and the transcript's queued-prompt read are the two it
-  swallows.
+  swallows. An injected transcript failure, at `at_eof` or at `latest_queued_prompt`, is raised
+  as the cursor's own observation error, the one the reducer reads as an unreadable transcript.
 - A `lock_order` case names the generation its holder writes (`holder.generation`) and the
   contending call (`contender`). It records the four barrier points in the order they happened:
   the holder took the row with `SELECT ... FOR UPDATE` on its own connection, the contender's
   reducer call was seen waiting on the holder's transaction, the holder committed, the contender
-  returned. The contender's result builds on the holder's committed row.
+  returned. The holder's point is written inside its transaction, just before the commit
+  releases the row, so a contender that waited on the row always returns after it. The
+  contender's result builds on the holder's committed row.
 
 ## Attention cases
 
@@ -156,8 +160,8 @@ A deliberate behaviour change is re-recorded, not hand-edited:
 
 ```bash
 GOBBY_CORPUS_RECORD=1 DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test \
-  GOBBY_TEST_PROTECT=1 uv run pytest tests/contracts/test_turn_attention_corpus.py -k rerecord_committed_corpus \
-  --timeout=1800
+  GOBBY_TEST_PROTECT=1 uv run pytest tests/contracts/test_turn_attention_corpus.py \
+  -k rerecord_committed_corpus --timeout=1800
 ```
 
 Re-recording replays every case in one test, which takes longer than the default per-test
