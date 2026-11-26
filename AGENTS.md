@@ -153,7 +153,10 @@ how the system behaves so you can work with it instead of being surprised by it.
 16. No bundled definition names in code. A `.py` or `.rs` file never mentions the name
     of a bundled agent definition, rule, step workflow or pipeline — not in logic,
     constants, comments, docstrings, string literals, log or error messages, or tests.
-    The only exception is `default`. Any such mention is a violation. Code only
+    The only exceptions are the three system definitions: the `default` agent, the
+    `expand-task` pipeline and the `expansion-qa` agent (ruling 39 in
+    `docs/port/rulings.md`). The last two are black boxes: tests check their outcomes
+    only. Any other mention is a violation. Code only
     validates and processes their YAML through the engine; their authorities,
     exemptions and routing are declared in that YAML. Tests enumerate bundled YAML
     generically (syntax validation plus engine dry run) and use synthetic definitions
