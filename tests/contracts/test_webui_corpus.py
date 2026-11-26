@@ -9,6 +9,7 @@ answered them over the same fixture tree and fake Vite.
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 from typing import Any
 
@@ -305,9 +306,12 @@ def test_gzip_passthrough_keeps_the_compressed_length() -> None:
     headers = _headers("dev_gzip_passthrough")
     body = _response("dev_gzip_passthrough").get("body")
     assert headers.get("content-encoding") == "gzip", f"gzip headers are {headers}"
-    assert isinstance(body, str), f"the gzip case answers {body!r}"
-    assert int(headers.get("content-length", "0")) != len(body.encode()), (
-        "the forwarded content-length matches the decoded body"
+    assert body == webui.GZIP_PLAIN.decode(), f"the gzip case answers {body!r}"
+    compressed = len(gzip.compress(webui.GZIP_PLAIN, 0, mtime=0))
+    assert compressed != len(webui.GZIP_PLAIN), "the fixture's gzip bytes match the plain length"
+    assert headers.get("content-length") == str(compressed), (
+        f"the forwarded content-length is {headers.get('content-length')!r}, not the "
+        f"{compressed} compressed bytes the fake Vite sent"
     )
 
 
