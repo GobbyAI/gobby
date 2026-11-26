@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tests.contracts import corpus_v3, http_corpus
 from tests.contracts.http_corpus import ReplayResult
 
 CONTRACTS_DIR = Path(__file__).resolve().parent
@@ -30,5 +31,17 @@ def self_replay_corpus(corpus_dir: Path, waivers_path: Path) -> dict[str, Replay
     Raises ``CorpusError`` when the corpus does not load and ``WaiverError`` when the manifest
     does not load or a case cites an unknown waiver or one whose surface is not the case's.
     """
-    del corpus_dir, waivers_path
-    return {}
+    cases = corpus_v3.load_cases(corpus_dir)
+    waivers = http_corpus.load_replay_waivers(waivers_path)
+    replayed: dict[str, ReplayResult] = {}
+    for case in cases:
+        cited = case.get("waiver") is not None and "native_response" in case
+        answer = case["native_response"] if cited else case.get("response")
+        observed = {
+            "db_delta": [entry["recorded"] for entry in case.get("db_delta", [])],
+            "side_effects": [entry["recorded"] for entry in case.get("side_effects", [])],
+        }
+        replayed[case["name"]] = http_corpus.classify_replay(
+            case, answer, waivers, observed=observed
+        )
+    return replayed

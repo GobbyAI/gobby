@@ -16,7 +16,12 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{DriverError, Replay, contracts_dir};
+use gobby_daemon::front_door::waivers::WaiverManifest;
+
+use super::{
+    DriverError, Replay, Transports, classify, contracts_dir, corpus, expanded, observe,
+    open_window,
+};
 
 /// The fixture directory holding the cited corpus and its waiver manifest.
 pub(super) fn fixture_dir() -> PathBuf {
@@ -30,6 +35,20 @@ pub(super) async fn self_replay_corpus(
     manifest: &Path,
     waivers: &Path,
 ) -> Result<Vec<(String, Replay)>, DriverError> {
-    let _ = (manifest, waivers);
-    Ok(Vec::new())
+    let cases = corpus::load_manifest(manifest).map_err(DriverError::Corpus)?;
+    let text = std::fs::read_to_string(waivers).map_err(DriverError::Io)?;
+    let waivers =
+        WaiverManifest::parse(&text).map_err(|error| DriverError::Waiver(format!("{error:#}")))?;
+    let home = tempfile::tempdir().map_err(DriverError::Io)?;
+    let window = open_window();
+    let mut replayed = Vec::with_capacity(cases.len());
+    for case in &cases {
+        let mut observed = observe(case, home.path(), &window, &Transports::recorded()).await?;
+        if let (Some(_), Some(native)) = (&case.waiver, &case.native_response) {
+            observed.response = expanded(native.clone(), &window);
+        }
+        let replay = classify(case, &waivers, &observed, &window)?;
+        replayed.push((case.name.clone(), replay));
+    }
+    Ok(replayed)
 }
