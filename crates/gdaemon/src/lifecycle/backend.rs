@@ -215,6 +215,13 @@ impl BackendSupervisor {
         }
     }
 
+    /// Drains a child outside a stop: at a shutdown, a lease loss or a lingering announced exit.
+    /// Every such drain goes through here. Rust mode waits for the leader up to 28 s from SIGTERM
+    /// and always sweeps the group; Python mode keeps its whole `drain_timeout` sleep.
+    async fn drain_child(&self, backend: &mut BackendChild) -> Result<ExitStatus> {
+        backend.drain(self.config.drain_timeout).await
+    }
+
     /// The installed recovery driver, in Rust mode only. Every supervisor use of the driver goes
     /// through here, so a Python-mode supervisor never reaches it.
     fn recovery_driver(&self) -> Option<&RecoveryDriver> {
@@ -452,7 +459,7 @@ impl BackendSupervisor {
                             .await;
                     }
                     HandshakeStep::LeaseLost => {
-                        backend.drain(self.config.drain_timeout).await?;
+                        self.drain_child(&mut backend).await?;
                         self.state.send_replace(BackendStatus::Stopped);
                         return Ok(SupervisorExit::LeaseLost);
                     }
@@ -496,7 +503,7 @@ impl BackendSupervisor {
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
-                            backend.drain(self.config.drain_timeout).await?;
+                            self.drain_child(&mut backend).await?;
                             self.state.send_replace(BackendStatus::Stopped);
                             return Ok(SupervisorExit::LeaseLost);
                         }
@@ -511,7 +518,7 @@ impl BackendSupervisor {
                         if let Some((_, seen)) = announced
                             && seen.elapsed() >= self.config.exit_grace
                         {
-                            let drain = backend.drain(self.config.drain_timeout);
+                            let drain = self.drain_child(&mut backend);
                             break (pulse.through(None, drain).await?, true);
                         }
                     }
@@ -586,9 +593,7 @@ impl BackendSupervisor {
         pulse: &mut Pulse<'_>,
     ) -> Result<SupervisorExit> {
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
-        pulse
-            .through(None, backend.drain(self.config.drain_timeout))
-            .await?;
+        pulse.through(None, self.drain_child(backend)).await?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         if matches!(
             pulse.through(None, markers.after_exit(now)).await?,
@@ -670,3 +675,7 @@ async fn shutdown_signal(shutdown: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 #[path = "backend/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "backend/drain_tests.rs"]
+mod drain_tests;

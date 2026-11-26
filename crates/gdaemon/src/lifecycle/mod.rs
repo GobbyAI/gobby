@@ -7,6 +7,8 @@ pub mod recovery;
 
 pub mod shutdown_intent;
 
+pub mod stop;
+
 pub mod worker_channel;
 
 pub mod worker_handshake;

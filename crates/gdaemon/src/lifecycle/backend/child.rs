@@ -33,7 +33,7 @@ use tokio::{
 
 pub(crate) struct BackendChild {
     pub(super) child: Child,
-    group: Option<i32>,
+    pub(super) group: Option<i32>,
     _liveness: std::io::PipeWriter,
     _write_token: TokenLease,
     stderr: JoinHandle<io::Result<()>>,
@@ -210,6 +210,15 @@ impl BackendChild {
     }
 
     pub(super) async fn drain(&mut self, deadline: Duration) -> Result<ExitStatus> {
+        self.drain_until(|sigterm_at| sigterm_at + deadline).await
+    }
+
+    /// The Rust-mode drain: SIGTERM to the owned group, a wait for the leader until
+    /// `worker_deadline(sigterm_at)`, then always a sweep of the group and a bounded reap.
+    pub(super) async fn drain_until(
+        &mut self,
+        worker_deadline: impl FnOnce(Instant) -> Instant,
+    ) -> Result<ExitStatus> {
         if !self.signal_owned_group(libc::SIGTERM)? {
             self.group = None;
             let status = self.child.wait().await?;
@@ -219,7 +228,7 @@ impl BackendChild {
         // Keep the group leader unreaped through the grace window: its PID
         // cannot be reused for an unrelated group even if a launcher exits
         // before its TERM-ignoring descendant. Then kill and reap the command.
-        sleep_until(Instant::now() + deadline).await;
+        sleep_until(worker_deadline(Instant::now())).await;
         self.kill_group()?;
         let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
         self.finish_stderr().await;
