@@ -10,25 +10,24 @@
 //! event it was given, [`normalize_tool_outcome`] returns those fields as
 //! [`OutcomeWrites`] for the caller to apply.
 //!
-//! JSON text is read as Python's `json.loads` reads it. Before `serde_json` parses it,
-//! bare `NaN`, `Infinity` and `-Infinity` outside string literals become `null`, a lone
-//! surrogate escape inside one becomes U+FFFD, and a float literal (a number token with
-//! `.`, `e` or `E`) of magnitude at least 2^63 becomes a string holding Python's repr of
-//! it. `serde_json` would read that literal as the same `f64` as integer text beyond
-//! `i64`; as a string it is no exit code, as Python's float is, and a canonical
-//! provenance keeps Python's `str()` spelling of it.
+//! JSON text is read as Python's `json.loads` reads it (the `json_text` submodule lists
+//! the rewrites made before `serde_json` parses it). A float literal of magnitude at least
+//! 2^63 or beyond `f64` becomes a string of Python's repr of it, so it is no exit code, as
+//! Python's float is, and a canonical provenance keeps Python's `str()` spelling of it.
 //!
 //! A truthy scalar canonical provenance is spelled as Python's `str()` spells it: a
 //! string as is, an integer in decimal, `true` as `True`, and a float in Python's repr.
 //!
 //! Native answers where Python's differ:
-//! - bracket-leading text that `serde_json` refuses for its nesting depth or for a
-//!   number beyond `f64`, both of which Python parses (or, very deep, raises
+//! - bracket-leading text that `serde_json` refuses for its nesting depth or for integer
+//!   text beyond `f64`, both of which Python parses (or, very deep, raises
 //!   `RecursionError` on), fails a raw result closed as `raw_result.unparsed_container`
-//!   unless an explicit top-level success flag decides it; an event's own output field
-//!   holding such text carries no signal;
-//! - a non-finite number reads as null, so `"error": NaN` is no error and a `NaN`
-//!   `isError` falls through to `is_error`;
+//!   unless an explicit top-level success flag decides it;
+//! - an event's own output field holding such text is read past `serde_json`'s depth
+//!   limit, as Python reads it, up to 10,000 levels; from there, or for integer text
+//!   beyond `f64`, the event fails as `event.unparsed_container`, whatever else it holds;
+//! - a non-finite number other than an `error` value reads as null, so a `NaN` `isError`
+//!   falls through to `is_error` and a `NaN` provenance takes the path;
 //! - a lone surrogate Python keeps in a `str` surfaces as U+FFFD;
 //! - a null `isError` falls through to `is_error`, and the signal names the field that
 //!   supplied the bool;
@@ -37,13 +36,13 @@
 //!   integral `f64` of magnitude at least 2^63 reads as such an integer, where Python
 //!   holding a float reads no exit code;
 //! - a canonical status whose `provenance` is a non-empty mapping or list takes the
-//!   path, not Python's `str()` of the value; integer text beyond `u64` or below `i64`
-//!   reaches a provenance as an `f64` and is spelled as Python spells that float, not as
-//!   Python's digits.
+//!   path, not Python's `str()` of the value.
 
-use std::borrow::Cow;
+mod json_text;
 
 use serde_json::{Map, Value};
+
+use json_text::{ContainerText, Reading, parse_json_container, python_float_repr};
 
 const EXIT_CODE_FIELDS: [&str; 3] = ["exitCode", "exit_code", "returncode"];
 const FAILURE_STATUSES: [&str; 3] = ["error", "failed", "failure"];
@@ -80,6 +79,7 @@ const MAX_OUTCOME_DEPTH: usize = 10;
 const PROVIDER_CONTRACT: &str = "provider_contract";
 const DEFAULT_EXPLICIT_PROVENANCE: &str = "adapter.explicit_tool_outcome";
 const HOOK_EVENT_PROVENANCE: &str = "hook_event.metadata.is_failure";
+const EVENT_UNPARSED_CONTAINER: &str = "event.unparsed_container";
 /// 2^63: the smallest magnitude an `f64` integer outside `i64` can have.
 const I64_MAGNITUDE: f64 = 9_223_372_036_854_775_808.0;
 
@@ -250,7 +250,7 @@ struct Signals {
     found: Vec<Signal>,
     /// The first terminal-only status seen, used when no signal decides.
     unknown_provenance: Option<String>,
-    /// Container text that Python parses and `serde_json` refused was walked past.
+    /// Container text the walk could not read as Python reads it was walked past.
     refused_container: bool,
 }
 
@@ -300,166 +300,6 @@ fn normalized_tool_name(data: &Map<String, Value>) -> String {
         })
         .map(|name| python_strip(name).to_lowercase())
         .unwrap_or_default()
-}
-
-/// What a string holds when read as JSON container text.
-enum ContainerText {
-    /// A JSON object or array.
-    Parsed(Value),
-    /// Not container text, to Python as well.
-    Plain,
-    /// Bracket-leading text that Python parses and `serde_json` refuses.
-    Refused,
-}
-
-/// `serde_json` refusals of text Python's `json.loads` accepts: nesting past its depth
-/// limit, and a number beyond `f64` (Python reads a float as infinity, an integer as a
-/// big int).
-const REFUSALS_PYTHON_ACCEPTS: [&str; 2] = ["recursion limit exceeded", "number out of range"];
-
-/// A JSON object or array held in a string, read as Python reads it.
-fn parse_json_container(value: &Value) -> ContainerText {
-    let Some(stripped) = value.as_str().map(python_strip) else {
-        return ContainerText::Plain;
-    };
-    if !stripped.starts_with(['[', '{']) {
-        return ContainerText::Plain;
-    }
-    match serde_json::from_str::<Value>(&python_json_spellings(stripped)) {
-        Ok(parsed) if parsed.is_object() || parsed.is_array() => ContainerText::Parsed(parsed),
-        Ok(_) => ContainerText::Plain,
-        Err(error) => {
-            let reason = error.to_string();
-            if REFUSALS_PYTHON_ACCEPTS
-                .iter()
-                .any(|refusal| reason.starts_with(refusal))
-            {
-                ContainerText::Refused
-            } else {
-                ContainerText::Plain
-            }
-        }
-    }
-}
-
-/// The UTF-16 unit of a `\uXXXX` escape starting at `at`.
-fn unicode_escape(bytes: &[u8], at: usize) -> Option<u16> {
-    let [b'\\', b'u', hex @ ..] = bytes.get(at..at + 6)? else {
-        return None;
-    };
-    hex.iter().try_fold(0u16, |unit, digit| {
-        let nibble = (*digit as char).to_digit(16)?;
-        Some(unit << 4 | nibble as u16)
-    })
-}
-
-/// Python's `repr` of a float: the shortest round-trip digits, positional with at least
-/// one fractional digit for a decimal exponent from -4 to 15, otherwise scientific with
-/// a signed exponent of at least two digits.
-fn python_float_repr(float: f64) -> String {
-    if !float.is_finite() {
-        return match (float.is_nan(), float.is_sign_negative()) {
-            (true, _) => "nan".into(),
-            (false, true) => "-inf".into(),
-            (false, false) => "inf".into(),
-        };
-    }
-    let scientific = format!("{float:e}");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("a finite float formats with an exponent");
-    let exponent: i32 = exponent.parse().expect("the exponent is decimal");
-    if (-4..16).contains(&exponent) {
-        let positional = float.to_string();
-        return if positional.contains('.') {
-            positional
-        } else {
-            format!("{positional}.0")
-        };
-    }
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
-}
-
-/// A valid JSON float literal (a number token with `.`, `e` or `E`) whose finite value
-/// has a magnitude of at least 2^63, the range where `serde_json` gives integer text
-/// beyond `i64` the same `f64`.
-fn integral_range_float_literal(token: &str) -> Option<f64> {
-    if !token.contains(['.', 'e', 'E']) {
-        return None;
-    }
-    serde_json::from_str::<f64>(token)
-        .ok()
-        .filter(|float| float.abs() >= I64_MAGNITUDE)
-}
-
-/// Rewrites the spellings Python's `json.loads` accepts and `serde_json` refuses or reads
-/// differently: bare `NaN`, `Infinity` and `-Infinity` outside string literals become
-/// `null`, a float literal of magnitude at least 2^63 outside them becomes a string of
-/// its Python repr, and a lone surrogate escape inside one becomes `�`. Everything else
-/// is copied unchanged.
-fn python_json_spellings(text: &str) -> Cow<'_, str> {
-    const TOKENS: [&[u8]; 3] = [b"-Infinity", b"Infinity", b"NaN"];
-    let bytes = text.as_bytes();
-    let mut rewritten = String::new();
-    let mut copied = 0;
-    let mut replace = |start: usize, end: usize, with: &str| {
-        rewritten.push_str(&text[copied..start]);
-        rewritten.push_str(with);
-        copied = end;
-    };
-    let mut in_string = false;
-    let mut at = 0;
-    while at < bytes.len() {
-        if !in_string {
-            if let Some(token) = TOKENS.iter().find(|token| bytes[at..].starts_with(token)) {
-                replace(at, at + token.len(), "null");
-                at += token.len();
-            } else if bytes[at] == b'-' || bytes[at].is_ascii_digit() {
-                let end = bytes[at..]
-                    .iter()
-                    .position(|byte| {
-                        !matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-                    })
-                    .map_or(bytes.len(), |length| at + length);
-                if let Some(float) = integral_range_float_literal(&text[at..end]) {
-                    replace(at, end, &format!("\"{}\"", python_float_repr(float)));
-                }
-                at = end;
-            } else {
-                in_string = bytes[at] == b'"';
-                at += 1;
-            }
-            continue;
-        }
-        match bytes[at] {
-            b'"' => {
-                in_string = false;
-                at += 1;
-            }
-            b'\\' => match unicode_escape(bytes, at) {
-                Some(0xD800..=0xDBFF)
-                    if unicode_escape(bytes, at + 6)
-                        .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low)) =>
-                {
-                    at += 12;
-                }
-                Some(0xD800..=0xDFFF) => {
-                    replace(at, at + 6, "\\ufffd");
-                    at += 6;
-                }
-                Some(_) => at += 6,
-                None => at += 2,
-            },
-            _ => at += 1,
-        }
-    }
-    // A replacement always ends past byte 0, so `copied` is 0 only when none was made.
-    if copied == 0 {
-        return Cow::Borrowed(text);
-    }
-    rewritten.push_str(&text[copied..]);
-    Cow::Owned(rewritten)
 }
 
 fn canonical_signal(value: &Map<String, Value>, path: &str, trust: Trust) -> Option<Signal> {
@@ -539,20 +379,36 @@ fn collect_mapping_signals(
     }
 }
 
-fn collect_output_signals(
-    value: &Value,
-    path: &str,
-    signals: &mut Signals,
+/// Where the walk is and how it reads text.
+#[derive(Debug, Clone, Copy)]
+struct Walk {
     trust: Trust,
     depth: usize,
-) {
-    if depth >= MAX_OUTCOME_DEPTH {
+    reading: Reading,
+}
+
+impl Walk {
+    fn nested(self) -> Self {
+        Self {
+            trust: Trust::NestedResult,
+            depth: self.depth + 1,
+            ..self
+        }
+    }
+}
+
+fn collect_output_signals(value: &Value, path: &str, signals: &mut Signals, walk: Walk) {
+    if walk.depth >= MAX_OUTCOME_DEPTH {
         return;
     }
 
-    match parse_json_container(value) {
+    match parse_json_container(value, walk.reading) {
         ContainerText::Parsed(parsed) => {
-            collect_output_signals(&parsed, &format!("{path}.json"), signals, trust, depth + 1);
+            let parsed_walk = Walk {
+                depth: walk.depth + 1,
+                ..walk
+            };
+            collect_output_signals(&parsed, &format!("{path}.json"), signals, parsed_walk);
             return;
         }
         ContainerText::Refused => {
@@ -564,15 +420,14 @@ fn collect_output_signals(
 
     match value {
         Value::Object(map) => {
-            collect_mapping_signals(map, path, signals, trust);
+            collect_mapping_signals(map, path, signals, walk.trust);
             for field in OUTPUT_WRAPPER_FIELDS {
                 if let Some(nested) = map.get(field).filter(|nested| !nested.is_null()) {
                     collect_output_signals(
                         nested,
                         &format!("{path}.{field}"),
                         signals,
-                        Trust::NestedResult,
-                        depth + 1,
+                        walk.nested(),
                     );
                 }
             }
@@ -587,24 +442,12 @@ fn collect_output_signals(
                     .iter()
                     .find_map(|field| map.get(*field).map(|text| (*field, text)))
             {
-                collect_output_signals(
-                    text,
-                    &format!("{path}.{field}"),
-                    signals,
-                    Trust::NestedResult,
-                    depth + 1,
-                );
+                collect_output_signals(text, &format!("{path}.{field}"), signals, walk.nested());
             }
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
-                collect_output_signals(
-                    item,
-                    &format!("{path}[{index}]"),
-                    signals,
-                    Trust::NestedResult,
-                    depth + 1,
-                );
+                collect_output_signals(item, &format!("{path}[{index}]"), signals, walk.nested());
             }
         }
         _ => {}
@@ -653,20 +496,38 @@ fn resolve_outcome(signals: &Signals) -> ToolOutcome {
 
 /// Derive a canonical outcome from an event's structured result fields.
 ///
-/// An empty `provenance` counts as none, as Python's `provenance or ...` does.
+/// An empty `provenance` counts as none, as Python's `provenance or ...` does. An output
+/// field holding container text the port cannot read as Python reads it (Python raises
+/// on it before resolving anything) fails the event as `event.unparsed_container`,
+/// whatever the explicit flag or the event's other fields say.
 pub fn normalize_tool_outcome(
     data: &Map<String, Value>,
     explicit_success: Option<bool>,
     provenance: Option<&str>,
 ) -> NormalizedOutcome {
-    normalize_reporting_refusals(data, explicit_success, provenance).0
+    let (normalized, refused) =
+        normalize_reporting_refusals(data, explicit_success, provenance, Reading::Event);
+    if !refused {
+        return normalized;
+    }
+    let outcome = ToolOutcome::new(
+        ToolOutcomeStatus::Failed,
+        Some(EVENT_UNPARSED_CONTAINER.into()),
+    );
+    let writes = OutcomeWrites {
+        tool_outcome: Some(outcome.to_value()),
+        provider_contract_trust: false,
+    };
+    NormalizedOutcome { outcome, writes }
 }
 
-/// [`normalize_tool_outcome`], plus whether the walk passed refused container text.
+/// [`normalize_tool_outcome`] with its text read as `reading` says, plus whether the walk
+/// passed refused container text.
 fn normalize_reporting_refusals(
     data: &Map<String, Value>,
     explicit_success: Option<bool>,
     provenance: Option<&str>,
+    reading: Reading,
 ) -> (NormalizedOutcome, bool) {
     let mut signals = Signals::default();
     let mut writes = OutcomeWrites::default();
@@ -708,7 +569,12 @@ fn normalize_reporting_refusals(
         } else {
             Trust::DirectResult
         };
-        collect_output_signals(value, field, &mut signals, trust, 0);
+        let walk = Walk {
+            trust,
+            depth: 0,
+            reading,
+        };
+        collect_output_signals(value, field, &mut signals, walk);
     }
 
     let base_provenance = provenance
@@ -796,7 +662,7 @@ fn wrapped_body(output: &Map<String, Value>) -> WrappedBody {
         }
         _ => None,
     };
-    match text.map(parse_json_container) {
+    match text.map(|text| parse_json_container(text, Reading::Raw)) {
         Some(ContainerText::Parsed(body)) if reports_failure(&body) => WrappedBody::Fails,
         Some(ContainerText::Refused) => WrappedBody::Refused,
         _ => WrappedBody::Other,
@@ -838,7 +704,7 @@ pub fn classify_raw_tool_result(result: &Value) -> ToolOutcome {
 
     let mut data = Map::new();
     data.insert("tool_output".into(), result.clone());
-    let (normalized, walk_refused) = normalize_reporting_refusals(&data, None, None);
+    let (normalized, walk_refused) = normalize_reporting_refusals(&data, None, None, Reading::Raw);
     let outcome = normalized.outcome;
     if outcome.status == ToolOutcomeStatus::Failed {
         return outcome;
