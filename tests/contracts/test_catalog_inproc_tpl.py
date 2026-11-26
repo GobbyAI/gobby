@@ -44,7 +44,7 @@ SYNC_CASE_IDS = (
     "sync_rules_delivery_disposition_migrated",  # 10
     "sync_rules_unresolved_warning_filtered",  # 11
     "sync_rules_ambiguous_row_rolls_back",  # 12
-    "sync_rules_partial_write_failure_rolls_back",  # 12
+    "sync_rules_partial_write_fails_rolls_back",  # 12
     "sync_rules_concurrent_edit_rolls_back",  # 12
     "sync_rules_project_root_scoped",  # 13
     "sync_pipelines_first",  # 14
@@ -71,9 +71,9 @@ SYNC_CASE_IDS = (
     "sync_prompts_frontmatter_variables",  # 26
     "sync_mcp_templates_global_and_project_override_guard",  # 27
     "sync_mcp_templates_adopt_exact_legacy_rows",  # 28
-    "sync_mcp_templates_project_rows_not_adopted",  # 29
+    "sync_mcp_templates_project_row_not_adopted",  # 29
     "sync_mcp_templates_removed_file_pruned",  # 30
-    "sync_mcp_templates_last_file_removed_pruned",  # 31
+    "sync_mcp_templates_last_file_gone_pruned",  # 31
     "sync_mcp_templates_missing_root_no_prune",  # 31
     "sync_mcp_templates_instance_hook_retrofitted",  # 32
     "sync_detection_manifests_written",  # 33

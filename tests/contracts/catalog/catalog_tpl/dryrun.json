@@ -1,0 +1,2313 @@
+{
+  "schema_version": 1,
+  "family": "catalog_tpl",
+  "cases": [
+    {
+      "id": "dryrun_rule_valid_effect_trace",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-block:\n    event: before_tool\n    effect:\n      type: block\n      reason: synthetic stop\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-block",
+            "issues": [],
+            "trace": [
+              {
+                "effect_type": "block",
+                "fields": {
+                  "type": "block",
+                  "reason": "synthetic stop"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_multi_entry_mixed",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-good:\n    event: before_tool\n    effect:\n      type: block\n      reason: ok\n  synth-bad:\n    event: before_tool\n    when: \"((\"\n    effect:\n      type: block\n      reason: bad\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-good",
+            "issues": [],
+            "trace": [
+              {
+                "effect_type": "block",
+                "fields": {
+                  "type": "block",
+                  "reason": "ok"
+                },
+                "executed": false
+              }
+            ]
+          },
+          {
+            "name": "synth-bad",
+            "issues": [
+              {
+                "field": "when",
+                "code": "expression",
+                "message": "'(' was never closed (<unknown>, line 1)",
+                "level": "error"
+              }
+            ],
+            "trace": [
+              {
+                "effect_type": "block",
+                "fields": {
+                  "type": "block",
+                  "reason": "bad"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_file_defaults_applied",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "group: synth-group\ntags: [synth]\nsources: [claude]\nrules:\n  synth-block:\n    event: before_tool\n    effect:\n      type: block\n      reason: synthetic stop\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-block",
+            "issues": [],
+            "trace": [
+              {
+                "effect_type": "block",
+                "fields": {
+                  "type": "block",
+                  "reason": "synthetic stop"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_yaml_syntax_error",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules: [unclosed\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "<file>",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 8:\n    rules: [unclosed\n           ^\nexpected ',' or ']', but got '<stream end>'\n  in \"<unicode string>\", line 2, column 1:\n    \n    ^",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_yaml_duplicate_key",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-dup:\n    event: before_tool\n    event: after_tool\n    effect:\n      type: block\n      reason: x\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "<file>",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "while constructing a mapping\n  in \"<unicode string>\", line 3, column 5:\n        event: before_tool\n        ^\nduplicate mapping key 'event'\n  in \"<unicode string>\", line 4, column 5:\n        event: after_tool\n        ^",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_document_not_mapping",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "- a\n- b\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "<file>",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "Expected a non-empty rules mapping",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_rules_mapping_empty",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules: {}\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "<file>",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "Expected a non-empty rules mapping",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_entry_not_mapping",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-scalar: 3\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-scalar",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "Expected a rule name and mapping",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_entry_name_not_text",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  7:\n    event: before_tool\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "7",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "Expected a rule name and mapping",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_effect_and_effects",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-both:\n    event: before_tool\n    effect:\n      type: block\n      reason: a\n    effects:\n      - type: block\n        reason: b\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-both",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "Declare either effect or effects",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_sources_not_list",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-src:\n    event: before_tool\n    sources: claude\n    effect:\n      type: block\n      reason: a\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-src",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "sources must be a list of strings",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_schema_unknown_field",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-extra:\n    event: before_tool\n    not_a_field: 1\n    effect:\n      type: block\n      reason: a\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-extra",
+            "issues": [
+              {
+                "field": "definition",
+                "code": "yaml",
+                "message": "1 validation error for RuleDefinitionBody\nnot_a_field\n  Extra inputs are not permitted [type=extra_forbidden, input_value=1, input_type=int]",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_label_too_long",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:\n    event: before_tool\n    effect:\n      type: block\n      reason: a\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "issues": [
+              {
+                "field": "name",
+                "code": "label",
+                "message": "rule 'synth-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' makes a 211-character context label; the limit is 200",
+                "level": "error"
+              }
+            ],
+            "trace": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_when_expression_error",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-expr:\n    event: before_tool\n    when: \"tool_name ==\"\n    effect:\n      type: block\n      reason: a\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-expr",
+            "issues": [
+              {
+                "field": "when",
+                "code": "expression",
+                "message": "invalid syntax (<unknown>, line 1)",
+                "level": "error"
+              }
+            ],
+            "trace": [
+              {
+                "effect_type": "block",
+                "fields": {
+                  "type": "block",
+                  "reason": "a"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_when_unresolved_name_warning",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-unresolved:\n    event: turn_start\n    effect:\n      type: inject_context\n      template: \"{{ synth_missing_value }}\"\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-unresolved",
+            "issues": [
+              {
+                "field": "effects.0.template",
+                "code": "unresolved",
+                "message": "'synth_missing_value' is undefined",
+                "level": "warning"
+              }
+            ],
+            "trace": [
+              {
+                "effect_type": "inject_context",
+                "fields": {
+                  "type": "inject_context",
+                  "template": "{{ synth_missing_value }}"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_when_evaluation_error",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-eval:\n    event: before_tool\n    when: \"int('x') == 1\"\n    effect:\n      type: block\n      reason: a\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-eval",
+            "issues": [
+              {
+                "field": "when",
+                "code": "evaluation",
+                "message": "Invalid expression: invalid literal for int() with base 10: 'x'",
+                "level": "error"
+              }
+            ],
+            "trace": [
+              {
+                "effect_type": "block",
+                "fields": {
+                  "type": "block",
+                  "reason": "a"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_template_error",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-template:\n    event: turn_start\n    effect:\n      type: inject_context\n      template: \"{{ synth_not_allowed() }}\"\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-template",
+            "issues": [
+              {
+                "field": "effects.0.template",
+                "code": "template",
+                "message": "Function not allowed: synth_not_allowed",
+                "level": "error"
+              }
+            ],
+            "trace": [
+              {
+                "effect_type": "inject_context",
+                "fields": {
+                  "type": "inject_context",
+                  "template": "{{ synth_not_allowed() }}"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_regex_error",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-regex:\n    event: before_tool\n    effect:\n      type: block\n      reason: a\n      tools: [Bash]\n      command_pattern: \"[unclosed\"\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-regex",
+            "issues": [
+              {
+                "field": "effects.0.command_pattern",
+                "code": "regex",
+                "message": "unterminated character set at position 0",
+                "level": "error"
+              }
+            ],
+            "trace": [
+              {
+                "effect_type": "block",
+                "fields": {
+                  "type": "block",
+                  "reason": "a",
+                  "tools": [
+                    "Bash"
+                  ],
+                  "command_pattern": "[unclosed"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_disabled_entry_validated",
+      "kind": "vector",
+      "target": "rule_generic",
+      "kwargs": {
+        "text": "rules:\n  synth-off:\n    event: before_tool\n    enabled: false\n    when: \"((\"\n    effect:\n      type: block\n      reason: a\n"
+      },
+      "expect": {
+        "result": [
+          {
+            "name": "synth-off",
+            "issues": [
+              {
+                "field": "when",
+                "code": "expression",
+                "message": "'(' was never closed (<unknown>, line 1)",
+                "level": "error"
+              }
+            ],
+            "trace": [
+              {
+                "effect_type": "block",
+                "fields": {
+                  "type": "block",
+                  "reason": "a"
+                },
+                "executed": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dryrun_rule_sync_valid",
+      "kind": "vector",
+      "target": "rule_sync",
+      "kwargs": {
+        "text": "tags: [synth]\nrules:\n  synth-block:\n    event: before_tool\n    effect:\n      type: block\n      reason: synthetic stop\n"
+      },
+      "expect": {
+        "result": {
+          "generic": {
+            "reports": [
+              {
+                "issues": [],
+                "trace": [
+                  {
+                    "effect_type": "block",
+                    "fields": {
+                      "type": "block",
+                      "reason": "synthetic stop"
+                    },
+                    "executed": false
+                  }
+                ]
+              }
+            ],
+            "error_count": 0
+          },
+          "sync": {
+            "synced": 1,
+            "skipped": 0,
+            "errors": [],
+            "warnings": [],
+            "created": [
+              {
+                "definition_json": {
+                  "event": "before_tool",
+                  "group": "group",
+                  "effects": [
+                    {
+                      "type": "block",
+                      "reason": "synthetic stop"
+                    }
+                  ]
+                },
+                "project_id": null,
+                "description": null,
+                "enabled": true,
+                "priority": 100,
+                "sources": null,
+                "tags": [
+                  "synth",
+                  "gobby"
+                ],
+                "source": "installed"
+              }
+            ]
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_rule_sync_unresolved_warning_filtered",
+      "kind": "vector",
+      "target": "rule_sync",
+      "kwargs": {
+        "text": "rules:\n  synth-unresolved:\n    event: turn_start\n    effect:\n      type: inject_context\n      template: \"{{ synth_missing_value }}\"\n"
+      },
+      "expect": {
+        "result": {
+          "generic": {
+            "reports": [
+              {
+                "issues": [
+                  {
+                    "field": "effects.0.template",
+                    "code": "unresolved",
+                    "message": "'synth_missing_value' is undefined",
+                    "level": "warning"
+                  }
+                ],
+                "trace": [
+                  {
+                    "effect_type": "inject_context",
+                    "fields": {
+                      "type": "inject_context",
+                      "template": "{{ synth_missing_value }}"
+                    },
+                    "executed": false
+                  }
+                ]
+              }
+            ],
+            "error_count": 0
+          },
+          "sync": {
+            "synced": 1,
+            "skipped": 0,
+            "errors": [],
+            "warnings": [],
+            "created": [
+              {
+                "definition_json": {
+                  "event": "turn_start",
+                  "group": "group",
+                  "effects": [
+                    {
+                      "type": "inject_context",
+                      "template": "{{ synth_missing_value }}"
+                    }
+                  ]
+                },
+                "project_id": null,
+                "description": null,
+                "enabled": true,
+                "priority": 100,
+                "sources": null,
+                "tags": [
+                  "gobby"
+                ],
+                "source": "installed"
+              }
+            ]
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_rule_sync_placeholder_resolved",
+      "kind": "vector",
+      "target": "rule_sync",
+      "kwargs": {
+        "text": "rules:\n  synth-digest:\n    event: turn_start\n    effects:\n      - type: set_variable\n        variable: synth_digest\n        value: \"{{ rule_digest }}\"\n"
+      },
+      "expect": {
+        "result": {
+          "generic": {
+            "reports": [
+              {
+                "issues": [
+                  {
+                    "field": "effects.0.value",
+                    "code": "unresolved",
+                    "message": "'rule_digest' is undefined",
+                    "level": "warning"
+                  }
+                ],
+                "trace": [
+                  {
+                    "effect_type": "set_variable",
+                    "fields": {
+                      "type": "set_variable",
+                      "variable": "synth_digest",
+                      "value": "{{ rule_digest }}"
+                    },
+                    "executed": false
+                  }
+                ]
+              }
+            ],
+            "error_count": 0
+          },
+          "sync": {
+            "synced": 1,
+            "skipped": 0,
+            "errors": [],
+            "warnings": [],
+            "created": [
+              {
+                "definition_json": {
+                  "event": "turn_start",
+                  "effects": [
+                    {
+                      "type": "set_variable",
+                      "variable": "synth_digest",
+                      "value": "5bb62e649f6a0bc98dd2c0d0aef6f44e9a5cd2475ef2aa92377ab07cbad43b6f"
+                    }
+                  ],
+                  "group": "group"
+                },
+                "project_id": null,
+                "description": null,
+                "enabled": true,
+                "priority": 100,
+                "sources": null,
+                "tags": [
+                  "gobby"
+                ],
+                "source": "installed"
+              }
+            ]
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_rule_sync_expression_error",
+      "kind": "vector",
+      "target": "rule_sync",
+      "kwargs": {
+        "text": "rules:\n  synth-expr:\n    event: before_tool\n    when: \"tool_name ==\"\n    effect:\n      type: block\n      reason: a\n"
+      },
+      "expect": {
+        "result": {
+          "generic": {
+            "reports": [
+              {
+                "issues": [
+                  {
+                    "field": "when",
+                    "code": "expression",
+                    "message": "invalid syntax (<unknown>, line 1)",
+                    "level": "error"
+                  }
+                ],
+                "trace": [
+                  {
+                    "effect_type": "block",
+                    "fields": {
+                      "type": "block",
+                      "reason": "a"
+                    },
+                    "executed": false
+                  }
+                ]
+              }
+            ],
+            "error_count": 1
+          },
+          "sync": {
+            "synced": 0,
+            "skipped": 0,
+            "errors": [
+              "Failed to sync rule '<rule>' from <file>: Rule '<rule>': when: invalid syntax (<unknown>, line 1)"
+            ],
+            "warnings": [],
+            "created": []
+          },
+          "error_count": 2
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_no_step_workflow",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "info",
+                "code": "NO_STEP_WORKFLOW",
+                "message": "Agent '<name>' has no step workflow"
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_invalid_body",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\ntimeout: not-a-number\n"
+      },
+      "expect": {
+        "result": {
+          "invalid": [
+            {
+              "loc": [
+                "timeout"
+              ],
+              "type": "float_parsing",
+              "msg": "Input should be a valid number, unable to parse string as a number"
+            }
+          ],
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_steps_valid_trace",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: begin\n      transitions:\n        - to: finish\n          when: \"variables.get('ready')\"\n    - name: finish\n  exit_condition: \"current_step == 'finish'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "CONDITION_UNKNOWN_NAME",
+                "message": "transition condition references names absent from its runtime context: ['variables']",
+                "detail": {
+                  "condition": "variables.get('ready')",
+                  "condition_type": "transition",
+                  "step": "begin",
+                  "names": [
+                    "variables"
+                  ]
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "begin",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [
+                  {
+                    "to": "finish",
+                    "when": "variables.get('ready')"
+                  }
+                ],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              },
+              {
+                "name": "finish",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "begin",
+              "finish"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_no_steps",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps: []\n"
+      },
+      "expect": {
+        "result": {
+          "invalid": [
+            {
+              "loc": [
+                "step_workflow",
+                "steps"
+              ],
+              "type": "too_short",
+              "msg": "List should have at least 1 item after validation, not 0"
+            }
+          ],
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_duplicate_step_name",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n    - name: one\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "error",
+                "code": "DUPLICATE_STEP_NAME",
+                "message": "Duplicate step name: 'one'",
+                "detail": {
+                  "step": "one"
+                }
+              },
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "DEAD_END_STEP",
+                "message": "Step 'one' has no transitions and is not selected by the workflow exit condition",
+                "detail": {
+                  "step": "one"
+                }
+              },
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "DEAD_END_STEP",
+                "message": "Step 'one' has no transitions and is not selected by the workflow exit condition",
+                "detail": {
+                  "step": "one"
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              },
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_undefined_transition_target",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      transitions:\n        - to: nowhere\n          when: \"true\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "error",
+                "code": "UNDEFINED_TRANSITION_TARGET",
+                "message": "Step 'one' transitions to undefined step 'nowhere'",
+                "detail": {
+                  "from": "one",
+                  "to": "nowhere"
+                }
+              },
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "CIRCULAR_ONLY_PATH",
+                "message": "All paths from the initial step loop without reaching a terminal step"
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [
+                  {
+                    "to": "nowhere",
+                    "when": "true"
+                  }
+                ],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_unreachable_step",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n    - name: island\n  exit_condition: \"current_step == 'one' or current_step == 'island'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "UNREACHABLE_STEP",
+                "message": "Step 'island' is not reachable from the initial step",
+                "detail": {
+                  "step": "island"
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              },
+              {
+                "name": "island",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_dead_end_step",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      transitions:\n        - to: two\n          when: \"true\"\n    - name: two\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "DEAD_END_STEP",
+                "message": "Step 'two' has no transitions and is not selected by the workflow exit condition",
+                "detail": {
+                  "step": "two"
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [
+                  {
+                    "to": "two",
+                    "when": "true"
+                  }
+                ],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              },
+              {
+                "name": "two",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one",
+              "two"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_circular_only_path",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      transitions:\n        - to: two\n          when: \"true\"\n    - name: two\n      transitions:\n        - to: one\n          when: \"true\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "CIRCULAR_ONLY_PATH",
+                "message": "All paths from the initial step loop without reaching a terminal step"
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [
+                  {
+                    "to": "two",
+                    "when": "true"
+                  }
+                ],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              },
+              {
+                "name": "two",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [
+                  {
+                    "to": "one",
+                    "when": "true"
+                  }
+                ],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one",
+              "two"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_undefined_variable_ref",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      on_enter:\n        - action: inject_message\n          content: \"{{ variables.synth_undeclared }}\"\n  exit_condition: \"current_step == 'one'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "ACTION_NOT_EXECUTED",
+                "message": "Step 'one' on_enter actions are not executed by the runtime",
+                "detail": {
+                  "step": "one",
+                  "field": "on_enter",
+                  "action_count": 1
+                }
+              },
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "UNDEFINED_VARIABLE_REF",
+                "message": "Step 'one' references undeclared variable 'synth_undeclared'",
+                "detail": {
+                  "step": "one",
+                  "variable": "synth_undeclared"
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [
+                  "unknown"
+                ],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_tool_restriction_conflict",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      allowed_tools: [Read, Edit]\n      blocked_tools: [Edit]\n  exit_condition: \"current_step == 'one'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "TOOL_RESTRICTION_CONFLICT",
+                "message": "Step 'one' has tools in both allowed and blocked: ['Edit']",
+                "detail": {
+                  "step": "one",
+                  "tools": [
+                    "Edit"
+                  ]
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": [
+                  "Read",
+                  "Edit"
+                ],
+                "blocked_tools": [
+                  "Edit"
+                ],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_mcp_tool_restriction_conflict",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      allowed_mcp_tools: [\"synth-server:alpha\"]\n      blocked_mcp_tools: [\"synth-server:alpha\"]\n  exit_condition: \"current_step == 'one'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "MCP_TOOL_RESTRICTION_CONFLICT",
+                "message": "Step 'one' has MCP tools in both allowed and blocked: ['synth-server:alpha']",
+                "detail": {
+                  "step": "one",
+                  "mcp_tools": [
+                    "synth-server:alpha"
+                  ]
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": [
+                  "synth-server:alpha"
+                ],
+                "blocked_mcp_tools": [
+                  "synth-server:alpha"
+                ],
+                "mcp_tool_exemptions": [
+                  "read-only internal tools"
+                ],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_invalid_condition_syntax",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      transitions:\n        - to: two\n          when: \"((\"\n    - name: two\n  exit_condition: \"current_step == 'two'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "error",
+                "code": "INVALID_CONDITION_SYNTAX",
+                "message": "Invalid transition condition syntax: '(' was never closed",
+                "detail": {
+                  "condition": "((",
+                  "condition_type": "transition",
+                  "step": "one",
+                  "error": "'(' was never closed"
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [
+                  {
+                    "to": "two",
+                    "when": "(("
+                  }
+                ],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              },
+              {
+                "name": "two",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one",
+              "two"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_condition_unknown_name",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      transitions:\n        - to: two\n          when: \"synth_unknown_fn()\"\n    - name: two\n  exit_condition: \"current_step == 'two'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "CONDITION_UNKNOWN_NAME",
+                "message": "transition condition references names absent from its runtime context: ['synth_unknown_fn']",
+                "detail": {
+                  "condition": "synth_unknown_fn()",
+                  "condition_type": "transition",
+                  "step": "one",
+                  "names": [
+                    "synth_unknown_fn"
+                  ]
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [
+                  {
+                    "to": "two",
+                    "when": "synth_unknown_fn()"
+                  }
+                ],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              },
+              {
+                "name": "two",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one",
+              "two"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_action_not_executed",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      on_enter:\n        - action: set_variable\n          name: synth_flag\n          value: true\n  exit_condition: \"current_step == 'one'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "ACTION_NOT_EXECUTED",
+                "message": "Step 'one' on_enter actions are not executed by the runtime",
+                "detail": {
+                  "step": "one",
+                  "field": "on_enter",
+                  "action_count": 1
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [
+                  "unknown"
+                ],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_unknown_native_tool",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nblocked_tools: [SynthNoSuchTool]\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "error",
+                "code": "UNKNOWN_NATIVE_TOOL",
+                "message": "Agent '<name>' blocked_tools references unknown native tool 'SynthNoSuchTool' — the block never fires (fail-open)",
+                "detail": {
+                  "owner": "Agent '<name>'",
+                  "field": "blocked_tools",
+                  "ref": "SynthNoSuchTool"
+                }
+              },
+              {
+                "layer": "structure",
+                "level": "info",
+                "code": "NO_STEP_WORKFLOW",
+                "message": "Agent '<name>' has no step workflow"
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_mcp_ref_in_native_gate",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nblocked_tools: [\"synth-server:alpha\"]\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "error",
+                "code": "MCP_TOOL_REF_IN_NATIVE_GATE",
+                "message": "Agent '<name>' blocked_tools contains MCP ref 'synth-server:alpha'; use blocked_mcp_tools instead — the native-tool block never fires (fail-open)",
+                "detail": {
+                  "owner": "Agent '<name>'",
+                  "field": "blocked_tools",
+                  "ref": "synth-server:alpha"
+                }
+              },
+              {
+                "layer": "structure",
+                "level": "info",
+                "code": "NO_STEP_WORKFLOW",
+                "message": "Agent '<name>' has no step workflow"
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_malformed_mcp_tool_ref",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nblocked_mcp_tools: [\"no-colon-here\"]\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "error",
+                "code": "MALFORMED_MCP_TOOL_REF",
+                "message": "Agent '<name>' blocked_mcp_tools entry 'no-colon-here' is not 'server:tool' or 'server:*' — the block never fires (fail-open)",
+                "detail": {
+                  "owner": "Agent '<name>'",
+                  "field": "blocked_mcp_tools",
+                  "ref": "no-colon-here"
+                }
+              },
+              {
+                "layer": "structure",
+                "level": "info",
+                "code": "NO_STEP_WORKFLOW",
+                "message": "Agent '<name>' has no step workflow"
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_semantic_checks_skipped",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: begin\n      transitions:\n        - to: finish\n          when: \"variables.get('ready')\"\n    - name: finish\n  exit_condition: \"current_step == 'finish'\"\n"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "warning",
+                "code": "CONDITION_UNKNOWN_NAME",
+                "message": "transition condition references names absent from its runtime context: ['variables']",
+                "detail": {
+                  "condition": "variables.get('ready')",
+                  "condition_type": "transition",
+                  "step": "begin",
+                  "names": [
+                    "variables"
+                  ]
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "info",
+                "code": "SEMANTIC_CHECKS_SKIPPED",
+                "message": "Semantic checks skipped (no MCP connection)"
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "begin",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [
+                  {
+                    "to": "finish",
+                    "when": "variables.get('ready')"
+                  }
+                ],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              },
+              {
+                "name": "finish",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "begin",
+              "finish"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_unknown_mcp_server",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nblocked_mcp_tools: [\"synth-missing:alpha\"]\n",
+        "mcp": {
+          "tools": {
+            "synth-server": [
+              "alpha"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "info",
+                "code": "NO_STEP_WORKFLOW",
+                "message": "Agent '<name>' has no step workflow"
+              },
+              {
+                "layer": "semantics",
+                "level": "error",
+                "code": "UNKNOWN_MCP_SERVER",
+                "message": "Agent '<name>' blocked_mcp_tools references unknown server 'synth-missing'",
+                "detail": {
+                  "owner": "Agent '<name>'",
+                  "server": "synth-missing",
+                  "ref": "synth-missing:alpha"
+                }
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_unknown_mcp_tool",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nblocked_mcp_tools: [\"synth-server:beta\"]\n",
+        "mcp": {
+          "tools": {
+            "synth-server": [
+              "alpha"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "info",
+                "code": "NO_STEP_WORKFLOW",
+                "message": "Agent '<name>' has no step workflow"
+              },
+              {
+                "layer": "semantics",
+                "level": "error",
+                "code": "UNKNOWN_MCP_TOOL",
+                "message": "Agent '<name>' blocked_mcp_tools references unknown tool 'synth-server:beta'",
+                "detail": {
+                  "owner": "Agent '<name>'",
+                  "server": "synth-server",
+                  "tool": "beta",
+                  "ref": "synth-server:beta"
+                }
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_unknown_mcp_handler_target",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nstep_workflow:\n  steps:\n    - name: one\n      on_mcp_success:\n        - server: synth-server\n          tool: beta\n          action: set_variable\n          name: synth_flag\n          value: true\n  exit_condition: \"current_step == 'one'\"\n",
+        "mcp": {
+          "tools": {
+            "synth-server": [
+              "alpha"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "semantics",
+                "level": "warning",
+                "code": "MISSING_FAILURE_ROUTE",
+                "message": "Step 'one' handles success for MCP tool 'synth-server:beta' without an on_mcp_error route or stay policy",
+                "detail": {
+                  "step": "one",
+                  "server": "synth-server",
+                  "tool": "beta"
+                }
+              },
+              {
+                "layer": "semantics",
+                "level": "warning",
+                "code": "UNKNOWN_MCP_HANDLER_TARGET",
+                "message": "Step 'one' handler references unknown tool 'synth-server:beta'",
+                "detail": {
+                  "step": "one",
+                  "server": "synth-server",
+                  "tool": "beta",
+                  "ref": "synth-server:beta"
+                }
+              }
+            ],
+            "step_trace": [
+              {
+                "name": "one",
+                "description": null,
+                "on_enter_actions": [],
+                "allowed_tools": "all",
+                "blocked_tools": [],
+                "allowed_mcp_tools": "all",
+                "blocked_mcp_tools": [],
+                "mcp_tool_exemptions": [],
+                "transitions": [],
+                "on_mcp_success": [
+                  "synth-server:beta -> set_variable"
+                ],
+                "on_mcp_error": []
+              }
+            ],
+            "lifecycle_path": [
+              "one"
+            ],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_agent_mcp_query_failed",
+      "kind": "vector",
+      "target": "agent",
+      "kwargs": {
+        "text": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\nblocked_mcp_tools: [\"synth-server:alpha\"]\n",
+        "mcp": {
+          "fail": "synthetic inventory offline"
+        }
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "info",
+                "code": "NO_STEP_WORKFLOW",
+                "message": "Agent '<name>' has no step workflow"
+              },
+              {
+                "layer": "semantics",
+                "level": "warning",
+                "code": "MCP_QUERY_FAILED",
+                "message": "Failed to query MCP servers: synthetic inventory offline"
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_pipeline_valid",
+      "kind": "vector",
+      "target": "pipeline",
+      "kwargs": {
+        "texts": {
+          "synth-pipe": "name: synth-pipe\ntype: pipeline\nsteps:\n  - id: one\n    exec: \"true\"\n"
+        },
+        "name": "synth-pipe"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": true,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "info",
+                "code": "PIPELINE_TYPE",
+                "message": "'<name>' is a pipeline workflow — step checks skipped"
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_pipeline_load_error",
+      "kind": "vector",
+      "target": "pipeline",
+      "kwargs": {
+        "texts": {
+          "synth-pipe": "name: synth-pipe\ntype: pipeline\nsteps: 5\n"
+        },
+        "name": "synth-pipe"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "error",
+                "code": "WORKFLOW_LOAD_ERROR",
+                "message": "Failed to load pipeline '<name>': 1 validation error for PipelineDefinition\nsteps\n  Input should be a valid list [type=list_type, input_value=5, input_type=int]"
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_pipeline_not_found",
+      "kind": "vector",
+      "target": "pipeline",
+      "kwargs": {
+        "texts": {},
+        "name": "synth-absent"
+      },
+      "expect": {
+        "result": {
+          "evaluation": {
+            "valid": false,
+            "items": [
+              {
+                "layer": "structure",
+                "level": "error",
+                "code": "WORKFLOW_NOT_FOUND",
+                "message": "Workflow '<name>' not found"
+              }
+            ],
+            "step_trace": [],
+            "lifecycle_path": [],
+            "variables_declared": []
+          },
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_variables_valid",
+      "kind": "vector",
+      "target": "variables",
+      "kwargs": {
+        "text": "variables:\n  synth_flag:\n    value: true\n    description: a flag\n  synth_count:\n    value: 2\n"
+      },
+      "expect": {
+        "result": {
+          "entries": [
+            {
+              "value_type": "bool"
+            },
+            {
+              "value_type": "int"
+            }
+          ],
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_variables_invalid_value",
+      "kind": "vector",
+      "target": "variables",
+      "kwargs": {
+        "text": "variables:\n  synth_bad:\n    value: [1, 2]\n    description: 5\n  synth_scalar: 3\n"
+      },
+      "expect": {
+        "result": {
+          "entries": [
+            {
+              "error": [
+                "string_type"
+              ]
+            },
+            {
+              "error": "not a mapping"
+            }
+          ],
+          "error_count": 2
+        }
+      }
+    },
+    {
+      "id": "dryrun_mcp_template_valid",
+      "kind": "vector",
+      "target": "mcp_template",
+      "kwargs": {
+        "text": "name: synth-template\ndescription: synthetic\nversion: 1\ntransport: stdio\ncommand: synth-cmd\nargs: [\"--flag\"]\nparams:\n  - name: token\n    env: SYNTH_TOKEN\n    required: true\n"
+      },
+      "expect": {
+        "result": {
+          "template": {
+            "version": 1,
+            "transport": "stdio",
+            "command": "synth-cmd",
+            "args": [
+              "--flag"
+            ],
+            "url": null,
+            "env": {},
+            "headers": {},
+            "connect_timeout": 30.0,
+            "params": [
+              {
+                "name": "token",
+                "env": "SYNTH_TOKEN",
+                "arg_flag": null,
+                "required": true,
+                "secret": false,
+                "default": null,
+                "default_secret": null,
+                "choices": [],
+                "env_values": {},
+                "description": ""
+              }
+            ],
+            "require_one_of": [],
+            "require_when": [],
+            "runtime_hook": null,
+            "override": false,
+            "enabled": true
+          },
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_mcp_template_invalid",
+      "kind": "vector",
+      "target": "mcp_template",
+      "kwargs": {
+        "text": "name: synth-template\nversion: one\ntransport: stdio\n"
+      },
+      "expect": {
+        "result": {
+          "error": "version must be an integer",
+          "error_count": 1
+        }
+      }
+    },
+    {
+      "id": "dryrun_prompt_frontmatter_valid",
+      "kind": "vector",
+      "target": "prompt",
+      "kwargs": {
+        "text": "---\nname: synth/prompt\ndescription: synthetic\nversion: \"2.0\"\nrequired_variables: [synth_ax]\noptional_variables: [synth_bx]\n---\nHello {{ synth_ax }}\n"
+      },
+      "expect": {
+        "result": {
+          "frontmatter": {
+            "version": "2.0",
+            "required_variables": [
+              "synth_ax"
+            ],
+            "optional_variables": [
+              "synth_bx"
+            ]
+          },
+          "variables": {
+            "synth_ax": {
+              "type": "str",
+              "required": true
+            },
+            "synth_bx": {
+              "type": "str",
+              "required": false
+            }
+          },
+          "body_sha256": "48bef7b164d3ff7e820f6639ad2c5386b1abcda0477bd8a272bef2e9479f9ecd",
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "id": "dryrun_prompt_frontmatter_invalid",
+      "kind": "vector",
+      "target": "prompt",
+      "kwargs": {
+        "text": "---\nname: [unclosed\n---\nbody\n"
+      },
+      "expect": {
+        "result": {
+          "frontmatter": {},
+          "variables": null,
+          "body_sha256": "dc0a128a680b1e7fdec4c208861ec4b59790e73521781a2bbbf757aed05a3e12",
+          "error_count": 0
+        }
+      }
+    }
+  ]
+}
