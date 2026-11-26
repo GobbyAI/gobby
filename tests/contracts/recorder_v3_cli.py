@@ -13,7 +13,13 @@ under the account's real home.
 The child's PATH leads with the sandbox's stub directory. Each external tool a CLI verb shells
 out to resolves there, to a stub that appends its argv to the sandbox's capture file; a case's
 ``external_argv`` side effect is the captured calls of the tools it names. A run is refused when
-any of those tools resolves anywhere else.
+any of those tools resolves anywhere else. The one native binary the home holds is the checkout's
+own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
+binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
+
+Output that names the checkout, its venv or the interpreter's base prefix is aliased as
+``@root:checkout@``, ``@root:venv@`` and ``@root:interpreter@``, so a recording made in one
+worktree replays in another.
 """
 
 from __future__ import annotations
@@ -50,7 +56,9 @@ if TYPE_CHECKING:
     from tests.contracts.recorder_v3_cli_fixtures import CliFilesCapture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CLI_ENTRY_POINT = REPO_ROOT / ".venv" / "bin" / "gobby"
+# The checkout's venv, aliased in CLI output wherever the entry point runs from.
+CHECKOUT_VENV = REPO_ROOT / ".venv"
+CLI_ENTRY_POINT = CHECKOUT_VENV / "bin" / "gobby"
 CLI_TIMEOUT_SECONDS = 120.0
 # The operator's daemon, websocket and UI ports; a sandbox never names one.
 OPERATOR_PORTS = frozenset({60887, 60888, 60889})
@@ -67,6 +75,8 @@ STUB_DIR_NAME = "stub-bin"
 # The stubs' shared capture file, under the sandbox root and outside its home.
 CAPTURE_FILE_NAME = "external-argv.jsonl"
 ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
+# Where the CLI's native binary resolver looks first, under the sandbox home.
+MANAGED_BIN_DIR = Path(".gobby") / "bin"
 
 
 class CliSandboxError(RecorderError):
@@ -208,6 +218,27 @@ def checkout_gdaemon() -> Path:
     return build_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
 
 
+def _install_gdaemon(home: Path, gdaemon: Path) -> None:
+    """Copy ``gdaemon`` to the home's managed bin directory through a sibling file.
+
+    A copy whose size and modification time already match the source is kept, so reopening a
+    family's home does not copy the binary again for every case.
+    """
+    bin_dir = home / MANAGED_BIN_DIR
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    installed = bin_dir / "gdaemon"
+    source = gdaemon.stat()
+    if installed.is_file() and not installed.is_symlink():
+        current = installed.stat()
+        if (current.st_size, current.st_mtime_ns) == (source.st_size, source.st_mtime_ns):
+            return
+    staged = bin_dir / ".gdaemon.staged"
+    staged.unlink(missing_ok=True)
+    shutil.copy2(gdaemon, staged)
+    staged.chmod(0o755)
+    os.replace(staged, installed)
+
+
 def open_cli_sandbox(
     root: Path,
     *,
@@ -240,6 +271,8 @@ def open_cli_sandbox(
     for directory in (files_home, cwd):
         directory.mkdir(parents=True, exist_ok=True)
     _write_stubs(resolved)
+    if gdaemon is not None:
+        _install_gdaemon(home, gdaemon)
     websocket = websocket_port or e2e.find_free_port()
     ui = e2e.find_free_port()
     _write_bootstrap(
@@ -270,18 +303,24 @@ def open_cli_sandbox(
 def cli_run_text(sandbox: CliSandbox) -> RunText:
     """What a CLI case's output may name that differs per run: the sandbox's roots and ports.
 
-    The roots are the sandbox root, its home and its cwd; the ports are the family daemon's and
-    the websocket and UI ports its bootstrap.yaml names.
+    The roots are the sandbox root, its home and its cwd, plus the host paths a traceback or a
+    usage line can print: the checkout, its venv and the interpreter's base prefix. The ports are
+    the family daemon's and the websocket and UI ports its bootstrap.yaml names.
     """
     ports = {
         "daemon": _daemon_port(sandbox.daemon_url),
         "websocket": sandbox.websocket_port,
         "ui": sandbox.ui_port,
     }
-    return run_text(
-        {"sandbox": str(sandbox.root), "home": str(sandbox.home), "cwd": str(sandbox.cwd)},
-        {name: port for name, port in ports.items() if port},
-    )
+    roots = {
+        "sandbox": str(sandbox.root),
+        "home": str(sandbox.home),
+        "cwd": str(sandbox.cwd),
+        "checkout": str(REPO_ROOT),
+        "venv": str(CHECKOUT_VENV),
+        "interpreter": sys.base_prefix,
+    }
+    return run_text(roots, {name: port for name, port in ports.items() if port})
 
 
 def cli_env(sandbox: CliSandbox) -> dict[str, str]:
@@ -389,6 +428,7 @@ def send_cli_case(
         daemon_url=daemon.http_url,
         credential=daemon.operator_token(),
         websocket_port=daemon.ws_port,
+        gdaemon=checkout_gdaemon(),
     )
     project_dir = getattr(daemon, "project_dir", None)
     sandbox = replace(opened, cwd=open_case_cwd(opened, case, project_dir=project_dir))

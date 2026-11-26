@@ -22,10 +22,14 @@ The passes run in this order, and a later pass never scans the text an earlier p
    optional ``Z`` or ``+HH:MM`` / ``-HH:MM`` offset, becomes ``@ts:<r>@``, ``r`` its dense rank by
    instant among the unit's timestamps (equal instants share a rank). A timestamp without an
    offset is read as UTC. A span of that shape that is not a valid date and time stays literal.
-5. Ports. Each declared port (a name and a number) becomes ``@port:<name>@`` where its digits
+5. Tokens. A maximal run of exactly 43 characters of ``[A-Za-z0-9_-]`` (the shape of
+   ``secrets.token_urlsafe(32)``, the hold token ``gobby rollback hold set`` prints) becomes
+   ``@token:<n>@``, ``n`` its first-appearance index. A run is maximal when no character of that
+   class directly precedes or follows it, so longer and shorter runs stay literal.
+6. Ports. Each declared port (a name and a number) becomes ``@port:<name>@`` where its digits
    stand alone.
 
-Passes 2 to 5 match only where no ASCII letter or digit directly precedes or follows the span.
+Passes 2 to 4 and 6 match only where no ASCII letter or digit directly precedes or follows the span.
 Uppercase UUIDs and SHAs, short SHAs and every undeclared number stay literal.
 
 Each pass scans left to right and never backtracks: at each position it reads the longest span
@@ -82,6 +86,8 @@ _PATH_CHARS = frozenset(string.ascii_letters + string.digits + "._-")
 _UUID_LENGTH = 36
 _UUID_DASHES = frozenset({8, 13, 18, 23})
 _SHA_LENGTHS = frozenset({40, 64})
+_TOKEN_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
+_TOKEN_LENGTH = 43
 _MAX_FRACTION_DIGITS = 6
 _MICROS = 1_000_000
 
@@ -196,6 +202,20 @@ def _sha_matcher(seen: dict[str, int]) -> _Matcher:
         if end - index not in _SHA_LENGTHS or _alnum(_char(text, end)):
             return None
         return end, _numbered("sha", seen, text[index:end])
+
+    return match
+
+
+def _token_matcher(seen: dict[str, int]) -> _Matcher:
+    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+        if _char(text, index - 1) in _TOKEN_CHARS:
+            return None
+        end = index
+        while _char(text, end) in _TOKEN_CHARS:
+            end += 1
+        if end - index != _TOKEN_LENGTH:
+            return None
+        return end, _numbered("token", seen, text[index:end])
 
     return match
 
@@ -330,6 +350,7 @@ def alias_texts(texts: Sequence[str], run: RunText) -> list[str]:
     units = _scan_all(units, _uuid_matcher({}))
     units = _scan_all(units, _sha_matcher({}))
     units = _ranked(_scan_all(units, _timestamp))
+    units = _scan_all(units, _token_matcher({}))
     units = _scan_all(units, _port_matcher({str(port): name for name, port in run.ports}))
     return [_joined(pieces) for pieces in units]
 
