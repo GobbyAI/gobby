@@ -20,8 +20,10 @@ use super::auth::KeyIdentity;
 pub enum VerifiedCredential {
     /// A resolved API key's identity.
     ApiKey(KeyIdentity),
-    /// The `gobby_session` cookie value admission verified, class A or class B.
-    SessionCookie(String),
+    /// The class A `gobby_session` cookie value admission verified.
+    BrowserCookie(String),
+    /// The class B `gobby_session` cookie value admission verified.
+    BrowserConfinedCookie(String),
     /// A verified agent or session bearer: the whole `Authorization` value, and the owner,
     /// project and session headers admission checked beside it.
     Bearer {

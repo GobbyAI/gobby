@@ -179,6 +179,9 @@ pub enum InternalCallError {
     Unbound,
     /// Daemon-owned execution has no backend endpoint to call.
     DaemonOwnedUnsupported,
+    /// A class B credential confines its caller to native surfaces: the backend cannot
+    /// verify a forwarded class B cookie.
+    ConfinedUnsupported,
     /// The backend refused the connection.
     Unavailable,
     /// The request could not be sent or the backend answered malformed.

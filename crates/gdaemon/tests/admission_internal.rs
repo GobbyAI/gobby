@@ -5,8 +5,9 @@
 //! admission verified on the inbound request: every client identity, proof, credential,
 //! selector and execution header is removed from the outgoing request, and then only the
 //! verified credential's own set is stamped. A request with no verified credential is
-//! unbound, and daemon-owned execution has no backend endpoint to call, so both are refused
-//! before anything reaches the backend.
+//! unbound, daemon-owned execution has no backend endpoint to call, and a class B credential
+//! confines its caller to native surfaces because the backend cannot verify a forwarded
+//! class B cookie, so all three are refused before anything reaches the backend.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -24,7 +25,10 @@ use gobby_core::admission::{
 };
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::admission::browser::{
+    BROWSER_COOKIE_PREFIX, BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
@@ -305,6 +309,24 @@ fn state(backend: SocketAddr) -> FrontDoorState {
     FrontDoorState::new(backend, BackendState::Down, auth)
 }
 
+/// Every backing capability is live.
+struct AlwaysLive;
+
+impl CapabilityLiveness for AlwaysLive {
+    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
+/// `state` with class B cookies owned by the native registry.
+fn native_owner_state(backend: SocketAddr) -> FrontDoorState {
+    state(backend).with_browser_testing(
+        BrowserTestingOwner::Native,
+        Arc::new(BrowserTestingRegistry::new()),
+        Arc::new(AlwaysLive),
+    )
+}
+
 /// A route-table family that claims every request and keeps the parts its handler saw.
 struct Probe {
     seen: Arc<Mutex<Vec<Parts>>>,
@@ -408,7 +430,6 @@ fn summary(admission: &Admission) -> String {
 async fn each_verified_credential_stamps_only_its_own_set_on_the_backend_request() {
     let (backend, seen) = recording_backend().await;
     let caller = InternalCaller::new(state(backend));
-    let class_b = "browser-testing.e30.c2ln";
     let agent_bearer = "Bearer gobby-agent-v1.eyJraW5kIjoiYWdlbnQifQ.c2ln";
     let session_bearer = "Bearer gobby-agent-v1.eyJraW5kIjoic2Vzc2lvbiJ9.c2ln";
     let agent_bound = [
@@ -428,13 +449,6 @@ async fn each_verified_credential_stamps_only_its_own_set_on_the_backend_request
     let browser = Caller::Browser {
         user_id: "user-1".into(),
     };
-    let confined = Caller::BrowserConfined(admission::Confinement {
-        user_id: "user-1".into(),
-        project_id: "proj-a".into(),
-        session_id: Some("sess-1".into()),
-        run_id: None,
-        expires_at: 1_800_000_000,
-    });
     let agent_stamp: Vec<(&str, &str)> = agent_bound
         .iter()
         .copied()
@@ -446,7 +460,6 @@ async fn each_verified_credential_stamps_only_its_own_set_on_the_backend_request
         .chain([("authorization", session_bearer)])
         .collect();
     let cookie_a = "gobby_session=tok-a".to_owned();
-    let cookie_b = format!("gobby_session={class_b}");
     let rows = vec![
         (
             "api key",
@@ -457,14 +470,8 @@ async fn each_verified_credential_stamps_only_its_own_set_on_the_backend_request
         (
             "class A cookie",
             browser,
-            VerifiedCredential::SessionCookie("tok-a".into()),
+            VerifiedCredential::BrowserCookie("tok-a".into()),
             vec![("cookie", cookie_a.as_str())],
-        ),
-        (
-            "class B cookie",
-            confined,
-            VerifiedCredential::SessionCookie(class_b.into()),
-            vec![("cookie", cookie_b.as_str())],
         ),
         (
             "agent token",
@@ -490,6 +497,39 @@ async fn each_verified_credential_stamps_only_its_own_set_on_the_backend_request
     }
 
     assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn a_class_b_credential_is_refused_outbound_under_either_owner() {
+    let (backend, seen) = recording_backend().await;
+    let class_b = format!("{BROWSER_COOKIE_PREFIX}e30.c2ln");
+    let confined = Caller::BrowserConfined(admission::Confinement {
+        user_id: "user-1".into(),
+        project_id: "proj-a".into(),
+        session_id: Some("sess-1".into()),
+        run_id: None,
+        expires_at: 1_800_000_000,
+    });
+    let rows = vec![
+        ("python owner", state(backend)),
+        ("native owner", native_owner_state(backend)),
+    ];
+
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (label, owner_state) in rows {
+        let caller = InternalCaller::new(owner_state);
+        let parts = inbound(
+            &[],
+            Some(Admission::Admitted(confined.clone())),
+            Some(VerifiedCredential::BrowserConfinedCookie(class_b.clone())),
+        );
+        actual.push((label, forwarded(&caller, &parts).await));
+        expected.push((label, Err(InternalCallError::ConfinedUnsupported)));
+    }
+
+    assert_eq!(actual, expected);
+    assert_eq!(take_received(&seen), Vec::new());
 }
 
 #[tokio::test]
@@ -522,6 +562,22 @@ async fn an_internal_call_without_a_verified_credential_is_unbound() {
                 on_behalf: Some(Box::new(api_key_caller())),
             })),
         ),
+        (
+            "daemon-owned execution with no launcher",
+            Some(Admission::Admitted(Caller::daemon_owned(
+                None,
+                None,
+                Some("pe-1".into()),
+            ))),
+        ),
+        (
+            "daemon-owned execution launched by an api key",
+            Some(Admission::Admitted(Caller::daemon_owned(
+                Some(&api_key_caller()),
+                None,
+                Some("pe-1".into()),
+            ))),
+        ),
         ("unauthenticated", Some(Admission::Unauthenticated)),
         (
             "rejected",
@@ -549,27 +605,27 @@ async fn daemon_owned_execution_is_refused_outbound_before_the_backend() {
     let (backend, seen) = recording_backend().await;
     let caller = InternalCaller::new(state(backend));
     let launcher = api_key_caller();
-    let unbound = Caller::daemon_owned(None, None, Some("pe-1".into()));
-    let bound = Caller::daemon_owned(Some(&launcher), None, Some("pe-1".into()));
+    // A daemon-owned caller with no verified credential is unbound like any other; these
+    // rows carry one, so only the daemon-owned refusal stands between them and the backend.
     let rows = vec![
-        ("unbound, no credential", unbound.clone(), None),
-        ("bound, no credential", bound.clone(), None),
         (
-            "unbound, beside a verified api key",
-            unbound,
-            Some(VerifiedCredential::ApiKey(key_identity())),
+            "unbound launcher",
+            Caller::daemon_owned(None, None, Some("pe-1".into())),
         ),
         (
-            "bound, beside a verified api key",
-            bound,
-            Some(VerifiedCredential::ApiKey(key_identity())),
+            "bound launcher",
+            Caller::daemon_owned(Some(&launcher), None, Some("pe-1".into())),
         ),
     ];
 
     let mut actual = Vec::new();
     let mut expected = Vec::new();
-    for (label, daemon_owned, credential) in rows {
-        let parts = inbound(&[], Some(Admission::Admitted(daemon_owned)), credential);
+    for (label, daemon_owned) in rows {
+        let parts = inbound(
+            &[],
+            Some(Admission::Admitted(daemon_owned)),
+            Some(VerifiedCredential::ApiKey(key_identity())),
+        );
         actual.push((label, forwarded(&caller, &parts).await));
         expected.push((label, Err(InternalCallError::DaemonOwnedUnsupported)));
     }
