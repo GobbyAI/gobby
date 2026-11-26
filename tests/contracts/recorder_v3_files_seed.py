@@ -114,13 +114,25 @@ def _plan(
 def _refuse_entries_under_links(
     planned: list[tuple[str, Path, Mapping[str, Any]]], *, case_name: str
 ) -> None:
-    """Refuse an entry that lies beneath a symlink entry of the same step, in any order."""
-    links = [PurePosixPath(relative).parts for relative, _, entry in planned if "symlink" in entry]
-    for relative, _target, _entry in planned:
-        parts = PurePosixPath(relative).parts
-        if any(len(link) < len(parts) and parts[: len(link)] == link for link in links):
+    """Refuse an entry at or beneath a symlink entry of the same step, in any order.
+
+    Paths compare case-folded, so a case variant of the link's path is refused on every
+    filesystem, a case-insensitive one included.
+    """
+
+    def folded(relative: str) -> tuple[str, ...]:
+        return tuple(part.casefold() for part in PurePosixPath(relative).parts)
+
+    links = [
+        (index, folded(relative))
+        for index, (relative, _, entry) in enumerate(planned)
+        if "symlink" in entry
+    ]
+    for index, (relative, _target, _entry) in enumerate(planned):
+        parts = folded(relative)
+        if any(other != index and parts[: len(link)] == link for other, link in links):
             raise FilesSeedError(
-                f"{case_name}: files seed path {relative!r} lies under a symlink entry"
+                f"{case_name}: files seed path {relative!r} lies at or under a symlink entry"
             )
 
 

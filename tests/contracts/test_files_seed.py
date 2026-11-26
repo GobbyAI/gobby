@@ -272,7 +272,13 @@ def test_a_step_reaching_its_own_symlink_by_another_spelling_is_refused_and_writ
             files,
             elsewhere,
         )
-    expected = ("FilesSeedError", True, True, [], [])
+    expected: tuple[str | None, bool, bool, list[str], list[str]] = (
+        "FilesSeedError",
+        True,
+        True,
+        [],
+        [],
+    )
     assert found == dict.fromkeys(found, expected), (
         "a step reaching its own symlink by a case variant or at the link's own path is refused "
         f"as (error, names the case, names the path, files home, link target) {found}"
