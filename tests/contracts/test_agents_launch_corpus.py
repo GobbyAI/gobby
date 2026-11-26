@@ -11,31 +11,43 @@ before reading it, so a missing case fails on that assertion.
 
 A case must change outcome when its seam is broken, and a process launch reached anywhere on
 its path must fail its replay through the launcher's no-subprocess guard. Every launch entry
-point is first replaced by a recording tripwire, so no test here can start a real process
-whatever state the guard is in.
+point and every process signal call is first replaced by a recording tripwire, so no test
+here can start or signal a real process whatever state the guard is in.
 """
 
 from __future__ import annotations
 
-import importlib
 import json
 import shutil
-import subprocess
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 import pytest
 
 from gobby.servers.provider_model_discovery import is_loopback_model_endpoint
 from tests.contracts import agents_launch_corpus
+from tests.contracts.agents_launch_checks import (
+    CORPUS_DIR,
+    SIGNAL_CALLS,
+    Required,
+    Tripwires,
+    install_tripwires,
+    seam_target,
+)
+from tests.contracts.agents_launch_checks import broken as _broken
+from tests.contracts.agents_launch_checks import calls_named as _calls_named
+from tests.contracts.agents_launch_checks import committed as _committed
+from tests.contracts.agents_launch_checks import expect_of as _expect
+from tests.contracts.agents_launch_checks import find_case as _case
+from tests.contracts.agents_launch_checks import launch_then_break as _launch
+from tests.contracts.agents_launch_checks import outcome as _outcome
+from tests.contracts.agents_launch_checks import sent as _sent
 from tests.contracts.agents_launcher import GUARDED_CALLS, LaunchGuardViolation
 
 pytestmark = pytest.mark.unit
 
 CONTRACTS_DIR = Path(__file__).resolve().parent
-CORPUS_DIR = CONTRACTS_DIR / "agents_launch"
 NODE_COMMANDS_DOC = "docs/contracts/node-commands.md"
 CASE_KINDS = (
     "local_spawn",
@@ -48,14 +60,6 @@ _EXECUTOR = "gobby.agents.spawn_executor"
 _REMOTE = "gobby.hub.remote_spawn"
 _TOOL = "gobby.mcp_proxy.tools.spawn_agent._implementation"
 _ROUTING = "gobby.mcp_proxy.tools.spawn_agent._remote_routing"
-
-
-@dataclass(frozen=True)
-class Required:
-    """One required case: its kind and the production seam (``module[:object]``, name)."""
-
-    kind: str
-    seam: tuple[str, str]
 
 
 SPAWN_CASES: dict[str, Required] = {
@@ -279,6 +283,17 @@ TERMINATE_VERDICTS: dict[str, dict[str, bool]] = {
 }
 """Each node terminate post and the hub's recorded verdict."""
 
+UNREACHED_SEAMS: dict[str, tuple[str, str]] = {
+    "remote-terminate-settled-run-not-retried": (_NODE_RUNS, "is_recovery_protected"),
+    "remote-terminate-recovery-protected-retries": (_NODE_RUNS, "bound_task_is_closed"),
+    "remote-terminate-no-terminal-services-retries": (_NODE_RUNS, "_persisted_intent"),
+}
+"""Cases whose branch returns early, and a seam past that return the case must never reach.
+
+Breaking the case's own seam shows the path ran; breaking this one must leave the replay
+equal to the recording, which shows the case answers from the branch it names.
+"""
+
 LIVE_OUTPUT_REASONS: dict[str, str] = {
     "local-live-output-services-unavailable": "terminal_services_unavailable",
     "local-live-output-capture-failed": "capture_failed",
@@ -311,35 +326,12 @@ IDLE_VERDICTS: dict[str, tuple[int, list[str]]] = {
 }
 """Each remote idle verdict: the text writes it sends its node and its cancel signals."""
 
-SIGNAL_CALLS = ("os.kill", "os.killpg")
-
 UNEMITTED_HUB_FLOW_CODE = "remote_loopback_endpoint"
 UNEMITTED_LAUNCH_REFUSAL = "pending_recovery_refusal"
 PROJECT_METADATA_PLAN = ".gobby/plans/gdaemon-projects-files-docs-family.md"
 RECOVERY_DIR = ".project-update-recovery"
 LOOPBACK_CASE = "remote-loopback-endpoint-frame"
 MIN_CASES = len(SPAWN_CASES)
-# Text no recorded output contains, so a stubbed path cannot pass as recorded output.
-BROKEN_PATH = "corpus reach check: production path broken"
-
-
-class _PathBrokenError(BaseException):
-    """Raised by a seam the reach checks have stubbed out.
-
-    It derives from ``BaseException`` so no ``except Exception`` handler on the launch path
-    can swallow it and hide that the stubbed seam ran.
-    """
-
-
-def _broken(*_args: object, **_kwargs: object) -> NoReturn:
-    raise _PathBrokenError(BROKEN_PATH)
-
-
-@dataclass
-class Tripwires:
-    """The recording stubs standing in for the launch entry points, and what reached them."""
-
-    reached: list[str] = field(default_factory=list)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -356,59 +348,15 @@ def hub_schema() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def tripwires(monkeypatch: pytest.MonkeyPatch) -> Tripwires:
     """Replace every launch entry point with a stub that records it was reached."""
-    wires = Tripwires()
-    for name in GUARDED_CALLS:
-        module_name, attribute = name.rsplit(".", 1)
-        module = importlib.import_module(module_name)
-        if not hasattr(module, attribute):
-            continue
-
-        def tripwire(*_args: object, _name: str = name, **_kwargs: object) -> None:
-            wires.reached.append(_name)
-
-        monkeypatch.setattr(module, attribute, tripwire)
-    return wires
+    return install_tripwires(monkeypatch, GUARDED_CALLS)
 
 
-@pytest.fixture
-def signal_tripwires(monkeypatch: pytest.MonkeyPatch) -> Tripwires:
-    """Replace the process signal calls with stubs that record they were reached."""
-    wires = Tripwires()
-    for name in SIGNAL_CALLS:
-        module_name, attribute = name.rsplit(".", 1)
-        module = importlib.import_module(module_name)
-
-        def tripwire(*_args: object, _name: str = name, **_kwargs: object) -> None:
-            wires.reached.append(_name)
-
-        monkeypatch.setattr(module, attribute, tripwire)
-    return wires
-
-
-def _seam_target(seam: tuple[str, str]) -> tuple[object, str]:
-    """Resolve ``module[:object]`` to the object that owns the seam's attribute."""
-    path, attribute = seam
-    module_name, _, qualname = path.partition(":")
-    target: object = importlib.import_module(module_name)
-    for part in filter(None, qualname.split(".")):
-        target = getattr(target, part)
-    return target, attribute
-
-
-def _committed() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    return agents_launch_corpus.load_corpus(CORPUS_DIR)
-
-
-def _case(case_id: str) -> dict[str, Any] | None:
-    _manifest, cases = _committed()
-    return next((case for case in cases if case.get("id") == case_id), None)
-
-
-def _outcome(case: dict[str, Any]) -> object:
-    try:
-        return agents_launch_corpus.replay_case(case)
-    except _PathBrokenError:
-        return BROKEN_PATH
+@pytest.fixture(autouse=True)
+def signal_tripwires(monkeypatch: pytest.MonkeyPatch) -> Iterator[Tripwires]:
+    """Replace the process signal calls for every test, and fail any test that reached one."""
+    wires = install_tripwires(monkeypatch, SIGNAL_CALLS)
+    yield wires
+    assert wires.reached == [], "no case signals a process"
 
 
 def _strings_under(value: object, keys: tuple[str, ...]) -> list[tuple[str, object]]:
@@ -560,13 +508,8 @@ def test_case_runs_under_the_launcher_guard(
 ) -> None:
     case = _case(case_id)
     assert case is not None, f"the corpus has no case {case_id}"
-    target, attribute = _seam_target(SPAWN_CASES[case_id].seam)
-
-    def launch(*_args: object, **_kwargs: object) -> NoReturn:
-        subprocess.run(["synthetic-provider"], check=False)
-        raise _PathBrokenError(BROKEN_PATH)
-
-    monkeypatch.setattr(target, attribute, launch)
+    target, attribute = seam_target(SPAWN_CASES[case_id].seam)
+    monkeypatch.setattr(target, attribute, _launch)
 
     with pytest.raises(LaunchGuardViolation, match="subprocess.run"):
         agents_launch_corpus.replay_case(case)
@@ -579,7 +522,7 @@ def test_case_changes_outcome_when_its_seam_is_broken(
 ) -> None:
     case = _case(case_id)
     assert case is not None, f"the corpus has no case {case_id}"
-    target, attribute = _seam_target(SPAWN_CASES[case_id].seam)
+    target, attribute = seam_target(SPAWN_CASES[case_id].seam)
     monkeypatch.setattr(target, attribute, _broken)
 
     assert _outcome(case) != case.get("expect"), "breaking the seam changes the outcome"
@@ -658,22 +601,6 @@ def test_recording_is_gated_and_reproduces_the_committed_expectations(
     }, "re-recording reproduces every committed expectation"
 
 
-def _expect(case_id: str) -> dict[str, Any]:
-    """The recorded output of ``case_id``, asserting first that the corpus holds the case."""
-    case = _case(case_id)
-    assert case is not None, f"the corpus has no case {case_id}"
-    expect: dict[str, Any] = case.get("expect", {})
-    return expect
-
-
-def _calls_named(expect: Mapping[str, Any], method: str) -> list[dict[str, Any]]:
-    return [call for call in expect.get("calls", []) if call.get("method") == method]
-
-
-def _sent(expect: Mapping[str, Any], command: str) -> list[dict[str, Any]]:
-    return [frame for frame in expect.get("frames", []) if frame.get("command") == command]
-
-
 def test_manifest_declares_the_termination_kinds_and_cases() -> None:
     manifest, _cases = _committed()
 
@@ -687,6 +614,7 @@ def test_manifest_declares_the_termination_kinds_and_cases() -> None:
 def test_termination_case_replays_to_its_recording_and_sends_no_signal(
     case_id: str, signal_tripwires: Tripwires
 ) -> None:
+    """The signal tripwires cover every test; this one also asserts it inside the body."""
     case = _case(case_id)
 
     assert case is not None, f"the corpus has no case {case_id}"
@@ -702,13 +630,8 @@ def test_termination_case_runs_under_the_launcher_guard(
 ) -> None:
     case = _case(case_id)
     assert case is not None, f"the corpus has no case {case_id}"
-    target, attribute = _seam_target(TERMINATION_CASES[case_id].seam)
-
-    def launch(*_args: object, **_kwargs: object) -> NoReturn:
-        subprocess.run(["synthetic-provider"], check=False)
-        raise _PathBrokenError(BROKEN_PATH)
-
-    monkeypatch.setattr(target, attribute, launch)
+    target, attribute = seam_target(TERMINATION_CASES[case_id].seam)
+    monkeypatch.setattr(target, attribute, _launch)
 
     with pytest.raises(LaunchGuardViolation, match="subprocess.run"):
         agents_launch_corpus.replay_case(case)
@@ -721,10 +644,22 @@ def test_termination_case_changes_outcome_when_its_seam_is_broken(
 ) -> None:
     case = _case(case_id)
     assert case is not None, f"the corpus has no case {case_id}"
-    target, attribute = _seam_target(TERMINATION_CASES[case_id].seam)
+    target, attribute = seam_target(TERMINATION_CASES[case_id].seam)
     monkeypatch.setattr(target, attribute, _broken)
 
     assert _outcome(case) != case.get("expect"), "breaking the seam changes the outcome"
+
+
+@pytest.mark.parametrize("case_id", sorted(UNREACHED_SEAMS))
+def test_early_return_case_never_reaches_the_seam_past_its_branch(
+    case_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case(case_id)
+    assert case is not None, f"the corpus has no case {case_id}"
+    target, attribute = seam_target(UNREACHED_SEAMS[case_id])
+    monkeypatch.setattr(target, attribute, _broken)
+
+    assert _outcome(case) == case.get("expect"), "the case returns before the later seam"
 
 
 @pytest.mark.parametrize("case_id", sorted(CAPTURE_BARRIER_CODES))
