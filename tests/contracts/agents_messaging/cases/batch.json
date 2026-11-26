@@ -230,6 +230,17 @@
                 "args": [
                   "@synthetic-session-c@"
                 ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
                 "kwargs": {},
                 "outcome": "ok"
               }
@@ -516,7 +527,9 @@
                 "args": [
                   "@synthetic-session-b@"
                 ],
-                "kwargs": {},
+                "kwargs": {
+                  "retry_pending": false
+                },
                 "outcome": "ok"
               },
               {
@@ -524,6 +537,26 @@
                 "method": "schedule_composer_retry",
                 "args": [
                   "@synthetic-session-c@"
+                ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
                 ],
                 "kwargs": {},
                 "outcome": "ok"

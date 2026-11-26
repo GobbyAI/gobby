@@ -2043,6 +2043,17 @@
                 "args": [
                   "@synthetic-peer-a@"
                 ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
                 "kwargs": {},
                 "outcome": "ok"
               }
@@ -2171,7 +2182,9 @@
                 "args": [
                   "@synthetic-peer-a@"
                 ],
-                "kwargs": {},
+                "kwargs": {
+                  "retry_pending": true
+                },
                 "outcome": "ok"
               },
               {
@@ -2179,6 +2192,17 @@
                 "method": "schedule_composer_retry",
                 "args": [
                   "@synthetic-peer-b@"
+                ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
                 ],
                 "kwargs": {},
                 "outcome": "ok"

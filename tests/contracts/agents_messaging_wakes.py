@@ -9,8 +9,9 @@ case's composer reports), the lease focus registry and the attention store (the 
 with each read and transition logged). The send_keys target gate's process reads answer from
 the case's foreground table, never from a real process.
 
-The dispatcher's composer-retry scheduler and retry wait are its two time seams: a withheld
-wake logs the retry it would schedule, and a ``run_composer_retry`` step runs the retry loop
+The dispatcher's composer-retry wait is its time seam (scheduling runs the production body,
+logged with whether a retry was already pending): a scheduled retry task logs its first wait
+and parks there until the case ends, and a ``run_composer_retry`` step runs the retry loop
 with a budget of waits, each logged and advancing the frozen clock by its delay.
 """
 
@@ -76,22 +77,50 @@ class _LoggedRuntime(FakeRuntime):
 
 
 class _Dispatcher(WakeDispatcher):
-    """The production dispatcher with its retry scheduling and retry wait made recordable."""
+    """The production dispatcher with its retry scheduling logged and its retry wait recordable.
+
+    Scheduling runs the production body, so a second withheld wake for a session that already
+    holds a retry task is coalesced as it is in production; the log records whether a retry
+    was already pending. A scheduled retry task parks at its first wait until the case ends
+    (the frozen clock never reaches it), while a ``run_composer_retry`` step drives the loop
+    itself with a budget of waits.
+    """
 
     def __init__(self, world: World, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._world = world
         self.retry_budget = 0
+        self.parked: set[asyncio.Task[Any]] = set()
+        self._never = asyncio.Event()
 
     def _schedule_composer_retry(self, session_id: str) -> None:
-        self._world.call("wake_dispatcher", "schedule_composer_retry", (session_id,))
+        pending = session_id in self._composer_retries
+        self._world.call(
+            "wake_dispatcher",
+            "schedule_composer_retry",
+            (session_id,),
+            {"retry_pending": pending},
+        )
+        super()._schedule_composer_retry(session_id)
+
+    def retry_tasks(self) -> list[asyncio.Task[Any]]:
+        """The scheduled retry tasks that have not parked at a wait."""
+        return [task for task in self._composer_retries.values() if task not in self.parked]
 
     async def _composer_retry_wait(self, delay: float) -> None:
         self._world.call("wake_dispatcher", "composer_retry_wait", (delay,))
-        if self.retry_budget <= 0:
+        if self.retry_budget > 0:
+            self.retry_budget -= 1
+            self._world.clock.advance(delay)
+            return
+        current = asyncio.current_task()
+        if current is None or current not in self._composer_retries.values():
             raise _RetryParked(f"retry parked before a {delay} s wait")
-        self.retry_budget -= 1
-        self._world.clock.advance(delay)
+        self.parked.add(current)
+        try:
+            await self._never.wait()
+        finally:
+            self.parked.discard(current)
 
 
 class _MailboxWakes:
@@ -298,13 +327,19 @@ async def wired(world: World) -> AsyncIterator[None]:
                 session_manager=world.sessions,
                 wake_dispatcher=wakes,
             ),
-            background=lambda: [*dispatcher._focus_releases, *replay._tasks.values()],
+            background=lambda: [
+                *dispatcher._focus_releases,
+                *replay._tasks.values(),
+                *dispatcher.retry_tasks(),
+            ],
         )
         try:
             yield
         finally:
-            for task in list(replay._tasks.values()):
+            leftover = [*replay._tasks.values(), *dispatcher._composer_retries.values()]
+            for task in leftover:
                 task.cancel()
+            await asyncio.gather(*leftover, return_exceptions=True)
 
 
 def _terminal_id(world: World, name: str) -> str:

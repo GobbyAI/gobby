@@ -35,6 +35,7 @@ from gobby.events.live_wake import (
     PANE_FOCUSED,
     TARGET_UNCONFIRMED,
 )
+from gobby.events.wake import WakeDispatcher
 from gobby.events.wake_recovery import WakeReplayCoordinator
 from gobby.events.wake_target import NODE_TERMINAL_WITHHELD
 from gobby.hub.remote_pane import RemotePaneStore
@@ -442,6 +443,50 @@ def test_case_changes_outcome_when_its_seam_is_broken(
     assert hasattr(owner, attribute), f"{case_id}: {attribute} is a production attribute"
     monkeypatch.setattr(owner, attribute, _broken)
     assert _outcome(case) != case["expect"], f"{case_id} changes when {attribute} is broken"
+
+
+def _retry_scheduling_cases() -> list[dict[str, Any]]:
+    return [
+        case
+        for case in _required_cases()
+        if any(
+            call.get("method") == "schedule_composer_retry"
+            for call in _calls(case, "wake_dispatcher")
+        )
+    ]
+
+
+def _dispatcher_calls(case: Mapping[str, Any], method: str) -> list[Mapping[str, Any]]:
+    return [call for call in _calls(case, "wake_dispatcher") if call.get("method") == method]
+
+
+def test_withheld_wakes_coalesce_into_one_retry_per_session() -> None:
+    cases = _retry_scheduling_cases()
+    assert cases, "a recorded withheld wake schedules a composer retry"
+    pending = {
+        bool(call.get("kwargs", {}).get("retry_pending"))
+        for case in cases
+        for call in _dispatcher_calls(case, "schedule_composer_retry")
+    }
+    assert pending == {False, True}, "a first retry is created and a later one is coalesced"
+    for case in cases:
+        created = [
+            call
+            for call in _dispatcher_calls(case, "schedule_composer_retry")
+            if not call.get("kwargs", {}).get("retry_pending")
+        ]
+        waits = _dispatcher_calls(case, "composer_retry_wait")
+        assert len(waits) >= len(created), f"{case['id']}: each created retry reaches its wait"
+
+
+def test_retry_cases_change_outcome_when_the_retry_scheduler_does_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = _retry_scheduling_cases()
+    assert cases, "a recorded withheld wake schedules a composer retry"
+    monkeypatch.setattr(WakeDispatcher, "_schedule_composer_retry", lambda *_args: None)
+    unchanged = [case["id"] for case in cases if _outcome(case) == case["expect"]]
+    assert not unchanged, f"cases that ignore a dropped retry task: {unchanged}"
 
 
 def test_method_steps_record_calls_db_logs_and_return() -> None:

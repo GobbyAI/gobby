@@ -102,6 +102,17 @@
                 "args": [
                   "@synthetic-session@"
                 ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
                 "kwargs": {},
                 "outcome": "ok"
               }
@@ -183,32 +194,16 @@
                 "args": [
                   "@synthetic-session@"
                 ],
-                "kwargs": {},
+                "kwargs": {
+                  "retry_pending": false
+                },
                 "outcome": "ok"
-              }
-            ],
-            "db": {},
-            "logs": []
-          },
-          {
-            "op": "report_pane"
-          },
-          {
-            "op": "dispatch_live_wake",
-            "result": {
-              "session_id": "@synthetic-session@",
-              "delivered": false,
-              "method": "terminal",
-              "skipped": "composer_unconfirmed",
-              "decline_reason": "composer_unconfirmed",
-              "ism_persisted": true
-            },
-            "calls": [
+              },
               {
                 "collaborator": "wake_dispatcher",
-                "method": "schedule_composer_retry",
+                "method": "composer_retry_wait",
                 "args": [
-                  "@synthetic-session@"
+                  15.0
                 ],
                 "kwargs": {},
                 "outcome": "ok"
@@ -237,7 +232,9 @@
                 "args": [
                   "@synthetic-session@"
                 ],
-                "kwargs": {},
+                "kwargs": {
+                  "retry_pending": true
+                },
                 "outcome": "ok"
               }
             ],
@@ -264,7 +261,38 @@
                 "args": [
                   "@synthetic-session@"
                 ],
-                "kwargs": {},
+                "kwargs": {
+                  "retry_pending": true
+                },
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "composer_unconfirmed",
+              "decline_reason": "composer_unconfirmed",
+              "ism_persisted": true
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {
+                  "retry_pending": true
+                },
                 "outcome": "ok"
               }
             ],
@@ -339,6 +367,17 @@
                 "method": "schedule_composer_retry",
                 "args": [
                   "@synthetic-session@"
+                ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
                 ],
                 "kwargs": {},
                 "outcome": "ok"
