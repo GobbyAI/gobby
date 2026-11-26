@@ -1038,6 +1038,144 @@ fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
     );
 }
 
+/// `levels` nested arrays as JSON text, so the text is `levels` levels deep.
+fn arrays(levels: usize) -> String {
+    format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+}
+
+/// A raw object result holding `flag` at its top level and `text` where `place` says: as
+/// its `result` or `content` field, as the text of its single text block, or under a field
+/// no reading walks. With `flag_first` the flag's key comes before the text's key.
+fn flag_beside_text(flag: (&str, &Value), place: &str, text: &str, flag_first: bool) -> Value {
+    let field = match place {
+        "result" | "content" => (place, json!(text)),
+        "text block" => ("content", json!([{"type": "text", "text": text}])),
+        "unwalked field" => ("x", json!(text)),
+        other => panic!("not a place for the text: {other}"),
+    };
+    let (flag_key, flag_value) = flag;
+    let mut result = Map::new();
+    if flag_first {
+        result.insert(flag_key.into(), flag_value.clone());
+    }
+    result.insert(field.0.into(), field.1);
+    if !flag_first {
+        result.insert(flag_key.into(), flag_value.clone());
+    }
+    Value::Object(result)
+}
+
+/// A raw object result with a top-level flag beside container text nested 10,000 levels,
+/// 10,001 levels or 100,000 levels deep. Python returns on `success: false` or a present
+/// `error` before it reads any nested text, and it never parses text under a field the
+/// walk skips, so those cells give Python's answer at every depth. Any other flag
+/// (`success: true`, `isError`, `exit_code`, a failing `status`) leaves Python walking the
+/// `result` field, the `content` field and a single text block, so it parses the text:
+/// up to 60,000 arrays it answers from the flag, and at 100,000 arrays it raises
+/// `RecursionError`. In those places text past 10,000 levels fails closed as
+/// `raw_result.unparsed_container` whatever the flag says, which is stricter than Python
+/// from 10,001 levels up to its stack limit. At 10,000 levels a failure flag decides, as
+/// in Python, and so does `success: true`; a success `isError` or `exit_code` beside text
+/// `serde_json` refuses for its depth fails closed, as it does at 130 levels. The flag's
+/// key coming before or after the text's key changes nothing.
+#[test]
+fn raw_object_flag_beside_text_past_ten_thousand_levels_fails_closed_where_python_parses_the_text()
+{
+    let outcome = |status: &str, exit_code: Option<i64>, provenance: &str| json!({"status": status, "exit_code": exit_code, "provenance": provenance});
+    // The flag, Python's answer, whether Python parses the text beside it, and the answer
+    // wanted at 10,000 levels where Python parses it.
+    let flags = [
+        (
+            ("success", json!(true)),
+            outcome("succeeded", None, "tool_output.success"),
+            true,
+            outcome("succeeded", None, "tool_output.success"),
+        ),
+        (
+            ("success", json!(false)),
+            outcome("failed", None, "raw_result.success"),
+            false,
+            outcome("failed", None, "raw_result.success"),
+        ),
+        (
+            ("error", json!("boom")),
+            outcome("failed", None, "raw_result.error"),
+            false,
+            outcome("failed", None, "raw_result.error"),
+        ),
+        (
+            ("isError", json!(true)),
+            outcome("failed", None, "tool_output.isError"),
+            true,
+            outcome("failed", None, "tool_output.isError"),
+        ),
+        (
+            ("isError", json!(false)),
+            outcome("succeeded", None, "tool_output.isError"),
+            true,
+            unparsed_container(),
+        ),
+        (
+            ("exit_code", json!(1)),
+            outcome("failed", Some(1), "tool_output.exit_code"),
+            true,
+            outcome("failed", Some(1), "tool_output.exit_code"),
+        ),
+        (
+            ("exit_code", json!(0)),
+            outcome("succeeded", Some(0), "tool_output.exit_code"),
+            true,
+            unparsed_container(),
+        ),
+        (
+            ("status", json!("failed")),
+            outcome("failed", None, "tool_output.status"),
+            true,
+            outcome("failed", None, "tool_output.status"),
+        ),
+    ];
+    let depths = [
+        ("10,000 levels", arrays(10_000)),
+        ("10,001 levels", arrays(10_001)),
+        ("100,000 arrays", arrays(100_000)),
+    ];
+    let unparsed = unparsed_container();
+    let mut checks = 0;
+    let mut mismatches = Vec::new();
+    for ((key, value), python, parses_text, within_ceiling) in &flags {
+        for place in ["result", "content", "text block", "unwalked field"] {
+            for flag_first in [true, false] {
+                for (depth, text) in &depths {
+                    let want = if !parses_text || place == "unwalked field" {
+                        python
+                    } else if *depth == "10,000 levels" {
+                        within_ceiling
+                    } else {
+                        &unparsed
+                    };
+                    let result = flag_beside_text((key, value), place, text, flag_first);
+                    let got = replay_form(&classify_raw_tool_result(&result));
+                    checks += 1;
+                    if got != *want {
+                        let order = if flag_first { "first" } else { "last" };
+                        mismatches.push(format!(
+                            "{key} {value} in {place}, flag {order}, {depth}: got {} want {}",
+                            short(&got),
+                            short(want)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {checks} flag cells differ:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
 /// A Gobby call the provider reported successful is checked against its payload, and a
 /// payload of refused container text fails that check. Python parses the text, reads its
 /// success flag and keeps the provider's success.
