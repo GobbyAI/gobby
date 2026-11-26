@@ -17,7 +17,6 @@ use axum::http::StatusCode;
 use axum::http::{Request, Response};
 use gobby_core::route_family::{Credential, Gate, PeerRule};
 
-use super::admission::browser::class_b_candidate;
 use super::browser_testing::{self, Step};
 #[cfg(unix)]
 use super::health::{self, BackendState};
@@ -163,25 +162,17 @@ fn peer_admitted(rule: PeerRule, peer: IpAddr) -> bool {
 }
 
 /// Authenticates the request the first time it is called and returns it unchanged after.
-///
-/// A class B candidate skips bearer resolution: Python reads the class B cookie before it
-/// looks at Authorization, so only the identity headers are stripped, and Authorization
-/// reaches Python, or the native class B decision, unchanged.
 async fn authenticate_once(
     state: &FrontDoorState,
     mut request: Request<Body>,
     authenticated: &mut bool,
 ) -> Result<Request<Body>, Response<Body>> {
     if !*authenticated {
-        if class_b_candidate(request.headers(), request.uri().path()) {
-            auth::strip_authenticated(request.headers_mut());
-        } else {
-            state
-                .auth
-                .authenticate(request.headers_mut())
-                .await
-                .map_err(|response| *response)?;
-        }
+        state
+            .auth
+            .authenticate(&mut request)
+            .await
+            .map_err(|response| *response)?;
         *authenticated = true;
     }
     Ok(request)

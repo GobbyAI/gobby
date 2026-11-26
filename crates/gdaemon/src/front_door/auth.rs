@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use gobby_core::api_key_format;
 use gobby_core::family::IDENTITY_ENTRY_HEADERS;
 use gobby_core::postgres_pool::Pool;
+
+use super::admission::browser::class_b_candidate;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -123,8 +125,22 @@ impl AuthState {
         })
     }
 
-    pub async fn authenticate(&self, headers: &mut HeaderMap) -> Result<(), Box<Response<Body>>> {
+    /// Resolves the request's API key and stamps the identity and proof headers, after
+    /// removing any a client sent.
+    ///
+    /// A class B candidate skips bearer resolution: Python reads the class B cookie before
+    /// it looks at Authorization, so only the stamped headers are stripped, and
+    /// Authorization reaches Python, or the native class B decision, unchanged.
+    pub async fn authenticate<B>(
+        &self,
+        request: &mut Request<B>,
+    ) -> Result<(), Box<Response<Body>>> {
+        let candidate = class_b_candidate(request.headers(), request.uri().path());
+        let headers = request.headers_mut();
         strip_authenticated(headers);
+        if candidate {
+            return Ok(());
+        }
         let Some(authorization) = headers.get("authorization") else {
             return Ok(());
         };

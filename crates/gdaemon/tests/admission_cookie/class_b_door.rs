@@ -32,7 +32,7 @@ use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
 use gobby_daemon::front_door::admission::browser::{
-    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness, Clock,
 };
 use gobby_daemon::front_door::auth::{
     AuthState, KeyIdentity, KeyResolver, ResolveFuture, authenticated_headers,
@@ -810,6 +810,150 @@ async fn a_class_b_request_without_host_reads_the_connection_local_address() {
     assert_eq!(actual, ["native".to_owned(), AUTHORITY_REFUSED.to_owned()]);
     assert_eq!(table.hits(), 1);
     assert_eq!(forwarded(&seen), []);
+}
+
+/// A forged cookie, and an expired one minted by `registry` an hour and more before `NOW`
+/// on its movable clock, which is left at `NOW`.
+fn refused_cookies(clock: &Mutex<f64>, registry: &BrowserTestingRegistry) -> [String; 2] {
+    *clock.lock().expect("test clock") = NOW - 4_000.0;
+    let expired = registry.mint(USER, &claims());
+    *clock.lock().expect("test clock") = NOW;
+    [
+        format!("gobby_session={FORGED}"),
+        format!("gobby_session={expired}"),
+    ]
+}
+
+/// A native registry on a clock the test moves.
+fn movable_registry() -> (Arc<Mutex<f64>>, Arc<BrowserTestingRegistry>) {
+    let cell = Arc::new(Mutex::new(NOW));
+    let read = Arc::clone(&cell);
+    let clock: Clock = Arc::new(move || *read.lock().expect("test clock"));
+    (cell, Arc::new(BrowserTestingRegistry::with_clock(clock)))
+}
+
+/// Under the native owner a failing class B candidate is refused natively even where its
+/// family, or the absence of one, would proxy the request: on a protected path no route
+/// table entry matches, and on a Proxy entry. Under the Python owner both reach Python
+/// unchanged.
+#[tokio::test]
+async fn a_failing_class_b_candidate_on_a_proxied_path_is_refused_only_under_the_native_owner() {
+    let proxy_entry = TableFamily::leak(
+        "class_b_proxy_table",
+        &["/api/class-b-proxy"],
+        "/api/class-b-proxy/item",
+        RouteBackend::Proxy,
+    );
+    let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [proxy_entry];
+    let (clock, registry) = movable_registry();
+    let liveness = Arc::new(Liveness::new(true));
+    let cookies = refused_cookies(&clock, &registry);
+    let paths = ["/api/class-b-unmatched/item", "/api/class-b-proxy/item"];
+
+    let (python_backend, python_seen) = recording_backend().await;
+    let python = door(python_backend, None, &families);
+    let (native_backend, native_seen) = recording_backend().await;
+    let native = native_door(native_backend, None, &families, &registry, &liveness);
+
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    let mut expected_python = Vec::new();
+    for (label, cookie) in ["forged", "expired"].into_iter().zip(&cookies) {
+        for path in paths {
+            let pairs = [HOST, ("cookie", cookie.as_str())];
+            let python_label = format!("python: GET {path} [{label}]");
+            actual.push((
+                python_label.clone(),
+                outcome(&python, request(Method::GET, path, &pairs)).await,
+            ));
+            expected.push((python_label, "backend".to_owned()));
+            expected_python.push(Forwarded {
+                path: path.to_owned(),
+                cookie: Some(cookie.clone()),
+                authorization: None,
+                identity: Vec::new(),
+            });
+            let native_label = format!("native: GET {path} [{label}]");
+            actual.push((
+                native_label.clone(),
+                outcome(&native, request(Method::GET, path, &pairs)).await,
+            ));
+            expected.push((native_label, SESSION_INVALID.to_owned()));
+        }
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(proxy_entry.hits(), 0);
+    assert_eq!(forwarded(&python_seen), expected_python);
+    assert_eq!(forwarded(&native_seen), []);
+}
+
+/// Bearer resolution itself skips a class B candidate, so every caller of
+/// `AuthState::authenticate` gets Python's cookie-first order: only the identity and proof
+/// headers are stripped, and a malformed Authorization is left for the class B decision.
+/// A request that is not a candidate, including one under `/api/internal/`, is refused.
+#[tokio::test]
+async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_decision() {
+    let auth = AuthState::new(
+        "boot-secret".into(),
+        Some(Arc::new(NoKey)),
+        Default::default(),
+    )
+    .expect("auth state");
+    let spoofed: Vec<(&'static str, &str)> = authenticated_headers()
+        .map(|name| (name, "spoofed"))
+        .collect();
+    let mut actual = Vec::new();
+    for (path, cookie) in [
+        ("/api/class-b-table/item", CLASS_B_COOKIE),
+        ("/api/internal/class-b", CLASS_B_COOKIE),
+        ("/api/class-b-table/item", "theme=dark"),
+    ] {
+        let mut pairs = vec![("authorization", MALFORMED), ("cookie", cookie)];
+        pairs.extend(spoofed.iter().copied());
+        let mut candidate = request(Method::GET, path, &pairs);
+        let answer = match auth.authenticate(&mut candidate).await {
+            Ok(()) => "ok".to_owned(),
+            Err(response) => response.status().as_u16().to_string(),
+        };
+        let identity: Vec<&str> = authenticated_headers()
+            .filter(|name| candidate.headers().contains_key(*name))
+            .collect();
+        let authorization = candidate
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        actual.push((
+            format!("{path} [{cookie}]"),
+            answer,
+            identity,
+            authorization,
+        ));
+    }
+    let malformed = Some(MALFORMED.to_owned());
+    assert_eq!(
+        actual,
+        [
+            (
+                format!("/api/class-b-table/item [{CLASS_B_COOKIE}]"),
+                "ok".to_owned(),
+                Vec::<&str>::new(),
+                malformed.clone(),
+            ),
+            (
+                format!("/api/internal/class-b [{CLASS_B_COOKIE}]"),
+                "401".to_owned(),
+                Vec::new(),
+                malformed.clone(),
+            ),
+            (
+                "/api/class-b-table/item [theme=dark]".to_owned(),
+                "401".to_owned(),
+                Vec::new(),
+                malformed,
+            ),
+        ]
+    );
 }
 
 /// A browser WebSocket upgrade from a loopback peer and Host, keyed with RFC 6455's

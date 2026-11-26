@@ -145,22 +145,25 @@ impl RouteTable {
 
     /// Serve one non-upgrade request.
     pub async fn dispatch(&self, state: &FrontDoorState, request: Request) -> Response<Body> {
-        let Some(entry) = self.lookup(request.uri().path()) else {
-            return proxy::forward(state, request).await;
-        };
+        let entry = self.lookup(request.uri().path());
         // A preflight the front door did not answer itself is Python's to answer, never
-        // the native router's. The door forwards those before dispatch, and this keeps
-        // the rule for any other caller of `dispatch`.
-        if entry.backend == RouteBackend::Proxy
-            || (entry.backend == RouteBackend::Native
-                && cors::is_preflight(request.method(), request.headers()))
+        // the native router's or the class B decision's. The door forwards those before
+        // dispatch, and this keeps the rule for any other caller of `dispatch`.
+        if entry.is_none_or(|entry| entry.backend != RouteBackend::Compare)
+            && cors::is_preflight(request.method(), request.headers())
         {
             return proxy::forward(state, request).await;
         }
+        // The class B step runs before any forward, so under the native owner a failing
+        // candidate is refused even where no entry, or a Proxy entry, would proxy it.
+        // Under the Python owner the step declines every candidate, which is forwarded.
         let request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
             Step::Decline(request) => return proxy::forward(state, request).await,
             Step::Answer(response) => return response,
+        };
+        let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
+            return proxy::forward(state, request).await;
         };
         // A request the family does not claim reaches the proxy unchanged.
         let (parts, body) = request.into_parts();

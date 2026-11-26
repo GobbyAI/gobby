@@ -1,5 +1,5 @@
-//! The class B step at the front door's native serving points: route-table dispatch for a
-//! Native or Compare entry, and every claim phase.
+//! The class B step at the front door's serving points: route-table dispatch for every
+//! request that is not a forwarded preflight, whatever its entry, and every claim phase.
 //!
 //! A request whose last `gobby_session` value is a `browser-testing.` cookie, outside
 //! `/api/internal/`, is declined while Python owns class B, so Python decides it. Under the
