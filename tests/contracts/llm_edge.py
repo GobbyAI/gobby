@@ -6,10 +6,11 @@ input text gets ``embedding_for_text(text, dim)``, a unit vector derived from th
 answered in input order with ``index`` 0..n-1. Completions are scripted per case: a route names a
 ``marker`` that the request's system message must contain and an ordered list of ``pages``; each
 matching request consumes the next page and answers it as the JSON text of
-``choices[0].message.content``. The first route whose marker matches serves the request. A
-request no route matches and a route whose pages are used up are refused with HTTP 404, and a
-body that is not a JSON request with HTTP 400, so an unscripted model call fails visibly instead
-of being answered with invented output.
+``choices[0].message.content``; the rest of that reply message, its role included, is the wire
+data in ``llm_edge_reply.json`` beside this module. The first route whose marker matches serves
+the request. A request no route matches and a route whose pages are used up are refused with
+HTTP 404, and a body that is not a JSON request with HTTP 400, so an unscripted model call fails
+visibly instead of being answered with invented output.
 
 Every request is logged in arrival order as one hit: method, path, the matched ``route`` (None
 when unmatched), the consumed ``page`` index (None for embeddings and refused requests), the HTTP
@@ -35,6 +36,7 @@ from typing import Any
 EMBEDDINGS_PATH = "/v1/embeddings"
 COMPLETIONS_PATH = "/v1/chat/completions"
 SCRIPTS_DIR = Path(__file__).resolve().parent / "llm_edge"
+REPLY_MESSAGE_PATH = Path(__file__).resolve().parent / "llm_edge_reply.json"
 LOOPBACK_HOST = "127.0.0.1"
 EMBEDDINGS_ROUTE = "embeddings"
 _ROUTE_KEYS = frozenset({"route", "marker", "pages"})
@@ -160,6 +162,7 @@ class LlmEdge:
 
     def __init__(self, *, dim: int, completions: Sequence[Mapping[str, Any]] = ()) -> None:
         self._dim = dim
+        self._reply_message: dict[str, Any] = json.loads(REPLY_MESSAGE_PATH.read_text())
         self._lock = threading.Lock()
         self._completions = _checked_routes({"completions": list(completions)}, "edge routes")
         self._cursors = [0] * len(self._completions)
@@ -286,7 +289,7 @@ class LlmEdge:
                 return _refusal(404, f"route {route['route']} has no page left")
             self._cursors[position] = page + 1
             hit["page"] = page
-            message = {"role": "assistant", "content": json.dumps(route["pages"][page])}
+            message = {**self._reply_message, "content": json.dumps(route["pages"][page])}
             return 200, {
                 "id": f"corpus-{route['route']}-{page}",
                 "object": "chat.completion",
