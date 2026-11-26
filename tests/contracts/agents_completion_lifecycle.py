@@ -179,12 +179,15 @@ def _cleanup_handler(world: World, runs: LocalAgentRunManager) -> AgentCleanupHa
 async def _stale(world: World, case_input: Mapping[str, Any]) -> list[str]:
     runs = LocalAgentRunManager(world.db)
     handler = _cleanup_handler(world, runs)
+    # A case without a long pending timeout leaves the sweep's own default in force.
+    long_timeout = case_input.get("pending_long_timeout_minutes")
+    overrides = {} if long_timeout is None else {"pending_long_timeout_minutes": int(long_timeout)}
     with _reaper_logged(world.calls):
         return await handler.run_acknowledged_stale_sweeps(
             machine_id=LOCAL_MACHINE_ID,
             running_timeout_minutes=case_input.get("running_timeout_minutes"),
             pending_timeout_minutes=case_input.get("pending_timeout_minutes"),
-            pending_long_timeout_minutes=int(case_input.get("pending_long_timeout_minutes", 1440)),
+            **overrides,
         )
 
 

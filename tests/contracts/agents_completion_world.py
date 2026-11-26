@@ -321,7 +321,13 @@ def _seed_run(world: World, spec: Mapping[str, Any]) -> None:
 
 
 def _seed_stored_terminal(world: World, state: str) -> None:
-    """A terminal row bound to the run in ``state`` (``pending``, ``live`` or ``exited``)."""
+    """A terminal row bound to the run in ``state`` (``pending``, ``live`` or ``exited``).
+
+    The row is created pending and promoted live; an exited row is then set by SQL, so
+    seeding passes no terminal state-machine edge a case could break.
+    """
+    if state not in {"pending", "live", "exited"}:
+        raise ValueError(f"unknown stored terminal state {state!r}")
     context = world.context
     seeded = context.seeded
     terminals = TerminalManager(context.db)
@@ -342,7 +348,7 @@ def _seed_stored_terminal(world: World, state: str) -> None:
             host_epoch=FakeRuntime().host_epoch,
         )
     if state == "exited":
-        terminals.transition_for_test(TERMINAL_ID, "live", "exited")
+        context.db.execute("UPDATE terminals SET state = 'exited' WHERE id = %s", (TERMINAL_ID,))
     context.db.execute(
         "UPDATE agent_runs SET terminal_id = %s WHERE id = %s", (TERMINAL_ID, RUN_ID)
     )

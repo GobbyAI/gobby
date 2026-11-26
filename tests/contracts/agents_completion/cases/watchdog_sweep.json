@@ -275,6 +275,180 @@
       }
     },
     {
+      "id": "sweep-skips-a-run-with-a-pending-terminal",
+      "kind": "watchdog_sweep",
+      "provenance": "synthetic",
+      "description": "A running run idle two hours but bound to a terminal still pending launch is left running.",
+      "input": {
+        "stored_run": {
+          "status": "running",
+          "age_minutes": 120,
+          "terminal": "pending"
+        },
+        "op": "stale",
+        "running_timeout_minutes": 30
+      },
+      "expect": {
+        "result": [],
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "pending",
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "sweep-times-out-a-run-whose-terminal-exited",
+      "kind": "watchdog_sweep",
+      "provenance": "synthetic",
+      "description": "A running run idle two hours whose terminal has exited no longer counts as attached and times out past the default timeout.",
+      "input": {
+        "stored_run": {
+          "status": "running",
+          "age_minutes": 120,
+          "terminal": "exited"
+        },
+        "op": "stale",
+        "running_timeout_minutes": 30
+      },
+      "expect": {
+        "result": [
+          "@run@"
+        ],
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "timeout",
+                "run_id": "@run@",
+                "error": "Exceeded default timeout (30m)"
+              },
+              "message": "Agent @run@ timeout",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "sandbox",
+            "method": "reap_terminal_sandbox_run",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "sandbox",
+            "method": "reap_srt_runner_process_tree",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "sandbox",
+            "method": "reap_sandbox_run_roots",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "timeout",
+              "agent_name": "synthetic-agent",
+              "error": "Exceeded default timeout (30m)",
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "exited",
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
       "id": "sweep-skips-a-provisional-resume-successor",
       "kind": "watchdog_sweep",
       "provenance": "synthetic",

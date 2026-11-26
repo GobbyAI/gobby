@@ -111,6 +111,12 @@ LIFECYCLE_CASES: dict[str, Required] = {
     "sweep-skips-a-run-with-a-live-terminal": Required(
         "watchdog_sweep", (_CLEANUP, "older_than_now_expr")
     ),
+    "sweep-skips-a-run-with-a-pending-terminal": Required(
+        "watchdog_sweep", (_CLEANUP, "older_than_now_expr")
+    ),
+    "sweep-times-out-a-run-whose-terminal-exited": Required(
+        "watchdog_sweep", (_CLEANUP, "older_than_now_expr")
+    ),
     "sweep-skips-a-provisional-resume-successor": Required(
         "watchdog_sweep", (_CLEANUP, "json_text_expr")
     ),
@@ -177,6 +183,7 @@ REFUSED_TRANSITIONS: dict[str, str] = {
 SWEPT_ERRORS: dict[str, str] = {
     "sweep-times-out-a-run-past-its-own-timeout": r"Exceeded timeout \(\d+s\)",
     "sweep-times-out-a-run-past-the-default-timeout": r"Exceeded default timeout \(30m\)",
+    "sweep-times-out-a-run-whose-terminal-exited": r"Exceeded default timeout \(30m\)",
     "sweep-fails-a-pending-run-that-never-started": r"Pending run never started",
     "sweep-fails-a-terminal-initialized-pending-run": (
         r"Pending terminal-initialized run never started"
@@ -186,6 +193,7 @@ SWEPT_ERRORS: dict[str, str] = {
 
 SKIPPED_RUNS = (
     "sweep-skips-a-run-with-a-live-terminal",
+    "sweep-skips-a-run-with-a-pending-terminal",
     "sweep-skips-a-provisional-resume-successor",
 )
 """Stale-run sweeps that leave their one running run alone."""
