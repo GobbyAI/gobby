@@ -41,7 +41,9 @@ TERMINAL_TABLE = "terminals"
 # Every table whose name starts with this prefix belongs to terminal composition.
 TERMINAL_TABLE_PREFIX = "terminal"
 REACH_TABLES = (RUN_TABLE, TERMINAL_TABLE)
-_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+PREFLIGHT_CALLER = "cors_preflight"
+PREFLIGHT_METHOD = "OPTIONS"
+_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", PREFLIGHT_METHOD})
 _VARIABLE = re.compile(r"\{[^{}/]+\}")
 
 # Each sessions debt entry (its waiver id, hyphenated) on the row its case is sent to; the
@@ -319,6 +321,29 @@ def test_stop_signal_cases_record_the_signal_row() -> None:
     assert not bare, f"signaled stop cases that record no stop signal row: {bare}"
 
 
+def _preflight_mismatch(case: Mapping[str, Any], cell: Cell) -> list[str]:
+    """How a preflight cell's case misses its row: the OPTIONS key and the asked method.
+
+    The preflights of one route share its ``HTTP OPTIONS <route>`` ledger key, so only the
+    request's ``Access-Control-Request-Method`` tells the row's method apart.
+    """
+    wrong: list[str] = []
+    if _case_shape(case) != _shape(PREFLIGHT_METHOD, cell.route):
+        wrong.append(f"{cell.case_name} is not keyed as the row's preflight")
+    request = case.get("request")
+    request = request if isinstance(request, Mapping) else {}
+    if request.get("method") != PREFLIGHT_METHOD:
+        wrong.append(f"{cell.case_name} sends {request.get('method')!r}, not a preflight")
+    headers = request.get("headers")
+    asked = {
+        str(name).lower(): value
+        for name, value in (headers.items() if isinstance(headers, Mapping) else ())
+    }.get("access-control-request-method")
+    if asked != cell.method:
+        wrong.append(f"{cell.case_name} asks for {asked!r}, not the row's {cell.method}")
+    return wrong
+
+
 def test_every_sessions_admission_cell_recorded() -> None:
     by_name = {str(case["name"]): case for case in _cases()}
     exempt = _exempt_names()
@@ -330,7 +355,9 @@ def test_every_sessions_admission_cell_recorded() -> None:
             if cell.case_name not in exempt:
                 missing.append(cell.case_name)
             continue
-        if _case_shape(case) != _shape(cell.method, cell.route):
+        if cell.caller == PREFLIGHT_CALLER:
+            missing.extend(_preflight_mismatch(case, cell))
+        elif _case_shape(case) != _shape(cell.method, cell.route):
             missing.append(f"{cell.case_name} is sent to another row")
     assert not missing, f"{len(missing)} of {len(cells)} sessions admission cells: {missing}"
 

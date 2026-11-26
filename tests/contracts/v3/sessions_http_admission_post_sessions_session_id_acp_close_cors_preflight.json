@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_id_acp_close_cors_preflight",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:75e0c9e2ddd11880bbe1e54958e734879c36dce6"
+  ],
+  "ledger_key": "HTTP OPTIONS /api/sessions/{session_id}/acp/close",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/sessions/f0680db9-27ef-5ec0-a810-812caf00f04e/acp/close",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST",
+      "X-Gobby-Project-Id": "0137461a-23e6-5994-908b-3d90aa8211ce"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY",
+      "access-control-allow-origin": "http://localhost:5173",
+      "access-control-max-age": "600"
+    },
+    "body": "OK"
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

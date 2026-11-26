@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_transcript_cors_preflight",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:75e0c9e2ddd11880bbe1e54958e734879c36dce6"
+  ],
+  "ledger_key": "HTTP OPTIONS /api/sessions/{session_id}/transcript",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/sessions/e11b634c-cd1b-5470-8282-da95b12d58ab/transcript",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "GET",
+      "X-Gobby-Project-Id": "e32009c7-d3ae-5e5d-b514-dbd811cc6be1"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY",
+      "access-control-allow-origin": "http://localhost:5173",
+      "access-control-max-age": "600"
+    },
+    "body": "OK"
+  },
+  "cors_headers": true,
+  "mask": []
+}
