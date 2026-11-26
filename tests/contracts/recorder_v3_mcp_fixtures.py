@@ -199,15 +199,18 @@ def _map_texts(value: Any, change: Any) -> Any:
     return value
 
 
-def expand(case: Any, *, run_root: Path) -> Any:
+def expand(case: Any, *, daemon: Any) -> Any:
     """A copy of ``case`` with every fixture URL token replaced by the run's URL.
 
-    A case with no token is returned as it is; a token naming a fixture the run did not start
-    is refused, so a case never sends the token itself.
+    The run root is the parent of the ``daemon``'s home, read only when the case holds a token,
+    so a send with no daemon and no token is left alone. A token naming a fixture the run did
+    not start is refused, so a case never sends the token itself.
     """
     if not TOKEN.search(json.dumps(case)):
         return case
-    urls = fixture_urls(run_root)
+    if daemon is None:
+        raise McpFixturesError("a fixture URL token needs the run's daemon to resolve it")
+    urls = fixture_urls(Path(daemon.home).parent)
 
     def replace(hit: re.Match[str]) -> str:
         url = urls.get(hit[1])

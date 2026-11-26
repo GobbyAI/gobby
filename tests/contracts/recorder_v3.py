@@ -702,7 +702,7 @@ def _send(
     from tests.contracts.recorder_v3_case import case_headers
     from tests.contracts.recorder_v3_mcp_fixtures import bound_cli_session, caller_project, expand
 
-    case = expand(pilot_large_body.expand(case), run_root=Path(daemon.home).parent)
+    case = expand(pilot_large_body.expand(case), daemon=daemon)
 
     def credential() -> dict[str, str]:
         return case_headers(
