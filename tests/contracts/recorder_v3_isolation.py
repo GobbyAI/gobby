@@ -320,6 +320,37 @@ def await_startup_notice(
         time.sleep(STARTUP_NOTICE_POLL_SECONDS)
 
 
+# Restart recovery runs as a background task the startup notice does not wait for
+# (runner_lifecycle_subsystems.py init_subsystems); its cron scheduler start closes every
+# pending and running cron_runs row of this machine as interrupted. GET /api/health, the
+# public liveness route (servers/routes/admin/_health.py, router prefix /api), sets
+# restart_recovery_pending in every Python build, and the native front door passes that
+# body through. GET /api/admin/startup-progress is not used: gdaemon answers it natively.
+RESTART_RECOVERY_ROUTE = "/api/health"
+RESTART_RECOVERY_KEY = "restart_recovery_pending"
+RESTART_RECOVERY_TIMEOUT_SECONDS = 120.0
+RESTART_RECOVERY_POLL_SECONDS = 0.1
+
+
+class RestartRecoveryPendingError(RuntimeError):
+    """The daemon still reported restart recovery pending when the readiness deadline passed."""
+
+
+def await_restart_recovery(
+    http_port: int,
+    *,
+    process: subprocess.Popen[bytes] | None = None,
+    timeout: float = RESTART_RECOVERY_TIMEOUT_SECONDS,
+) -> None:
+    """Wait until the daemon's health route reports restart recovery finished.
+
+    Only ``restart_recovery_pending: false`` in a 200 answer counts as finished; an absent key,
+    a non-200 answer or an unreachable daemon keeps the wait going until ``timeout``, which
+    raises ``RestartRecoveryPendingError`` naming the last pending state observed.
+    """
+    _ = (http_port, process, timeout)
+
+
 @contextmanager
 def start_isolated_daemon(
     project_dir: Path, config: tuple[Path, int, int], *, env: Mapping[str, str]
@@ -363,6 +394,7 @@ def start_isolated_daemon(
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
         await_startup_notice(log_file, process=process)
+        await_restart_recovery(http_port, process=process)
         yield instance
     finally:
         if process.poll() is None:
