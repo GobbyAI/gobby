@@ -14,6 +14,10 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from tests.contracts.catalog.harness_startup import (
+    HARNESS_STARTUP_KEYS,
+    harness_startup_problem,
+)
 from tests.contracts.http_corpus import (
     BACKEND_VALUES,
     CORPUS_DIR,
@@ -69,6 +73,9 @@ STARTUP_KEYS = frozenset(
         "git_histories",
         "sql",
         "keep_cors_origins",
+        # The catalog harness keys (stubs, loopback fakes): the recorder daemon applies them
+        # itself, before the start, and they never reach the startup applier.
+        *HARNESS_STARTUP_KEYS,
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.
@@ -711,6 +718,9 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     unknown = sorted(set(entry) - STARTUP_KEYS)
     if unknown:
         raise CorpusError(f"{label}: startup {family!r} has unknown key {unknown[0]!r}")
+    harness = harness_startup_problem(entry)
+    if harness is not None:
+        raise CorpusError(f"{label}: startup {family!r}: {harness}")
     config = entry.get("config", {})
     if not isinstance(config, dict) or not all(
         isinstance(key, str) and isinstance(value, str | int | float | bool)
