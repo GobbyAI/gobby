@@ -283,7 +283,7 @@ impl BackendChild {
                 if cfg!(target_os = "macos")
                     && error.raw_os_error() == Some(libc::EPERM)
                     && (self.child.try_wait()?.is_some() || leader_has_exited(group))
-                    && !group_has_live_member(group) =>
+                    && group_is_complete(group) =>
             {
                 Ok(false)
             }
@@ -346,29 +346,43 @@ pub(super) fn leader_has_exited(pid: i32) -> bool {
     read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Whether process group `group` still has a member that is not a zombie. Darwin's group kill
-/// reports EPERM both for an all-zombie group and for a live member that refuses the signal, so
-/// only this listing tells them apart. An unreadable or full listing counts as a live member.
+/// Whether process group `group` holds no live member. Darwin's group kill reports EPERM both
+/// for an all-zombie group and for a live member that refuses the signal, so only this listing
+/// tells them apart.
 #[cfg(target_os = "macos")]
-pub(super) fn group_has_live_member(group: i32) -> bool {
+pub(super) fn group_is_complete(group: i32) -> bool {
+    group_is_complete_from(group, || list_group(group), member_is_live)
+}
+
+/// The completion rule over an injected group `list` and member liveness probe `is_live`.
+#[cfg(target_os = "macos")]
+pub(super) fn group_is_complete_from(
+    _leader: i32,
+    mut list: impl FnMut() -> Option<Vec<libc::pid_t>>,
+    is_live: impl Fn(libc::pid_t) -> bool,
+) -> bool {
+    list().is_some_and(|members| !members.iter().any(|&member| is_live(member)))
+}
+
+/// The positive PIDs `proc_listpgrppids` lists for `group`, or `None` when the call fails or
+/// fills every slot. libproc returns the member count, not a byte count.
+#[cfg(target_os = "macos")]
+fn list_group(group: i32) -> Option<Vec<libc::pid_t>> {
     const SLOTS: usize = 256;
     let mut members = [0 as libc::pid_t; SLOTS];
-    let Ok(size) = libc::c_int::try_from(std::mem::size_of_val(&members)) else {
-        return true;
-    };
+    let size = libc::c_int::try_from(std::mem::size_of_val(&members)).ok()?;
     // SAFETY: the buffer is writable for `size` bytes and lives through the call.
     let read = unsafe { libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), size) };
-    let Ok(read) = usize::try_from(read) else {
-        return true;
-    };
-    // libproc returns the member count; unfilled slots stay zero and are skipped below.
-    let listed = read;
-    if listed >= SLOTS {
-        return true;
-    }
-    members[..listed]
-        .iter()
-        .any(|&member| member > 0 && member_is_live(member))
+    let listed = usize::try_from(read)
+        .ok()
+        .filter(|&listed| listed < SLOTS)?;
+    Some(
+        members[..listed]
+            .iter()
+            .copied()
+            .filter(|&member| member > 0)
+            .collect(),
+    )
 }
 
 /// Whether `pid` is a process other than a zombie. A zombie reads ESRCH or reports SZOMB; any
@@ -389,8 +403,8 @@ fn member_is_live(pid: i32) -> bool {
 
 /// Only Darwin's EPERM branch asks; elsewhere a group is never taken for complete.
 #[cfg(not(target_os = "macos"))]
-fn group_has_live_member(_group: i32) -> bool {
-    true
+fn group_is_complete(_group: i32) -> bool {
+    false
 }
 
 /// Whether `pid` has exited, read with `WNOWAIT` so the zombie stays unreaped and its PID

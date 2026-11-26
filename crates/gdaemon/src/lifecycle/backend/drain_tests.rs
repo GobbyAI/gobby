@@ -289,7 +289,7 @@ async fn exited_leader_group_with_live_descendant_is_not_complete() -> anyhow::R
         anyhow::ensure!(Instant::now() < end, "the leader never exited");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let live_while_descendant_runs = child::group_has_live_member(group);
+    let live_while_descendant_runs = !child::group_is_complete(group);
     // SAFETY: the descendant is the test's own child process, still in the owned group.
     unsafe { libc::kill(descendant, libc::SIGKILL) };
     let descendant_gone = gone_within(descendant, Duration::from_secs(2)).await;
@@ -299,8 +299,111 @@ async fn exited_leader_group_with_live_descendant_is_not_complete() -> anyhow::R
     );
     assert!(descendant_gone, "the descendant is killed");
     assert!(
-        !child::group_has_live_member(group),
+        child::group_is_complete(group),
         "a group whose only member is the zombie leader is complete"
     );
     Ok(())
+}
+
+/// Waits until the owned group's leader has exited, without reaping it.
+#[cfg(target_os = "macos")]
+async fn leader_exit(group: i32) -> anyhow::Result<()> {
+    let end = Instant::now() + Duration::from_secs(2);
+    while !child::leader_has_exited(group) {
+        anyhow::ensure!(Instant::now() < end, "the leader never exited");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// Classifying Darwin's EPERM on a zombie-leader group must not reap the leader, and a group
+/// taken for complete is no longer owned, so nothing signals its ID after the reap.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn completed_group_signal_leaves_leader_unreaped_and_drops_the_group() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut backend = spawn_shell(home.path(), "exit 0").await?;
+    let group = backend.group.context("the child owns its group")?;
+    leader_exit(group).await?;
+    // Give waitpid time to report the exit, so a reaping classification would reap it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let signalled = backend.signal_owned_group(libc::SIGKILL);
+    assert!(
+        matches!(signalled, Ok(false)),
+        "an all-zombie group reads as complete: {signalled:?}"
+    );
+    assert!(
+        backend.child.id().is_some(),
+        "the classification leaves the leader unreaped"
+    );
+    assert_eq!(backend.group, None, "a completed group is no longer owned");
+    Ok(())
+}
+
+/// A group ID with no member left lists nothing, which proves nothing about the group.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn memberless_group_is_not_complete() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut backend = spawn_shell(home.path(), "exit 0").await?;
+    let group = backend.group.context("the child owns its group")?;
+    timeout(DRAIN_CAP, backend.child.wait()).await??;
+    assert!(
+        !child::group_is_complete(group),
+        "an empty listing cannot be told from a failed one"
+    );
+    Ok(())
+}
+
+/// Listings handed to `group_is_complete_from` in call order; `None` is an unreadable listing.
+#[cfg(target_os = "macos")]
+fn listings(listings: Vec<Option<Vec<libc::pid_t>>>) -> impl FnMut() -> Option<Vec<libc::pid_t>> {
+    let mut listings = listings.into_iter();
+    move || listings.next().flatten()
+}
+
+#[cfg(target_os = "macos")]
+const LEADER: libc::pid_t = 4_000;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn zombie_leader_alone_is_complete() {
+    let list = listings(vec![Some(vec![LEADER]), Some(vec![LEADER])]);
+    assert!(child::group_is_complete_from(LEADER, list, |_| false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn listing_without_the_leader_is_not_complete() {
+    let list = listings(vec![Some(vec![]), Some(vec![])]);
+    assert!(
+        !child::group_is_complete_from(LEADER, list, |_| false),
+        "the unreaped leader is always listed, so its absence means the listing failed"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn member_joining_after_the_first_listing_is_not_complete() {
+    let list = listings(vec![Some(vec![LEADER]), Some(vec![LEADER, LEADER + 1])]);
+    assert!(
+        !child::group_is_complete_from(LEADER, list, |_| false),
+        "a member absent from the checked listing may be live"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_member_or_unreadable_listing_is_not_complete() {
+    let live = listings(vec![Some(vec![LEADER, LEADER + 1]), Some(vec![LEADER])]);
+    assert!(!child::group_is_complete_from(LEADER, live, |pid| pid != LEADER));
+    let unreadable = listings(vec![None]);
+    assert!(!child::group_is_complete_from(LEADER, unreadable, |_| {
+        false
+    }));
+    let unreadable_second = listings(vec![Some(vec![LEADER]), None]);
+    assert!(
+        !child::group_is_complete_from(LEADER, unreadable_second, |_| false),
+        "the confirming listing must be readable too"
+    );
 }
