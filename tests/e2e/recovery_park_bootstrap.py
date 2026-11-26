@@ -1,4 +1,4 @@
-"""Park or raise one recovery step of the genuine runner (plan 3.8, "Park bootstrap").
+"""Park or raise one recovery step of the genuine runner.
 
 The full-daemon harness runs this script in the backend argv in place of
 ``readiness_bootstrap.py``, which it then runs unchanged. At process entry it writes

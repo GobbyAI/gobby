@@ -1,4 +1,4 @@
-"""Seeds and snapshots for the recovery crash-point corpus (plan 3.8).
+"""Seeds and snapshots for the recovery crash-point corpus.
 
 ``seed`` writes one case's rows, inbox envelopes and processing markers into an isolated run
 database and temporary home, writes ``<home>/recovery-park.json``, and for the Rust leg routes

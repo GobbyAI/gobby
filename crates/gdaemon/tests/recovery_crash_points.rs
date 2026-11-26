@@ -1,4 +1,4 @@
-//! The recovery crash-point corpus (`tests/contracts/recovery_crash_points.json`, plan 3.8):
+//! The recovery crash-point corpus (`tests/contracts/recovery_crash_points.json`):
 //! each case seeds a temporary home and run database, starts the full daemon with the park
 //! bootstrap, parks, raises or kills at one recovery slot, relaunches after a kill, waits for the
 //! end of the order, and snapshots the seeded tables, the inbox and the startup-progress row.
@@ -45,15 +45,15 @@ const POLL: Duration = Duration::from_millis(100);
 /// The slots whose outcome the later slots consume.
 const BARRIER_SLOTS: [&str; 2] = ["hook_inbox_drain", "hook_barrier_classification"];
 const READY_SLOT: &str = "recovery_ready";
-/// Each need's owner (F-7, F-5).
+/// Each need and the later port chunk that owns it.
 const NEED_OWNERS: [(&str, &str); 4] = [
     ("hook_route", "R5"),
     ("hook_manager", "R5"),
     ("terminal_host", "R5"),
     ("periodic", "R4"),
 ];
-/// The sweepable stale pending run of "Barrier raise seeds": the monitor's 60-minute pending
-/// timeout has passed for a run created two hours before seeding.
+/// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
+/// pending timeout has passed for a run created two hours before seeding.
 const SWEEPABLE_AGE_MINUTES: u64 = 120;
 const SYNTHETIC_AGENT: &str = "r3-probe-agent";
 const RESUME_KEYS: [&str; 2] = ["reconciliation_pending", "daemon_stop_resume_phase"];
@@ -268,8 +268,9 @@ struct Run {
     failures: Vec<String>,
 }
 
-/// The case flow of plan 3.8, steps 1-6. An `Err` is a failure that ends the case before its
-/// snapshot. `replaced` is the Rust-only `expect.replaced`.
+/// One case end to end: seed, start, park, raise or kill, relaunch after a kill, wait for the
+/// order, snapshot. An `Err` is a failure that ends the case before its snapshot. `replaced` is
+/// the Rust-only `expect.replaced`.
 fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, String> {
     let seeded = Arc::new(Mutex::new(Seeded::default()));
     let mut builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
@@ -618,7 +619,7 @@ fn every_filled_slot_has_empty_needs_kill_cases() {
     }
 }
 
-/// The drain and the classification each have a Rust-only case that raises there (B1).
+/// The drain and the classification each have a Rust-only case that raises there.
 #[test]
 fn every_consuming_slot_has_a_rust_only_raise_case() {
     let cases = cases();
@@ -644,8 +645,7 @@ fn sweepable(run: &Value) -> bool {
 }
 
 /// Every Rust-only case that raises in the drain or the classification, except a `once` case,
-/// seeds a run the normal monitor's startup cleanup would sweep and asserts its table unchanged
-/// (F1).
+/// seeds a run the normal monitor's startup cleanup would sweep and asserts its table unchanged.
 #[test]
 fn every_barrier_raise_case_seeds_a_sweepable_pending_run() {
     let cases = cases();
@@ -671,7 +671,7 @@ fn every_barrier_raise_case_seeds_a_sweepable_pending_run() {
 }
 
 /// Every Rust-only case whose barrier is incomplete expects the worker replaced, and every other
-/// Rust-only case expects it kept (K1).
+/// Rust-only case expects it kept.
 #[test]
 fn every_barrier_incomplete_case_expects_a_replacement() {
     for case in cases().iter().filter(|case| rust_only(case)) {
@@ -713,8 +713,8 @@ fn seeded_envelopes_follow_the_horizon_rule() {
     }
 }
 
-/// Every need is one whose owner is named: R5's hook route, hook manager and terminal host, and
-/// R4's periodic drain.
+/// Every need is one whose owner `NEED_OWNERS` names: the hook route, the hook manager, the
+/// terminal host and the periodic drain.
 #[test]
 fn every_need_names_its_owner() {
     for case in cases() {
