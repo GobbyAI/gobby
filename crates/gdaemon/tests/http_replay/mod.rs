@@ -14,6 +14,8 @@
 mod adapters;
 mod backend;
 #[cfg(test)]
+mod cli_files_tests;
+#[cfg(test)]
 mod cli_key_tests;
 mod cli_observe;
 #[cfg(test)]

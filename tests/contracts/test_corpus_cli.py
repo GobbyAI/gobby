@@ -299,3 +299,92 @@ def test_only_a_cli_case_may_declare_an_external_argv_side_effect(tmp_path: Path
     assert isinstance(refusal, str) and "external_argv" in refusal and "cli" in refusal, (
         f"an http case with an external_argv side effect is not refused as non-cli: {refusal}"
     )
+
+
+def _cli_files(match: Any) -> dict[str, Any]:
+    return {"channel": "cli_files_write", "match": match}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("root", ["home", "cwd"])
+def test_a_cli_case_loads_with_a_cli_files_write_side_effect(tmp_path: Path, root: str) -> None:
+    case = _with_side_effect(
+        _cli("CLI gobby service install", ["service", "install"]),
+        _cli_files({"root": root, "glob": "Library/LaunchAgents/*.plist"}),
+    )
+    assert _load_or_refusal(tmp_path / "case", case) == [case]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "match",
+    [
+        {"glob": "**/*"},
+        {"root": "files", "glob": "**/*"},
+        {"root": "home"},
+        {"root": "home", "glob": ""},
+        {"root": "home", "glob": "/etc/*"},
+        {"root": "cwd", "glob": "../outside/*"},
+        {"root": "cwd", "glob": 1},
+    ],
+    ids=[
+        "no-root",
+        "daemon-root",
+        "no-glob",
+        "empty-glob",
+        "absolute-glob",
+        "escaping-glob",
+        "number",
+    ],
+)
+def test_a_cli_files_write_side_effect_needs_a_home_or_cwd_root_and_a_relative_glob(
+    tmp_path: Path, match: dict[str, Any]
+) -> None:
+    case = _with_side_effect(
+        _cli("CLI gobby service install", ["service", "install"]), _cli_files(match)
+    )
+    refusal = _load_or_refusal(tmp_path / "case", case)
+    assert isinstance(refusal, str) and "cli_files_write" in refusal, (
+        f"a cli_files_write side effect matching {match!r} is not refused: {refusal}"
+    )
+
+
+@pytest.mark.unit
+def test_only_a_cli_case_may_declare_a_cli_files_write_side_effect(tmp_path: Path) -> None:
+    case = _with_side_effect(_http(), _cli_files({"root": "home", "glob": "**/*"}))
+    refusal = _load_or_refusal(tmp_path / "case", case)
+    assert isinstance(refusal, str) and "cli_files_write" in refusal and "cli" in refusal, (
+        f"an http case with a cli_files_write side effect is not refused as non-cli: {refusal}"
+    )
+
+
+def _startup_or_refusal(root: Path, entry: Any) -> Any:
+    """The loaded manifest with ``entry`` as the probe family's startup, or its refusal."""
+    root.mkdir(parents=True)
+    manifest = {
+        "schema_version": 3,
+        "cases": [],
+        "families": FAMILIES,
+        "startup": {"probe": entry},
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    try:
+        return corpus_v3.load_manifest(root)
+    except CorpusError as error:
+        return f"refused: {error}"
+
+
+@pytest.mark.unit
+def test_a_family_startup_may_declare_synthetic_only(tmp_path: Path) -> None:
+    loaded = _startup_or_refusal(tmp_path / "corpus", {"synthetic_only": True})
+    assert not isinstance(loaded, str), loaded
+    assert loaded["startup"] == {"probe": {"synthetic_only": True}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [False, "yes", 1, None], ids=repr)
+def test_a_synthetic_only_startup_that_is_not_true_is_refused(tmp_path: Path, value: Any) -> None:
+    refusal = _startup_or_refusal(tmp_path / "corpus", {"synthetic_only": value})
+    assert isinstance(refusal, str) and "synthetic_only must be true" in refusal, (
+        f"a synthetic_only startup of {value!r} is not refused: {refusal}"
+    )

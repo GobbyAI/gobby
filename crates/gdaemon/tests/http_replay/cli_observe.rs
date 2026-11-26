@@ -31,6 +31,12 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+#[path = "cli_observe/cwd.rs"]
+mod cwd;
+#[cfg(test)]
+#[path = "cli_observe/cwd_tests.rs"]
+mod cwd_tests;
+
 use super::cli_sandbox::{CliRun, invocation_timeout, run_with_timeout, stub_path};
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,

@@ -510,3 +510,35 @@ def test_the_bare_cli_sender_refuses_the_run_database_placeholder_it_has_no_valu
             daemon_url="http://127.0.0.1:61234",
         )
     assert spawned == []
+
+
+# The cwd fixtures a cli case may name, from the file the recorder and the Rust replay read.
+CWD_FIXTURES = json.loads(
+    (Path(__file__).resolve().parent / "cli_cwd_fixtures.json").read_text(encoding="utf-8")
+)["fixtures"]
+
+
+def _refusal(tmp_path: Path, case: dict[str, Any]) -> str | None:
+    """The policy's refusal of ``case``, or None when it admits the case."""
+    try:
+        _check(tmp_path, case)
+    except CliSendRefusedError as error:
+        return str(error)
+    return None
+
+
+@pytest.mark.parametrize("fixture", CWD_FIXTURES)
+def test_a_case_may_name_a_cwd_fixture_the_fixture_file_lists(tmp_path: Path, fixture: str) -> None:
+    case = _case(["status"])
+    case["invocation"]["cwd"] = fixture
+    assert _refusal(tmp_path, case) is None
+
+
+@pytest.mark.parametrize("cwd", ["home", "/tmp", "../git", ["git"], 1, None], ids=repr)
+def test_a_cwd_that_names_no_fixture_is_refused(tmp_path: Path, cwd: Any) -> None:
+    case = _case(["status"])
+    case["invocation"]["cwd"] = cwd
+    refusal = _refusal(tmp_path, case)
+    assert refusal is not None and "cwd fixture" in refusal, (
+        f"a cwd of {cwd!r} is not refused as an unknown cwd fixture: {refusal}"
+    )
