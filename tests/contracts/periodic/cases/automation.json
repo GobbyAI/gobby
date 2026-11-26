@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "about": "Corpus cases for the system automation group. Each case seeds the same rows into two fresh migrated schemas, records the original loop on one retained instance in the first and replays the group through the worker facade in the second, observed live. A case's effects are the recorded change counts per iteration and table; calls are the loop callees the run_db seam saw, each with whether the tick lock was held.",
+  "group": "system-automation",
+  "module": "automation",
+  "watches": [
+    {"table": "tasks", "key": ["id"], "columns": ["id", "claimed_by_session_id"], "order": "set"},
+    {"table": "pipeline_executions", "key": ["id"], "columns": ["id", "status"], "order": "set"}
+  ],
+  "seed": {
+    "user": "5a1f0000-0000-4000-8000-000000000001",
+    "machine": "5a1f0000-0000-4000-8000-000000000002",
+    "project": "5a1f0000-0000-4000-8000-000000000003",
+    "sessions": [
+      {"id": "5a1f0000-0000-4000-8000-0000000000a1", "status": "expired"},
+      {"id": "5a1f0000-0000-4000-8000-0000000000a2", "status": "active"}
+    ],
+    "tasks": [
+      {"id": "5a1f0000-0000-4000-8000-0000000000b1", "claimed_by": "5a1f0000-0000-4000-8000-0000000000a1"},
+      {"id": "5a1f0000-0000-4000-8000-0000000000b2", "claimed_by": "5a1f0000-0000-4000-8000-0000000000a2"}
+    ],
+    "pipeline_executions": [
+      {"id": "5a1f0000-0000-4000-8000-0000000000c1", "pipeline_name": "synthetic-corpus-pipeline", "status": "pending", "age_seconds": 3600}
+    ]
+  },
+  "cases": [
+    {
+      "name": "two-iterations",
+      "about": "The claim sweep releases the stale claim, then pipeline maintenance fails the stalled pending execution; the second iteration finds nothing left.",
+      "iterations": 2,
+      "config": {"enabled": true, "interval_seconds": 60},
+      "heartbeat": true,
+      "fault": null,
+      "effects": [
+        {"tasks": 1, "pipeline_executions": 1},
+        {"tasks": 0, "pipeline_executions": 0}
+      ],
+      "control": null
+    },
+    {
+      "name": "claim-sweep-failure",
+      "about": "The claim sweep raises, so pipeline maintenance does not run in that iteration and the stalled execution stays pending.",
+      "iterations": 1,
+      "config": {"enabled": true, "interval_seconds": 60},
+      "heartbeat": true,
+      "fault": "claim_sweep_raises",
+      "effects": [
+        {"tasks": 0, "pipeline_executions": 0}
+      ],
+      "control": {"effects": {"tasks": 1, "pipeline_executions": 1}}
+    },
+    {
+      "name": "pipeline-heartbeat-missing",
+      "about": "With no pipeline heartbeat the claim sweep still runs and pipeline maintenance is a no-op.",
+      "iterations": 1,
+      "config": {"enabled": true, "interval_seconds": 60},
+      "heartbeat": false,
+      "fault": null,
+      "effects": [
+        {"tasks": 1, "pipeline_executions": 0}
+      ],
+      "control": null
+    },
+    {
+      "name": "automation-disabled",
+      "about": "system_loops.automation.enabled false: the iteration runs neither step. The control replays one enabled iteration on the same seed.",
+      "iterations": 2,
+      "config": {"enabled": false, "interval_seconds": 60},
+      "heartbeat": true,
+      "fault": null,
+      "effects": [
+        {"tasks": 0, "pipeline_executions": 0},
+        {"tasks": 0, "pipeline_executions": 0}
+      ],
+      "control": {"effects": {"tasks": 1, "pipeline_executions": 1}}
+    }
+  ]
+}

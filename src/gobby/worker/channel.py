@@ -145,16 +145,22 @@ async def serve_worker(
     """
     # Imported here so that a start which takes no worker boot never loads the facade chain.
     from gobby.worker.facade import WorkerFacade
+    from gobby.worker.gate import clear_in_worker, mark_in_worker
 
-    facade = WorkerFacade(credential=boot.credential, config_path=config_path, verbose=verbose)
-    reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=boot.channel_fd))
+    # Set before the facade runs any create phase, so create-time starters read it.
+    mark_in_worker()
     try:
-        while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
-            writer.write(encode_frame(await facade.handle(request)))
-            await writer.drain()
-    except (FrameError, ConnectionError) as exc:
-        logger.warning("worker channel closed: %s", exc)
+        facade = WorkerFacade(credential=boot.credential, config_path=config_path, verbose=verbose)
+        reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=boot.channel_fd))
+        try:
+            while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
+                writer.write(encode_frame(await facade.handle(request)))
+                await writer.drain()
+        except (FrameError, ConnectionError) as exc:
+            logger.warning("worker channel closed: %s", exc)
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
     finally:
-        writer.close()
-        with contextlib.suppress(OSError):
-            await writer.wait_closed()
+        clear_in_worker()
