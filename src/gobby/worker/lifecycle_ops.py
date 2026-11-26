@@ -100,6 +100,9 @@ type _ProofOutcome = str | dict[str, bool] | None
 # Worker-owned proof tasks by proof_id. At most one runs: begin cancels and drops older ones,
 # and the newer proof starts only once they have joined their probe threads.
 _PROOFS: dict[str, asyncio.Task[_ProofOutcome]] = {}
+# Every proof task not yet finished, dropped or not, so a newer proof joins each one, even past a
+# replacement that was cancelled before it ran.
+_LIVE_PROOFS: set[asyncio.Task[_ProofOutcome]] = set()
 
 
 async def _run_start_proof() -> str | None:
@@ -157,12 +160,14 @@ async def restart_start_proof(action: str, proof_id: str) -> dict[str, object]:
     if action == "begin":
         if stop.is_set():
             return dict(ABORTED)
-        older = list(_PROOFS.values())
-        for task in older:
+        for task in _PROOFS.values():
             task.cancel()
         _PROOFS.clear()
         new_id = uuid.uuid4().hex
-        _PROOFS[new_id] = asyncio.create_task(_proof_task(stop, older))
+        new_task = asyncio.create_task(_proof_task(stop, list(_LIVE_PROOFS)))
+        _LIVE_PROOFS.add(new_task)
+        new_task.add_done_callback(_LIVE_PROOFS.discard)
+        _PROOFS[new_id] = new_task
         return {"proof_id": new_id}
     proof = _PROOFS.get(proof_id)
     if proof is None:
