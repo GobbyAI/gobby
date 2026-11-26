@@ -351,36 +351,30 @@ pub(super) fn leader_has_exited(pid: i32) -> bool {
     read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Whether process group `group` holds no live member. Darwin's group kill reports EPERM both
-/// for an all-zombie group and for a live member that refuses the signal, so only this listing
-/// tells them apart.
+/// Whether process group `group` holds only its exited, unreaped leader. Darwin's group kill
+/// reports EPERM both for an all-zombie group and for a live member that refuses the signal, so
+/// only this listing tells them apart.
 #[cfg(target_os = "macos")]
 pub(super) fn group_is_complete(group: i32) -> bool {
-    group_is_complete_from(group, || list_group(group), member_is_live)
+    group_is_complete_from(group, || list_group(group))
 }
 
-/// The completion rule over an injected group `list` and member liveness probe `is_live`.
+/// The completion rule over an injected group `list`: one readable listing that names the
+/// exited leader and nothing else.
 ///
-/// - The unreaped zombie leader is always listed, so a listing without it is unreadable. That
-///   covers libproc's zero, which it returns both for a failed call and for an empty group.
-/// - Every member of the checked listing must be non-live.
-/// - A confirming listing must name only checked members. A member live at the first listing
-///   could fork after it, but a member found non-live stays non-live, so a confirming listing
-///   inside the checked set proves every member it names was non-live when it was taken. This
-///   assumes no PID is reused inside the group between the two listings.
+/// - The caller has seen the leader exit and holds it unreaped, so its PID is the only identity
+///   this code pins. Any other listed PID could name a process other than the one probed, so
+///   no probe of it can prove the group complete.
+/// - The unreaped leader is always listed, so a listing without it is unreadable. That covers
+///   libproc's zero, which it returns both for a failed call and for an empty group.
+/// - With only the exited leader listed, no live member exists to fork a new one, so the
+///   listing stays true after it is taken.
 #[cfg(target_os = "macos")]
 pub(super) fn group_is_complete_from(
     leader: i32,
-    mut list: impl FnMut() -> Option<Vec<libc::pid_t>>,
-    is_live: impl Fn(libc::pid_t) -> bool,
+    list: impl FnOnce() -> Option<Vec<libc::pid_t>>,
 ) -> bool {
-    let Some(checked) = list() else {
-        return false;
-    };
-    if !checked.contains(&leader) || checked.iter().any(|&member| is_live(member)) {
-        return false;
-    }
-    list().is_some_and(|confirmed| confirmed.iter().all(|member| checked.contains(member)))
+    list().is_some_and(|members| members == [leader])
 }
 
 /// The positive PIDs `proc_listpgrppids` lists for `group`, or `None` for a negative return or
@@ -403,22 +397,6 @@ fn list_group(group: i32) -> Option<Vec<libc::pid_t>> {
             .filter(|&member| member > 0)
             .collect(),
     )
-}
-
-/// Whether `pid` is a process other than a zombie. A zombie reads ESRCH or reports SZOMB; any
-/// other failure to read the process counts as live.
-#[cfg(target_os = "macos")]
-fn member_is_live(pid: i32) -> bool {
-    // SAFETY: proc_bsdinfo is a C POD struct; proc_pidinfo receives its exact size
-    // and a writable pointer that lives through the call.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let read =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    if read == size {
-        return info.pbi_status != libc::SZOMB;
-    }
-    !(read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
 }
 
 /// Only Darwin's EPERM branch asks; elsewhere a group is never taken for complete.

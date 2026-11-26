@@ -356,78 +356,48 @@ async fn memberless_group_is_not_complete() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Listings handed to `group_is_complete_from` in call order; `None` is an unreadable listing.
-#[cfg(target_os = "macos")]
-fn listings(listings: Vec<Option<Vec<libc::pid_t>>>) -> impl FnMut() -> Option<Vec<libc::pid_t>> {
-    let mut listings = listings.into_iter();
-    move || listings.next().flatten()
-}
-
 #[cfg(target_os = "macos")]
 const LEADER: libc::pid_t = 4_000;
+
+/// Whether `group_is_complete_from` accepts `listing`; `None` is an unreadable listing.
+#[cfg(target_os = "macos")]
+fn accepts(listing: Option<Vec<libc::pid_t>>) -> bool {
+    let mut calls = 0;
+    let complete = child::group_is_complete_from(LEADER, || {
+        calls += 1;
+        listing
+    });
+    assert_eq!(calls, 1, "the rule reads one listing");
+    complete
+}
 
 #[cfg(target_os = "macos")]
 #[test]
 fn zombie_leader_alone_is_complete() {
-    let list = listings(vec![Some(vec![LEADER]), Some(vec![LEADER])]);
-    assert!(child::group_is_complete_from(LEADER, list, |_| false));
+    assert!(accepts(Some(vec![LEADER])));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn listing_without_the_leader_is_not_complete() {
-    let list = listings(vec![Some(vec![]), Some(vec![])]);
     assert!(
-        !child::group_is_complete_from(LEADER, list, |_| false),
-        "the unreaped leader is always listed, so its absence means the listing failed"
+        !accepts(Some(vec![])),
+        "the unreaped leader is always listed, so an empty listing is libproc's failure-zero"
     );
+    assert!(!accepts(Some(vec![LEADER + 1])));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn member_joining_after_the_first_listing_is_not_complete() {
-    let list = listings(vec![Some(vec![LEADER]), Some(vec![LEADER, LEADER + 1])]);
-    assert!(
-        !child::group_is_complete_from(LEADER, list, |_| false),
-        "a member absent from the checked listing may be live"
-    );
+fn unreadable_listing_is_not_complete() {
+    assert!(!accepts(None));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn live_member_or_unreadable_listing_is_not_complete() {
-    let live = listings(vec![Some(vec![LEADER, LEADER + 1]), Some(vec![LEADER])]);
-    assert!(!child::group_is_complete_from(LEADER, live, |pid| pid != LEADER));
-    let unreadable = listings(vec![None]);
-    assert!(!child::group_is_complete_from(LEADER, unreadable, |_| {
-        false
-    }));
-    let unreadable_second = listings(vec![Some(vec![LEADER]), None]);
+fn non_leader_member_is_not_complete() {
     assert!(
-        !child::group_is_complete_from(LEADER, unreadable_second, |_| false),
-        "the confirming listing must be readable too"
-    );
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn empty_later_listing_is_not_complete() {
-    let list = listings(vec![Some(vec![LEADER]), Some(vec![])]);
-    assert!(
-        !child::group_is_complete_from(LEADER, list, |_| false),
-        "libproc's zero on a later call is a failed listing too"
-    );
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn non_leader_member_is_not_complete_even_when_probed_non_live() {
-    let list = listings(vec![
-        Some(vec![LEADER, LEADER + 1]),
-        Some(vec![LEADER, LEADER + 1]),
-    ]);
-    assert!(
-        !child::group_is_complete_from(LEADER, list, |_| false),
+        !accepts(Some(vec![LEADER, LEADER + 1])),
         "only the unreaped leader's PID is pinned, so no probe of another PID proves its process"
     );
 }
