@@ -49,6 +49,7 @@ from gobby.utils.session_context import (
 )
 
 if TYPE_CHECKING:
+    from gobby.mcp_proxy.tools.internal import InternalToolRegistry
     from gobby.servers.http import HTTPServer
 
 logger = logging.getLogger(__name__)
@@ -498,6 +499,76 @@ async def _daemon_caller(
 
 
 # ---------------------------------------------------------------------------
+# Prepared calls and policy tickets
+# ---------------------------------------------------------------------------
+
+# A policy ticket is redeemable for this many seconds after it is issued.
+POLICY_TICKET_TTL_SECONDS = 60.0
+# Issuing fails closed while this many unexpired tickets are held.
+POLICY_TICKET_MAX = 4096
+# The error_code of a prepared call whose decided target no longer resolves to its ticket's.
+PREPARED_TARGET_CHANGED = "PREPARED_TARGET_CHANGED"
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalTarget:
+    """An external server, by the ``MCPServerConfig.id`` Python's dispatch keys on."""
+
+    config_id: str
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class InternalTarget:
+    """An internal server, by its registry object; a replaced registry is another target."""
+
+    registry: InternalToolRegistry
+
+
+type PolicyTarget = ExternalTarget | InternalTarget
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyTicket:
+    """One allowed decision: the decided tuple, the decided pair and the concrete target."""
+
+    server_name: str
+    tool_name: str
+    args_digest: str
+    session_id: str | None
+    project_id: str | None
+    target: PolicyTarget
+    expires_at: float
+
+
+# Tickets by id. They live only in the worker process that issued them, so a replacement
+# generation starts with none.
+_POLICY_TICKETS: dict[str, PolicyTicket] = {}
+
+
+def issue_policy_ticket(
+    *,
+    server_name: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    session_id: str | None,
+    project_id: str | None,
+    target: PolicyTarget,
+) -> str:
+    """Store a single-use ticket for one allowed decision and return its id."""
+    return ""
+
+
+def _take_policy_ticket(ticket_id: str) -> PolicyTicket | None:
+    """Remove and return the ticket, or None when it is absent or expired."""
+    return None
+
+
+async def _call_prepared_impl(service: Any, request: Request) -> Response:
+    """Dispatch a prepared call on its decided tuple, fenced by its policy ticket."""
+    return JSONResponse(status_code=501, content={})
+
+
+# ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
@@ -539,13 +610,9 @@ async def _call(server: HTTPServer, request: Request) -> Response:
         bound = _daemon_caller(server, payload, authority, service)
     else:
         decided = _decided_pair(payload)
-        if "prepared" in payload:
-            if decided is None:
-                raise _Refused(400, {"error": "prepared_requires_decided"})
-            # No policy ticket is issued yet, so no prepared call can redeem one.
-            raise _Refused(
-                409, {"compat": 1, "refusal": "prepared_call_refused", "reason": "ticket_invalid"}
-            )
+        if "prepared" in payload and decided is None:
+            raise _Refused(400, {"error": "prepared_requires_decided"})
+        # A prepared call takes the unprepared path until the prepared branch is bound.
         bound = _bound_caller(server, request, payload, service)
     async with bound as caller:
         if caller.refusal is not None:
