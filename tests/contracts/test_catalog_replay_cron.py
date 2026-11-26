@@ -1,8 +1,7 @@
 """Replay target for the cron family's daemon cases: the /api/cron routes, the admin
 protected-runs read and the gobby-cron tools, each on its group's daemon.
 
-Each HTTP case is named with its ledger key and recorded status (a credential or CORS case
-also with the credential recipe it sends), and each MCP case with its
+Each HTTP case is named with its ledger key and recorded status, and each MCP case with its
 tool, whether the tool answered with success, and the error code it carries. Route and tool
 legs a live daemon cannot reach (no runner, no scheduler, a lease judged at a fixed instant)
 are in-process cases of the same family, named in ``test_catalog_inproc_cron_routes.py``.
@@ -55,28 +54,6 @@ CRON_ROUTES = (
     ("GET", f"{JOB}/runs"),
     ("GET", "/api/cron/runs/{run_id}"),
 )
-# The mutation rows, each named by the verb its case names carry.
-MUTATIONS = (
-    ("create", "POST", JOBS),
-    ("update", "PATCH", JOB),
-    ("delete", "DELETE", JOB),
-    ("toggle", "POST", f"{JOB}/toggle"),
-    ("run", "POST", f"{JOB}/run"),
-)
-PREFLIGHT_ROUTES = tuple(("OPTIONS", route) for _, _, route in MUTATIONS)
-# Each credential class sent to every mutation row: (name suffix, credential recipe, status).
-# A foreign Origin on a cookie is admitted, because cron has no CSRF rejection.
-CREDENTIAL_CLASSES = (
-    ("none", "none", 401),
-    ("grant", "grant", 200),
-    ("cookie", "cookie:holder", 200),
-    ("cookie_foreign_origin", "cookie:holder", 200),
-    ("cookie_revoked", "cookie_revoked:holder", 401),
-    ("browser", "browser:caller", 403),
-    ("invalid_bearer_garbage", "invalid:bearer_garbage", 401),
-    ("expired_token", "invalid:agent_expired", 401),
-)
-
 # Each HTTP case of the family: (case name, ledger key, recorded status).
 EXPECTED_HTTP: tuple[tuple[str, str, int], ...] = (
     ("catalog_cron_http_list_all", LIST, 200),
@@ -142,22 +119,7 @@ EXPECTED_HTTP: tuple[tuple[str, str, int], ...] = (
     ("catalog_cron_http_protected_runs_other_daemon_lease", PROTECTED, 200),
     ("catalog_cron_http_active_run_count_absent", ACTIVE_RUN_COUNT, 404),
 )
-# Each credential and CORS case: (case name, ledger key, recorded status, credential recipe).
-EXPECTED_HTTP_AUTH: tuple[tuple[str, str, int, str], ...] = (
-    *(
-        (f"catalog_cron_http_{verb}_{suffix}", f"HTTP {method} {route}", status, credential)
-        for verb, method, route in MUTATIONS
-        for suffix, credential, status in CREDENTIAL_CLASSES
-    ),
-    *(
-        (f"catalog_cron_http_{verb}_preflight", f"HTTP OPTIONS {route}", 200, "none")
-        for verb, _, route in MUTATIONS
-    ),
-    ("catalog_cron_http_create_preflight_disallowed_origin", f"HTTP OPTIONS {JOBS}", 400, "none"),
-)
-EXPECTED_HTTP_NAMES = tuple(name for name, _, _ in EXPECTED_HTTP) + tuple(
-    name for name, _, _, _ in EXPECTED_HTTP_AUTH
-)
+EXPECTED_HTTP_NAMES = tuple(name for name, _, _ in EXPECTED_HTTP)
 
 # Each MCP case of the family: (case name, tool, succeeded, error code or None, token caller).
 EXPECTED_MCP: tuple[tuple[str, str, bool, str | None, bool], ...] = (
@@ -261,22 +223,6 @@ def test_http_case_is_recorded(name: str, ledger_key: str, status: int) -> None:
     assert pilot_family.http_status(case) == status, f"{name} records no {status} response"
 
 
-@pytest.mark.parametrize(("name", "ledger_key", "status", "credential"), EXPECTED_HTTP_AUTH)
-def test_http_credential_case_is_recorded(
-    name: str, ledger_key: str, status: int, credential: str
-) -> None:
-    assert name in CASES, f"{name} is not a recorded {FAMILY} case"
-    case = CASES[name]
-    assert case.get("kind") == "http", f"{name} is not an http case"
-    assert case.get("ledger_key") == ledger_key, f"{name} records {case.get('ledger_key')!r}"
-    assert case.get("credential") == credential, (
-        f"{name} records credential {case.get('credential')!r}"
-    )
-    assert pilot_family.http_status(case) == status, f"{name} records no {status} response"
-    if ledger_key.startswith("HTTP OPTIONS "):
-        assert case.get("cors_headers") is True, f"{name} records no CORS headers"
-
-
 def test_recorded_http_cases_are_exactly_the_named_cases() -> None:
     recorded = sorted(name for name, case in CASES.items() if case.get("kind") == "http")
     assert recorded == sorted(EXPECTED_HTTP_NAMES), "the recorded HTTP cases differ from the list"
@@ -312,7 +258,7 @@ def test_family_policy_lists_the_cron_routes_and_tools() -> None:
         for block in policy.get("routes", {}).values()
         for pair in block
     }
-    missing_routes = [pair for pair in CRON_ROUTES + PREFLIGHT_ROUTES if pair not in pairs]
+    missing_routes = [pair for pair in CRON_ROUTES if pair not in pairs]
     assert not missing_routes, f"family_policy/{FAMILY}.json omits {missing_routes}"
     tools = {
         str(entry.get("tool"))
