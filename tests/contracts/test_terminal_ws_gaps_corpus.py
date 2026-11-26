@@ -16,6 +16,7 @@ import pytest
 from gobby.terminals.ws_protocol import SafeIntegerOverflowError, encode_message
 from tests.contracts import pilot_family, pilot_scan, rules_corpus
 from tests.contracts import terminal_ws_gaps_inprocess as gaps
+from tests.servers import test_terminal_ws_golden as golden
 
 pytestmark = pytest.mark.unit
 
@@ -88,6 +89,18 @@ NO_OP_CALL = (
     "workspace_op_missing_field",
     "workspace_op_field_type",
 )
+# The list paging, states filter, page bound and op-held busy cases, each with its ledger row and
+# the answer a prototype of the recorder over the same fakes gave to its one frame: the message
+# type, a field that must be present, and that field's value.
+FIRST_CURSOR = f"2026-01-01T00:00:00+00:00|{gaps.TERMINAL}"
+LIST_AND_HOLD: dict[str, tuple[str, tuple[str, str, Any]]] = {
+    "list_first_page": (gaps.LIST, ("terminal_list", "next_cursor", FIRST_CURSOR)),
+    "list_next_page": (gaps.LIST, ("terminal_list", "snapshot", None)),
+    "list_states_match": (gaps.LIST, ("terminal_list", "next_cursor", None)),
+    "list_page_too_large": (gaps.LIST, ("terminal_error", "code", "terminal_page_too_large")),
+    "workspace_op_busy_held": (gaps.WORKSPACE_OP, ("workspace_error", "code", "busy")),
+}
+LIST_AND_HOLD_NAMES = tuple(LIST_AND_HOLD)
 
 
 def _recorded() -> dict[str, dict[str, Any]]:
@@ -201,3 +214,108 @@ def test_recordings_hold_no_refused_shape_or_bundled_name() -> None:
     )
     assert not findings, f"in-process recordings name bundled definitions: {findings}"
     assert all(json.loads(path.read_text()).get("name") == path.stem for path in files)
+
+
+def _only_reply(case: dict[str, Any]) -> dict[str, Any]:
+    replies = _last_replies(case)
+    assert len(replies) == 1, f"{case.get('name')} answers {replies}, not one message"
+    return replies[0]
+
+
+def _item_ids(reply: dict[str, Any]) -> list[Any]:
+    return [item.get("terminal_id") for item in reply.get("items") or []]
+
+
+def test_list_and_hold_cases_are_in_the_case_table() -> None:
+    _recorded()
+    off_row = {
+        name: gaps.LEDGER_KEYS.get(name)
+        for name, (ledger_key, _answer) in LIST_AND_HOLD.items()
+        if gaps.LEDGER_KEYS.get(name) != ledger_key
+    }
+    assert not off_row, f"cases absent from the ledger table or off their row: {off_row}"
+    unset = [name for name in LIST_AND_HOLD_NAMES if name not in gaps.CASES]
+    assert not unset, f"cases with no frames or setup in the case table: {unset}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", LIST_AND_HOLD_NAMES)
+async def test_list_and_hold_case_rerecords_identically(name: str) -> None:
+    committed = _case(name)
+    fresh = await gaps.record_case(name)
+    assert fresh == committed, f"a fresh in-process recording of {name} differs"
+
+
+@pytest.mark.parametrize("name", LIST_AND_HOLD_NAMES)
+def test_list_and_hold_case_answers_as_pinned(name: str) -> None:
+    replies = _last_replies(_case(name))
+    kind, field, value = LIST_AND_HOLD[name][1]
+    found = [(reply.get("type"), field in reply, reply.get(field)) for reply in replies]
+    assert (kind, True, value) in found, f"{name} answers {found}, not {kind} {field}={value!r}"
+
+
+def test_list_pages_follow_the_cursor() -> None:
+    first_case = _case("list_first_page")
+    next_case = _case("list_next_page")
+    assert first_case["frames"][-1].get("limit") == 1, f"first page frame {first_case['frames']}"
+    assert "cursor" not in first_case["frames"][-1], "the first page frame sends a cursor"
+    first = _only_reply(first_case)
+    assert _item_ids(first) == [gaps.TERMINAL], f"the first page lists {_item_ids(first)}"
+    assert first.get("next_cursor") == FIRST_CURSOR, f"the first page cursor is {first}"
+    snapshot = {"daemon_epoch": golden.DAEMON_EPOCH, "seq": 0}
+    assert first.get("snapshot") == snapshot, f"the first page snapshot is {first}"
+    assert next_case["frames"][-1].get("cursor") == FIRST_CURSOR, (
+        f"the next page frame does not send the first page's cursor: {next_case['frames']}"
+    )
+    following = _only_reply(next_case)
+    listed = _item_ids(following)
+    assert len(listed) == 1 and listed != [gaps.TERMINAL], f"the next page lists {listed}"
+    assert "next_cursor" in following and following["next_cursor"] is None, (
+        f"the last page carries a cursor: {following}"
+    )
+    assert "snapshot" in following and following["snapshot"] is None, (
+        f"a cursor page carries a lifecycle snapshot: {following}"
+    )
+
+
+def test_states_filter_lists_only_the_matching_states() -> None:
+    case = _case("list_states_match")
+    assert case["frames"][-1].get("states") == ["exited"], f"states frame {case['frames']}"
+    reply = _only_reply(case)
+    states = [item.get("state") for item in reply.get("items") or []]
+    assert states and set(states) == {"exited"}, f"the filtered page lists states {states}"
+    paged = {*_item_ids(_only_reply(_case("list_first_page")))}
+    paged |= {*_item_ids(_only_reply(_case("list_next_page")))}
+    assert not paged & {*_item_ids(reply)}, f"a live row passed the exited filter: {reply}"
+
+
+def test_page_too_large_answers_the_bare_error() -> None:
+    reply = _only_reply(_case("list_page_too_large"))
+    expected = {"type": "terminal_error", "code": "terminal_page_too_large", "request_id": "r1"}
+    assert reply == expected, f"the oversized page answers {reply}"
+
+
+def test_op_held_busy_answers_while_the_holder_waits() -> None:
+    case = _case("workspace_op_busy_held")
+    frames = case["frames"]
+    assert [frame.get("op") for frame in frames] == ["pane.close"], f"busy frames {frames}"
+    pane = frames[-1].get("pane")
+    busy = _only_reply(case)
+    assert busy == {
+        "type": "workspace_error",
+        "request_id": "r1",
+        "code": "busy",
+        "reason": f"Pane {pane} has a spawn in flight; retry",
+    }, f"the op-held refusal is {busy}"
+    peer = case.get("peer_replies") or []
+    # One entry per case frame, then the holder's messages once the case releases its op.
+    assert len(peer) == len(frames) + 1, f"the holder's replies are {peer}"
+    assert peer[0] == [], f"the holder was answered before its op was released: {peer[0]}"
+    released = [json.loads(text) for text in peer[-1]]
+    assert [(reply.get("type"), reply.get("op")) for reply in released] == [
+        ("workspace_op", "pane.split")
+    ], f"the holder's answer after release is {released}"
+    calls = case.get("op_calls") or []
+    assert [call[0] for call in calls] == ["pane_split", "pane_close"], f"op calls {calls}"
+    panes = [call[1]["kwargs"].get("pane") for call in calls]
+    assert panes == [pane, pane], f"the held and refused ops address panes {panes}"
