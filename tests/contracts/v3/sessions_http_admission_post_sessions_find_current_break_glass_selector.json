@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_find_current_break_glass_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "tags": [
+    "head:ffb85b5631973bca5187b312149f20de7269abfc"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/find_current",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_current",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "616b63f4-64df-5a03-a05c-d9ae8745e0da"
+    },
+    "body": {
+      "external_id": "sessions_http_admission_post_sessions_find_current_break_glass_selector/subject",
+      "source": "claude",
+      "project_id": "9ffb81ac-a0c0-5603-9820-eb6a2ddc5ac9"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_find_current_break_glass_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

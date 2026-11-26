@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_changes_diff_break_glass_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "tags": [
+    "head:ffb85b5631973bca5187b312149f20de7269abfc"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes/diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/25339bb4-9772-54bb-bd22-53efefa5db2e/changes/diff",
+    "query": {
+      "path": "README.md"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "25339bb4-9772-54bb-bd22-53efefa5db2e"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_changes_diff_break_glass_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "mask": []
+}

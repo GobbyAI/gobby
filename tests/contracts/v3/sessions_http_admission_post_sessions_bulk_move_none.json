@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_bulk_move_none",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ffb85b5631973bca5187b312149f20de7269abfc"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/bulk-move",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/bulk-move",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_ids": [
+        "247639b3-c14e-5bd4-a63c-aa4ce2840dd5",
+        "80fce288-f153-5ff7-9877-4f356190bb6a",
+        "synthetic-not-a-uuid"
+      ],
+      "target_project_id": "78d6a324-e1ea-5943-85a7-66d800c2d77a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_bulk_move_none.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

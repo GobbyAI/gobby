@@ -1,0 +1,110 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_local_operator",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ffb85b5631973bca5187b312149f20de7269abfc"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/8f5b8c12-dc9b-51a7-aa12-59bd981547aa",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_local_operator.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "session": {
+        "ref": "sessions_http_admission_get_sessions_session_id_local_operator#1",
+        "external_id": "sessions_http_admission_get_sessions_session_id_local_operator/subject",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "source": "claude",
+        "project_id": "291f011b-a012-53e9-a85d-fc22c449b0a5",
+        "reasoning_effort": null,
+        "status": "active",
+        "transcript_path": null,
+        "summary_path": null,
+        "summary_markdown": null,
+        "handoff_markdown": null,
+        "summary_source_context_hash": null,
+        "summary_generation_mode": null,
+        "summary_generated_at": null,
+        "git_branch": null,
+        "parent_session_id": null,
+        "agent_depth": 0,
+        "spawned_by_agent_id": null,
+        "workflow_name": null,
+        "agent_run_id": null,
+        "context_injected": false,
+        "original_prompt": null,
+        "usage_input_tokens": 0,
+        "usage_output_tokens": 0,
+        "usage_cache_creation_tokens": 0,
+        "usage_cache_read_tokens": 0,
+        "context_window": null,
+        "context_used_tokens": null,
+        "context_usage_ratio": null,
+        "context_usage_source": null,
+        "context_usage_confidence": null,
+        "context_usage_updated_at": null,
+        "last_prompt_input_tokens": null,
+        "last_prompt_uncached_input_tokens": null,
+        "last_prompt_cache_read_tokens": null,
+        "last_prompt_cache_creation_tokens": null,
+        "last_completion_output_tokens": null,
+        "model": null,
+        "is_local": false,
+        "terminal_context": null,
+        "had_edits": false,
+        "chat_mode": "plan",
+        "message_count": 0,
+        "turn_count": 0,
+        "tool_call_count": 0,
+        "last_assistant_content": null,
+        "approved_tools_json": null,
+        "session_type": "terminal",
+        "sandbox_enabled": false,
+        "sandbox_policy_hash": null,
+        "workspace_path": null,
+        "workspace_generation": 0,
+        "startup_claim_generation": 0,
+        "startup_claim_owner": null,
+        "startup_claim_state": "idle",
+        "can_proxy_attach": false,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "last_activity": "2026-01-01T00:00:00+00:00",
+        "seq_num": 1,
+        "claimed_task_refs": [],
+        "created_task_refs": [],
+        "closed_task_refs": [],
+        "id": "8f5b8c12-dc9b-51a7-aa12-59bd981547aa",
+        "tasks_closed": 0,
+        "memories_created": 0,
+        "commit_count": 0,
+        "skills_used": 0
+      },
+      "response_time_ms": "@mask@"
+    }
+  },
+  "mask": [
+    "/response/body/response_time_ms"
+  ]
+}

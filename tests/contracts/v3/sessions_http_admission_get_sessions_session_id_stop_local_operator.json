@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_stop_local_operator",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ffb85b5631973bca5187b312149f20de7269abfc"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/3ba2a9ae-d21d-5396-b848-7e890ec3c269/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_stop_local_operator.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "has_signal": true,
+      "session_id": "3ba2a9ae-d21d-5396-b848-7e890ec3c269",
+      "reason": "Synthetic stop.",
+      "source": "synthetic",
+      "signaled_at": "2026-01-01T00:00:00+00:00",
+      "acknowledged": false,
+      "acknowledged_at": null
+    }
+  },
+  "mask": []
+}
