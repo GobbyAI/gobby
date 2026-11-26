@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_toggle_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/pipelines/definitions/{definition_id}/toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/pipelines/definitions/c2443637-38e8-525b-acad-83cc1f761be5/toggle",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

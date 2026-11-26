@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_update_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/variables/{ref}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/variables/synthetic_tpl_update",
+    "query": {},
+    "headers": {},
+    "body": {
+      "value": {
+        "mode": "synthetic"
+      },
+      "description": "Synthetic updated."
+    }
+  },
+  "mask": [
+    "/response/body/variable/updated_at"
+  ],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_variables_update_ok.sql"
+    }
+  ]
+}

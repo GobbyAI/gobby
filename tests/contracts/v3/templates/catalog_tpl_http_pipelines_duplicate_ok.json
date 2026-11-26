@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_duplicate_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/duplicate",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/be923318-890d-52a6-be44-ce00b6174733/duplicate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "new_name": "synthetic-tpl-pl-copy"
+    }
+  },
+  "mask": [
+    "/response/body/definition/created_at",
+    "/response/body/definition/updated_at"
+  ],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_duplicate_ok.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/definition/id": "uuid_ordinal"
+  }
+}

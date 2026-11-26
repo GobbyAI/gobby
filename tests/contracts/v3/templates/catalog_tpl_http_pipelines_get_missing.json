@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_get_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/pipelines/definitions/{definition_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/pipelines/definitions/391c5e82-410e-545f-bc58-b4f16a6a0542",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

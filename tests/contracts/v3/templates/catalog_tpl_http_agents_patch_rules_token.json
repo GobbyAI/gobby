@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_patch_rules_token",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP PATCH /api/agents/definitions/{definition_id}/rules",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/agents/definitions/064f852f-2fa6-58c4-a822-9b64cdee11cb/rules",
+    "query": {},
+    "headers": {},
+    "body": {
+      "add": [
+        "synthetic-tpl-alpha"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "catalog_tpl_http_agents_patch_rules_token.sql"
+    }
+  ],
+  "mask": []
+}

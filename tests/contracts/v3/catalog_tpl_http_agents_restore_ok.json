@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_restore_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP POST /api/agents/definitions/{definition_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/definitions/f315efd5-6c5a-51ab-952b-4fa021a4b890/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_agents_restore_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "definition": {
+        "id": "f315efd5-6c5a-51ab-952b-4fa021a4b890",
+        "project_id": null,
+        "name": "synthetic-tpl-ag-restore",
+        "description": "Synthetic seeded row.",
+        "enabled": true,
+        "enabled_pinned": false,
+        "definition_json": "{\"name\": \"synthetic-tpl-ag-restore\", \"enabled\": true, \"prompts\": {\"agent\": \"Synthetic agent prompt.\"}, \"workflows\": {\"rule_selectors\": {\"exclude\": [], \"include\": [\"name:synthetic-tpl-*\"]}}}",
+        "source": "installed",
+        "tags": [
+          "synthetic"
+        ],
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@mask@",
+        "deleted_at": null,
+        "step_workflow_id": null
+      }
+    }
+  },
+  "mask": [
+    "/response/body/definition/updated_at"
+  ]
+}

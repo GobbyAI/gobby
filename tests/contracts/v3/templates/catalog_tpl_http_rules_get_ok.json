@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_get_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/rules/{name}",
+  "request": {
+    "method": "GET",
+    "path": "/api/rules/synthetic-tpl-alpha",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/body/rule/id": "uuid_ordinal"
+  }
+}

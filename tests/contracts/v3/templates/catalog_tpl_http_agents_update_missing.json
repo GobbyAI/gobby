@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_update_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/agents/definitions/{definition_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/agents/definitions/56b32a0c-a0e3-5ce4-9f07-38bd0dd4e4f6",
+    "query": {},
+    "headers": {},
+    "body": {
+      "description": "Synthetic."
+    }
+  },
+  "mask": []
+}

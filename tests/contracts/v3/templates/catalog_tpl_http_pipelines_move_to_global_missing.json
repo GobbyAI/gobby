@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_move_to_global_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/move-to-global",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/757ed0d3-605b-5df4-9f09-2c95681bf08e/move-to-global",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

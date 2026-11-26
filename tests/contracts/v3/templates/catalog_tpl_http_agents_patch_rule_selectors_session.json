@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_patch_rule_selectors_session",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP PATCH /api/agents/definitions/{definition_id}/rule-selectors",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/agents/definitions/fdde924b-4df2-5bc5-900a-f29273012e5d/rule-selectors",
+    "query": {},
+    "headers": {},
+    "body": {
+      "add_include": [
+        "tag:synthetic"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "catalog_tpl_http_agents_patch_rule_selectors_session.sql"
+    }
+  ],
+  "mask": []
+}

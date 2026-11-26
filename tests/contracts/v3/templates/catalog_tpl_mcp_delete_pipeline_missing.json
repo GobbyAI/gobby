@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_delete_pipeline_missing",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:delete_pipeline",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "delete_pipeline",
+    "arguments": {
+      "name": "synthetic-tpl-absent"
+    }
+  },
+  "mask": []
+}

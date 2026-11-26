@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_create_conflict",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP POST /api/agents/definitions",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/definitions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-ag-taken",
+      "prompts": {
+        "agent": "Synthetic agent prompt."
+      },
+      "workflows": {
+        "rule_selectors": {
+          "include": [
+            "name:synthetic-tpl-*"
+          ],
+          "exclude": []
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_agents_create_conflict.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Agent definition 'synthetic-tpl-ag-taken' already exists in global"
+    }
+  },
+  "mask": []
+}

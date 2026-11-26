@@ -27,6 +27,13 @@ HTTP_PREFIXES = (
     "/api/config/prompts",
     "/api/config/template",
 )
+# Deferred by pilot ruling O39: the send policy cannot yet match a {path:path} route, so these
+# rows are recorded in a later commit and are not required here.
+DEFERRED_ROWS = (
+    "HTTP GET /api/config/prompts/{path:path}",
+    "HTTP PUT /api/config/prompts/{path:path}",
+    "HTTP DELETE /api/config/prompts/{path:path}",
+)
 AGENT_DEFINITION_PREFIX = "/api/agents/definitions"
 SERVER = "gobby-workflows"
 REGISTRY_TOOLS = (
@@ -57,9 +64,14 @@ REGISTRY_TOOLS = (
     "delete_pipeline",
     "export_pipeline",
 )
-# Agent API tokens are refused on every agent-definition route (servers/routes/agents.py).
+# Agent API tokens are refused on every agent-definition route. Python's gateway answers first,
+# 401 with code route_not_permitted, before the route's own 403 "Agent API tokens cannot access
+# agent definitions" (servers/routes/agents.py) can run; either refusal counts.
 AGENT_TOKEN_KINDS = ("session", "agent_run")
-AGENT_TOKEN_DETAIL = "Agent API tokens cannot access agent definitions"
+AGENT_TOKEN_REFUSALS = {
+    401: '"code": "route_not_permitted"',
+    403: "Agent API tokens cannot access agent definitions",
+}
 
 
 def _cases() -> list[dict[str, Any]]:
@@ -76,10 +88,14 @@ def _family_policy() -> Mapping[str, Any]:
 
 def _registry_rows() -> list[str]:
     keys = pilot_family.ledger_keys()
+    stale = [key for key in DEFERRED_ROWS if key not in keys]
+    assert not stale, f"deferred rows absent from the ledger: {stale}"
     http = [
         key
         for key in keys
-        if key.startswith("HTTP ") and key.split(" ", 2)[2].startswith(HTTP_PREFIXES)
+        if key.startswith("HTTP ")
+        and key.split(" ", 2)[2].startswith(HTTP_PREFIXES)
+        and key not in DEFERRED_ROWS
     ]
     mcp = [f"MCP {SERVER}:{tool}" for tool in REGISTRY_TOOLS]
     missing = [key for key in mcp if key not in keys]
@@ -175,8 +191,8 @@ def test_agent_definition_routes_refuse_agent_tokens() -> None:
             for case in cases
             if case.get("ledger_key") == key
             and str(case.get("credential", "")).partition(":")[0] in AGENT_TOKEN_KINDS
-            and pilot_family.http_status(case) == 403
-            and AGENT_TOKEN_DETAIL in json.dumps(case.get("response"))
+            and (status := pilot_family.http_status(case)) in AGENT_TOKEN_REFUSALS
+            and AGENT_TOKEN_REFUSALS[status] in json.dumps(case.get("response"))
         ]
         if not refusals:
             missing.append(key)

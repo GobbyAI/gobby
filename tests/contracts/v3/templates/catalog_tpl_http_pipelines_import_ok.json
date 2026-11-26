@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_import_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/import",
+    "query": {},
+    "headers": {},
+    "body": {
+      "yaml_content": "name: synthetic-tpl-pl-imported\ntype: pipeline\nsteps:\n  - id: step-1\n    exec: 'true'\n"
+    }
+  },
+  "mask": [
+    "/response/body/definition/created_at",
+    "/response/body/definition/updated_at"
+  ],
+  "normalizers": {
+    "/response/body/definition/id": "uuid_ordinal"
+  }
+}

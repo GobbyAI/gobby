@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_duplicate_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/duplicate",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/d955a274-4934-5c18-a68f-bfe3017e9817/duplicate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "new_name": "synthetic-tpl-pl-nowhere"
+    }
+  },
+  "mask": []
+}

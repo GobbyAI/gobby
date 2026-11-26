@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_list_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/rules",
+  "request": {
+    "method": "GET",
+    "path": "/api/rules",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/body/rules/0/id": "uuid_ordinal",
+    "/response/body/rules/1/id": "uuid_ordinal"
+  }
+}

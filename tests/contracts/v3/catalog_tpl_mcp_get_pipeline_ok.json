@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_get_pipeline_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:get_pipeline",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "get_pipeline",
+    "arguments": {
+      "name": "synthetic-tpl-pipeline"
+    }
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "name": "synthetic-tpl-pipeline",
+      "type": "pipeline",
+      "description": null,
+      "version": "1.0",
+      "enabled": true,
+      "inputs": {},
+      "outputs": {},
+      "expose_as_tool": false,
+      "steps": [
+        {
+          "id": "step-1",
+          "exec": "true",
+          "prompt": null,
+          "mcp": null
+        }
+      ]
+    }
+  },
+  "mask": []
+}
