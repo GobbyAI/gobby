@@ -9,7 +9,7 @@
     "step.embedded": "Another owner's work inside the same callee. The worker calls the callee as one unit; the first of its owners to port splits it.",
     "cadence.first_run": "immediate | delay (first_run_ms) | deterministic_offset (blake2s of offset_name over a 300 s window, runner_maintenance_recurring.py:33-41).",
     "cadence.next": "after_finish: next start = iteration finish + next_ms (or the captured config value), with no catch-up.",
-    "gates.slots": "RecoverySlot variants that must be in this spawn's succeeded set (f5-table.md); a missing slot withholds the group as withheld:<slot>. node_slots replace slots on a node.",
+    "gates.slots": "RecoverySlot variants that must be in this spawn's succeeded set; a missing slot withholds the group as withheld:<slot>. node_slots replace slots on a node.",
     "gates.hub_only": "The group is in Python's node-mode skip set (runner_lifecycle_periodic.py:20-41) or its start is a hub-only recovery phase.",
     "gates.config": "Config and dependency gates that stay in the executable inventory. checked: at_start (Python decided once when it started the loop) or per_iteration.",
     "rows": "Non-op entries (kind service, cron or retired) with start_owner and stop_owner in the marked worker.",
