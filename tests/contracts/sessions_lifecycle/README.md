@@ -7,9 +7,7 @@ surfaces and the CLI's remote-owner refusal. Nothing here reaches a daemon, a te
 provider CLI or a real process: a recorded process identity never matches a running one.
 
 - `manifest.json` names the schema version, the layer, every case kind of the family and the
-  operations each kind this corpus records may use. The set_handoff, compact delivery,
-  web-chat, expire and fresh-session kinds are declared for the cases that follow; they have
-  no operations yet.
+  operations each kind this corpus records may use.
 - `cases/*.json` each hold `{"cases": [...]}`. A case carries `id`, `kind`, `operation`, the
   inputs its operation reads and the recorded `expect` block. A `drop` case also names the
   exact ledger `surface` it drops and the `decision` that drops it, and carries no `native`
@@ -80,3 +78,36 @@ Operations the recorder replays:
   the sessions registry's answer for the dropped route and tool.
 - `remote_owner`/`cli_summarize`: `gobby sessions summarize` for a session another machine
   owns (`@session:<name>@` stands for the seeded session's id).
+
+The handoff kinds (`set_handoff`, `compact_delivery`, `web_chat`, `expire`, `fresh_session`)
+run over `sessions_lifecycle_handoff_support.handoff_world`: the seeded rows plus the case's
+`transcripts` (files under the case home), `agent_runs`, claimed `tasks` and session columns.
+Their clock also freezes `utc_now` in the handoff modules, `asyncio.sleep` in the compaction
+ladder, the pane submit ladder, the continuation sender and the delivery hook, `time.monotonic`
+in the ladder's settle wait, and `datetime.now` in the continuation markers. Every process
+launch is refused and every live pane is served by a recording runtime (`panes` scripts it):
+`expect.terminal_calls` lists its writes in order, a run of keys as `keys` blocks with a
+`repeat` count, and a pane plays the provider. An `on_interrupt` key or a submitted command
+(`on_submit`) can append transcript records and change the screen, a submitted prompt starts
+a turn as the CLI's prompt hook would, and a `dead` pane refuses snapshots and writes. Live
+panes start with an empty composer on the bound composer ledger. Attempt ids are written as
+`@hex:<n>@`, this daemon's dispatch owner as `@dispatch-owner@`. The replays live in
+`sessions_lifecycle_replay_handoff.py`, `sessions_lifecycle_replay_delivery.py` and
+`sessions_lifecycle_replay_boundary.py`, whose docstrings name each operation's inputs:
+
+- `set_handoff` (`gate`, `reuse`, `stage`, `claim`, `restore`): the registered tool called in
+  the caller's MCP context; `expect.tool_result` is its result.
+- `compact_delivery` (`classify`, `post_tool`, `deliver`, `ladder`, `failure`, `restart`,
+  `stop`): one staged attempt, then its classification, post-tool scheduling, direct delivery,
+  failure compensation, start-up recovery or Stop recovery. `confirm_seconds` shortens the
+  compact boundary watch, which production holds open for ten minutes.
+- `web_chat` (`registry_unavailable`, `compact`, `queued_drain`): the tool over a live
+  web-chat registry and a scripted chat session, a running turn held where `active_turn`.
+- `expire` (`route`, `tracked`, `untracked`): the expire route over a server double.
+- `fresh_session` (`successor`, `spawned_clear`, `operator_clear`, `retire_legacy`): the
+  native clear successor binding, a spawned seat's clear teardown, the identity reset and the
+  legacy clear retirement.
+
+In the `expire` and `fresh_session` cases `os.kill` and `os.killpg` are recorded and never
+delivered (`expect.signals`, `expect.probes`), and every seeded process id is above any
+host's largest pid.

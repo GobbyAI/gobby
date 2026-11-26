@@ -1,0 +1,1349 @@
+{
+  "cases": [
+    {
+      "id": "compact_delivery_classify_ignores_unstaged_completion",
+      "kind": "compact_delivery",
+      "operation": "classify",
+      "caller": "synthetic-seat",
+      "variants": [
+        {
+          "delivery_pending": false
+        },
+        {
+          "handoff_staged": false
+        },
+        {
+          "tool": "get_handoff"
+        },
+        {
+          "attempt_id": ""
+        }
+      ],
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "outcomes": [
+          {
+            "type": "StagedTerminalHandoff",
+            "session_id": "@synthetic-seat@",
+            "attempt_id": "@hex:1@",
+            "clear_session": false
+          },
+          null,
+          null,
+          null,
+          {
+            "type": "SkippedTerminalHandoff",
+            "session_id": "@synthetic-seat@",
+            "attempt_id": null,
+            "clear_session": false,
+            "reason": "result has no attempt_id"
+          }
+        ],
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    },
+    {
+      "id": "compact_delivery_post_tool_delivers_with_terminal_calls",
+      "kind": "compact_delivery",
+      "operation": "post_tool",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt",
+          "on_submit": {
+            "transcript": {
+              "transcripts/seat.jsonl": [
+                {
+                  "type": "system",
+                  "subtype": "compact_boundary"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "scheduled": true,
+        "terminal_calls": [
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "ctrl_u",
+              "ctrl_k",
+              "backspace",
+              "delete"
+            ],
+            "repeat": 8
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "/compact",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. Consuming it is allowed and required during a restart or cutover hold; do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed during the hold; keep other held task work paused. The previous `set_handoff` succeeded and compacted this session even if the transcript shows that call as cancelled; do not call `set_handoff` again unless there is new context pressure.",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          }
+        ],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": [
+                "compact"
+              ]
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    },
+    {
+      "id": "compact_delivery_post_tool_unclaimed_attempt_fails",
+      "kind": "compact_delivery",
+      "operation": "post_tool",
+      "caller": "synthetic-seat",
+      "arm_gate": false,
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "scheduled": false,
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "compacted": false,
+                "delivery_abandoned": false,
+                "delivery_failed": true,
+                "delivery_pending": false,
+                "delivery_state": "failed_not_deliverable",
+                "reason": "context_compact_handoff_result gate is not armed",
+                "recovery_guidance": "Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it.",
+                "retry_guidance": "Terminal handoff delivery failed after set_handoff returned. Retry gobby-sessions:set_handoff after clearing any held provider command; recover the payload first if needed."
+              },
+              "failed_handoff_attempt": {
+                "attempt_id": "@hex:1@",
+                "delivery_state": "failed_not_deliverable",
+                "found_work": [],
+                "handoff_record_id": "@uuid:1@"
+              },
+              "context_compact_handoff_delivery_failures": 1
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    },
+    {
+      "id": "compact_delivery_seat_left_refused",
+      "kind": "compact_delivery",
+      "operation": "deliver",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl",
+          "terminal_context": {
+            "parent_pid": 4194320,
+            "parent_create_time": 1.0
+          }
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "result": {
+          "compacted": false,
+          "reason": "the recorded CLI process no longer owns its terminal",
+          "error_code": "no_terminal_target"
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    },
+    {
+      "id": "compact_delivery_boundary_unconfirmed",
+      "kind": "compact_delivery",
+      "operation": "deliver",
+      "caller": "synthetic-seat",
+      "confirm_seconds": 0,
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "result": {
+          "compacted": false,
+          "reason": "compact boundary was not observed before the confirmation deadline",
+          "error_code": "compact_unconfirmed"
+        },
+        "terminal_calls": [
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "ctrl_u",
+              "ctrl_k",
+              "backspace",
+              "delete"
+            ],
+            "repeat": 8
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "/compact",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          }
+        ],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": [],
+              "handoff_compact_continue_pending": {
+                "attempt_id": "@hex:1@",
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "prompt": "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. Consuming it is allowed and required during a restart or cutover hold; do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed during the hold; keep other held task work paused. The previous `set_handoff` succeeded and compacted this session even if the transcript shows that call as cancelled; do not call `set_handoff` again unless there is new context pressure."
+              }
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    },
+    {
+      "id": "compact_delivery_ladder_interrupts_live_turn",
+      "kind": "compact_delivery",
+      "operation": "ladder",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "assistant",
+            "message": {
+              "content": [
+                {
+                  "type": "text",
+                  "text": "working"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic busy turn",
+          "on_interrupt": {
+            "key": "escape",
+            "screen": "synthetic prompt",
+            "transcript": {
+              "transcripts/seat.jsonl": [
+                {
+                  "type": "user",
+                  "message": {
+                    "content": [
+                      {
+                        "type": "text",
+                        "text": "[Request interrupted by user]"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "type": "system",
+                  "subtype": "turn_duration"
+                }
+              ]
+            }
+          },
+          "on_submit": {
+            "transcript": {
+              "transcripts/seat.jsonl": [
+                {
+                  "type": "system",
+                  "subtype": "compact_boundary"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "result": {
+          "compacted": true,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native",
+          "interrupted": true,
+          "continuation_pending": true,
+          "attempt_id": "@hex:1@",
+          "handoff_staged": true,
+          "handoff_delivered": true,
+          "submit_unverified": true
+        },
+        "terminal_calls": [
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "escape"
+            ],
+            "repeat": 1
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "ctrl_u",
+              "ctrl_k",
+              "backspace",
+              "delete"
+            ],
+            "repeat": 8
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "/compact",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. Consuming it is allowed and required during a restart or cutover hold; do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed during the hold; keep other held task work paused. The previous `set_handoff` succeeded and compacted this session even if the transcript shows that call as cancelled; do not call `set_handoff` again unless there is new context pressure.",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          }
+        ],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": [
+                "compact"
+              ]
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    },
+    {
+      "id": "compact_delivery_ladder_rejected_command_not_retyped",
+      "kind": "compact_delivery",
+      "operation": "ladder",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt",
+          "on_submit": {
+            "screen": "synthetic prompt\n'/compact' is disabled while a task is in progress"
+          }
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "result": {
+          "compacted": false,
+          "reason": "'/compact' is disabled while a task is in progress",
+          "error_code": "compaction_command_rejected",
+          "rejected_command": "/compact",
+          "rejection_message": "'/compact' is disabled while a task is in progress"
+        },
+        "terminal_calls": [
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "ctrl_u",
+              "ctrl_k",
+              "backspace",
+              "delete"
+            ],
+            "repeat": 8
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "/compact",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          }
+        ],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    },
+    {
+      "id": "compact_delivery_failure_keeps_retry_guidance",
+      "kind": "compact_delivery",
+      "operation": "failure",
+      "caller": "synthetic-seat",
+      "panes_die": [
+        "synthetic-pane"
+      ],
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "scheduled": true,
+        "terminal_calls": [
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "ctrl_u"
+            ],
+            "repeat": 1
+          }
+        ],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "compacted": false,
+                "delivery_abandoned": false,
+                "delivery_failed": true,
+                "delivery_pending": false,
+                "delivery_state": "failed_not_deliverable",
+                "error_code": "composer_not_clean",
+                "reason": "composer could not be cleared before /compact: native key write failed (none): ctrl_u",
+                "recovery_guidance": "Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it.",
+                "retry_guidance": "Terminal handoff delivery failed after set_handoff returned. Retry gobby-sessions:set_handoff after clearing any held provider command; recover the payload first if needed."
+              },
+              "failed_handoff_attempt": {
+                "attempt_id": "@hex:1@",
+                "delivery_state": "failed_not_deliverable",
+                "found_work": [],
+                "handoff_record_id": "@uuid:1@"
+              },
+              "context_compact_handoff_delivery_failures": 1
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "queued_messages": [
+          {
+            "to_session": "@synthetic-seat@",
+            "message_type": "handoff_continuation",
+            "content": "Gobby handoff delivery failed: composer could not be cleared before /compact: native key write failed (none): ctrl_u. Terminal handoff delivery failed after set_handoff returned. Retry gobby-sessions:set_handoff after clearing any held provider command; recover the payload first if needed. Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it."
+          }
+        ]
+      }
+    },
+    {
+      "id": "compact_delivery_failure_abandoned_after_second",
+      "kind": "compact_delivery",
+      "operation": "failure",
+      "caller": "synthetic-seat",
+      "panes_die": [
+        "synthetic-pane"
+      ],
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "session_variables": [
+        {
+          "session": "synthetic-seat",
+          "variables": {
+            "context_compact_handoff_delivery_failures": 1
+          }
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "scheduled": true,
+        "terminal_calls": [
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "ctrl_u"
+            ],
+            "repeat": 1
+          }
+        ],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "compacted": false,
+                "delivery_abandoned": true,
+                "delivery_failed": false,
+                "delivery_pending": false,
+                "delivery_state": "failed_not_deliverable",
+                "error_code": "handoff_delivery_abandoned",
+                "reason": "composer could not be cleared before /compact: native key write failed (none): ctrl_u",
+                "recovery_guidance": "Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it.",
+                "retry_guidance": "Terminal handoff delivery failed twice in a row; delivery is abandoned for this session. Do not call set_handoff again. Continue the task with the remaining context and keep tool results small."
+              },
+              "failed_handoff_attempt": {
+                "attempt_id": "@hex:1@",
+                "delivery_state": "failed_not_deliverable",
+                "found_work": [],
+                "handoff_record_id": "@uuid:1@"
+              },
+              "context_compact_handoff_delivery_failures": 2,
+              "context_compact_handoff_unavailable": true
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "queued_messages": [
+          {
+            "to_session": "@synthetic-seat@",
+            "message_type": "handoff_continuation",
+            "content": "Gobby handoff delivery failed: composer could not be cleared before /compact: native key write failed (none): ctrl_u. Terminal handoff delivery failed twice in a row; delivery is abandoned for this session. Do not call set_handoff again. Continue the task with the remaining context and keep tool results small. Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it."
+          }
+        ]
+      }
+    },
+    {
+      "id": "compact_delivery_restart_redelivers_dead_dispatch",
+      "kind": "compact_delivery",
+      "operation": "restart",
+      "caller": "synthetic-seat",
+      "dispatched_minutes_ago": 5,
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt",
+          "on_submit": {
+            "transcript": {
+              "transcripts/seat.jsonl": [
+                {
+                  "type": "system",
+                  "subtype": "compact_boundary"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "resumed": 1,
+        "terminal_calls": [
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "ctrl_u",
+              "ctrl_k",
+              "backspace",
+              "delete"
+            ],
+            "repeat": 8
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "/compact",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. Consuming it is allowed and required during a restart or cutover hold; do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed during the hold; keep other held task work paused. The previous `set_handoff` succeeded and compacted this session even if the transcript shows that call as cancelled; do not call `set_handoff` again unless there is new context pressure.",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          }
+        ],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": [
+                "compact"
+              ]
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    },
+    {
+      "id": "compact_delivery_stop_recovers_staged_attempt",
+      "kind": "compact_delivery",
+      "operation": "stop",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt",
+          "on_submit": {
+            "transcript": {
+              "transcripts/seat.jsonl": [
+                {
+                  "type": "system",
+                  "subtype": "compact_boundary"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "scheduled": true,
+        "terminal_calls": [
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "ctrl_u",
+              "ctrl_k",
+              "backspace",
+              "delete"
+            ],
+            "repeat": 8
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "/compact",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          },
+          {
+            "method": "type_text",
+            "pane": "synthetic-pane",
+            "text": "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. Consuming it is allowed and required during a restart or cutover hold; do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed during the hold; keep other held task work paused. The previous `set_handoff` succeeded and compacted this session even if the transcript shows that call as cancelled; do not call `set_handoff` again unless there is new context pressure.",
+            "submit": true
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "enter"
+            ],
+            "repeat": 1
+          }
+        ],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": [
+                "compact"
+              ]
+            }
+          }
+        },
+        "queued_messages": []
+      }
+    }
+  ]
+}

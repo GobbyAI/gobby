@@ -34,6 +34,7 @@ from gobby.sessions.operator_claim_hold import (
     operator_claim_hold_payload,
 )
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.terminal_locators import native_locator_key
 from tests.contracts.vector_clock import FIXED_INSTANT
 from tests.contracts.vector_support import IdNormalizer
 
@@ -50,6 +51,8 @@ STEP_AGENT_NAME = "synthetic-step-agent"
 INTERACTION_KIND = "synthetic-interaction"
 # A pid no seeded process identity can vouch for: its recorded start time never matches.
 THREAD_HOST_PID = 4_194_301
+# The host epoch an attachable seeded terminal records.
+HOST_EPOCH = "synthetic-epoch"
 
 _SESSION_COLUMNS = (
     "status",
@@ -153,15 +156,22 @@ def _insert_terminal(world: World, row: Mapping[str, Any]) -> None:
     terminal_id = str(uuid.uuid4())
     world.terminals[str(row["name"])] = terminal_id
     world.normalizer.alias(terminal_id, str(row["name"]))
+    state = str(row.get("state", "exited"))
+    # An attachable native row records its host locator and epoch.
+    attachable = state in ("live", "orphaned")
     world.db.execute(
         "INSERT INTO terminals (id, backend, ownership, state, machine_id, project_id, "
-        "spawn_key) VALUES (%s, 'native', 'gobby', %s, %s, %s, %s)",
+        "spawn_key, locator, locator_key, host_epoch) "
+        "VALUES (%s, 'native', 'gobby', %s, %s, %s, %s, %s::jsonb, %s, %s)",
         (
             terminal_id,
-            str(row.get("state", "exited")),
+            state,
             MACHINES[str(row.get("machine", "local"))],
             world.project_id,
             str(row["name"]),
+            json.dumps({"host_terminal_id": str(row["name"])}) if attachable else None,
+            native_locator_key(HOST_EPOCH, str(row["name"])) if attachable else None,
+            HOST_EPOCH if attachable else None,
         ),
     )
 

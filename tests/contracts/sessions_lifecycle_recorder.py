@@ -28,7 +28,10 @@ from typing import Any
 from unittest import mock
 
 import gobby.utils.machine_id as machine_id_module
+from tests.contracts.sessions_lifecycle_replay_boundary import BOUNDARY_REPLAYS
+from tests.contracts.sessions_lifecycle_replay_delivery import DELIVERY_REPLAYS
 from tests.contracts.sessions_lifecycle_replay_expiry import EXPIRY_REPLAYS
+from tests.contracts.sessions_lifecycle_replay_handoff import HANDOFF_REPLAYS
 from tests.contracts.sessions_lifecycle_replay_processing import PROCESSING_REPLAYS
 from tests.contracts.sessions_lifecycle_replay_surfaces import SURFACE_REPLAYS
 from tests.contracts.sessions_lifecycle_seed import LOCAL_MACHINE_ID
@@ -48,6 +51,32 @@ CLOCK_MODULES = (
 )
 # Modules whose ``asyncio.sleep`` advances the case clock.
 SLEEP_MODULES = ("gobby.sessions.lifecycle",)
+# Case kinds that stage, deliver or retire handoffs, expire sessions or start fresh ones.
+HANDOFF_KINDS = frozenset(
+    {"set_handoff", "compact_delivery", "web_chat", "expire", "fresh_session"}
+)
+# What those kinds add: ``utc_now`` in the handoff modules, ``asyncio.sleep`` in the compaction
+# ladder, the pane submit ladder, the continuation sender and the delivery hook, and
+# ``time.monotonic`` in the ladder's settle wait.
+HANDOFF_CLOCK_MODULES = (
+    "gobby.sessions.handoff",
+    "gobby.sessions.handoff_records",
+    "gobby.sessions.handoff_retirement",
+    "gobby.sessions.handoff_reconciliation",
+    "gobby.sessions.handoff_shutdown",
+    "gobby.hooks.terminal_handoff_delivery",
+    "gobby.hooks.handoff_dispatch_recovery",
+    "gobby.storage.session_activity",
+    "gobby.storage.sessions._field_update",
+    "gobby.storage.attention",
+)
+HANDOFF_SLEEP_MODULES = (
+    "gobby.mcp_proxy.tools.sessions._terminal_compaction",
+    "gobby.terminals.pane_io",
+    "gobby.sessions.compact_continuation",
+    "gobby.hooks.terminal_handoff_delivery",
+)
+HANDOFF_MONOTONIC_MODULES = ("gobby.mcp_proxy.tools.sessions._terminal_compaction",)
 
 Loader = Callable[[Path], tuple[dict[str, Any], list[dict[str, Any]]]]
 Writer = Callable[[Path, dict[str, Any]], None]
@@ -56,16 +85,20 @@ REPLAYS: dict[tuple[str, str], Replay] = {
     **EXPIRY_REPLAYS,
     **PROCESSING_REPLAYS,
     **SURFACE_REPLAYS,
+    **HANDOFF_REPLAYS,
+    **DELIVERY_REPLAYS,
+    **BOUNDARY_REPLAYS,
 }
 
 
 @contextlib.contextmanager
-def case_context() -> Iterator[CaseContext]:
+def case_context(*, handoff: bool = False) -> Iterator[CaseContext]:
     """A temporary home as the working directory, a fixed machine id and a frozen clock.
 
-    The Rust toolchain homes keep their real locations: the test hub's schema authority is
-    built by cargo on first use, and a toolchain resolved under the temporary home would
-    start from an empty registry and toolchain.
+    ``handoff`` adds the handoff modules to the clock. The Rust toolchain homes keep their
+    real locations: the test hub's schema authority is built by cargo on first use, and a
+    toolchain resolved under the temporary home would start from an empty registry and
+    toolchain.
     """
     toolchain = {
         "CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
@@ -81,13 +114,18 @@ def case_context() -> Iterator[CaseContext]:
             "GOBBY_HOME": str(gobby_home),
             "GOBBY_LOGGING_DIR": str(gobby_home / "logs"),
         }
+        clock = frozen_clock(
+            utc_now_modules=CLOCK_MODULES + (HANDOFF_CLOCK_MODULES if handoff else ()),
+            sleep_modules=SLEEP_MODULES + (HANDOFF_SLEEP_MODULES if handoff else ()),
+            monotonic_modules=HANDOFF_MONOTONIC_MODULES if handoff else (),
+        )
         with (
             mock.patch.dict(os.environ, environment),
             mock.patch.object(machine_id_module, "_cached_machine_id", LOCAL_MACHINE_ID),
-            frozen_clock(utc_now_modules=CLOCK_MODULES, sleep_modules=SLEEP_MODULES) as clock,
+            clock as frozen,
             contextlib.chdir(home),
         ):
-            yield CaseContext(home=home, clock=clock)
+            yield CaseContext(home=home, clock=frozen)
 
 
 def replay_case(case: Mapping[str, Any]) -> dict[str, Any]:
@@ -97,7 +135,7 @@ def replay_case(case: Mapping[str, Any]) -> dict[str, Any]:
     if replay is None:
         raise ValueError(f"{case.get('id')}: the recorder has no replay for {key}")
     reset_process_globals()
-    with case_context() as context:
+    with case_context(handoff=key[0] in HANDOFF_KINDS) as context:
         answer = to_json(replay(case, context))
         normalized = normalize_paths(answer, {str(context.home): HOME_PLACEHOLDER})
     if not isinstance(normalized, dict):

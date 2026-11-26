@@ -32,6 +32,8 @@ from collections.abc import Iterator
 from typing import Any, NoReturn
 from unittest import mock
 
+import pytest
+
 from tests.contracts import sessions_lifecycle_corpus
 
 # The operations each handoff-slice kind must declare.
@@ -284,27 +286,26 @@ def test_committed_corpus_carries_the_handoff_cases() -> None:
     assert not wrong, f"handoff lifecycle cases with the wrong attributes: {wrong}"
 
 
-def test_handoff_cases_replay_to_their_recorded_expect() -> None:
-    mismatched = [
-        case_id
-        for case_id, case in _handoff_cases().items()
-        if "expect" not in case or sessions_lifecycle_corpus.replay_case(case) != case["expect"]
-    ]
-    assert not mismatched, f"handoff lifecycle cases that do not replay: {mismatched}"
+# Each replaying test runs one required case, so a test's time is one case's replay.
+@pytest.mark.parametrize("case_id", sorted(HANDOFF_CASES))
+def test_handoff_case_replays_to_its_recorded_expect(case_id: str) -> None:
+    case = _handoff_cases()[case_id]
+    assert "expect" in case, f"{case_id}: the committed case has no recorded expect"
+    assert sessions_lifecycle_corpus.replay_case(case) == case["expect"], (
+        f"{case_id}: the replay differs from the recorded expect"
+    )
 
 
-def test_handoff_cases_change_outcome_when_their_path_is_broken() -> None:
-    cases = _handoff_cases()
+@pytest.mark.parametrize("case_id", sorted(HANDOFF_CASES))
+def test_handoff_case_changes_outcome_when_its_path_is_broken(case_id: str) -> None:
+    case = _handoff_cases()[case_id]
     # Import the recorder before any path is broken, so a name it binds at import time is the
     # real one once the patch is undone.
     importlib.import_module("tests.contracts.sessions_lifecycle_recorder")
-    unreached: list[str] = []
-    for case_id, case in cases.items():
-        owner, attribute = _seam(case)
-        with _path_broken(owner, attribute):
-            if _outcome(case) != BROKEN_PATH:
-                unreached.append(f"{case_id}: outcome unchanged with {attribute} broken")
-    assert not unreached, f"handoff lifecycle cases that never reach their path: {unreached}"
+    owner, attribute = _seam(case)
+    with _path_broken(owner, attribute):
+        outcome = _outcome(case)
+    assert outcome == BROKEN_PATH, f"{case_id}: outcome unchanged with {attribute} broken"
 
 
 def test_staging_cases_record_the_exact_staged_tool_result() -> None:

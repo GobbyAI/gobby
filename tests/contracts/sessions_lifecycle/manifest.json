@@ -42,6 +42,38 @@
     ],
     "remote_owner": [
       "cli_summarize"
+    ],
+    "set_handoff": [
+      "gate",
+      "reuse",
+      "stage",
+      "claim",
+      "restore"
+    ],
+    "compact_delivery": [
+      "classify",
+      "post_tool",
+      "deliver",
+      "ladder",
+      "failure",
+      "restart",
+      "stop"
+    ],
+    "web_chat": [
+      "registry_unavailable",
+      "compact",
+      "queued_drain"
+    ],
+    "expire": [
+      "route",
+      "tracked",
+      "untracked"
+    ],
+    "fresh_session": [
+      "successor",
+      "spawned_clear",
+      "operator_clear",
+      "retire_legacy"
     ]
   }
 }
