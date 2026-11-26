@@ -298,9 +298,10 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         if !steps.iter().all(is_seed_step) {
             return Err(shape(case, "each seed step is one http or sql object"));
         }
+        let mut bound = std::collections::BTreeSet::new();
         for step in steps {
             check_seed_expect(step).map_err(|detail| shape(case, detail))?;
-            check_seed_capture(step).map_err(|detail| shape(case, detail))?;
+            check_seed_capture(step, &mut bound).map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {

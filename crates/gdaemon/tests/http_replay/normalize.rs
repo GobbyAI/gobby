@@ -94,7 +94,8 @@ pub enum NormalizeError {
     PatternNotString { pointer: String },
     /// A pattern's regex matches nothing inside the string at this pointer.
     PatternNoMatch { pointer: String },
-    /// A pattern's regex does not compile or matches the empty string.
+    /// A pattern's regex does not compile, matches the empty string, or lacks a sample it matches
+    /// in full.
     BadPattern { pattern: String, detail: String },
 }
 
@@ -667,14 +668,19 @@ pub fn parse_spec(spec: &Value, allow_after: bool) -> Result<Spec, NormalizeErro
     Ok(Spec { normalizer, after })
 }
 
-/// The name of the in-string rule `{"name": "pattern", "pattern": <regex>}` (Python
-/// `normalizers_v3.PATTERN`), and the token each match becomes.
+/// The name of the in-string rule `{"name": "pattern", "pattern": <regex>, "sample": <text>}`
+/// (Python `normalizers_v3.PATTERN`), and the token each match becomes.
 pub const PATTERN: &str = "pattern";
-const PATTERN_TOKEN: &str = "@pattern@";
+pub const PATTERN_TOKEN: &str = "@pattern@";
+
+/// The texts a pattern is searched in, from every offset, for an empty match. The sample is
+/// searched alone and inside surrounding text as well (Python `normalizers_v3.ZERO_WIDTH_PROBES`).
+const ZERO_WIDTH_PROBES: [&str; 7] = ["", " ", "a", "0", "_", "-", "a b-c_0.1:/\n"];
 
 /// The regex of a `pattern` rule, or `None` when `spec` is not one. A spec named `pattern` must be
-/// exactly `{"name": "pattern", "pattern": <regex>}`, and its regex must compile and must not match
-/// the empty string (Python `normalizers_v3.pattern_of`).
+/// exactly `{"name": "pattern", "pattern": <regex>, "sample": <text>}`. Its regex must compile,
+/// must match its sample in full, and must not match the empty string at any offset of the
+/// zero-width probes (Python `normalizers_v3.pattern_of`).
 pub fn parse_pattern(spec: &Value) -> Option<Result<String, NormalizeError>> {
     let map = spec.as_object()?;
     if map.get("name").and_then(Value::as_str) != Some(PATTERN) {
@@ -692,7 +698,54 @@ pub fn parse_pattern(spec: &Value) -> Option<Result<String, NormalizeError>> {
     else {
         return Some(Err(NormalizeError::BadSpec(spec.to_string())));
     };
-    Some(compile_pattern(pattern).map(|_| pattern.to_owned()))
+    let bad = |detail: String| NormalizeError::BadPattern {
+        pattern: pattern.to_owned(),
+        detail,
+    };
+    let Some(sample) = map.get("sample").and_then(Value::as_str) else {
+        return Some(Err(bad(
+            "needs a sample string that it matches in full".to_owned()
+        )));
+    };
+    Some(check_pattern(pattern, sample).map(|()| pattern.to_owned()))
+}
+
+/// The checks of a declared pattern beyond its shape: it compiles, it finds no empty match from
+/// any offset of a probe, and it matches `sample` in full.
+fn check_pattern(pattern: &str, sample: &str) -> Result<(), NormalizeError> {
+    let bad = |detail: String| NormalizeError::BadPattern {
+        pattern: pattern.to_owned(),
+        detail,
+    };
+    let compiled = compile_pattern(pattern)?;
+    let framed = [format!(" {sample} "), format!("a{sample}a")];
+    let probes = ZERO_WIDTH_PROBES
+        .into_iter()
+        .chain([sample])
+        .chain(framed.iter().map(String::as_str));
+    for probe in probes {
+        let offsets = probe
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain([probe.len()]);
+        for offset in offsets {
+            let found = compiled
+                .find_from_pos(probe, offset)
+                .map_err(|_| bad("failed while matching".to_owned()))?;
+            if found.is_some_and(|found| found.start() == found.end()) {
+                return Err(bad("matches the empty string".to_owned()));
+            }
+        }
+    }
+    let whole = fancy_regex::Regex::new(&format!(r"\A(?:{pattern})\z"))
+        .map_err(|_| bad("does not compile".to_owned()))?;
+    if !whole
+        .is_match(sample)
+        .map_err(|_| bad("failed while matching".to_owned()))?
+    {
+        return Err(bad(format!("does not match its sample {sample:?} in full")));
+    }
+    Ok(())
 }
 
 fn compile_pattern(pattern: &str) -> Result<fancy_regex::Regex, NormalizeError> {

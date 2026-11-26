@@ -6,7 +6,7 @@
 //!
 //! Proxy self-replay is the fixture-validity gate. The observation is the recording itself, with
 //! each normalized token re-expanded to a raw value that the case's normalizers map back to the
-//! same token. The transport (the front door, the WS route, the CLI process) is real; the
+//! same token; `@pattern@` inside a response string becomes its rule's sample. The transport (the front door, the WS route, the CLI process) is real; the
 //! database and `pg_notify` are not observed in-process, so their observed values come from the
 //! recording (the full-daemon leg owns those observers, a found line).
 
@@ -40,7 +40,7 @@ use differential::{DifferentialError, Observation, Verdict, compare_legs, send_r
 use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest, is_native_extension};
-use normalize::{NormalizeError, Window, normalize_document};
+use normalize::{NormalizeError, PATTERN, PATTERN_TOKEN, Window, normalize_document};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -135,7 +135,7 @@ pub async fn observe(
                 .request
                 .clone()
                 .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
-            let recording = recorded_response(case)?;
+            let recording = with_pattern_samples(case, recorded_response(case)?);
             observe_request(case, &request, recording, home, window, backend).await
         }
         Kind::Mcp => {
@@ -144,7 +144,7 @@ pub async fn observe(
             let recording = json!({
                 "status": 200,
                 "headers": {"content-type": "application/json"},
-                "body": recorded_response(case)?,
+                "body": with_pattern_samples(case, recorded_response(case)?),
             });
             observe_request(case, &request, recording, home, window, backend).await
         }
@@ -612,6 +612,8 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 /// map back to the same token: `@uuid:N@` to a canonical UUID, `@seq@` to the next integer text in
 /// the value's order, `@seq:N@` to the integer text N, `@ts@` to the window start, and `@ts:N@` to
 /// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
+/// `@pattern@` sits inside a string, not as the whole of it, and is expanded by
+/// [`with_pattern_samples`] instead.
 fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
@@ -633,6 +635,28 @@ fn expand_value(value: Value, window: &Window, sequence: &mut u64) -> Value {
         ),
         other => other,
     }
+}
+
+/// The recorded response of an HTTP or MCP case, as the case stores it, with every `@pattern@` in
+/// the string at a case-level pattern rule's pointer (under `/response`) replaced by that rule's
+/// sample. The loader holds each sample to a full match of its regex, so the replay's rule finds
+/// one match wherever the recording has the token. Pattern rules are read on these responses
+/// only: a WS frame, a db_delta entry or a side-effect entry that declared one keeps the token.
+fn with_pattern_samples(case: &Case, mut recording: Value) -> Value {
+    for (pointer, spec) in &case.normalizers {
+        let rule = (
+            spec.get("name").and_then(Value::as_str),
+            spec.get("sample").and_then(Value::as_str),
+            pointer.strip_prefix("/response"),
+        );
+        let (Some(PATTERN), Some(sample), Some(at)) = rule else {
+            continue;
+        };
+        if let Some(Value::String(text)) = recording.pointer_mut(at) {
+            *text = text.replace(PATTERN_TOKEN, sample);
+        }
+    }
+    recording
 }
 
 fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {

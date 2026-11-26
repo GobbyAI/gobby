@@ -25,6 +25,7 @@ from tests.contracts.http_corpus import (
     CorpusError,
     is_known_credential,
 )
+from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -339,9 +340,10 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
     elif name == "seed":
         if not isinstance(value, list) or not all(_is_seed_step(step) for step in value):
             raise CorpusError(f"{file_name}: each seed step is one http or sql object")
+        bound: set[str] = set()
         for step in value:
             _check_seed_expect(step, file_name)
-            _check_seed_capture(step, file_name)
+            _check_seed_capture(step, file_name, bound)
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
@@ -367,8 +369,12 @@ def _check_seed_expect(step: Mapping[str, Any], file_name: str) -> None:
         )
 
 
-def _check_seed_capture(step: Mapping[str, Any], file_name: str) -> None:
-    """An http seed step's ``capture_header`` maps header names to distinct placeholders."""
+def _check_seed_capture(step: Mapping[str, Any], file_name: str, bound: set[str]) -> None:
+    """An http seed step's ``capture_header`` maps header names to distinct placeholders.
+
+    ``bound`` holds the placeholders the earlier steps of the seed captured into. A placeholder is
+    bound once in the whole seed, and this step's placeholders are added to it.
+    """
     http = step.get("http")
     if not isinstance(http, Mapping) or "capture_header" not in http:
         return
@@ -388,6 +394,13 @@ def _check_seed_capture(step: Mapping[str, Any], file_name: str) -> None:
             f"{file_name}: a seed step's capture_header maps header names to distinct "
             "@placeholder@ names"
         )
+    rebound = sorted(bound.intersection(capture.values()))
+    if rebound:
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_header captures into {', '.join(rebound)}, "
+            "which an earlier seed step bound"
+        )
+    bound.update(capture.values())
 
 
 def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[str, Any]) -> None:
@@ -649,24 +662,16 @@ def _normalizer_spec(spec: Any, file_name: str) -> tuple[str, str | None]:
 
 
 def _check_pattern_spec(spec: Mapping[str, Any], file_name: str) -> None:
-    """A pattern normalizer is exactly ``{"name": "pattern", "pattern": "<regex>"}``.
+    """A pattern normalizer is exactly ``{"name": "pattern", "pattern": "<regex>", "sample": ...}``.
 
-    The regex must compile and must not match the empty string, so every match it replaces
+    The checks are the normalizer's own (``normalizers_v3.pattern_of``): the regex compiles,
+    matches its sample in full and matches the empty string nowhere, so every match it replaces
     holds at least one character.
     """
-    pattern = spec.get("pattern")
-    if set(spec) - {"sample"} != {"name", "pattern"} or not isinstance(pattern, str) or not pattern:
-        raise CorpusError(
-            f"{file_name}: normalizer {dict(spec)!r} needs exactly a name and a pattern"
-        )
     try:
-        compiled = re.compile(pattern)
-    except re.error as error:
-        raise CorpusError(
-            f"{file_name}: normalizer pattern {pattern!r} does not compile"
-        ) from error
-    if compiled.fullmatch("") is not None:
-        raise CorpusError(f"{file_name}: normalizer pattern {pattern!r} matches the empty string")
+        pattern_of(spec)
+    except NormalizationError as error:
+        raise CorpusError(f"{file_name}: {error}") from error
 
 
 def _check_pointer_keys(normalizers: Mapping[str, Any], file_name: str) -> None:

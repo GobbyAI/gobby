@@ -159,8 +159,9 @@ def send_seed_http(
 
     Every seed answers HTTP 200, 201 for a create, or 202 for an accepted notification. A seed on
     the REST tool route must also answer a JSON body whose ``success`` is true, because that route
-    answers a tool-level failure with HTTP 200 as well. A REST tool seed that declares ``expect: tool_failure`` must instead
-    answer HTTP 200 with ``success`` false, and the key is refused on any other path. With a
+    answers a tool-level failure with HTTP 200 as well. A REST tool seed that declares
+    ``expect: tool_failure`` must instead answer HTTP 200 with ``success`` false, and the key is
+    refused on any other path. With a
     recipe ``context`` the step's credential sends its recipe's headers, then the step's own
     headers.
 
@@ -343,7 +344,7 @@ class ProviderEdgeCapture:
         """The log is left as the request left it, for ``drain`` to read."""
 
     def hits(self) -> list[dict[str, Any]]:
-        """A detached snapshot of the listed hosts' hits in the edge log, in the order they began."""
+        """A detached snapshot of the listed hosts' hits in the edge log, in start order."""
         return [
             {
                 "host": arrival["host"],

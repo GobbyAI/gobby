@@ -1,6 +1,8 @@
 //! Pilot case shapes: credential names, the `target`, `daemon`, `group` and `tags` keys, and the
 //! per-case seed kinds, checked as the Python loader checks them.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use super::corpus::CorpusError;
@@ -151,8 +153,10 @@ pub fn check_seed_expect(step: &Value) -> Result<(), String> {
 }
 
 /// Refuse an `http` seed step's `capture_header` unless it maps header names to distinct
-/// `@placeholder@` names (Python `_check_seed_capture`).
-pub fn check_seed_capture(step: &Value) -> Result<(), String> {
+/// `@placeholder@` names (Python `_check_seed_capture`). `bound` holds the placeholders the earlier
+/// steps of the seed captured into: a placeholder is bound once in the whole seed, and this step's
+/// placeholders are added to it.
+pub fn check_seed_capture(step: &Value, bound: &mut BTreeSet<String>) -> Result<(), String> {
     let Some(capture) = step.get("http").and_then(|http| http.get("capture_header")) else {
         return Ok(());
     };
@@ -174,6 +178,19 @@ pub fn check_seed_capture(step: &Value) -> Result<(), String> {
         }
         seen.push(placeholder);
     }
+    let mut rebound: Vec<&str> = seen
+        .iter()
+        .copied()
+        .filter(|placeholder| bound.contains(*placeholder))
+        .collect();
+    if !rebound.is_empty() {
+        rebound.sort_unstable();
+        return Err(format!(
+            "a seed step's capture_header captures into {}, which an earlier seed step bound",
+            rebound.join(", ")
+        ));
+    }
+    bound.extend(seen.into_iter().map(str::to_owned));
     Ok(())
 }
 
