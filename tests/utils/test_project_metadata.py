@@ -691,3 +691,21 @@ def test_verification_update_replaces_a_non_object_verification_block(
         "name": "demo",
         "verification": VerificationCommands(unit_tests="uv run pytest").to_dict(),
     }
+
+
+@pytest.mark.parametrize("content", NON_OBJECT_CONTENTS.values(), ids=NON_OBJECT_CONTENTS.keys())
+@pytest.mark.parametrize("reader", sorted(LENIENT_READERS))
+def test_lenient_reader_reads_a_non_object_root_as_malformed(
+    reader: str, content: bytes, tmp_path: Path
+) -> None:
+    """A JSON array, string, number or null reads exactly as malformed JSON does."""
+    read = LENIENT_READERS[reader]
+    malformed_root = tmp_path / "malformed"
+    _seed_bytes(malformed_root, b"{not json")
+    non_object_root = tmp_path / "non_object"
+    project_file = _seed_bytes(non_object_root, content)
+
+    answer = _site_outcome(lambda root: read(str(root)), non_object_root)
+
+    assert answer == read(str(malformed_root)), repr(answer)
+    assert project_file.read_bytes() == content
