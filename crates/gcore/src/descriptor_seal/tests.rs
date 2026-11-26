@@ -137,8 +137,15 @@ fn fast_path_available(plan: &SealPlan) -> bool {
             room,
         )
     };
-    filled > 0 && filled < room
+    // The spawn opens descriptors of its own (std's exec-error pipe) before the child lists, so
+    // the listing must leave that many slots free, whatever the plan's enumeration observed.
+    let entry = std::mem::size_of::<libc::proc_fdinfo>();
+    filled > 0 && filled.unsigned_abs() as usize + SPAWN_DESCRIPTOR_SLACK * entry < room as usize
 }
+
+/// Descriptors a spawn may open between the parent's probe and the child's listing, with margin.
+#[cfg(target_os = "macos")]
+const SPAWN_DESCRIPTOR_SLACK: usize = 16;
 
 /// Whether this host offers the fast path: Linux `close_range` only where the kernel and any
 /// seccomp filter allow it, probed on a range that holds no descriptor.
