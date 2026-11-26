@@ -26,6 +26,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from psycopg import sql
 
 from tests.contracts import pilot_teardown
@@ -348,7 +349,46 @@ def await_restart_recovery(
     a non-200 answer or an unreachable daemon keeps the wait going until ``timeout``, which
     raises ``RestartRecoveryPendingError`` naming the last pending state observed.
     """
-    _ = (http_port, process, timeout)
+    url = f"http://127.0.0.1:{http_port}{RESTART_RECOVERY_ROUTE}"
+    deadline = time.monotonic() + timeout
+    state = "unreachable"
+    with httpx.Client(verify=False, trust_env=False) as client:
+        while True:
+            state = _restart_recovery_state(client, url, deadline)
+            if state == "false":
+                return
+            if process is not None and process.poll() is not None:
+                raise RuntimeError(
+                    f"the daemon exited while {RESTART_RECOVERY_KEY} was {state} on {url}"
+                )
+            if time.monotonic() >= deadline:
+                raise RestartRecoveryPendingError(
+                    f"{RESTART_RECOVERY_KEY} was still {state} on {url} after {timeout:.0f}s"
+                )
+            time.sleep(RESTART_RECOVERY_POLL_SECONDS)
+
+
+def _restart_recovery_state(client: httpx.Client, url: str, deadline: float) -> str:
+    """One health probe's recovery state: ``false``, ``true``, ``absent`` or why it had none."""
+    probe_timeout = max(0.05, min(5.0, deadline - time.monotonic()))
+    try:
+        response = client.get(url, timeout=probe_timeout)
+    except httpx.HTTPError as error:
+        return f"unreachable ({type(error).__name__})"
+    if response.status_code != 200:
+        return f"unknown (HTTP {response.status_code})"
+    try:
+        body = response.json()
+    except ValueError:
+        return "unknown (a non-JSON answer)"
+    if not isinstance(body, dict) or RESTART_RECOVERY_KEY not in body:
+        return "absent"
+    value = body[RESTART_RECOVERY_KEY]
+    if value is False:
+        return "false"
+    if value is True:
+        return "true"
+    return f"unknown ({value!r})"
 
 
 @contextmanager
