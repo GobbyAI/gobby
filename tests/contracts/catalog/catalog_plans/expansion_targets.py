@@ -2,8 +2,10 @@
 
 ``run_scenario`` builds one case's world on an isolated test schema of the test hub (a project
 with a checkout, a caller session lineage, a parent task, seeded runs and an optional contract
-plan), runs one expansion tool body against a spy completion registry and a fake model with a
-pinned output, and returns ``{"outcome", "completion", "model_calls", "runs", "tasks"}``:
+plan, whose project is then marked code-indexed so plan validation reads an empty index), runs
+one expansion tool body against a spy completion registry and a fake model with a pinned output,
+and returns ``{"outcome", "completion", "model_calls", "runs", "tasks"}``, plus ``plan_text``
+when the case has a contract plan:
 
 - ``outcome``: the tool answer;
 - ``completion``: the registry calls in order, each ``{"op": "register" | "subscribe" |
@@ -12,7 +14,9 @@ pinned output, and returns ``{"outcome", "completion", "model_calls", "runs", "t
 - ``model_calls``: how many times the fake model was called (its received arguments are never
   kept);
 - ``runs``: the status and error of every run of the case's parent task after the call, oldest
-  first; ``tasks``: the titles of the tasks the run created.
+  first; ``tasks``: the titles of the tasks the run created;
+- ``plan_text``: the plan file after the call, with any stub coverage manifest the compile
+  wrote into it.
 
 The prompts table holds two synthetic templates, so a render never reads bundled prompt text.
 Ids become ``@uuid:<n>@`` in first-appearance order, instants become ``@ts@`` and the checkout
@@ -65,6 +69,14 @@ CONTRACT_PLAN = (
     "### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\n"
     "Body.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
 )
+# A contract plan the compile refuses: its test artifact names no test symbol.
+INVALID_CONTRACT_PLAN = (
+    "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n"
+    "### 1.1 Work [category: code]\n`kind: deliverable`\n\nTarget: `src/synthetic/module.py`\n\n"
+    "Body.\n\n**Acceptance:**\n"
+    "- 1.1.1 — Behaviour is tested. test: `tests/synthetic/test_module.py`\n"
+)
+PLANS = {"contract": CONTRACT_PLAN, "invalid_contract": INVALID_CONTRACT_PLAN}
 PROMPTS = {
     "expansion/system": "Synthetic expansion instructions.",
     "expansion/user": "Synthetic expansion request for {{ title | untrusted }}.",
@@ -216,6 +228,18 @@ def _normalized(value: Any, ids: dict[str, str], checkout: str) -> Any:
     return _INSTANT.sub("@ts@", text)
 
 
+def _index_project(database: PostgresHubDatabase, project_id: str, root_path: str) -> None:
+    """Mark the checkout as code-indexed on this machine, so contract plan validation reads an
+    index instead of failing on its absence; the index holds no files or symbols."""
+    database.execute("INSERT INTO code_indexed_projects (id) VALUES (%s)", (project_id,))
+    database.execute(
+        "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path,"
+        " total_files, total_symbols, last_indexed_at, index_duration_ms)"
+        " VALUES (%s, %s, %s, 0, 0, now(), 0)",
+        (MACHINE_ID, project_id, root_path),
+    )
+
+
 @contextmanager
 def _world(spec: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
     monkeypatch = pytest.MonkeyPatch()
@@ -250,16 +274,19 @@ def _world(spec: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
                 description=text.get("description"),
                 task_type="epic",
             )
-            if spec.get("plan") == "contract":
+            plan_file: Path | None = None
+            if (plan := spec.get("plan")) is not None:
+                plan_text = PLANS[str(plan)]
                 plan_file = Path(checkout.root_path) / PLAN_PATH
                 plan_file.parent.mkdir(parents=True, exist_ok=True)
-                plan_file.write_text(CONTRACT_PLAN, encoding="utf-8")
+                plan_file.write_text(plan_text, encoding="utf-8")
                 database.execute(
                     "INSERT INTO plans (id, project_id, plan_id, plan_path, plan_hash, plan_kind,"
                     " state, root_task_ref) VALUES (gen_random_uuid(), %s, 'task-1-synthetic', %s,"
                     " %s, 'implementation', 'active', '1')",
-                    (project_id, PLAN_PATH, hashlib.sha256(CONTRACT_PLAN.encode()).hexdigest()),
+                    (project_id, PLAN_PATH, hashlib.sha256(plan_text.encode()).hexdigest()),
                 )
+                _index_project(database, project_id, checkout.root_path)
             runs = LocalExpansionRunManager(database)
             seeded: dict[str, str] = {}
             for row in spec.get("runs", []):
@@ -281,6 +308,7 @@ def _world(spec: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
                 )
                 seeded[str(row["label"])] = run.id
             yield {
+                "plan_file": plan_file,
                 "database": database,
                 "project_id": project_id,
                 "checkout": checkout.root_path,
@@ -390,5 +418,8 @@ def run_scenario(
             "runs": [{"status": row["status"], "error": row["error"]} for row in runs],
             "tasks": [row["title"] for row in created],
         }
+        if state["plan_file"] is not None:
+            # The compile writes its stub coverage manifest into the plan file.
+            observed["plan_text"] = state["plan_file"].read_text(encoding="utf-8")
         ids: dict[str, str] = {}
         return dict(_normalized(observed, ids, state["checkout"]))

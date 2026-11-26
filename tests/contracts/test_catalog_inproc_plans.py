@@ -3,7 +3,7 @@
 The cases live in ``tests/contracts/catalog/catalog_plans/*.json``. Each one runs an
 expansion tool body against a spy completion registry and a fake model with a pinned output,
 and its ``expect.result`` is ``{"outcome": <tool answer>, "completion": [<op>, ...],
-"model_calls": <count>}``. Each completion entry is ``{"op": "register" | "subscribe" |
+"model_calls": <count>, ...}``. Each completion entry is ``{"op": "register" | "subscribe" |
 "notify" | "wake", ...}`` in call order. No case records or matches the model's received
 arguments, only their count. The spy defines no ``emit``, so the corpus shows that Python's
 terminal events reach no registry. A start-driven stale cleanup case may notify only the run the start answers
@@ -41,6 +41,8 @@ START_CASES = (
     "start_model_invalid_json",
     "start_model_returns_list",
     "start_contract_plan_skips_model",
+    "start_contract_plan_compiled_only",
+    "start_contract_plan_invalid",
     "start_untrusted_text_keeps_outcome",
 )
 RESUME_CASES = (
@@ -99,7 +101,21 @@ FORBIDDEN_OPS: dict[str, tuple[str, ...]] = {
 SINGLE_ATTEMPT_CASES = ("start_subscribe_failure_keeps_run",)
 # Start-driven cleanup cases: any notify names the run the start answers with.
 START_DRIVEN_STALE_CASES = ("stale_cleanup_start_scoped_no_notify", "stale_cleanup_fresh_run_kept")
-MODEL_FREE_CASES = ("start_contract_plan_skips_model", "start_model_unavailable_loses_wake")
+MODEL_FREE_CASES = (
+    "start_contract_plan_skips_model",
+    "start_contract_plan_compiled_only",
+    "start_contract_plan_invalid",
+    "start_model_unavailable_loses_wake",
+)
+# Contract plan starts over a code-indexed project, which compile inline without the model:
+# the run status each settles in. Each compile writes a stub coverage manifest into the plan
+# file before it validates, so the refused plan keeps one too.
+CONTRACT_PLAN_OUTCOMES: dict[str, str] = {
+    "start_contract_plan_skips_model": "completed",
+    "start_contract_plan_compiled_only": "compiled",
+    "start_contract_plan_invalid": "failed",
+}
+MANIFEST_SECTION = "`kind: manifest`"
 
 
 def _recorded() -> dict[str, dict[str, Any]]:
@@ -179,6 +195,20 @@ def test_stale_cleanup_notifies_only_the_answered_run(name: str) -> None:
 def test_case_makes_no_model_call(name: str) -> None:
     calls = _result(name).get("model_calls")
     assert calls == 0, f"{name} records model_calls {calls!r}, not 0"
+
+
+@pytest.mark.parametrize("name", sorted(CONTRACT_PLAN_OUTCOMES))
+def test_contract_plan_case_settles_as_named(name: str) -> None:
+    status = CONTRACT_PLAN_OUTCOMES[name]
+    result = _result(name)
+    outcome = result.get("outcome")
+    assert isinstance(outcome, dict), f"{name} records no outcome object"
+    assert outcome.get("status") == status, (
+        f"{name} settles as {outcome.get('status')!r}, not {status!r}: {outcome.get('run')}"
+    )
+    plan_text = result.get("plan_text")
+    assert isinstance(plan_text, str), f"{name} records no plan file text"
+    assert MANIFEST_SECTION in plan_text, f"{name} plan file has no stub coverage manifest"
 
 
 def test_no_case_records_a_terminal_emit() -> None:

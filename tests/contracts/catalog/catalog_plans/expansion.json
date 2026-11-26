@@ -1479,6 +1479,377 @@
           "outcome": {
             "success": true,
             "run_id": "@uuid:1@",
+            "status": "completed",
+            "reused": false,
+            "run": {
+              "run_id": "@uuid:1@",
+              "id": "@uuid:1@",
+              "parent_task_id": "@uuid:2@",
+              "project_id": "@uuid:3@",
+              "triggering_session_id": "@uuid:4@",
+              "status": "completed",
+              "input_source": "plan",
+              "plan_file": ".gobby/plans/task-1-synthetic.md",
+              "provider": null,
+              "model": null,
+              "options": {
+                "auto_apply": true
+              },
+              "compiled_spec": {
+                "contract_plan": true,
+                "deferrals": [],
+                "deliverable_count": 1,
+                "dependencies": [],
+                "execution_groups": [],
+                "parent_task_id": "@uuid:2@",
+                "phases": [
+                  {
+                    "id": "phase-p1",
+                    "summary": "Phase",
+                    "task_ids": [
+                      "1.1::single"
+                    ],
+                    "test_intent": {
+                      "behaviors": [],
+                      "entry_criteria": [
+                        "TDD-required leaves provide red, green, refactor/final-green, exact command, test-quality evidence, and test-types audit (mypy ratchet) evidence for Python test changes."
+                      ],
+                      "suggested_test_files": [],
+                      "summary": "Validate Phase 1 leaves with focused evidence."
+                    },
+                    "title": "P1: Phase"
+                  }
+                ],
+                "plan_file": "@checkout@/.gobby/plans/task-1-synthetic.md",
+                "plan_id": "task-1-synthetic",
+                "tasks": [
+                  {
+                    "additional_skills": [],
+                    "affected_files": [
+                      "docs/synthetic.md"
+                    ],
+                    "assigned_agent": null,
+                    "category": "docs",
+                    "description": "Plan section `1.1`.\n\nTarget: `docs/synthetic.md`\n\nBody.\n\nAcceptance items:\n- 1.1.1: Docs exist. file: `docs/synthetic.md`\n\n## Agent Selection\nUnassigned: no unique enabled spawn definition matches the category and domain. Choose an assigned_agent explicitly or update definition routing declarations.",
+                    "external_blocked_by": [],
+                    "id": "1.1::single",
+                    "implementation_domain": null,
+                    "labels": [
+                      "covers:task-1-synthetic:1.1:1.1.1"
+                    ],
+                    "phase_id": "phase-p1",
+                    "priority": 2,
+                    "source_section_id": "1.1",
+                    "task_id": "1.1::single",
+                    "task_type": "feature",
+                    "tdd_required": false,
+                    "title": "Work",
+                    "validation": "1.1.1: Docs exist. file: `docs/synthetic.md`\nAcceptance artifacts:\n- 1.1.1: file: `docs/synthetic.md`"
+                  }
+                ],
+                "tdd_mode": "skill_backed",
+                "version": 1
+              },
+              "qa_result": null,
+              "task_id_map": {
+                "1.1::single": "@uuid:5@"
+              },
+              "created_task_ids": [
+                "@uuid:5@"
+              ],
+              "error": null,
+              "logs": [
+                {
+                  "extra": {},
+                  "level": "info",
+                  "message": "Starting expansion compile",
+                  "timestamp": "@ts@"
+                },
+                {
+                  "extra": {
+                    "outcome": "fresh",
+                    "plan_file": "@checkout@/.gobby/plans/task-1-synthetic.md"
+                  },
+                  "level": "info",
+                  "message": "Synthesized missing Plan-Coverage Contract manifest",
+                  "timestamp": "@ts@"
+                },
+                {
+                  "extra": {
+                    "plan_file": "@checkout@/.gobby/plans/task-1-synthetic.md"
+                  },
+                  "level": "info",
+                  "message": "Detected Plan-Coverage Contract plan; compiling deterministically",
+                  "timestamp": "@ts@"
+                },
+                {
+                  "extra": {
+                    "phase_count": 1,
+                    "task_count": 1
+                  },
+                  "level": "info",
+                  "message": "Expansion compile completed",
+                  "timestamp": "@ts@"
+                },
+                {
+                  "extra": {},
+                  "level": "info",
+                  "message": "Applying compiled expansion",
+                  "timestamp": "@ts@"
+                }
+              ],
+              "checkpoints": {
+                "apply_validation": {
+                  "errors": [],
+                  "valid": true
+                },
+                "deferral_task_map": {},
+                "phase_parent_map": {
+                  "phase-p1": "@uuid:2@"
+                }
+              },
+              "started_at": "@ts@",
+              "completed_at": "@ts@",
+              "created_at": "@ts@",
+              "updated_at": "@ts@",
+              "compiled_summary": {
+                "phase_count": 1,
+                "task_count": 1,
+                "dependency_count": 0
+              }
+            }
+          },
+          "completion": [
+            {
+              "op": "notify",
+              "completion_id": "@uuid:1@",
+              "status": "completed",
+              "error": null,
+              "message": "Task expansion completed for @uuid:2@."
+            },
+            {
+              "op": "register",
+              "completion_id": "@uuid:1@",
+              "subscribers": [
+                "@uuid:4@"
+              ]
+            }
+          ],
+          "model_calls": 0,
+          "runs": [
+            {
+              "status": "completed",
+              "error": null
+            }
+          ],
+          "tasks": [
+            "Work"
+          ],
+          "plan_text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n\n## M1 Task Manifest\n`kind: manifest`\n\n```yaml\n- title: Work\n  category: docs\n  task_type: feature\n  depends_on: []\n  validation_criteria: '1.1.1: Docs exist. file: `docs/synthetic.md`'\n  labels:\n  - covers:task-1-synthetic:1.1:1.1.1\n  tdd: false\n  source_section: '1.1'\n```\n"
+        }
+      }
+    },
+    {
+      "id": "start_contract_plan_compiled_only",
+      "kind": "vector",
+      "target": "expansion",
+      "kwargs": {
+        "action": "start",
+        "args": {
+          "auto_apply": false
+        },
+        "plan": "contract"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "success": true,
+            "run_id": "@uuid:1@",
+            "status": "compiled",
+            "reused": false,
+            "run": {
+              "run_id": "@uuid:1@",
+              "id": "@uuid:1@",
+              "parent_task_id": "@uuid:2@",
+              "project_id": "@uuid:3@",
+              "triggering_session_id": "@uuid:4@",
+              "status": "compiled",
+              "input_source": "plan",
+              "plan_file": ".gobby/plans/task-1-synthetic.md",
+              "provider": null,
+              "model": null,
+              "options": {
+                "auto_apply": false
+              },
+              "compiled_spec": {
+                "contract_plan": true,
+                "deferrals": [],
+                "deliverable_count": 1,
+                "dependencies": [],
+                "execution_groups": [],
+                "parent_task_id": "@uuid:2@",
+                "phases": [
+                  {
+                    "id": "phase-p1",
+                    "summary": "Phase",
+                    "task_ids": [
+                      "1.1::single"
+                    ],
+                    "test_intent": {
+                      "behaviors": [],
+                      "entry_criteria": [
+                        "TDD-required leaves provide red, green, refactor/final-green, exact command, test-quality evidence, and test-types audit (mypy ratchet) evidence for Python test changes."
+                      ],
+                      "suggested_test_files": [],
+                      "summary": "Validate Phase 1 leaves with focused evidence."
+                    },
+                    "title": "P1: Phase"
+                  }
+                ],
+                "plan_file": "@checkout@/.gobby/plans/task-1-synthetic.md",
+                "plan_id": "task-1-synthetic",
+                "tasks": [
+                  {
+                    "additional_skills": [],
+                    "affected_files": [
+                      "docs/synthetic.md"
+                    ],
+                    "assigned_agent": null,
+                    "category": "docs",
+                    "description": "Plan section `1.1`.\n\nTarget: `docs/synthetic.md`\n\nBody.\n\nAcceptance items:\n- 1.1.1: Docs exist. file: `docs/synthetic.md`\n\n## Agent Selection\nUnassigned: no unique enabled spawn definition matches the category and domain. Choose an assigned_agent explicitly or update definition routing declarations.",
+                    "external_blocked_by": [],
+                    "id": "1.1::single",
+                    "implementation_domain": null,
+                    "labels": [
+                      "covers:task-1-synthetic:1.1:1.1.1"
+                    ],
+                    "phase_id": "phase-p1",
+                    "priority": 2,
+                    "source_section_id": "1.1",
+                    "task_id": "1.1::single",
+                    "task_type": "feature",
+                    "tdd_required": false,
+                    "title": "Work",
+                    "validation": "1.1.1: Docs exist. file: `docs/synthetic.md`\nAcceptance artifacts:\n- 1.1.1: file: `docs/synthetic.md`"
+                  }
+                ],
+                "tdd_mode": "skill_backed",
+                "version": 1
+              },
+              "qa_result": null,
+              "task_id_map": null,
+              "created_task_ids": null,
+              "error": null,
+              "logs": [
+                {
+                  "extra": {},
+                  "level": "info",
+                  "message": "Starting expansion compile",
+                  "timestamp": "@ts@"
+                },
+                {
+                  "extra": {
+                    "outcome": "fresh",
+                    "plan_file": "@checkout@/.gobby/plans/task-1-synthetic.md"
+                  },
+                  "level": "info",
+                  "message": "Synthesized missing Plan-Coverage Contract manifest",
+                  "timestamp": "@ts@"
+                },
+                {
+                  "extra": {
+                    "plan_file": "@checkout@/.gobby/plans/task-1-synthetic.md"
+                  },
+                  "level": "info",
+                  "message": "Detected Plan-Coverage Contract plan; compiling deterministically",
+                  "timestamp": "@ts@"
+                },
+                {
+                  "extra": {
+                    "phase_count": 1,
+                    "task_count": 1
+                  },
+                  "level": "info",
+                  "message": "Expansion compile completed",
+                  "timestamp": "@ts@"
+                }
+              ],
+              "checkpoints": {
+                "compile_validation": {
+                  "errors": [],
+                  "phase_count": 1,
+                  "plan_file": "@checkout@/.gobby/plans/task-1-synthetic.md",
+                  "task_count": 1,
+                  "valid": true
+                },
+                "expansion_qa": {
+                  "details": {
+                    "check_0": {
+                      "details": {},
+                      "errors": [],
+                      "passed": true,
+                      "valid": true,
+                      "warnings": []
+                    }
+                  },
+                  "errors": [],
+                  "passed": true,
+                  "valid": true,
+                  "warnings": []
+                }
+              },
+              "started_at": "@ts@",
+              "completed_at": null,
+              "created_at": "@ts@",
+              "updated_at": "@ts@",
+              "compiled_summary": {
+                "phase_count": 1,
+                "task_count": 1,
+                "dependency_count": 0
+              }
+            }
+          },
+          "completion": [
+            {
+              "op": "notify",
+              "completion_id": "@uuid:1@",
+              "status": "compiled",
+              "error": null,
+              "message": "Task expansion completed for @uuid:2@."
+            },
+            {
+              "op": "register",
+              "completion_id": "@uuid:1@",
+              "subscribers": [
+                "@uuid:4@"
+              ]
+            }
+          ],
+          "model_calls": 0,
+          "runs": [
+            {
+              "status": "compiled",
+              "error": null
+            }
+          ],
+          "tasks": [],
+          "plan_text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n\n## M1 Task Manifest\n`kind: manifest`\n\n```yaml\n- title: Work\n  category: docs\n  task_type: feature\n  depends_on: []\n  validation_criteria: '1.1.1: Docs exist. file: `docs/synthetic.md`'\n  labels:\n  - covers:task-1-synthetic:1.1:1.1.1\n  tdd: false\n  source_section: '1.1'\n```\n"
+        }
+      }
+    },
+    {
+      "id": "start_contract_plan_invalid",
+      "kind": "vector",
+      "target": "expansion",
+      "kwargs": {
+        "action": "start",
+        "plan": "invalid_contract"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "success": true,
+            "run_id": "@uuid:1@",
             "status": "failed",
             "reused": false,
             "run": {
@@ -1499,7 +1870,7 @@
               "qa_result": null,
               "task_id_map": null,
               "created_task_ids": null,
-              "error": "Contract plan failed validation: No code index is available for project @uuid:3@",
+              "error": "Contract plan failed validation: acceptance item '1.1.1' test artifact 'tests/synthetic/test_module.py' must use path::test_symbol",
               "logs": [
                 {
                   "extra": {},
@@ -1534,7 +1905,7 @@
               "op": "notify",
               "completion_id": "@uuid:1@",
               "status": "failed",
-              "error": "Contract plan failed validation: No code index is available for project @uuid:3@",
+              "error": "Contract plan failed validation: acceptance item '1.1.1' test artifact 'tests/synthetic/test_module.py' must use path::test_symbol",
               "message": "Task expansion failed for @uuid:2@."
             },
             {
@@ -1549,10 +1920,11 @@
           "runs": [
             {
               "status": "failed",
-              "error": "Contract plan failed validation: No code index is available for project @uuid:3@"
+              "error": "Contract plan failed validation: acceptance item '1.1.1' test artifact 'tests/synthetic/test_module.py' must use path::test_symbol"
             }
           ],
-          "tasks": []
+          "tasks": [],
+          "plan_text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: code]\n`kind: deliverable`\n\nTarget: `src/synthetic/module.py`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Behaviour is tested. test: `tests/synthetic/test_module.py`\n\n## M1 Task Manifest\n`kind: manifest`\n\n```yaml\n- title: Work\n  category: code\n  task_type: feature\n  depends_on: []\n  validation_criteria: '1.1.1: Behaviour is tested. test: `tests/synthetic/test_module.py`'\n  labels:\n  - covers:task-1-synthetic:1.1:1.1.1\n  tdd: true\n  source_section: '1.1'\n  implementation_domain: backend\n```\n"
         }
       }
     },

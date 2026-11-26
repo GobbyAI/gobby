@@ -7,7 +7,7 @@
   "credential": "session:caller",
   "daemon": "own",
   "tags": [
-    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+    "head:14e69fe862c2d4cf8c7237cca56307e1777482c6"
   ],
   "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
   "invocation": {

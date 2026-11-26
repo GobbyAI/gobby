@@ -50,23 +50,16 @@
         "input_source",
         "plan_file",
         "options_json",
-        "triggering_session_id"
+        "triggering_session_id",
+        "status",
+        "error"
       ],
-      "normalizers": {
-        "id": "uuid_ordinal",
-        "parent_task_id": "uuid_ordinal",
-        "triggering_session_id": "uuid_ordinal"
-      },
+      "normalizers": {},
       "order": "set"
     }
   ],
   "side_effects": [],
-  "normalizers": {
-    "/response/result/run_id": "uuid_ordinal",
-    "/response/result/run/id": "uuid_ordinal",
-    "/response/result/run/run_id": "uuid_ordinal",
-    "/response/result/run/triggering_session_id": "uuid_ordinal"
-  },
+  "normalizers": {},
   "mask": [
     "/response/result/run/created_at",
     "/response/result/run/updated_at",

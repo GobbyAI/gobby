@@ -7,7 +7,7 @@
   "credential": "session:caller",
   "daemon": "own",
   "tags": [
-    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+    "head:14e69fe862c2d4cf8c7237cca56307e1777482c6"
   ],
   "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
   "invocation": {
@@ -44,16 +44,16 @@
   "response": {
     "success": true,
     "result": {
-      "run_id": "@uuid:1@",
+      "run_id": "6c0b8f1e-2d4a-5b7c-9e3f-1a2b3c4d5e6f",
       "status": "running",
-      "reused": false,
+      "reused": true,
       "run": {
-        "run_id": "@uuid:1@",
-        "id": "@uuid:1@",
+        "run_id": "6c0b8f1e-2d4a-5b7c-9e3f-1a2b3c4d5e6f",
+        "id": "6c0b8f1e-2d4a-5b7c-9e3f-1a2b3c4d5e6f",
         "parent_task_id": "b21386f9-c1e1-58fb-b3ff-0c9d6c806c43",
         "project_id": "f4ceec3d-26c1-5c57-bfa2-5f2587aad8d0",
-        "triggering_session_id": "@uuid:2@",
-        "status": "pending",
+        "triggering_session_id": null,
+        "status": "running",
         "input_source": "plan",
         "plan_file": ".gobby/plans/task-1-synthetic.md",
         "provider": null,
@@ -92,39 +92,38 @@
         "input_source",
         "plan_file",
         "options_json",
-        "triggering_session_id"
+        "triggering_session_id",
+        "status",
+        "error"
       ],
-      "normalizers": {
-        "id": "uuid_ordinal",
-        "parent_task_id": "uuid_ordinal",
-        "triggering_session_id": "uuid_ordinal"
-      },
+      "normalizers": {},
       "order": "set",
       "recorded": {
-        "added": [
-          {
-            "id": "@uuid:1@",
-            "parent_task_id": "@uuid:2@",
-            "input_source": "plan",
-            "plan_file": ".gobby/plans/task-1-synthetic.md",
-            "options_json": {
-              "auto_apply": true
-            },
-            "triggering_session_id": "@uuid:3@"
-          }
-        ],
+        "added": [],
         "removed": [],
-        "changed": []
+        "changed": [
+          {
+            "key": {
+              "id": "e42d41e2-353f-5851-ae99-62eeaba357b6"
+            },
+            "column": "error",
+            "before": null,
+            "after": "Expansion run exceeded stale timeout (30m)"
+          },
+          {
+            "key": {
+              "id": "e42d41e2-353f-5851-ae99-62eeaba357b6"
+            },
+            "column": "status",
+            "before": "running",
+            "after": "failed"
+          }
+        ]
       }
     }
   ],
   "side_effects": [],
-  "normalizers": {
-    "/response/result/run_id": "uuid_ordinal",
-    "/response/result/run/id": "uuid_ordinal",
-    "/response/result/run/run_id": "uuid_ordinal",
-    "/response/result/run/triggering_session_id": "uuid_ordinal"
-  },
+  "normalizers": {},
   "mask": [
     "/response/result/run/created_at",
     "/response/result/run/updated_at",
