@@ -17,6 +17,10 @@ const LISTING_HEADROOM: usize = 256;
 pub struct SealPlan {
     /// One past the highest descriptor number the full-range scan covers.
     bound: i32,
+    /// Whether `bound` is proven to cover every open descriptor: the parent read the whole
+    /// descriptor directory. The soft limit alone is no proof, since descriptors opened before
+    /// the limit was lowered stay open above it.
+    proven: bool,
     /// Room for the child to list the descriptors it holds. The scan below `bound` visits every
     /// number up to the soft limit, which a daemon started from a shell inherits at a million or
     /// more; the listing visits only the open ones.
@@ -100,7 +104,11 @@ pub unsafe fn seal_inherited_descriptors_with(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = fast;
-    // The soft-limit scan runs only when the fast path fails.
+    // The soft-limit scan runs only when the fast path fails, and only over a proven bound: a scan
+    // that could miss an open descriptor fails the spawn instead. A raw OS error allocates nothing.
+    if !plan.proven {
+        return Err(io::Error::from_raw_os_error(libc::ENOTRECOVERABLE));
+    }
     for fd in 3..plan.bound {
         // SAFETY: called in the fork child, as this function's contract requires.
         unsafe { seal_descriptor(fd) }?;
@@ -108,9 +116,9 @@ pub unsafe fn seal_inherited_descriptors_with(
     Ok(())
 }
 
-/// [`seal_plan`] reading the open descriptors from `fd_dir` in place of `/dev/fd`. A test seam.
-#[doc(hidden)]
-pub fn seal_plan_in(fd_dir: &std::path::Path) -> io::Result<SealPlan> {
+/// [`seal_plan`] reading the open descriptors from `fd_dir` in place of `/dev/fd`; in-crate tests
+/// point it at a missing directory.
+fn seal_plan_in(fd_dir: &std::path::Path) -> io::Result<SealPlan> {
     // Resolve the fallback bound before fork: sysconf and directory iteration
     // may allocate. Existing handles can exceed a subsequently lowered limit.
     // SAFETY: sysconf reads the current process limit and takes no pointers.
@@ -120,10 +128,18 @@ pub fn seal_plan_in(fd_dir: &std::path::Path) -> io::Result<SealPlan> {
         .filter(|limit| *limit > 0)
         .ok_or_else(|| io::Error::other("cannot determine the descriptor bound"))?;
     let mut open = 0usize;
-    // A host without a readable descriptor directory keeps the soft-limit bound alone: the
-    // fallback scan still reaches every number below it, and the fast path needs no listing.
-    let entries = std::fs::read_dir(fd_dir).into_iter().flatten().flatten();
+    // A host without a readable descriptor directory still gets a plan, for the fast path needs
+    // no bound. Any open or iteration error leaves the bound unproven, so the fallback refuses.
+    let mut proven = true;
+    let entries = std::fs::read_dir(fd_dir)
+        .inspect_err(|_| proven = false)
+        .into_iter()
+        .flatten();
     for entry in entries {
+        let Ok(entry) = entry else {
+            proven = false;
+            continue;
+        };
         if let Some(fd) = entry
             .file_name()
             .to_str()
@@ -140,6 +156,7 @@ pub fn seal_plan_in(fd_dir: &std::path::Path) -> io::Result<SealPlan> {
     let _ = open;
     Ok(SealPlan {
         bound,
+        proven,
         #[cfg(target_os = "macos")]
         listing: vec![
             libc::proc_fdinfo {
@@ -151,7 +168,12 @@ pub fn seal_plan_in(fd_dir: &std::path::Path) -> io::Result<SealPlan> {
     })
 }
 
-/// Makes the plan for one fork child, in the parent.
+/// Makes the plan for one fork child, in the parent, as close to the spawn as possible.
+///
+/// The fallback scan's bound is fixed here. A process that raises `RLIMIT_NOFILE` and opens a
+/// descriptor above the old bound between this call and the child's exec can leave that
+/// descriptor unsealed when the fast path fails, so callers must not raise the limit concurrently
+/// with a spawn.
 pub fn seal_plan() -> io::Result<SealPlan> {
     seal_plan_in(std::path::Path::new("/dev/fd"))
 }
