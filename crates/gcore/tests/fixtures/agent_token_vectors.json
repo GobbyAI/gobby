@@ -1,0 +1,1352 @@
+{
+ "capability_matrix": [
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/auth/sign-in-link"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/mcp/servers"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/mcp/status"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/mcp/tools"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/mcp/*/tools"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/mcp/tools/schema"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/mcp/tools/call"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/mcp/tools/recommend"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/mcp/tools/search"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/mcp/*/tools/*"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/mcp/bridge/ready"
+  },
+  {
+   "bind_identity": false,
+   "method": "GET",
+   "route": "/api/mcp/bridge/tool-timeouts"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/sessions/*/variables/get"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/sessions/*/variables/set"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/hooks/execute"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/code-index/graph/clear"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/code-index/graph/rebuild"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/code-index/invalidate"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/embeddings"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/embeddings/status"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/embeddings/doctor"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/llm/status"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/llm/generate"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/llm/chat/completions"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/llm/vision/status"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/llm/vision/extract"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/voice/status"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/voice/transcribe"
+  },
+  {
+   "bind_identity": false,
+   "method": "GET",
+   "route": "/api/providers/models"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/runtime/handshake"
+  },
+  {
+   "bind_identity": true,
+   "method": "GET",
+   "route": "/api/runtime/config"
+  },
+  {
+   "bind_identity": false,
+   "method": "GET",
+   "route": "/api/comms/channels"
+  },
+  {
+   "bind_identity": false,
+   "method": "GET",
+   "route": "/api/pipelines/definitions"
+  },
+  {
+   "bind_identity": false,
+   "method": "GET",
+   "route": "/api/webhooks"
+  },
+  {
+   "bind_identity": false,
+   "method": "GET",
+   "route": "/api/embeddings/switch/status"
+  },
+  {
+   "bind_identity": false,
+   "method": "GET",
+   "route": "/api/memories/graph/counts"
+  },
+  {
+   "bind_identity": false,
+   "method": "GET",
+   "route": "/api/memories/graph/rebuild/status"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/admin/shutdown"
+  },
+  {
+   "bind_identity": true,
+   "method": "POST",
+   "route": "/api/admin/restart"
+  }
+ ],
+ "cases": [
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "session",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "minted_session_token_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800086400,
+     "iat": 1800000000,
+     "kind": "session",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "minted_session_token_default_ttl_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwODY0MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.jUbEzpOmfNunR3rP21z5H1PoopsvH8qHmb6KmPJpWXw",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800000181,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "minted_agent_run_token_timed_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMDE4MSwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.v1ZGz6eFa5anHVwZMU0eUZgKxR7XIUyxbnJD97NQ_qY",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800086400,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "minted_agent_run_token_untimed_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDA4NjQwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.r46gtYvt7b27KyxB_RyL4fez1cMZBwV1SQSCmh8hdlM",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800000030,
+     "iat": 1800000000,
+     "kind": "tool_chat",
+     "machine_id": "machine-0001",
+     "managed_execution_id": "exec-0001",
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "minted_tool_chat_token_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDAwMzAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InRvb2xfY2hhdCIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJtYW5hZ2VkX2V4ZWN1dGlvbl9pZCI6ImV4ZWMtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.qK-uOUOlqcM5aYkKVTd5qrn4QwnNp4bUlj2_BfE2lN4",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_expired"
+   },
+   "key": "signing",
+   "name": "minted_maintenance_token_past_its_one_second_ttl_is_expired",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDAwMDEsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6Im1haW50ZW5hbmNlIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsIm1hbmFnZWRfZXhlY3V0aW9uX2lkIjoiZXhlYy0wMDAyIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJleGVjLTAwMDIifQ.SA6enOUOYRGIoP98tDDz_s4cpNJx9utKRfeA-u0dEEc",
+   "verify_expired": {
+    "agent_run_id": null,
+    "exp": 1800000001,
+    "iat": 1800000000,
+    "kind": "maintenance",
+    "machine_id": "machine-0001",
+    "managed_execution_id": "exec-0002",
+    "project_id": "proj-0001",
+    "session_id": "exec-0002"
+   }
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800000001,
+     "iat": 1800000000,
+     "kind": "maintenance",
+     "machine_id": "machine-0001",
+     "managed_execution_id": "exec-0002",
+     "project_id": "proj-0001",
+     "session_id": "exec-0002"
+    }
+   },
+   "key": "signing",
+   "name": "minted_maintenance_token_before_expiry_verifies",
+   "now": 1800000000,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDAwMDEsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6Im1haW50ZW5hbmNlIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsIm1hbmFnZWRfZXhlY3V0aW9uX2lkIjoiZXhlYy0wMDAyIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJleGVjLTAwMDIifQ.SA6enOUOYRGIoP98tDDz_s4cpNJx9utKRfeA-u0dEEc",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "session",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "one_second_before_exp_verifies",
+   "now": 1800003599,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_expired"
+   },
+   "key": "signing",
+   "name": "at_exp_is_expired",
+   "now": 1800003600,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": {
+    "agent_run_id": null,
+    "exp": 1800003600,
+    "iat": 1800000000,
+    "kind": "session",
+    "machine_id": "machine-0001",
+    "managed_execution_id": null,
+    "project_id": "proj-0001",
+    "session_id": "sess-0001"
+   }
+  },
+  {
+   "classify": {
+    "refusal": "capability_expired"
+   },
+   "key": "signing",
+   "name": "long_after_exp_is_expired",
+   "now": 1801003600,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": {
+    "agent_run_id": null,
+    "exp": 1800003600,
+    "iat": 1800000000,
+    "kind": "session",
+    "machine_id": "machine-0001",
+    "managed_execution_id": null,
+    "project_id": "proj-0001",
+    "session_id": "sess-0001"
+   }
+  },
+  {
+   "classify": {
+    "refusal": "signing_key_unavailable"
+   },
+   "key": "absent",
+   "name": "expired_token_without_key_is_signing_key_unavailable",
+   "now": 1800003600,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "other",
+   "name": "expired_token_under_other_key_is_capability_invalid",
+   "now": 1800003600,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "expired_token_with_invalid_claims_is_capability_invalid",
+   "now": 1800003600,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMDAwMCwiaWF0IjoxLjUsImtpbmQiOiJhZ2VudF9ydW4iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.CR68o5Xat0CbzB_-bSFR5H9tVNwku1QBRb_ayClM7bY",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "signing_key_unavailable"
+   },
+   "key": "absent",
+   "name": "valid_token_without_key_is_signing_key_unavailable",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "other",
+   "name": "valid_token_under_other_key_is_capability_invalid",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "signing",
+   "name": "empty_string_is_invalid_token",
+   "now": 1800000010,
+   "token": "",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "absent",
+   "name": "empty_string_is_invalid_token_without_key",
+   "now": 1800000010,
+   "token": "",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "signing",
+   "name": "bare_version_is_invalid_token",
+   "now": 1800000010,
+   "token": "gobby-agent-v1",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "absent",
+   "name": "bare_version_is_invalid_token_without_key",
+   "now": 1800000010,
+   "token": "gobby-agent-v1",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "signing",
+   "name": "two_parts_is_invalid_token",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "absent",
+   "name": "two_parts_is_invalid_token_without_key",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "signing",
+   "name": "wrong_version_is_invalid_token",
+   "now": 1800000010,
+   "token": "gobby-agent-v2.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "absent",
+   "name": "wrong_version_is_invalid_token_without_key",
+   "now": 1800000010,
+   "token": "gobby-agent-v2.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "signing",
+   "name": "uppercase_version_is_invalid_token",
+   "now": 1800000010,
+   "token": "GOBBY-AGENT-V1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "absent",
+   "name": "uppercase_version_is_invalid_token_without_key",
+   "now": 1800000010,
+   "token": "GOBBY-AGENT-V1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "signing",
+   "name": "operator_key_shape_is_invalid_token",
+   "now": 1800000010,
+   "token": "gobby_abcdefghijklmnopqrstuvwxyz012345",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "absent",
+   "name": "operator_key_shape_is_invalid_token_without_key",
+   "now": 1800000010,
+   "token": "gobby_abcdefghijklmnopqrstuvwxyz012345",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "signing",
+   "name": "leading_dot_is_invalid_token",
+   "now": 1800000010,
+   "token": ".gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "invalid_token"
+   },
+   "key": "absent",
+   "name": "leading_dot_is_invalid_token_without_key",
+   "now": 1800000010,
+   "token": ".gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "empty_payload_and_signature_is_capability_invalid",
+   "now": 1800000010,
+   "token": "gobby-agent-v1..",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "signing_key_unavailable"
+   },
+   "key": "absent",
+   "name": "empty_payload_and_signature_without_key",
+   "now": 1800000010,
+   "token": "gobby-agent-v1..",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "extra_segment_after_signature",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA.extra",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "trailing_dot_after_signature",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA.",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "dot_inside_signature",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKz.bdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "session",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "signature_with_one_pad_char",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA=",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "session",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "signature_with_two_pad_chars",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA==",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "session",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "signature_with_four_pad_chars",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA====",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "ss"
+    }
+   },
+   "key": "signing",
+   "name": "padded_payload_signed_as_sent",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic3MifQ==.R7ZZSYYvc7MP_dcFRhCi-PCT_jF4GGWD8IrQCFa6WhE",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "padded_payload_with_unpadded_signature_of_unpadded_form",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic3MifQ==.Ml9N3iJLSRQ1jMaFGrSwWv3emt3OlrkSXRpmMEOckiQ",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0000",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "url_safe_signature_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMCIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.H6va1SDAEJkU82siqpHLq-jBvPcx_Hh3uN7-QWG_7Fo",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0000",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "standard_alphabet_signature",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMCIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.H6va1SDAEJkU82siqpHLq+jBvPcx/Hh3uN7+QWG/7Fo",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "signature_with_embedded_bang",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMCIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.H6va1SDAEJ!kU82siqpHLq-jBvPcx_Hh3uN7-QWG_7Fo",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "signature_with_embedded_space",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMCIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.H6va1SDAEJ kU82siqpHLq-jBvPcx_Hh3uN7-QWG_7Fo",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "signature_with_non_ascii_char",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMCIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.H6va1SDAEJ\u00e9kU82siqpHLq-jBvPcx_Hh3uN7-QWG_7Fo",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "signature_truncated_by_one_char",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMCIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.H6va1SDAEJkU82siqpHLq-jBvPcx_Hh3uN7-QWG_7F",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "signature_with_one_extra_char",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMCIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.H6va1SDAEJkU82siqpHLq-jBvPcx_Hh3uN7-QWG_7FoA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "signature_first_char_changed",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.BzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "session",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "signature_last_char_unused_low_bits_changed",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijB",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "signature_last_char_used_bits_changed",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijg",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_replaced_signature_kept",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTk5OTkifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "signed_under_other_key",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.CPVoBDkhLWxQxVhGEl23uEENBI5pAD4uQe2AXa5bjVc",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_not_json",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.bm90IGpzb24.qFWBtWM_oG19IAVLe82SEZAN6_DuwLEzqudEj7V_Hj0",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_json_array",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.W10.cPHrL2dKhhD4csd9Ynw4buIfQm7H5bR_zLEjU52Bjb4",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_json_string",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.ImNsYWltcyI.sui7UWvzcN1dNl2htEhu3pxUwOV8L0G-gC2WO8gLPn0",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_json_null",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.bnVsbA.lMNH4QXtrBjsjp4qLq1nA1ewYhBaSxkNI2Tv0PtBryg",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_invalid_utf8",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.__57fQ.paQE3LMPmi9ffrXxk7MXTJ_hfKwYq8z3zIjuPFCcl3Q",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_part_not_base64",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.%%%%.6uc6C7F5aeKjb7w2ed1ej0SdT5OhqPRPw58HjZHztGc",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_part_non_ascii",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.e\u00e9yJ9.1h033VHbRGxfb1CUjdLQ4CwIvIv0lqlMw8yMqztXgsU",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "payload_with_spaces_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOiAxODAwMDAzNjAwLCAiaWF0IjogMTgwMDAwMDAwMCwgIm1hY2hpbmVfaWQiOiAibWFjaGluZS0wMDAxIiwgInByb2plY3RfaWQiOiAicHJvai0wMDAxIiwgInNlc3Npb25faWQiOiAic2Vzcy0wMDAxIiwgImFnZW50X3J1bl9pZCI6ICJydW4tMDAwMSIsICJraW5kIjogImFnZW50X3J1biJ9.8oZNrKMrfCUScTepERgbcebpLpA-NVOV8F1ef7Oh6MM",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0002"
+    }
+   },
+   "key": "signing",
+   "name": "payload_duplicate_key_last_wins",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMiJ9.tPzhG-x7k9komOVSvPCKK-6-G9B3q3X-Q_XJqgGmUCM",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "payload_unknown_field_ignored",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiZXh0cmEiOiJ2YWx1ZSIsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6ImFnZW50X3J1biIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJwcm9qZWN0X2lkIjoicHJvai0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMSJ9.EuuIZiPiD09iadnIYtOsW2_5HnGjI0NACcAICn1DZDQ",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-\u00e9\u4e2d"
+    }
+   },
+   "key": "signing",
+   "name": "payload_escaped_unicode_session_id",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy1cdTAwZTlcdTRlMmQifQ.tYCjj-A_wE5GdxGFV_ytr3dbelPM8M8VTurCE2-oPQU",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_nan_iat",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIiwiaWF0IjpOYU59.yCVmPXddp5vS_Mw2u0e8ngB1MiW__MDYAy_0uuH9h7E",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "payload_exponent_exp",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIiwiZXhwIjoxLjllOX0.lXrx5QXZzJU68D9DXle4sQopioAaoWKjBJzYFckrnkg",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": -5,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "payload_negative_iat_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjotNSwia2luZCI6ImFnZW50X3J1biIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJwcm9qZWN0X2lkIjoicHJvai0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMSJ9.2lAWNFIMvIV7iU4aSSC1bsJREhiH4zuMnXsYwLqRR4c",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "session_kind_with_agent_run_owner",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoic2Vzc2lvbiIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJwcm9qZWN0X2lkIjoicHJvai0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMSJ9.xpudvERflc1C5HO6h4f2uEm4IKQ9B1XdEn_DhiRFNbA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "session_kind_with_null_execution_owner",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwibWFuYWdlZF9leGVjdXRpb25faWQiOm51bGwsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.HB_B-5zUiXWou1hL4SMnhYiST9w0ZYbST-_6ZSymvxY",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "session",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "session_kind_without_owner_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6InNlc3Npb24iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.XzuukxD5G4USWvWkiBKzbdOqlvuoB6SpNccrwhsfijA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "run_kind_without_owner",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6ImFnZW50X3J1biIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJwcm9qZWN0X2lkIjoicHJvai0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMSJ9.vbhN-cgwLRAdWamNVMUgDsxiEBynux8jo3XULWVzvtY",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "both_owner_claims",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsIm1hbmFnZWRfZXhlY3V0aW9uX2lkIjoiZXhlYy0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.0Nvs0xXvZHpsL_zy1xXU6MRisxONEKlY9Y7VPFwIvUA",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "empty_owner_claim",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiIiLCJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6ImFnZW50X3J1biIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJwcm9qZWN0X2lkIjoicHJvai0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMSJ9.Dt659R472KHwbM33fU06nag4DdpSiRQ-S6Kl63u3Qf4",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "null_owner_claim",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOm51bGwsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.izRhgc_oRGXyorw_qAsjKPdlz4pZzs9uQ9Jn-k7RAcg",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "integer_owner_claim",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOjcsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.uWuD5qQOVixVaDqO5W7ojv8jitgWnTyKww3s_Fenwq8",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": null,
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "absent_kind_with_run_owner_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.m37YIAwTWJHt9z6fG9rDXxtluiPIz7Nk3S2cAuyxmII",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": null,
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "null_kind_with_run_owner_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjpudWxsLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.1dsSqIBDgo7z0LmuDo4_lof1KC1BE_yVyWyQfM9WzMQ",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "absent_kind_without_owner",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.bsY37nboS2zs6qymeK69mvTlnOZlSF6QT95jYAFt05E",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": null,
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "custom",
+     "machine_id": "machine-0001",
+     "managed_execution_id": "exec-0001",
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "custom_kind_with_execution_owner_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6ImN1c3RvbSIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJtYW5hZ2VkX2V4ZWN1dGlvbl9pZCI6ImV4ZWMtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.ZpwsT3AoHZ9HKBWQ-yoDbGVvB7zfBP5NkGpQ1HxSDRE",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "tool_chat",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-0001"
+    }
+   },
+   "key": "signing",
+   "name": "tool_chat_kind_with_run_owner_verifies",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoidG9vbF9jaGF0IiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.EDOE9Lf0AmVHnkphO5_w9qtEIMdv-jbNK1qgrihnups",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "empty_kind",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.M7C4CHXhGxjXHTZnplP2yHnsCyQaPUM_9O5ii3-vJUc",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "integer_kind",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjozLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.NDV_lkZX7C8BfYWE7OpMwxCLkLP68poBpbI4SWCGqZY",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "missing_session_id",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEifQ.YDoBMrHNbrX2CX92_LoV0P8Xoq9eR1kIF-A4wpajGDY",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "empty_project_id",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiIiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.Pzaj37eFlp_QRBidadbTWD33VC3otnA4BnUatyXS7SY",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "integer_machine_id",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6NSwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.k9CFKIy6xju3BpfGenZaLuC2pagcR-VFB5kFOQxoQbk",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "null_session_id",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjpudWxsfQ.oXfFGGsHsdupht_cIOhPSR_hEo1Th_fZtIlcGVWcshE",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "float_iat",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxLjAsImtpbmQiOiJhZ2VudF9ydW4iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.KhjI2WWhkdodDjItkbT8wHD4CKmhoNFr_A-c-vSzD_0",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "string_exp",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6IjE4MDAwMDM2MDAiLCJpYXQiOjE4MDAwMDAwMDAsImtpbmQiOiJhZ2VudF9ydW4iLCJtYWNoaW5lX2lkIjoibWFjaGluZS0wMDAxIiwicHJvamVjdF9pZCI6InByb2otMDAwMSIsInNlc3Npb25faWQiOiJzZXNzLTAwMDEifQ.PLvtR4qcgA8gdwc2OhfeEjWOdcAOwvXqR9WtiU2RIzo",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "boolean_iat",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0Ijp0cnVlLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy0wMDAxIn0.RppZQ1CmuuRHeabGihd6nbcw92MYjB3nG8iyw0m8DRg",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "boolean_exp",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6ZmFsc2UsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6ImFnZW50X3J1biIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJwcm9qZWN0X2lkIjoicHJvai0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMSJ9.-gIDfXo62Aj3z-uUSpBOHWL8902oSQb2nkuSp2opfbg",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "missing_exp",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImlhdCI6MTgwMDAwMDAwMCwia2luZCI6ImFnZW50X3J1biIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJwcm9qZWN0X2lkIjoicHJvai0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMSJ9.Pydt41QKhPG9e869hS1gn0AO8L8dfoz8IZTGHsnEem0",
+   "verify_expired": null
+  },
+  {
+   "classify": {
+    "refusal": "capability_invalid"
+   },
+   "key": "signing",
+   "name": "missing_iat",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwia2luZCI6ImFnZW50X3J1biIsIm1hY2hpbmVfaWQiOiJtYWNoaW5lLTAwMDEiLCJwcm9qZWN0X2lkIjoicHJvai0wMDAxIiwic2Vzc2lvbl9pZCI6InNlc3MtMDAwMSJ9.ubSDyK8ojRLKpm6rhd9kA-NiDA2i3RHdhSuevA5fHb8",
+   "verify_expired": null
+  }
+ ],
+ "generated_by": {
+  "command": "uv run --no-sync python -I <ws>/tools/mint_agent_token_vectors.py crates/gcore/tests/fixtures/agent_token_vectors.json",
+  "script": "mint_agent_token_vectors.py",
+  "sha256": "a939285430793034d0af4180a66b2174a0480e1d221bffb3af85a34b80ee1767"
+ },
+ "other_key_hex": "65666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384",
+ "signing_key_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+ "token_version": "gobby-agent-v1"
+}
