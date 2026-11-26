@@ -299,6 +299,8 @@ class ServerManagementService:
         github_url: str | None = None,
         query: str | None = None,
         servers: list[str] | None = None,
+        *,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         """Import MCP server(s) from various sources.
 
@@ -307,6 +309,7 @@ class ServerManagementService:
             github_url: Import from a GitHub repository URL
             query: Import by natural language search query
             servers: Optional list of specific server names to import
+            project_id: The caller's project, which receives the imported servers
 
         Returns:
             Result dict with imported servers or error
