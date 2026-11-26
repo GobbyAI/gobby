@@ -14,7 +14,9 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from tests.contracts import pilot_family, pilot_policy, pilot_scan, rules_corpus
+import pytest
+
+from tests.contracts import corpus_v3, pilot_family, pilot_policy, pilot_scan, rules_corpus
 from tests.contracts.recorder_v3_files_seed import FILES_SEED_KIND
 from tests.contracts.recorder_v3_seeds import CHECKOUT_PLACEHOLDER, PILOT_NS, case_project_id
 
@@ -455,6 +457,30 @@ def test_upload_cases_and_templates_send_only_field_and_file_parts() -> None:
     }
     unshaped = {name: keys for name, keys in off_shape.items() if keys}
     assert unshaped == {}, f"upload parts off the field and file shapes: {unshaped}"
+
+
+def test_the_loader_checks_every_upload_case_with_the_shared_multipart_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checked: dict[str, Mapping[str, Any]] = {}
+
+    def record_check(request: Mapping[str, Any], label: str) -> None:
+        checked[label] = request
+
+    monkeypatch.setattr(corpus_v3, "check_multipart", record_check, raising=False)
+    loaded = corpus_v3.load_cases(pilot_family.V3_DIR)
+    uploads = {
+        f"{case['name']}.json": case["request"]
+        for case in loaded
+        if str(case["name"]).startswith(UPLOAD_PREFIX)
+    }
+    unchecked = sorted(
+        file_name for file_name, request in uploads.items() if checked.get(file_name) != request
+    )
+    found = (len(uploads), unchecked)
+    assert found == (UPLOAD_CASE_COUNT, []), (
+        f"upload (loaded count, files the loader did not check with check_multipart) {found}"
+    )
 
 
 def test_attachment_content_answers_its_bytes_and_disposition() -> None:
