@@ -853,6 +853,60 @@ fn raw_text_holding_an_integer_python_refuses_keeps_the_default_success() {
     );
 }
 
+/// `{"success": <flag>, "x": <arrays nested arrays>, "n": <integer text>}` as JSON text,
+/// so the integer comes after the deepest nesting.
+fn integer_after_nesting(success: bool, arrays: usize, integer: &str) -> String {
+    format!(
+        r#"{{"success": {success}, "x": {}{}, "n": {integer}}}"#,
+        "[".repeat(arrays),
+        "]".repeat(arrays)
+    )
+}
+
+/// Text nested past 10,000 levels, counting the outer object, that holds integer text of
+/// more than 4,300 digits after its deepest nesting. Python parses the nesting at 10,001
+/// levels and at 60,000 arrays, then its `int()` refuses the integer, so `json.loads`
+/// refuses the text and a raw result reads it as plain text with its default success,
+/// whatever the flag beside the arrays. An event's output field holding the same text
+/// fails closed as `event.unparsed_container`, with no trust written, because the port
+/// reads no event output text past 10,000 levels; Python reads it as plain text and the
+/// event has no signal.
+#[test]
+fn raw_text_past_ten_thousand_levels_holding_an_integer_python_refuses_reads_as_plain_text() {
+    let default_success = json!({"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"});
+    let event_unparsed =
+        json!({"status": "failed", "exit_code": null, "provenance": "event.unparsed_container"});
+    let digits = big_integer("", 4_301);
+    let cells = [
+        ("10,001 levels beside success false", false, 10_000),
+        ("10,001 levels beside success true", true, 10_000),
+        ("60,000 arrays beside success false", false, 60_000),
+        ("60,000 arrays beside success true", true, 60_000),
+    ];
+    let mut mismatches = Vec::new();
+    for (name, success, arrays) in cells {
+        let text = integer_after_nesting(success, arrays, &digits);
+        let raw = replay_form(&classify_raw_tool_result(&Value::String(text.clone())));
+        if raw != default_success {
+            mismatches.push(format!("raw {name}: got {}", short(&raw)));
+        }
+        let data = json!({"tool_name": "Bash", "tool_output": text});
+        let normalized = normalize_tool_outcome(object(&data), None, None);
+        let event = replay_form(&normalized.outcome);
+        let trust = normalized.writes.provider_contract_trust;
+        if event != event_unparsed || trust {
+            mismatches.push(format!("event {name}: got {} trust {trust}", short(&event)));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} cases differ:\n{}",
+        mismatches.len(),
+        cells.len() * 2,
+        mismatches.join("\n")
+    );
+}
+
 /// Bracket-leading text that `serde_json` refuses for its nesting depth fails closed
 /// wherever a raw result holds it: as the whole result, under a nested field, or as a
 /// wrapper's single text block. Python parses 130-deep text and reads its flag, so every
