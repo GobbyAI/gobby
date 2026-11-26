@@ -44,3 +44,7 @@ mod tool_results_config;
 
 #[path = "tool_results_offload.rs"]
 mod tool_results_offload;
+
+#[cfg(all(feature = "postgres-pool", feature = "search"))]
+#[path = "tool_results_store.rs"]
+mod tool_results_store;

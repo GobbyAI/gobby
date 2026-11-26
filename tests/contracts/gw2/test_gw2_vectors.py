@@ -1,19 +1,24 @@
 """Golden vectors for gcore's ports, regenerated from the Python functions they port.
 
-`crates/gcore/tests/tool_error_text_vectors.rs` replays `error_text.json` natively, and
-`crates/gcore/tests/tool_results_offload.rs` replays `offload.json`. After a deliberate
-change to the Python side, rewrite the fixtures with
-`uv run python -m tests.contracts.gw2.test_gw2_vectors`; the pins below then hold again.
+`crates/gcore/tests/tool_error_text_vectors.rs` replays `error_text.json` natively,
+`crates/gcore/tests/tool_results_offload.rs` replays `offload.json`, and
+`crates/gcore/tests/tool_results_store.rs` replays `tool_results_rows.json`. After a
+deliberate change to the Python side, rewrite the fixtures with
+`DATABASE_URL=<the isolated test hub> uv run python -m tests.contracts.gw2.test_gw2_vectors`
+(the store vectors are Python's own rows on a throwaway hub database); the pins below then
+hold again.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -23,7 +28,7 @@ from gobby.config.features import ToolResultOffloadConfig
 from gobby.hooks import tool_error_tracker as tracker
 from gobby.hooks.tool_outcomes import ToolOutcomeStatus, classify_raw_tool_result
 from gobby.mcp_proxy.services import result_offload
-from gobby.search.keyword import SearchHit
+from gobby.search.keyword import MAX_PG_SEARCH_QUERY_CHARS, BM25SearchBackend, SearchHit
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.tool_results import ToolResultStore
 
@@ -31,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURE_DIR = REPO_ROOT / "crates" / "gcore" / "tests" / "fixtures" / "gw2"
 ERROR_TEXT_FIXTURE = FIXTURE_DIR / "error_text.json"
 OFFLOAD_FIXTURE = FIXTURE_DIR / "offload.json"
+STORE_FIXTURE = FIXTURE_DIR / "tool_results_rows.json"
 GENERATOR = "tests/contracts/gw2/test_gw2_vectors.py"
 
 # A connection string in exception text: sanitize collapses controls and escapes leading
@@ -795,11 +801,283 @@ def test_offload_envelopes_cover_every_builder_path() -> None:
     assert 0 < len(by_name["structure_truncated"]["structure"]["keys"]) < 20
 
 
+# Store vectors: each save runs through Python's real `ToolResultStore.save` on the test hub,
+# and the row and chunks it wrote are read back with ids, the project and timestamps left out.
+# The BM25 orders are Python's `tool_result_chunks` search over the stored chunks.
+
+STORE_SESSION_ID = "33333333-3333-3333-3333-333333333333"
+STORE_SERVER = "synthetic-store-server"
+STORE_TOOL = "synthetic_store_tool"
+BM25_RESULT = "bm25_corpus"
+BM25_DECOY = "bm25_decoy"
+BM25_LIMIT = 5
+# Quote, semicolon and comment input: the search binds it as data.
+HOSTILE_INTENT = "needle'; DELETE FROM tool_result_chunks; -- /* */"
+SPLITLINES_BOUNDARIES = (
+    "\n",
+    "\r",
+    "\r\n",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    NEL,
+    LINE_SEPARATOR,
+    PARAGRAPH_SEPARATOR,
+)
+
+
+@dataclass(frozen=True)
+class StoreCase:
+    name: str
+    content: str
+    content_kind: Literal["json", "text"] = "text"
+    chunk_chars: int = 200
+    session_id: str | None = STORE_SESSION_ID
+    total_chars: int | None = None
+
+
+def _bm25_line(needles: int) -> str:
+    """A 200-character line: `needles` needle words, then filler, so lines differ in tf only."""
+    words = ["needle"] * needles + ["filler"] * (28 - needles)
+    return " ".join(words) + " pad\n"
+
+
+_LINE_SPLIT_CONTENT = f"{'a' * 99}\n{'b' * 99}\n{'c' * 250}\ntail"
+
+STORE_CASES: tuple[StoreCase, ...] = (
+    StoreCase(
+        "line_boundaries_and_hard_split",
+        _LINE_SPLIT_CONTENT,
+        total_chars=len(_LINE_SPLIT_CONTENT) + 25,
+    ),
+    StoreCase(
+        "splitlines_boundaries",
+        "".join(f"{index:02d}" + "s" * 58 + end for index, end in enumerate(SPLITLINES_BOUNDARIES)),
+    ),
+    StoreCase(
+        "multibyte_offsets_count_characters",
+        ROCKET * 450 + "\n" + E_ACUTE * 150 + COMBINING_ACUTE + "\n" + "tail" + ROCKET,
+    ),
+    StoreCase("exact_multiple_line", "z" * 400),
+    StoreCase(
+        "json_without_session_above_i32",
+        json.dumps(
+            {"rows": [{"id": index, "name": f"row-{index}"} for index in range(12)]}, indent=2
+        ),
+        content_kind="json",
+        chunk_chars=250,
+        session_id=None,
+        total_chars=2**31 + 17,
+    ),
+    StoreCase("empty_content", ""),
+    StoreCase(BM25_RESULT, "".join(_bm25_line(needles) for needles in (0, 3, 0, 1, 2))),
+    StoreCase(BM25_DECOY, _bm25_line(4), session_id=None),
+)
+
+INTENT_INPUTS: tuple[tuple[str, str | None], ...] = (
+    ("absent", None),
+    ("empty", ""),
+    ("whitespace", " \t\n" + IDEOGRAPHIC_SPACE),
+    ("punctuation_only", "?!;'--/* */()[]{}:"),
+    ("plain_term", "needle"),
+    ("hostile", HOSTILE_INTENT),
+    ("quoted_phrase_and_boolean_words", 'find "the Needle phrase" AND or NOT'),
+    ("unicode_hyphen_and_underscores", "na" + E_ACUTE + "ve-term _ __ snake_case"),
+    ("over_bound_cut_mid_term", "word " * 199 + "abcdefghij"),
+    ("over_bound_cut_mid_quote", "x" * 990 + ' "abc def ghi"'),
+    ("over_bound_counts_characters", ROCKET * 999 + "ab"),
+)
+
+
+def _total_chars(case: StoreCase) -> int:
+    return case.total_chars if case.total_chars is not None else len(case.content)
+
+
+def _save_case(db: HubDatabase, project_id: str, case: StoreCase) -> str:
+    store = ToolResultStore(db, ToolResultOffloadConfig(chunk_chars=case.chunk_chars))
+    return store.save(
+        project_id=project_id,
+        session_id=case.session_id,
+        server_name=STORE_SERVER,
+        tool_name=STORE_TOOL,
+        content=case.content,
+        content_kind=case.content_kind,
+        total_chars=_total_chars(case),
+    )
+
+
+def _stored_row(db: HubDatabase, result_id: str) -> dict[str, Any]:
+    row = db.fetchone(
+        """SELECT project_id, session_id, server_name, tool_name, content, content_kind,
+                  total_chars, stored_chars
+           FROM tool_results WHERE id = %s""",
+        (result_id,),
+    )
+    assert row is not None
+    return dict(row)
+
+
+def _stored_chunks(db: HubDatabase, result_id: str) -> list[dict[str, object]]:
+    rows = db.fetchall(
+        """SELECT ordinal, start_offset, end_offset, content
+           FROM tool_result_chunks WHERE result_id = %s ORDER BY ordinal""",
+        (result_id,),
+    )
+    return [
+        {
+            "ordinal": int(row["ordinal"]),
+            "start_offset": int(row["start_offset"]),
+            "end_offset": int(row["end_offset"]),
+            "content": str(row["content"]),
+        }
+        for row in rows
+    ]
+
+
+def _save_record(db: HubDatabase, case: StoreCase, result_id: str) -> dict[str, object]:
+    row = _stored_row(db, result_id)
+    return {
+        "name": case.name,
+        "chunk_chars": case.chunk_chars,
+        "request": {
+            "session_id": case.session_id,
+            "server_name": STORE_SERVER,
+            "tool_name": STORE_TOOL,
+            "content": case.content,
+            "content_kind": case.content_kind,
+            "total_chars": _total_chars(case),
+        },
+        "row": {
+            "session_id": str(row["session_id"]) if row["session_id"] is not None else None,
+            "server_name": row["server_name"],
+            "tool_name": row["tool_name"],
+            "content": row["content"],
+            "content_kind": row["content_kind"],
+            "total_chars": int(row["total_chars"]),
+            "stored_chars": int(row["stored_chars"]),
+        },
+        "chunks": _stored_chunks(db, result_id),
+    }
+
+
+def _bm25_ordinals(db: HubDatabase, result_id: str, intent: str, limit: int) -> list[int]:
+    hits = BM25SearchBackend(db, "tool_result_chunks").search(
+        intent, limit, filters={"result_id": result_id}
+    )
+    ordinal_by_id = {
+        str(row["id"]): int(row["ordinal"])
+        for row in db.fetchall(
+            "SELECT id, ordinal FROM tool_result_chunks WHERE result_id = %s", (result_id,)
+        )
+    }
+    return [ordinal_by_id[hit.id] for hit in hits]
+
+
+def build_store_vectors(db: HubDatabase, project_id: str) -> dict[str, object]:
+    """Save every store case through Python on `db` and read back what Python wrote."""
+    result_ids = {case.name: _save_case(db, project_id, case) for case in STORE_CASES}
+    corpus_id = result_ids[BM25_RESULT]
+    return {
+        "generator": GENERATOR,
+        "max_pg_search_query_chars": MAX_PG_SEARCH_QUERY_CHARS,
+        "saves": [_save_record(db, case, result_ids[case.name]) for case in STORE_CASES],
+        "intents": [
+            {"name": name, "input": value, "output": result_offload._bounded_intent(value)}
+            for name, value in INTENT_INPUTS
+        ],
+        "intent_search": {
+            "result": BM25_RESULT,
+            "decoy": BM25_DECOY,
+            "limit": BM25_LIMIT,
+            "searches": [
+                {"intent": intent, "ordinals": _bm25_ordinals(db, corpus_id, intent, BM25_LIMIT)}
+                for intent in ("needle", HOSTILE_INTENT, "?!;")
+            ],
+        },
+    }
+
+
+def _committed_store() -> dict[str, Any]:
+    loaded = json.loads(STORE_FIXTURE.read_text(encoding="utf-8"))
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+def test_store_fixture_is_python_save_output(
+    temp_db: HubDatabase, sample_project: dict[str, Any]
+) -> None:
+    rendered = _render_fixture(build_store_vectors(temp_db, sample_project["id"]))
+    assert STORE_FIXTURE.read_text(encoding="utf-8") == rendered
+
+
+def test_python_save_keeps_the_passed_project(
+    temp_db: HubDatabase, sample_project: dict[str, Any]
+) -> None:
+    result_id = _save_case(temp_db, sample_project["id"], STORE_CASES[0])
+    assert str(_stored_row(temp_db, result_id)["project_id"]) == sample_project["id"]
+
+
+def test_store_fixture_pins_the_python_intent_bound() -> None:
+    fixture = _committed_store()
+    assert fixture["max_pg_search_query_chars"] == MAX_PG_SEARCH_QUERY_CHARS == 1_000
+    outputs = {case["name"]: case["output"] for case in fixture["intents"]}
+    assert outputs == {name: result_offload._bounded_intent(value) for name, value in INTENT_INPUTS}
+    assert {name for name, output in outputs.items() if output is None} == {
+        "absent",
+        "empty",
+        "whitespace",
+        "punctuation_only",
+    }
+    assert outputs["over_bound_cut_mid_term"].endswith(" abcde")
+    assert outputs["over_bound_counts_characters"] == "a"
+
+
+def test_store_fixture_covers_chunking_and_bm25_order() -> None:
+    fixture = _committed_store()
+    saves = {save["name"]: save for save in fixture["saves"]}
+    assert saves["empty_content"]["chunks"] == []
+    assert saves["json_without_session_above_i32"]["row"]["total_chars"] > 2**31
+    assert saves["json_without_session_above_i32"]["row"]["session_id"] is None
+    hard_split = saves["exact_multiple_line"]["chunks"]
+    assert [(c["start_offset"], c["end_offset"]) for c in hard_split] == [(0, 200), (200, 400)]
+    searches = {
+        search["intent"]: search["ordinals"] for search in fixture["intent_search"]["searches"]
+    }
+    assert searches["needle"] == [1, 4, 3]
+    assert searches["?!;"] == []
+
+
+def _write_store_fixture() -> None:
+    from gobby.storage.hub.postgres import PostgresHubDatabase
+    from gobby.storage.schema_contract import apply_schema
+    from tests.fixtures.postgres import isolated_test_database
+
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        raise SystemExit("the store vectors need DATABASE_URL naming the isolated test hub")
+    with isolated_test_database(url) as database_url:
+        apply_schema(database_url)
+        db = PostgresHubDatabase(database_url)
+        try:
+            project_id = str(uuid.uuid4())
+            db.execute(
+                "INSERT INTO projects (id, name) VALUES (%s, %s)",
+                (project_id, "synthetic-store-vectors"),
+            )
+            vectors = build_store_vectors(db, project_id)
+        finally:
+            db.close()
+    STORE_FIXTURE.write_text(_render_fixture(vectors), encoding="utf-8")
+
+
 def main() -> None:
     """Rewrite the committed fixtures from the Python functions."""
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
     ERROR_TEXT_FIXTURE.write_text(_render_fixture(build_error_text_vectors()), encoding="utf-8")
     OFFLOAD_FIXTURE.write_text(_render_fixture(build_offload_vectors()), encoding="utf-8")
+    _write_store_fixture()
 
 
 if __name__ == "__main__":

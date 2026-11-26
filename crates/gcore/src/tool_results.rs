@@ -3,3 +3,5 @@
 
 pub mod config;
 pub mod envelope;
+#[cfg(all(feature = "postgres-pool", feature = "search"))]
+pub mod store;
