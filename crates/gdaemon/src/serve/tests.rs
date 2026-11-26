@@ -1,6 +1,7 @@
 //! `gdaemon serve` tests: bootstrap loading, bind addresses, the accept loop and the fd limit.
 
 use super::*;
+use gobby_core::family::Extensions;
 
 #[test]
 fn disabled_front_door_refuses_with_typed_message() {

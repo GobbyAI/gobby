@@ -30,6 +30,7 @@ use gobby_core::admission::{Admission, Caller, Refusal};
 use super::FrontDoorState;
 use super::auth::ResolvedKey;
 use super::browser_testing::{ObservedPeer, decided_confinement};
+use super::internal_call::VerifiedCredential;
 use super::{request_path, ws};
 use browser::class_b_candidate;
 use cookie::{bearer_scheme, class_a_candidate, verify_cookie};
@@ -76,7 +77,8 @@ fn is_public(path: &str) -> bool {
         })
 }
 
-/// Computes the request's admission and attaches it to its extensions. Returns the
+/// Computes the request's admission and attaches it to its extensions, with the
+/// credential it verified when it admitted a caller, and never otherwise. Returns the
 /// refusal when the admission is `Rejected`, for the serving point to answer if the
 /// request is claimed.
 pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Option<Refusal> {
@@ -90,11 +92,20 @@ pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Opti
         };
         admission(state, &request).await
     };
-    let refusal = match &admission {
-        Admission::Rejected(refusal) => Some(refusal.clone()),
-        Admission::Admitted(_) | Admission::Unauthenticated => None,
+    let (refusal, credential) = match &admission {
+        Admission::Rejected(refusal) => (Some(refusal.clone()), None),
+        Admission::Admitted(caller) => (
+            None,
+            VerifiedCredential::of(caller, request.headers(), request.extensions()),
+        ),
+        Admission::Unauthenticated => (None, None),
     };
-    request.extensions_mut().insert(admission);
+    let extensions = request.extensions_mut();
+    extensions.insert(admission);
+    match credential {
+        Some(credential) => extensions.insert(credential),
+        None => extensions.remove::<VerifiedCredential>(),
+    };
     refusal
 }
 

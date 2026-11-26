@@ -34,6 +34,7 @@ use tower_service::Service;
 use super::FrontDoorState;
 use super::browser_testing::{self, Step};
 use super::compare::{Outcome, Record};
+use super::internal_call::VerifiedCredential;
 use super::proxy::{self, ForwardError};
 use super::registry::surfaces;
 use super::{admission, claims, cors, request_path};
@@ -376,6 +377,9 @@ async fn compare(
         let mut native_request = copy_request(&parts, body);
         if let Some(admission) = parts.extensions.get::<Admission>() {
             native_request.extensions_mut().insert(admission.clone());
+        }
+        if let Some(credential) = parts.extensions.get::<VerifiedCredential>() {
+            native_request.extensions_mut().insert(credential.clone());
         }
         let (native, proxied) = tokio::join!(
             native_leg(&entry.router, native_request, refusal),

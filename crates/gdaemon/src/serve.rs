@@ -16,8 +16,6 @@ use gobby_core::bootstrap::{
 };
 #[cfg(unix)]
 use gobby_core::bootstrap::{RunMode, backend_ports, bootstrap_path};
-#[cfg(unix)]
-use gobby_core::family::Extensions;
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 use hyper::server::conn::http1;
@@ -37,6 +35,8 @@ use crate::front_door::auth::AuthState;
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
 use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
+#[cfg(unix)]
+use crate::front_door::internal_call::InternalCaller;
 #[cfg(unix)]
 use crate::front_door::registry::selectable;
 use crate::front_door::routes::{FAMILIES, RouteTable};
@@ -346,7 +346,11 @@ where
                     cpu_count: std::thread::available_parallelism()
                         .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
                     families: families.to_vec(),
-                    extensions: Extensions::new(),
+                    extensions: InternalCaller::extensions(
+                        SocketAddr::from(([127, 0, 0, 1], backend_http)),
+                        Arc::clone(&auth),
+                        form,
+                    ),
                     startup: None,
                 },
                 progress: crate::startup::progress::shared(),

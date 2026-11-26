@@ -1,16 +1,23 @@
 //! The break-glass decision, the selector-header predicate and the grant-route table on
 //! their own, against Python's `break_glass_admits` and `break_glass_matches`
 //! (auth_service.py, utils/break_glass.py), `presents_session_selector`, and
-//! `_GRANT_ROUTES` with `match_grant_route` (grant_auth.py).
+//! `_GRANT_ROUTES` with `match_grant_route` (grant_auth.py). No registered family or
+//! surface claims a grant route until a family declares grant handling.
 
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::PathMatch;
 use gobby_daemon::front_door::admission::grant_route::{GRANT_ROUTES, match_grant_route};
 use gobby_daemon::front_door::admission::local::{
     BreakGlassRequest, break_glass_admits, presents_session_selector,
 };
+use gobby_daemon::front_door::registry::{selectable, surfaces};
 
 use super::{BREAK_GLASS, CredentialHome, REMOTE};
 
@@ -282,4 +289,58 @@ fn grant_routes_match_segment_for_segment_on_the_stripped_path() {
             ("not a grant route", None),
         ]
     );
+}
+
+/// Whether `prefix` covers `path` on a segment boundary, as the routing table matches a
+/// family's prefixes.
+fn prefix_covers(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+#[test]
+fn no_registered_family_or_surface_claims_a_grant_route() {
+    let home = Path::new("/nonexistent/gobby-home");
+    let pool = Arc::new(
+        Pool::build(
+            "postgresql://test@127.0.0.1:1/test",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-grant-registry-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("a lazy pool"),
+    );
+    let families = selectable(Some(&pool), home);
+    let names: Vec<&str> = families.iter().map(|family| family.name()).collect();
+    assert!(names.contains(&"runtime"), "the pool selects every family");
+    let surfaces = surfaces();
+
+    let mut claimed = Vec::new();
+    for route in GRANT_ROUTES {
+        let method = Method::from_bytes(route.method.as_bytes()).expect("a grant method");
+        let path = route.route.replace('*', "segment");
+        for family in &families {
+            for prefix in family.prefixes() {
+                if prefix_covers(prefix, &path) {
+                    claimed.push((family.name(), route.method, route.route, "prefix"));
+                }
+            }
+        }
+        for family in families.iter().chain(&surfaces) {
+            for claim in family.route_claims() {
+                // An upgrade row that names no path takes every WebSocket upgrade; a grant
+                // route is never one, so only a row naming a path is read for upgrades.
+                let names_path = !matches!(claim.path, PathMatch::Any);
+                if claim.matches(&method, &path, false)
+                    || (names_path && claim.matches(&method, &path, true))
+                {
+                    claimed.push((family.name(), route.method, route.route, "claim row"));
+                }
+            }
+        }
+    }
+
+    assert_eq!(claimed, Vec::new());
 }

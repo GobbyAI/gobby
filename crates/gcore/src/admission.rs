@@ -283,17 +283,33 @@ impl Caller {
 
     /// Daemon-owned execution for `pipeline_execution_id`, inheriting the caller scope of
     /// the verified `launcher` that started it, or none for work no request launched. An
-    /// agent launcher binds `machine_owner_user_id`, the owner the daemon resolved for its
-    /// machine.
+    /// API key or browser launcher binds its user, and an agent launcher binds
+    /// `machine_owner_user_id`, the owner the daemon resolved for its machine, which may be
+    /// none. Break-glass and internal launchers bind no scope, and a daemon-owned launcher
+    /// passes its own on.
     pub fn daemon_owned(
         launcher: Option<&Caller>,
         machine_owner_user_id: Option<String>,
         pipeline_execution_id: Option<String>,
     ) -> Self {
-        let _ = (launcher, machine_owner_user_id, pipeline_execution_id);
+        let launcher = match launcher {
+            None | Some(Self::BreakGlass | Self::Internal { .. }) => LauncherScope::Unbound,
+            Some(Self::ApiKey { user_id, .. } | Self::Browser { user_id }) => {
+                LauncherScope::Bound {
+                    user_id: Some(user_id.clone()),
+                }
+            }
+            Some(Self::BrowserConfined(confinement)) => LauncherScope::Bound {
+                user_id: Some(confinement.user_id.clone()),
+            },
+            Some(Self::Agent(_)) => LauncherScope::Bound {
+                user_id: machine_owner_user_id,
+            },
+            Some(Self::DaemonOwned { launcher, .. }) => launcher.clone(),
+        };
         Self::DaemonOwned {
-            pipeline_execution_id: None,
-            launcher: LauncherScope::Unbound,
+            pipeline_execution_id,
+            launcher,
         }
     }
 }

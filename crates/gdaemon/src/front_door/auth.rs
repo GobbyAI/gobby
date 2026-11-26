@@ -162,20 +162,32 @@ impl AuthState {
             .await
             .map_err(|_| resolver_unavailable())?
             .ok_or_else(missing_auth)?;
+        if !self.stamp_key(headers, &identity) {
+            return Err(resolver_unavailable());
+        }
+        request.extensions_mut().insert(ResolvedKey(identity));
+        Ok(())
+    }
+
+    /// Writes `identity` and the front-door proof into `headers`. Returns false, writing
+    /// nothing, when a value is empty or is not a valid header value.
+    pub(crate) fn stamp_key(&self, headers: &mut HeaderMap, identity: &KeyIdentity) -> bool {
+        let mut stamped = Vec::with_capacity(4);
         for (name, value) in authenticated_headers().zip([
             identity.user_id.as_str(),
             identity.machine_id.as_str(),
             identity.key_id.as_str(),
             self.secret.as_str(),
         ]) {
-            if value.is_empty() {
-                return Err(resolver_unavailable());
+            match HeaderValue::from_str(value) {
+                Ok(value) if !value.is_empty() => stamped.push((name, value)),
+                _ => return false,
             }
-            let value = HeaderValue::from_str(value).map_err(|_| resolver_unavailable())?;
+        }
+        for (name, value) in stamped {
             headers.insert(name, value);
         }
-        request.extensions_mut().insert(ResolvedKey(identity));
-        Ok(())
+        true
     }
 }
 

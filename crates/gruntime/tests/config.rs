@@ -16,7 +16,7 @@ use gobby_core::admission::{self, Admission, CallerClass};
 use gobby_core::grant::{GRANT_HEADER, GrantBundle, deployment_token, encode_grant_header};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
-use gobby_runtime::{Caller, NATIVE_ROUTES, RuntimeFamily};
+use gobby_runtime::{NATIVE_ROUTES, RuntimeFamily};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -153,19 +153,27 @@ fn document(active_values: Value) -> Value {
     })
 }
 
-/// A request as the front door forwards it for `caller`. A gated row is claimed
-/// only with a grant; see `granted_parts`.
-fn request(method: Method, path: &str, caller: Option<Caller>) -> Request<Body> {
+/// A request as the front door hands it to the family, with `caller` admitted. A gated
+/// row is claimed only with a grant; see `granted_parts`.
+fn request(method: Method, path: &str, caller: Option<admission::Caller>) -> Request<Body> {
     let builder = Request::builder().method(method).uri(path);
     let builder = match caller {
         None => builder,
-        Some(Caller::Operator) => builder.header("x-gobby-key-id", "key-1"),
+        Some(caller) => builder.extension(Admission::Admitted(caller)),
     };
     builder.body(Body::empty()).expect("request")
 }
 
-fn parts(method: Method, path: &str, caller: Option<Caller>) -> Parts {
+fn parts(method: Method, path: &str, caller: Option<admission::Caller>) -> Parts {
     request(method, path, caller).into_parts().0
+}
+
+/// The admitted caller of `class` from `admitted_callers`.
+fn caller_of(class: CallerClass) -> admission::Caller {
+    admitted_callers()
+        .into_iter()
+        .find(|caller| caller.class() == class)
+        .expect("an admitted caller of every class")
 }
 
 /// The golden grant, an interactive principal: the shape the route gate decodes.
@@ -178,7 +186,7 @@ fn interactive_grant_header() -> String {
 }
 
 /// `parts` for `caller`, carrying the interactive grant a gated row requires.
-fn granted_parts(method: Method, path: &str, caller: Caller) -> Parts {
+fn granted_parts(method: Method, path: &str, caller: admission::Caller) -> Parts {
     let mut presented = parts(method, path, Some(caller));
     presented.headers.insert(
         GRANT_HEADER,
@@ -217,7 +225,11 @@ async fn call(family: &RuntimeFamily, request: Request<Body>) -> Response<Body> 
 }
 
 fn effective() -> Request<Body> {
-    request(Method::GET, "/api/config/effective", Some(Caller::Operator))
+    request(
+        Method::GET,
+        "/api/config/effective",
+        Some(caller_of(CallerClass::ApiKey)),
+    )
 }
 
 async fn json_body(response: Response<Body>) -> Value {
@@ -392,29 +404,30 @@ async fn claims_follow_the_route_table() -> Result<()> {
             "{method} {path} without a caller"
         );
         let gated = row.gate.is_some();
-        for &caller in Caller::ALL {
+        for caller in admitted_callers() {
+            let class = caller.class();
             let presented = if gated {
-                granted_parts(method.clone(), &path, caller)
+                granted_parts(method.clone(), &path, caller.clone())
             } else {
-                parts(method.clone(), &path, Some(caller))
+                parts(method.clone(), &path, Some(caller.clone()))
             };
             assert_eq!(
                 claims(&family, &presented),
-                row.callers.contains(&caller),
-                "{method} {path} for {caller:?}"
+                row.callers.contains(&class),
+                "{method} {path} for {class:?}"
             );
             if gated {
                 // Without a grant the same request is forwarded to Python.
                 assert!(
                     !claims(&family, &parts(method.clone(), &path, Some(caller))),
-                    "{method} {path} for {caller:?} without a grant"
+                    "{method} {path} for {class:?} without a grant"
                 );
             }
         }
         // The router registers every row.
         let served = call(
             &family,
-            request(method.clone(), &path, Some(row.callers[0])),
+            request(method.clone(), &path, Some(caller_of(row.callers[0]))),
         )
         .await;
         assert!(
@@ -431,16 +444,17 @@ async fn claims_follow_the_route_table() -> Result<()> {
         (Method::DELETE, "/api/runtime/config"),
         (Method::GET, "/api/config/no-such-route"),
     ] {
-        for &caller in Caller::ALL {
+        for caller in admitted_callers() {
+            let class = caller.class();
             assert!(
                 !claims(&family, &parts(method.clone(), path, Some(caller))),
-                "{method} {path} for {caller:?}"
+                "{method} {path} for {class:?}"
             );
         }
         // Nothing outside the table is registered.
         let unserved = call(
             &family,
-            request(method.clone(), path, Some(Caller::Operator)),
+            request(method.clone(), path, Some(caller_of(CallerClass::ApiKey))),
         )
         .await;
         assert!(
