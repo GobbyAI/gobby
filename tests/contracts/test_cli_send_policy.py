@@ -6,12 +6,13 @@ import copy
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import pytest
 
-from tests.contracts import cli_send_policy
+from tests.contracts import cli_send_policy, recorder_v3
 from tests.contracts.cli_send_policy import CliSend, CliSendPolicyError, CliSendRefusedError
 from tests.fixtures.hub_guard import harness_database_name
 
@@ -113,6 +114,11 @@ def test_the_shipped_policy_declares_each_sandbox_mode_and_live_by_default() -> 
         ("placeholders", {"@root:sandbox@": "sandbox"}),
         ("url_schemes", {"file": "anywhere"}),
         ("extra", True),
+        ("modes", {"live": {**SHIPPED_MODES["live"], "external_argv": ["optional"]}}),
+        ("default_mode", ["live"]),
+        ("placeholders", {"@root:home@": ["home"]}),
+        ("url_schemes", {"http": ["loopback"]}),
+        ("rows", {STUB_ONLY_ROW: [["stub"]]}),
     ],
     ids=[
         "default-mode-undefined",
@@ -123,6 +129,11 @@ def test_the_shipped_policy_declares_each_sandbox_mode_and_live_by_default() -> 
         "placeholder-names-the-sandbox-root",
         "url-scheme-rule-unknown",
         "unknown-top-level-key",
+        "list-valued-external-argv-rule",
+        "list-valued-default-mode",
+        "list-valued-placeholder-value",
+        "list-valued-url-scheme-rule",
+        "list-valued-row-mode",
     ],
 )
 def test_a_malformed_policy_file_is_refused(tmp_path: Path, mutation: tuple[str, Any]) -> None:
@@ -132,6 +143,13 @@ def test_a_malformed_policy_file_is_refused(tmp_path: Path, mutation: tuple[str,
     path = tmp_path / "cli_send_policy.json"
     path.write_text(json.dumps(document))
     with pytest.raises(CliSendPolicyError):
+        cli_send_policy.load_cli_policy(path)
+
+
+def test_a_policy_file_that_is_not_utf8_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "cli_send_policy.json"
+    path.write_bytes(b'{"default_mode": "\xff"}')
+    with pytest.raises(CliSendPolicyError, match="cannot be read"):
         cli_send_policy.load_cli_policy(path)
 
 
@@ -168,8 +186,18 @@ def test_run_placeholders_expand_to_the_sandbox_home_cwd_and_run_database(
         ["tasks", "import", "./tasks.json"],
         ["init", "--path", "@root:cwd@"],
         ["daemon", "ping", "--url", "http://127.0.0.1:61234/api/health"],
+        ["memory", "export", "-o", "exports/memories.json"],
+        ["tasks", "list", "-n10"],
     ],
-    ids=["no-path", "relative-under-cwd", "dot-relative", "cwd-itself", "loopback-family-port"],
+    ids=[
+        "no-path",
+        "relative-under-cwd",
+        "dot-relative",
+        "cwd-itself",
+        "loopback-family-port",
+        "short-option-with-a-separate-path",
+        "short-option-with-an-attached-number",
+    ],
 )
 def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
     tmp_path: Path, argv: list[str]
@@ -192,6 +220,13 @@ def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
         ["daemon", "ping", "--url", "http://192.0.2.10:61234/api/health"],
         ["daemon", "ping", "--url", "file:///etc/hosts"],
         ["postgres", "restore", "@run:database_url@"],
+        ["memory", "export", "-o/etc/hosts"],
+        ["tasks", "import", "-f/etc/hosts"],
+        ["memory", "export", "-o/etc/hosts=x"],
+        ["memory", "export", "-o=/etc/hosts"],
+        ["memory", "export", "-vo/etc/hosts"],
+        ["daemon", "ping", "-uhttp://192.0.2.10:61234/api/health"],
+        ["daemon", "ping", "--url", "http://[::1/api/health"],
     ],
     ids=[
         "absolute-outside",
@@ -204,6 +239,13 @@ def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
         "off-loopback-url",
         "unlisted-url-scheme",
         "database-url-outside-a-test-hub-mode",
+        "short-option-attached-absolute-path",
+        "short-file-option-attached-absolute-path",
+        "short-option-attached-path-with-equals",
+        "short-option-attached-equals-path",
+        "flag-cluster-attached-path",
+        "short-option-attached-url",
+        "unparseable-url",
     ],
 )
 def test_an_argv_that_reaches_outside_the_run_home_and_cwd_is_refused(
@@ -287,3 +329,65 @@ def test_a_row_the_policy_lists_runs_only_in_a_mode_it_declares(tmp_path: Path) 
     assert admitted == CliSend(argv=argv, mode="stub")
     with pytest.raises(CliSendRefusedError, match="declares"):
         _check(tmp_path / "live", _case(argv, ledger_key=STUB_ONLY_ROW), policy)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://svc:hunter2@203.0.113.9/x",
+        "http://svc:hunter2@127.0.0.1:60887/api/health",
+        "ftp://svc:hunter2@127.0.0.1/x",
+    ],
+    ids=["off-loopback", "reserved-port", "unlisted-scheme"],
+)
+def test_a_refusal_masks_the_urls_user_and_password(tmp_path: Path, url: str) -> None:
+    with pytest.raises(CliSendRefusedError) as refused:
+        _check(tmp_path, _case(["daemon", "ping", "--url", url]))
+    message = str(refused.value)
+    assert "hunter2" not in message
+    assert "svc" not in message
+    assert f"{cli_send_policy.MASKED_USERINFO}@" in message
+
+
+def test_a_database_url_refusal_masks_its_password(tmp_path: Path) -> None:
+    name = harness_database_name(4242, "0123456789ab")
+    other = f"postgresql://gobby_test:s3cret-pass@127.0.0.1:60892/{name}"
+    with pytest.raises(CliSendRefusedError, match="database") as refused:
+        _check(tmp_path, _case(["postgres", "restore", other], mode="test_hub"))
+    assert "s3cret-pass" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("extra", "why"),
+    [
+        ({"sandox": "help"}, "sandox"),
+        ({"sandbox": ["help"]}, "not a mode name"),
+    ],
+    ids=["misspelled-mode-key", "list-valued-mode"],
+)
+def test_an_invocation_key_outside_the_cli_shape_is_refused(
+    tmp_path: Path, extra: dict[str, Any], why: str
+) -> None:
+    case = _case(["service", "list"])
+    case["invocation"].update(extra)
+    with pytest.raises(CliSendRefusedError, match=why):
+        _check(tmp_path, case)
+
+
+def test_the_bare_cli_sender_refuses_an_argv_outside_the_policy_before_it_spawns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned: list[Any] = []
+
+    def fake_run(argv: Any, **kwargs: Any) -> None:
+        spawned.append(argv)
+
+    monkeypatch.setattr(recorder_v3, "subprocess", SimpleNamespace(run=fake_run))
+    with pytest.raises(CliSendRefusedError, match="short option"):
+        recorder_v3.send_cli(
+            ["memory", "export", "-o/etc/hosts"],
+            stdin=None,
+            scratch=tmp_path,
+            daemon_url="http://127.0.0.1:61234",
+        )
+    assert spawned == []

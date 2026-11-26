@@ -48,6 +48,7 @@ from tests.contracts import (
     pilot_writer,
     recorder_v3_pins,
 )
+from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -419,12 +420,22 @@ def _cli_env(home: Path, daemon_url: str) -> dict[str, str]:
 def send_cli(
     argv: Sequence[str], *, stdin: str | None, scratch: Path, daemon_url: str
 ) -> dict[str, Any]:
-    """Run the checkout's gobby entry point in a sealed environment with a temporary home."""
+    """Run the checkout's gobby entry point in a sealed environment with a temporary home.
+
+    The CLI send policy checks ``argv`` first, with ``scratch`` as the cwd and no run database,
+    so a refused argv runs nothing.
+    """
     home = scratch / "home"
     home.mkdir(parents=True, exist_ok=True)
+    sent = check_cli_send(
+        {"name": "send_cli", "invocation": {"argv": list(argv)}},
+        home=home,
+        cwd=scratch,
+        database_url="",
+    )
     env = _cli_env(home, daemon_url)
     result = subprocess.run(
-        [str(REPO_ROOT / ".venv" / "bin" / "gobby"), *argv],
+        [str(REPO_ROOT / ".venv" / "bin" / "gobby"), *sent.argv],
         input=stdin,
         env=env,
         capture_output=True,
