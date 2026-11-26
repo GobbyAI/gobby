@@ -93,11 +93,13 @@ class PhaseDriver:
 
     @property
     def runner(self) -> object | None:
-        """The runner the create task returned once every phase ran, else None.
-
-        Signature only: it reads None in every state.
-        """
-        return None
+        """The runner the create task returned once every phase ran, else None."""
+        task = self._task
+        if not self.ready or task is None or not task.done() or task.cancelled():
+            return None
+        if task.exception() is not None:
+            return None
+        return task.result()
 
     async def initialize(
         self, phase: InitPhase, steps: ContentSteps = ContentSteps()
