@@ -38,7 +38,7 @@ from gobby.servers.routes.mcp.endpoints import compat
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.mcp import LocalMCPManager
-from gobby.storage.projects import LocalProjectManager
+from gobby.storage.projects import PERSONAL_PROJECT_ID, LocalProjectManager
 from gobby.storage.sessions import SessionManager
 from gobby.utils.session_context import cli_internal_request
 from gobby.worker import mcp_policy
@@ -874,7 +874,10 @@ async def test_a_one_mebibyte_output_reaches_the_after_pass(world: PolicyWorld) 
 
     assert reply.get("after_ran") is True, reply
     output = world.handler.after[0].data["tool_output"]
-    assert output["content"][0]["text"] == text
+    assert isinstance(output, CallToolResult)
+    block = output.content[0]
+    assert isinstance(block, TextContent)
+    assert block.text == text
 
 
 # ---------------------------------------------------------------------------
@@ -1189,10 +1192,17 @@ async def test_the_runs_clear_successor_session_is_accepted(world: PolicyWorld) 
     assert reply.get("effective_session_id") == world.spawned_session
 
 
-@pytest.mark.parametrize("projectless", [False, True], ids=["session-project", "no-project"])
+@pytest.mark.parametrize(
+    "projectless", [False, True], ids=["session-project", "stored-personal-project"]
+)
 async def test_a_foreign_decided_project_is_accepted_with_its_dispatch_project(
     world: PolicyWorld, projectless: bool
 ) -> None:
+    """The session's project precedes the decided one, as in Python's dispatch.
+
+    Session storage gives a session registered without a project the personal project,
+    so a stored session always has one.
+    """
     session = world.projectless_session if projectless else world.cli_session
 
     reply = await mcp_policy.run_before(
@@ -1208,7 +1218,8 @@ async def test_a_foreign_decided_project_is_accepted_with_its_dispatch_project(
     )
 
     assert reply.get("decision") == "allow", reply
-    expected = world.other_project_id if projectless else world.project_id
+    expected = PERSONAL_PROJECT_ID if projectless else world.project_id
+    assert reply.get("project_id") == world.other_project_id
     assert reply.get("dispatch_project_id") == expected
 
 

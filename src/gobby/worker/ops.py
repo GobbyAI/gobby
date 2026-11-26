@@ -1,14 +1,16 @@
 """Allow-listed domain-invocation op table (R0 design 5.9, 5.10).
 
-R0 registers no op (R11). A later chunk adds one ``DomainOp(...)`` line to
+R0 registered no op (R11). Each chunk adds one ``DomainOp(...)`` line to
 ``_REGISTRATIONS`` for each op it serves.
 
-Caller ownership (R19, design 5.20). A worker op binds no caller and no daemon-owned
-execution. ``require_machine_owned`` returns at once because no caller scope is bound
-(``gobby.hub.caller_scope``), and ``is_daemon_execution`` reads False
-(``gobby.utils.session_context``). A native route that exposes a worker op checks machine
-ownership itself before it calls the op. The ``daemon_execution`` recipient exemption
-cannot fire from a worker op.
+Caller ownership (R19, design 5.20). The facade binds no caller and no daemon-owned
+execution for an op. Unless the op binds a caller itself, ``require_machine_owned``
+returns at once because no caller scope is bound (``gobby.hub.caller_scope``), and
+``is_daemon_execution`` reads False (``gobby.utils.session_context``). A native route that
+exposes such an op checks machine ownership itself before it calls the op. The
+``daemon_execution`` recipient exemption cannot fire from a worker op.
+``mcp_tool_policy`` binds the scope user its request's typed ``authority`` carries for
+each phase, so machine ownership is checked under that user.
 
 Resolution is lazy. Importing this module imports no module that an op names, so a
 registration names its function as a ``"module:qualname"`` string.
@@ -23,7 +25,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Spec
+from gobby.worker.decode import JsonObject, Spec
 
 
 class OpRegistrationError(Exception):
@@ -49,7 +51,10 @@ def _build(ops: tuple[DomainOp, ...]) -> Mapping[str, DomainOp]:
 
 
 _REGISTRATIONS: tuple[DomainOp, ...] = (
-    # One DomainOp(name=..., func="module:qualname", params={...}) line per op. R0 has none.
+    # One DomainOp(name=..., func="module:qualname", params={...}) line per op.
+    DomainOp(
+        "mcp_tool_policy", "gobby.worker.mcp_policy:mcp_tool_policy", {"request": JsonObject()}
+    ),
 )
 
 OPS: Mapping[str, DomainOp] = _build(_REGISTRATIONS)
