@@ -17,15 +17,24 @@ fn leaked_descriptor() -> OwnedFd {
 
 /// Whether a child sealed with `fast` still sees `fd` after exec.
 fn child_sees(fd: &OwnedFd, fast: FastPath) -> bool {
+    run_sealed(fd, seal_plan().expect("seal plan"), fast).expect("sealed child")
+}
+
+/// Spawns a child sealed through `plan` and `fast`; Ok says whether it still saw `fd`.
+fn run_sealed(fd: &OwnedFd, mut plan: SealPlan, fast: FastPath) -> std::io::Result<bool> {
     let raw = fd.as_raw_fd();
-    let mut plan = seal_plan().expect("seal plan");
     let mut command = Command::new("/bin/sh");
     command.args(["-c", &format!("test -e /dev/fd/{raw}")]);
     // SAFETY: the closure runs in the fork child and only seals through the parent's plan.
     unsafe {
         command.pre_exec(move || seal_inherited_descriptors_with(&mut plan, fast));
     }
-    command.status().expect("sealed child").success()
+    Ok(command.status()?.success())
+}
+
+fn plan_without_descriptor_directory() -> SealPlan {
+    let root = tempfile::tempdir().expect("temporary root");
+    seal_plan_in(&root.path().join("no-fd-dir")).expect("plan without a descriptor directory")
 }
 
 fn children_cpu_time() -> Duration {
@@ -89,8 +98,27 @@ fn a_refused_fast_path_runs_the_full_scan() {
     );
 }
 
-/// A host without a readable descriptor directory can still seal: the plan keeps the soft-limit
-/// bound alone, so the fallback scan still reaches every number below it.
+/// Without a readable descriptor directory the soft limit is no proven bound, since descriptors
+/// opened before the limit was lowered sit above it. The fallback scan would miss them, so a
+/// child that needs it fails to spawn.
+#[test]
+fn an_unproven_bound_refuses_the_fallback_scan() {
+    let fd = leaked_descriptor();
+    let outcome = run_sealed(&fd, plan_without_descriptor_directory(), FastPath::Refuse);
+    let error = outcome.expect_err("a fallback over an unproven bound must fail the spawn");
+    assert_eq!(error.raw_os_error(), Some(libc::ENOTRECOVERABLE), "{error}");
+}
+
+/// The fast path needs no bound, so an unreadable descriptor directory still seals through it.
+#[test]
+fn an_unproven_bound_still_seals_through_the_fast_path() {
+    let fd = leaked_descriptor();
+    let outcome = run_sealed(&fd, plan_without_descriptor_directory(), FastPath::Use);
+    assert!(!outcome.expect("fast-path child"));
+}
+
+/// A host without a readable descriptor directory still makes a plan, keeping the soft-limit
+/// bound for reference; the fallback refuses it as unproven.
 #[test]
 fn an_unreadable_descriptor_directory_still_makes_a_plan() {
     let missing = tempfile::tempdir()
