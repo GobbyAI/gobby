@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:4a5144f49cd1de0554666101f9c7123cc648cd27"
+    "head:36f8b182abfc70f952ba07a52831ae2bc3c7e9b5"
   ],
   "ledger_key": "HTTP POST /api/sessions/update_status",
   "request": {
@@ -92,7 +92,7 @@
         "can_proxy_attach": false,
         "created_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "@mask@",
-        "last_activity": "2026-01-01T00:00:00+00:00",
+        "last_activity": "2100-01-01T00:00:00+00:00",
         "seq_num": 1,
         "claimed_task_refs": null,
         "created_task_refs": null,

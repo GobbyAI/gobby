@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "cookie:holder",
   "tags": [
-    "head:10bbf16da5bd2f4907cee423ef72ed07bb2d05ea"
+    "head:36f8b182abfc70f952ba07a52831ae2bc3c7e9b5"
   ],
   "ledger_key": "HTTP POST /api/sessions/{session_id}/expire",
   "request": {

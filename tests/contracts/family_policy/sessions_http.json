@@ -53,6 +53,11 @@
       "item": "Injected faults on the sessions HTTP rows",
       "reason": "The service-absence guards (no session manager, hook manager, stop registry, transcript reader, LLM service or terminal manager: 503) and the broad catches (500) need an injection point in the daemon source; the v3 recorder sends only to a running backend, and its fail-once key reaches only the gateway fixture tool, which no sessions route calls; recorded: the natural-input 500s of the prefix-ref stop cases, the invalid status transition and the unknown-project registration",
       "owner": "SES-1 and SES-2 native tests"
+    },
+    {
+      "item": "sessions_http_admission_get_sessions_cookie",
+      "reason": "The admission cell's case name is one 43-character run, the proof-value shape, and the pilot writer refuses a case file whose name holds that shape, since a file name takes no exemption; recorded: the operator sign-in cookie on the other 28 sessions rows, and GET /api/sessions under the other caller classes",
+      "owner": "admission matrix naming in the pilot recorder"
     }
   ],
   "admits": [],
