@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "callers_browser_tasks",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "tasks": [],
+      "total": 0,
+      "stats": {},
+      "limit": 50,
+      "offset": 0
+    }
+  },
+  "mask": []
+}

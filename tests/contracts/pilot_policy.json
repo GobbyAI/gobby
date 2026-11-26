@@ -2331,6 +2331,11 @@
       "item": "release_task_claim's in-transaction authority recheck (claim_authority_required)",
       "reason": "Reached only when the caller's authority changes between the pre-check and the locked recheck; no request sequence orders that race",
       "owner": "the tasks family's native tests"
+    },
+    {
+      "item": "The repeated-hop refusal of the hub files proxy on the user profile route",
+      "reason": "Python refuses the repeated hop only in remote datastore mode, which is the run home's bootstrap setting; no startup or group key reaches it, and a Python daemon whose bootstrap is in remote mode refuses to start, so Python never answers it. Recorded: the hop header in local mode, answered 200",
+      "owner": "the chunk that ports the hub files proxy, with the native node's own tests"
     }
   ],
   "path_arguments": [

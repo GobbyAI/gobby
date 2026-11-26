@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "callers_cors_method_disallowed",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/tasks",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "TRACE"
+    },
+    "body": null
+  },
+  "cors_headers": true,
+  "group": "configured_origins",
+  "mask": []
+}
