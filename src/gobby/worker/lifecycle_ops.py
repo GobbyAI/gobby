@@ -33,7 +33,8 @@ ABORTED: dict[str, bool] = {"aborted": True}
 async def _until_shutdown[T](runner: object, work: Coroutine[Any, Any, T]) -> T | dict[str, bool]:
     """Run ``work`` until it finishes or ``runner``'s shutdown request is set, whichever is first.
 
-    Once the request is set the work is cancelled and the op answers ``{"aborted": True}``.
+    Once the request is set the work is cancelled and the op answers ``{"aborted": True}``. The
+    request wins even over work that finished in the same loop tick.
     """
     from gobby.worker.stop import shutdown_requested_event
 
@@ -49,10 +50,15 @@ async def _until_shutdown[T](runner: object, work: Coroutine[Any, Any, T]) -> T 
         work_task.cancel()
         stop_task.cancel()
         raise
-    if work_task in done:
-        stop_task.cancel()
+    stop_task.cancel()
+    if work_task in done and stop_task not in done and not stop.is_set():
         return work_task.result()
     work_task.cancel()
+    if work_task.done() and not work_task.cancelled():
+        # Settle the finished work's outcome, so an error it raised is logged, not leaked.
+        error = work_task.exception()
+        if error is not None:
+            logger.debug("work finished with an error after the shutdown request: %s", error)
     return dict(ABORTED)
 
 
@@ -88,8 +94,12 @@ async def restart_notice(notice: str, timeout_seconds: str) -> dict[str, bool] |
     return await _until_shutdown(runner, send())
 
 
-# Worker-owned proof tasks by proof_id. At most one lives: begin cancels and drops older ones.
-_PROOFS: dict[str, asyncio.Task[str | None]] = {}
+# A proof task settles to a refusal (str), None for a pass, or ABORTED on a shutdown request.
+type _ProofOutcome = str | dict[str, bool] | None
+
+# Worker-owned proof tasks by proof_id. At most one runs: begin cancels and drops older ones,
+# and the newer proof starts only once they have joined their probe threads.
+_PROOFS: dict[str, asyncio.Task[_ProofOutcome]] = {}
 
 
 async def _run_start_proof() -> str | None:
@@ -104,33 +114,68 @@ async def _run_start_proof() -> str | None:
         return f"start proof did not finish within {bound:.0f}s"
 
 
+async def _proof_task(
+    stop: asyncio.Event, older: list[asyncio.Task[_ProofOutcome]]
+) -> _ProofOutcome:
+    """Join the cancelled older proofs, then run the proof until it settles or ``stop`` is set.
+
+    Once ``stop`` is set, or this task is cancelled, the proof is cancelled and joined before
+    this task ends, so its probe thread never outlives the task that a newer begin waits on.
+    """
+    await asyncio.gather(*older, return_exceptions=True)
+    if stop.is_set():
+        return dict(ABORTED)
+    proof = asyncio.ensure_future(_run_start_proof())
+    stop_wait = asyncio.ensure_future(stop.wait())
+    try:
+        done, _ = await asyncio.wait({proof, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+        # A request that fired counts even if the event was cleared before this task resumed.
+        stopped = stop_wait in done or stop.is_set()
+    finally:
+        stop_wait.cancel()
+        if not proof.done():
+            proof.cancel()
+            await asyncio.gather(proof, return_exceptions=True)
+    if stopped:
+        return dict(ABORTED)
+    return proof.result()
+
+
 async def restart_start_proof(action: str, proof_id: str) -> dict[str, object]:
     """Begin Python's restart start proof as a worker task, or poll it. Both return at once.
 
     ``begin`` answers ``{"proof_id": ...}``. ``poll`` answers ``{"done": False}`` while the
-    proof runs, ``{"aborted": True}`` once the worker's shutdown request is set, and
-    ``{"done": True, "refusal": ...}`` once it settled, after which the id is unknown.
-    An unknown id raises ``ValueError``; a raise inside the proof escapes from its poll.
+    proof runs and ``{"done": True, "refusal": ...}`` once it settled, after which the id is
+    unknown. Once the worker's shutdown request is set, ``begin`` and ``poll`` answer
+    ``{"aborted": True}`` and the request itself cancels the running proof. An unknown id
+    raises ``ValueError``; a raise inside the proof escapes from its poll.
     """
     from gobby.worker.gate import current_owner
     from gobby.worker.stop import shutdown_requested_event
 
+    stop = shutdown_requested_event(current_owner())
     if action == "begin":
-        for older in _PROOFS.values():
-            older.cancel()
+        if stop.is_set():
+            return dict(ABORTED)
+        older = list(_PROOFS.values())
+        for task in older:
+            task.cancel()
         _PROOFS.clear()
         new_id = uuid.uuid4().hex
-        _PROOFS[new_id] = asyncio.create_task(_run_start_proof())
+        _PROOFS[new_id] = asyncio.create_task(_proof_task(stop, older))
         return {"proof_id": new_id}
-    task = _PROOFS.get(proof_id)
-    if task is None:
+    proof = _PROOFS.get(proof_id)
+    if proof is None:
         raise ValueError("unknown proof_id")
-    if shutdown_requested_event(current_owner()).is_set():
+    if stop.is_set():
         return dict(ABORTED)
-    if not task.done():
+    if not proof.done():
         return {"done": False}
     del _PROOFS[proof_id]
-    return {"done": True, "refusal": task.result()}
+    outcome = proof.result()
+    if isinstance(outcome, dict):
+        return dict(ABORTED)
+    return {"done": True, "refusal": outcome}
 
 
 def _forwarded_headers(headers: str) -> list[tuple[bytes, bytes]]:
@@ -191,7 +236,8 @@ async def _admit(
     """Python's middleware decision for the managed credential, then the restart route's check."""
     from starlette.requests import Request
 
-    from gobby.runtime_grants.signed_request import has_signed_headers
+    from gobby.runtime_grants.signed_request import has_signed_headers, signed_route_operation
+    from gobby.servers.auth_service import request_path
     from gobby.servers.middleware import auth as middleware_auth
     from gobby.servers.routes.admin import _lifecycle
 
@@ -209,7 +255,10 @@ async def _admit(
         }
     )
     auth = server.auth_service
-    if has_signed_headers(request.headers):
+    # The middleware's branch: the signed verifier only on a route that takes a signed request.
+    if signed_route_operation(method, request_path(request)) is not None and has_signed_headers(
+        request.headers
+    ):
         decision = await server.run_db(auth.admit_signed_request, request, body)
     else:
         decision = await server.run_db(auth.authenticate, request)
