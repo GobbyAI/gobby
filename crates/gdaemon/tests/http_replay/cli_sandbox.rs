@@ -1,0 +1,223 @@
+//! The sealed CLI observer's sandbox: the stub-first `PATH` and the per-case timeout.
+//!
+//! Both mirror the Python recorder's CLI sandbox (`tests/contracts/recorder_v3_cli.py`), so a
+//! replayed CLI case runs as its recording ran:
+//!
+//! - The sandbox root holds a stub directory with one argv-capturing stub per external tool that
+//!   `tests/contracts/cli_stubs/tools.json` lists, the list Python reads. Each stub runs
+//!   `tests/contracts/cli_stubs/argv_stub.py` under the checkout's venv interpreter in isolated
+//!   mode, appending its argv to the sandbox's capture file. The child's `PATH` is that stub
+//!   directory, then the checkout's venv `bin`, then the system directories, and a run is refused
+//!   before its child starts when any listed tool resolves anywhere but its stub.
+//! - The child leads its own process group and gets the case's `invocation.timeout_s` (a positive
+//!   number, else [`CLI_TIMEOUT_SECONDS`]). On expiry the whole group is killed, and the run is a
+//!   [`CliRun`] whose `timed_out` is true and whose stderr ends with the notice Python writes,
+//!   naming the case's raw argv.
+
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+#[cfg(test)]
+#[path = "cli_sandbox/tests.rs"]
+mod tests;
+
+/// The timeout of a case whose invocation gives none, as Python's `CLI_TIMEOUT_SECONDS`.
+pub(super) const CLI_TIMEOUT_SECONDS: f64 = 120.0;
+/// The stub directory under the sandbox root, first on the child's `PATH`.
+pub(super) const STUB_DIR_NAME: &str = "stub-bin";
+/// The stubs' shared capture file, under the sandbox root and outside its home.
+const CAPTURE_FILE_NAME: &str = "external-argv.jsonl";
+/// The system directories after the venv on the child's `PATH`, as Python's `SYSTEM_PATH_DIRS`.
+const SYSTEM_PATH_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts");
+const VENV_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.venv/bin");
+/// How often a running child is polled for its exit.
+const POLL: Duration = Duration::from_millis(10);
+
+/// One CLI run: its `{exit, stdout, stderr}` response and whether its timeout expired.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CliRun {
+    pub response: Value,
+    pub timed_out: bool,
+}
+
+/// The case's `timeout_s` (a positive number), or [`CLI_TIMEOUT_SECONDS`] when it gives none.
+pub(super) fn invocation_timeout(invocation: &Value) -> Result<f64, String> {
+    match invocation.get("timeout_s") {
+        None => Ok(CLI_TIMEOUT_SECONDS),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|seconds| *seconds > 0.0 && seconds.is_finite())
+            .ok_or_else(|| format!("invocation timeout_s must be a positive number, not {number}")),
+        Some(other) => Err(format!(
+            "invocation timeout_s must be a positive number, not {other}"
+        )),
+    }
+}
+
+/// The external tools a CLI case may reach, read from the list the Python sandbox reads.
+fn stub_tools() -> Result<Vec<String>, String> {
+    let path = Path::new(CONTRACTS).join("cli_stubs/tools.json");
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "the CLI stub tools {} cannot be read: {error}",
+            path.display()
+        )
+    })?;
+    serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "the CLI stub tools {} are not a name list: {error}",
+            path.display()
+        )
+    })
+}
+
+/// `text` quoted for a POSIX shell word.
+fn shell_word(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Write one argv-capturing stub per listed tool under `root`, and return the child's `PATH`.
+///
+/// The run is refused when any listed tool resolves anywhere but its stub on that `PATH`.
+pub(super) fn stub_path(root: &Path) -> Result<String, String> {
+    let stubs = root.join(STUB_DIR_NAME);
+    std::fs::create_dir_all(&stubs).map_err(|error| format!("the stub directory: {error}"))?;
+    let capture = root.join(CAPTURE_FILE_NAME);
+    let python = Path::new(VENV_BIN).join("python");
+    let argv_stub = Path::new(CONTRACTS).join("cli_stubs/argv_stub.py");
+    let tools = stub_tools()?;
+    for tool in &tools {
+        let command = [
+            python.to_string_lossy().as_ref(),
+            "-I",
+            argv_stub.to_string_lossy().as_ref(),
+            tool,
+            capture.to_string_lossy().as_ref(),
+        ]
+        .map(shell_word)
+        .join(" ");
+        let stub = stubs.join(tool);
+        std::fs::write(&stub, format!("#!/bin/sh\nexec {command} \"$@\"\n"))
+            .and_then(|()| std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)))
+            .map_err(|error| format!("the stub {tool}: {error}"))?;
+    }
+    let directories: Vec<PathBuf> = [stubs.clone(), PathBuf::from(VENV_BIN)]
+        .into_iter()
+        .chain(SYSTEM_PATH_DIRS.iter().map(PathBuf::from))
+        .collect();
+    for tool in &tools {
+        let resolved = directories
+            .iter()
+            .map(|directory| directory.join(tool))
+            .find(|candidate| is_executable(candidate));
+        if resolved.as_deref() != Some(stubs.join(tool).as_path()) {
+            return Err(format!(
+                "the external tool {tool} resolves to {resolved:?}, not its stub under {}",
+                stubs.display()
+            ));
+        }
+    }
+    let path = std::env::join_paths(&directories).map_err(|error| format!("the PATH: {error}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            // A read error ends the capture with what was read; the exit status still reports.
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// Kill `child`'s whole process group, which it leads.
+fn kill_group(child: &Child) {
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: the pid is this run's own child, which leads its own process group
+        // (`process_group(0)`) and has not yet been reaped, so the group id names only it and
+        // what it started.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Run `command` with `stdin` (the empty string when the case gives none) and `timeout_s`.
+///
+/// The child leads its own process group, so an expired timeout kills everything it started and
+/// its pipes close; the expiry is returned as a timed-out run whose stderr ends with a notice
+/// naming `shown_argv`, the case's raw argv.
+pub(super) fn run_with_timeout(
+    mut command: Command,
+    stdin: Option<&str>,
+    timeout_s: f64,
+    shown_argv: &[String],
+) -> std::io::Result<CliRun> {
+    command
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    // The stdin is written on its own thread, so a child that never reads it still meets its
+    // timeout. The pipe closes when the thread ends, which is the child's end of input.
+    let input = stdin.unwrap_or_default().as_bytes().to_vec();
+    let mut pipe = child.stdin.take();
+    let writer = std::thread::spawn(move || {
+        if let Some(pipe) = pipe.as_mut() {
+            // A child that exits without reading its stdin closes the pipe; that is not a failure.
+            let _ = pipe.write_all(&input);
+        }
+    });
+    // A timeout too large for an `Instant` never expires.
+    let deadline = Duration::try_from_secs_f64(timeout_s)
+        .ok()
+        .and_then(|timeout| Instant::now().checked_add(timeout));
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait()? {
+            break (status, false);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            kill_group(&child);
+            break (child.wait()?, true);
+        }
+        std::thread::sleep(POLL);
+    };
+    // The writer ends once the child, or its killed group, closes the pipe's read end.
+    let _ = writer.join();
+    let text = |handle: JoinHandle<Vec<u8>>| {
+        String::from_utf8_lossy(&handle.join().unwrap_or_default()).into_owned()
+    };
+    let (stdout, mut stderr) = (text(stdout), text(stderr));
+    if timed_out {
+        stderr.push_str(&format!(
+            "gobby {} timed out after {timeout_s:?}s\n",
+            shown_argv.join(" ")
+        ));
+    }
+    let exit = status
+        .code()
+        .or_else(|| status.signal().map(|signal| -signal))
+        .unwrap_or(-1);
+    Ok(CliRun {
+        response: json!({"exit": exit, "stdout": stdout, "stderr": stderr}),
+        timed_out,
+    })
+}

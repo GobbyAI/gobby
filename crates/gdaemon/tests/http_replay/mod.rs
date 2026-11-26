@@ -18,6 +18,7 @@ mod cli_key_tests;
 mod cli_observe;
 #[cfg(test)]
 mod cli_replay_tests;
+mod cli_sandbox;
 mod cli_send_policy;
 mod compare;
 mod corpus;

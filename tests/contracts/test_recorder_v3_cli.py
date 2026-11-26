@@ -273,6 +273,31 @@ def test_an_expired_timeout_is_a_recorded_failure_not_an_exception(tmp_path: Pat
     assert "timed out after 0.5" in result.response["stderr"]
 
 
+def test_a_timed_out_cli_case_notice_names_its_raw_argv_never_the_run_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeper = _script(tmp_path, "sleeper.sh", SLEEPER)
+    monkeypatch.setattr(recorder_v3_cli, "CLI_ENTRY_POINT", sleeper)
+    run = _run_database()
+    daemon = SimpleNamespace(http_url=FAMILY_DAEMON_URL, ws_port=61235, operator_token=_credential)
+    case = {
+        "kind": "cli",
+        "family": "cli_probe",
+        "invocation": {
+            "argv": ["postgres", "restore", "@run:database_url@"],
+            "sandbox": "test_hub",
+            "timeout_s": 0.5,
+        },
+    }
+    with _no_http_client() as client:
+        response = recorder_v3._send(
+            "cli", case, client, daemon, operator={}, scratch=tmp_path, run=run
+        )
+    assert "timed out after 0.5" in response["stderr"]
+    assert run.name not in response["stderr"]
+    assert "gobby postgres restore @run:database_url@ timed out" in response["stderr"]
+
+
 def test_a_case_timeout_comes_from_its_invocation() -> None:
     assert recorder_v3_cli.invocation_timeout({"argv": ["status"], "timeout_s": 5}) == 5.0
     assert recorder_v3_cli.invocation_timeout({"argv": ["status"], "timeout_s": 2.5}) == 2.5

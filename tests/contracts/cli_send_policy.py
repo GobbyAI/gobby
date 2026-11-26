@@ -22,6 +22,10 @@ case's argv (``@root:home@`` and ``@root:cwd@`` to the family sandbox's home and
 - every keyword-style DSN argument (one holding a ``dbname=``, ``host=``, ``port=``, ``user=``
   or ``password=`` token) is likewise exactly the run's own database URL in such a mode, so no
   DSN ever names a database;
+- the text after the first ``=`` of a positional ``key=value`` argument takes the URL and DSN
+  rules as well, so ``database_url=postgresql:user@host/db`` is refused like the bare URL;
+- an argv names ``@run:database_url@`` only when the run has a database URL (``send_cli`` and a
+  replay with no run database give the empty string), so it never expands to an empty argument;
 - the case's declared mode (``invocation.sandbox``, else the policy's ``default_mode``) is one
   the policy defines and, when the policy lists the case's ledger row, one that row declares;
 - the mode's own rules hold: ``external_argv`` says whether the case must, may or must not
@@ -255,6 +259,24 @@ def _check_dsn(dsn: str, *, refuse: Refuse, database_url: str, rules: Mapping[st
         refuse("names a keyword-style database DSN, which is not the run's own database URL")
 
 
+def _check_url_or_dsn(
+    text: str,
+    *,
+    refuse: Refuse,
+    database_url: str,
+    rules: Mapping[str, Any],
+    policy: Mapping[str, Any],
+) -> bool:
+    """Apply the URL rule or the DSN rule to ``text`` when it takes one; whether it took one."""
+    if _is_url(text, policy):
+        _check_url(text, refuse=refuse, database_url=database_url, rules=rules, policy=policy)
+        return True
+    if _is_dsn(text):
+        _check_dsn(text, refuse=refuse, database_url=database_url, rules=rules)
+        return True
+    return False
+
+
 def _check_path(value: str, *, refuse: Refuse, home: Path, cwd: Path) -> None:
     """Refuse the path ``value`` unless it resolves under ``home`` or ``cwd``."""
     if value.startswith("~"):
@@ -316,6 +338,10 @@ def check_cli_send(
     if not isinstance(raw_argv, list) or not all(isinstance(arg, str) for arg in raw_argv):
         # The argv is not shown: a URL inside it would print its userinfo unmasked.
         refuse("gives an argv that is not a list of strings")
+    if not database_url:
+        for placeholder, run_value in checked["placeholders"].items():
+            if run_value == "database_url" and any(placeholder in arg for arg in raw_argv):
+                refuse(f"names the placeholder {placeholder!r}, but the run has no database URL")
     argv = expand_argv(raw_argv, home=home, cwd=cwd, database_url=database_url, policy=checked)
     captures = any(
         effect.get("channel") == "external_argv" for effect in case.get("side_effects") or []
@@ -335,11 +361,17 @@ def check_cli_send(
                 f"attaches a path, URL or DSN value to the short option {arg[:2]!r}; "
                 "a case gives that value as its own argument"
             )
-        value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
-        if _is_url(value, checked):
-            _check_url(value, refuse=refuse, database_url=database_url, rules=rules, policy=checked)
-        elif _is_dsn(value):
-            _check_dsn(value, refuse=refuse, database_url=database_url, rules=rules)
-        elif _is_path_like(value):
+        tail = arg.split("=", 1)[1] if "=" in arg else None
+        positional = not arg.startswith("-")
+        value = arg if positional or tail is None else tail
+        took = _check_url_or_dsn(
+            value, refuse=refuse, database_url=database_url, rules=rules, policy=checked
+        )
+        if not took and _is_path_like(value):
             _check_path(value, refuse=refuse, home=home, cwd=cwd)
+        if positional and tail is not None:
+            # A positional key=value argument's value takes the URL and DSN rules as well.
+            _check_url_or_dsn(
+                tail, refuse=refuse, database_url=database_url, rules=rules, policy=checked
+            )
     return CliSend(argv=argv, mode=mode)

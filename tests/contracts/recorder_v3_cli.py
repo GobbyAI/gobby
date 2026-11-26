@@ -54,24 +54,12 @@ OPERATOR_PORTS = frozenset({60887, 60888, 60889})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Each family's sandbox root is <scratch>/cli/<family>.
 CLI_ROOT_NAME = "cli"
-# The external tools a CLI case may reach (R4, plus the local-model services of R16). Each
-# resolves into the sandbox's stub directory, whose stub writes its argv to the sandbox's capture
-# file and touches nothing else.
-CLI_STUB_TOOLS: tuple[str, ...] = (
-    "launchctl",
-    "docker",
-    "brew",
-    "systemctl",
-    "tailscale",
-    "pg_ctl",
-    "initdb",
-    "psql",
-    "cargo",
-    "npm",
-    "security",
-    "lms",
-    "ollama",
-)
+# The external tools a CLI case may reach (R4, plus the local-model services of R16), listed in
+# cli_stubs/tools.json, which the Rust replay's sealed CLI observer reads too. Each resolves into
+# the sandbox's stub directory, whose stub writes its argv to the sandbox's capture file and
+# touches nothing else.
+STUB_TOOLS_FILE = Path(__file__).resolve().parent / "cli_stubs" / "tools.json"
+CLI_STUB_TOOLS: tuple[str, ...] = tuple(json.loads(STUB_TOOLS_FILE.read_text(encoding="utf-8")))
 STUB_DIR_NAME = "stub-bin"
 # The stubs' shared capture file, under the sandbox root and outside its home.
 CAPTURE_FILE_NAME = "external-argv.jsonl"
@@ -322,12 +310,15 @@ def run_cli(
     stdin: str | None,
     timeout_s: float,
     binary: Path | None = None,
+    shown_argv: Sequence[str] | None = None,
 ) -> CliRun:
     """Run ``binary`` (the checkout's gobby entry point by default) in ``sandbox``.
 
     The child leads its own process group, so an expired timeout kills everything it started
-    and its pipes close; the expiry is returned as a failed run, never raised. A run is refused
-    before its child starts when any stubbed external tool resolves outside the stub directory.
+    and its pipes close; the expiry is returned as a failed run, never raised. Its notice names
+    ``shown_argv`` (by default ``argv``): a cli case passes its raw argv, so no run value a
+    placeholder expands to, such as the run database URL, reaches the recorded stderr. A run is
+    refused before its child starts when any stubbed external tool resolves outside the stub directory.
     """
     command = [str(binary if binary is not None else CLI_ENTRY_POINT), *argv]
     env = cli_env(sandbox)
@@ -351,7 +342,8 @@ def run_cli(
             except ProcessLookupError:
                 pass
             stdout, stderr = child.communicate()
-            notice = f"gobby {' '.join(argv)} timed out after {timeout_s}s\n"
+            shown = argv if shown_argv is None else shown_argv
+            notice = f"gobby {' '.join(shown)} timed out after {timeout_s}s\n"
             exit_code = child.returncode or -int(signal.SIGKILL)
             response = {"exit": exit_code, "stdout": stdout, "stderr": stderr + notice}
             return CliRun(response=response, timed_out=True)
@@ -367,7 +359,8 @@ def send_cli_case(
     stdout and stderr come back with the sandbox's roots and ports, and the ids, timestamps and
     SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
     clocks compare equal. The CLI send policy (``cli_send_policy``) checks the case before its
-    child starts and expands the run placeholders in its argv; a refused case runs nothing.
+    child starts and expands the run placeholders in its argv; a refused case runs nothing. A
+    timeout notice names the case's raw argv, never the expanded one.
     """
     invocation = case["invocation"]
     sandbox = open_cli_sandbox(
@@ -385,5 +378,6 @@ def send_cli_case(
         sandbox=sandbox,
         stdin=invocation.get("stdin"),
         timeout_s=invocation_timeout(invocation),
+        shown_argv=invocation["argv"],
     )
     return alias_cli_response(result.response, cli_run_text(sandbox))

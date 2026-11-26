@@ -85,3 +85,40 @@ async fn an_admitted_cli_case_runs_its_argv_with_the_run_placeholders_expanded()
         "the child does not get the case's argv with @root:cwd@ expanded to its own cwd"
     );
 }
+
+/// The production wiring: the observer's roots name no run database, so a case naming
+/// `@run:database_url@` is refused in every mode before a child starts, never run with an empty
+/// argument in its place.
+#[tokio::test]
+async fn a_run_database_placeholder_is_refused_when_the_replay_has_no_run_database() {
+    for mode in ["live", "test_hub"] {
+        let mut case = case_with_argv(json!(["schema", "--help", "@run:database_url@"]));
+        let mut invocation = case.invocation.take().expect("a cli invocation");
+        invocation["sandbox"] = json!(mode);
+        case.invocation = Some(invocation);
+        let dir = tempfile::tempdir().expect("probe dir");
+        let marker = dir.path().join("ran");
+        let transports = transports_for(probe(
+            dir.path(),
+            "gobby-marker-probe",
+            &format!(": > '{}'\n", marker.display()),
+        ));
+        let home = tempfile::tempdir().expect("home");
+        let outcome = observe(&case, home.path(), &open_window(), &transports).await;
+
+        assert!(
+            !marker.exists(),
+            "in mode {mode} the observer spawned a case naming the run database it does not have"
+        );
+        let message = outcome
+            .expect_err("a case naming a missing run database is refused")
+            .to_string();
+        assert!(
+            message.contains(&case.name)
+                && message.contains("@run:database_url@")
+                && message.contains("no database URL"),
+            "in mode {mode} the refusal does not name the case and the missing run database: \
+             {message}"
+        );
+    }
+}

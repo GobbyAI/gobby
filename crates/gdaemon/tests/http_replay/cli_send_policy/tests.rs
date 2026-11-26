@@ -208,6 +208,7 @@ fn a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted() {
         ]),
         json!(["memory", "export", "-o", "exports/memories.json"]),
         json!(["tasks", "list", "-n10"]),
+        json!(["pipelines", "run", "probe", "-i", "title=two words"]),
         json!(["daemon", "ping", "--port=61234"]),
         json!(["config", "get", "daemon:port"]),
     ];
@@ -282,6 +283,19 @@ fn an_argv_that_reaches_outside_the_run_home_and_cwd_is_refused() {
         ]),
         json!(["postgres", "restore", "-dhost=127.0.0.1"]),
         json!(["postgres", "restore", "-upostgresql:gobby_test@127.0.0.1"]),
+        json!([
+            "config",
+            "set",
+            "database_url=postgresql:gobby_test@127.0.0.1:60892/gobby_test"
+        ]),
+        json!(["pipelines", "run", "probe", "-i", "dsn=host=127.0.0.1"]),
+        json!([
+            "pipelines",
+            "run",
+            "probe",
+            "-i",
+            "next=http:192.0.2.10:61234/x"
+        ]),
     ];
     for argv in refused {
         let roots = roots();
@@ -289,6 +303,23 @@ fn an_argv_that_reaches_outside_the_run_home_and_cwd_is_refused() {
             panic!("{argv} is admitted as {sent:?}");
         }
         refusal(&roots, &live(argv), &policy());
+    }
+}
+
+#[test]
+fn a_run_database_placeholder_is_refused_when_the_run_has_no_database() {
+    let roots = roots();
+    let send_roots = SendRoots {
+        home: &roots.home,
+        cwd: &roots.cwd,
+        database_url: "",
+    };
+    for mode in ["live", "test_hub"] {
+        let argv = json!(["postgres", "restore", "@run:database_url@"]);
+        let refused = check_cli_send(&case(argv, Some(mode), json!([])), &send_roots, &policy())
+            .expect_err("a run database placeholder with no run database is refused");
+        assert_eq!(refused.case, "cli_probe_case");
+        assert!(refused.reason.contains("no database URL"), "{refused}");
     }
 }
 
@@ -325,6 +356,7 @@ fn a_test_hub_case_may_name_only_the_runs_own_database() {
         format!("postgresql:gobby_test:gobby_test@127.0.0.1:60892/{name}"),
         format!("host=127.0.0.1 port=60892 user=gobby_test dbname={name}"),
         format!("--dsn=dbname={name} host=127.0.0.1"),
+        format!("database_url=postgresql:gobby_test:gobby_test@127.0.0.1:60892/{name}"),
     ];
     for spelling in spellings {
         let argv = json!(["postgres", "restore", spelling]);

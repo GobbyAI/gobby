@@ -19,6 +19,10 @@
 //!   `postgresql` are exactly the run database, in a mode whose `database_url_argv` is true;
 //! - a keyword-style DSN argument (a `dbname=`, `host=`, `port=`, `user=` or `password=` token) is
 //!   likewise exactly the run database in such a mode;
+//! - the text after the first `=` of a positional `key=value` argument takes the URL and DSN rules
+//!   as well;
+//! - an argv names `@run:database_url@` only when the run has a database URL, so the placeholder
+//!   never expands to an empty argument;
 //! - any other path-like argument resolves, symlinks followed, under the sealed home or cwd, with
 //!   no `..` segment and no `~` prefix.
 //!
@@ -498,6 +502,23 @@ impl CliPolicy {
         Ok(())
     }
 
+    /// Apply the URL rule or the DSN rule to `text` when it takes one; whether it took one.
+    fn check_url_or_dsn(
+        &self,
+        text: &str,
+        rules: ModeRules,
+        database_url: &str,
+    ) -> Result<bool, String> {
+        if self.is_url(text) {
+            self.check_url(text, rules, database_url)?;
+        } else if is_dsn(text) {
+            check_dsn(text, rules, database_url)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn attaches_a_value(&self, arg: &str) -> bool {
         if !arg.starts_with('-') || arg.starts_with("--") {
             return false;
@@ -669,6 +690,16 @@ fn check_case(case: &Value, roots: &SendRoots<'_>, policy: &CliPolicy) -> Result
         .and_then(Value::as_array)
         .and_then(|argv| argv.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
         .ok_or_else(|| "gives an argv that is not a list of strings".to_owned())?;
+    if roots.database_url.is_empty()
+        && let Some((placeholder, _)) = policy.placeholders.iter().find(|(placeholder, value)| {
+            *value == RunValue::DatabaseUrl
+                && argv.iter().any(|arg| arg.contains(placeholder.as_str()))
+        })
+    {
+        return Err(format!(
+            "names the placeholder {placeholder:?}, but the run has no database URL"
+        ));
+    }
     let argv: Vec<String> = argv.iter().map(|arg| policy.expand(arg, roots)).collect();
     let captures = case
         .get("side_effects")
@@ -706,16 +737,18 @@ fn check_case(case: &Value, roots: &SendRoots<'_>, policy: &CliPolicy) -> Result
                  that value as its own argument"
             ));
         }
-        let value = match arg.split_once('=') {
-            Some((_, value)) if arg.starts_with('-') => value,
+        let tail = arg.split_once('=').map(|(_, tail)| tail);
+        let positional = !arg.starts_with('-');
+        let value = match tail {
+            Some(tail) if !positional => tail,
             _ => arg.as_str(),
         };
-        if policy.is_url(value) {
-            policy.check_url(value, rules, roots.database_url)?;
-        } else if is_dsn(value) {
-            check_dsn(value, rules, roots.database_url)?;
-        } else if is_path_like(value) {
+        if !policy.check_url_or_dsn(value, rules, roots.database_url)? && is_path_like(value) {
             check_path(value, roots)?;
+        }
+        if let Some(tail) = tail.filter(|_| positional) {
+            // A positional key=value argument's value takes the URL and DSN rules as well.
+            policy.check_url_or_dsn(tail, rules, roots.database_url)?;
         }
     }
     Ok(CliSend {

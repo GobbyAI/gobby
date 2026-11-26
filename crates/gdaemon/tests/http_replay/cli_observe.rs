@@ -10,9 +10,13 @@
 //! Before the child starts, the case passes the CLI send policy (`cli_send_policy`), the same
 //! policy file and rules the Python recorder applies, and the child runs the policy's expanded
 //! argv: `@root:home@` and `@root:cwd@` become the sealed home and cwd. The replay target names no
-//! run database, so `@run:database_url@` expands to the empty string, as the Python `send_cli`
-//! gives it, and every database URL or DSN argument is refused. A refused case starts no child and
+//! run database, so a case naming `@run:database_url@` is refused, as the Python `send_cli`
+//! refuses it, and so is every database URL or DSN argument. A refused case starts no child and
 //! is a shape error that names the case and the reason.
+//!
+//! The child runs in R4's sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
+//! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
+//! expiry kills the child's process group and comes back as a timed-out run.
 //!
 //! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
 //! either leg come from the recording, as they do for an HTTP observation.
@@ -23,10 +27,11 @@
 //! (`text_alias`), as the recorder aliases them, so the recording and the run compare equal.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
+use super::cli_sandbox::{CliRun, invocation_timeout, run_with_timeout, stub_path};
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
 };
@@ -41,8 +46,8 @@ use super::{
 /// The operator daemon's default port, which no replay may name.
 const DEFAULT_DAEMON_PORT: u16 = 60_887;
 
-/// The `PATH` the CLI runs with.
-const CLI_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// The run database a replay target names: none.
+pub(super) const NO_RUN_DATABASE: &str = "";
 
 /// Observe a CLI case: the run against the named daemon, or the recording when none is named.
 pub(super) fn observe_cli(
@@ -52,7 +57,7 @@ pub(super) fn observe_cli(
 ) -> Result<Observation, DriverError> {
     let response = match transports.cli_daemon_url.as_deref() {
         None => expanded(recorded_response(case)?, window),
-        Some(url) => run_sealed(case, &transports.gobby, url)?,
+        Some(url) => run_sealed(case, &transports.gobby, url)?.response,
     };
     Ok(Observation {
         response,
@@ -106,13 +111,16 @@ fn resolved_binary(binary: &Path) -> Result<PathBuf, DriverError> {
         })
 }
 
-/// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and stderr.
-fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value, DriverError> {
+/// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and
+/// stderr, and whether its timeout expired.
+pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun, DriverError> {
     let invocation = case
         .invocation
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
-    let stdin = invocation["stdin"].as_str().map(str::to_owned);
+    let stdin = invocation["stdin"].as_str();
+    let timeout_s =
+        invocation_timeout(invocation).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let policy = load_cli_policy(Path::new(POLICY_PATH))
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let (host, port) = daemon_endpoint(url)?;
@@ -132,14 +140,22 @@ fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value
         format!("bind_host: {host}\ndaemon_port: {port}\n"),
     )
     .map_err(DriverError::Io)?;
-    // The replay target names no run database: the empty string, as Python's `send_cli` gives.
     let roots = SendRoots {
         home: &home,
         cwd: &cwd,
-        database_url: "",
+        database_url: NO_RUN_DATABASE,
     };
     let sent = check_cli_send(&case_document(case), &roots, &policy)
         .map_err(|refused| shape(refused.to_string()))?;
+    let path = stub_path(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    // The timeout notice names the case's raw argv, as the Python recorder's does.
+    let raw_argv: Vec<String> = invocation["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     let run = run_text(
         &json!({
             "sandbox": root.to_string_lossy(),
@@ -157,23 +173,10 @@ fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<serde_json::Value
         .env("HOME", &home)
         .env("GOBBY_HOME", &home)
         .env("GOBBY_DAEMON_URL", url)
-        .env("PATH", CLI_PATH)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(DriverError::Io)?;
-    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        std::io::Write::write_all(&mut pipe, text.as_bytes()).map_err(DriverError::Io)?;
-    }
-    let output = child.wait_with_output().map_err(DriverError::Io)?;
-    let response = json!({
-        "exit": output.status.code().unwrap_or(-1),
-        "stdout": String::from_utf8_lossy(&output.stdout),
-        "stderr": String::from_utf8_lossy(&output.stderr),
-    });
-    Ok(alias_response(&response, &run))
+        .env("PATH", path);
+    let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(DriverError::Io)?;
+    Ok(CliRun {
+        response: alias_response(&ran.response, &run),
+        timed_out: ran.timed_out,
+    })
 }

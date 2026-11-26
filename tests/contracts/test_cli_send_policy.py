@@ -188,6 +188,7 @@ def test_run_placeholders_expand_to_the_sandbox_home_cwd_and_run_database(
         ["daemon", "ping", "--url", "http://127.0.0.1:61234/api/health"],
         ["memory", "export", "-o", "exports/memories.json"],
         ["tasks", "list", "-n10"],
+        ["pipelines", "run", "probe", "-i", "title=two words"],
         ["daemon", "ping", "--port=61234"],
         ["config", "get", "daemon:port"],
     ],
@@ -199,6 +200,7 @@ def test_run_placeholders_expand_to_the_sandbox_home_cwd_and_run_database(
         "loopback-family-port",
         "short-option-with-a-separate-path",
         "short-option-with-an-attached-number",
+        "positional-key-value-text",
         "option-equals-port-number",
         "colon-word-with-an-unlisted-scheme",
     ],
@@ -239,6 +241,9 @@ def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
         ["postgres", "restore", "--dsn=host=127.0.0.1 dbname=gobby_test"],
         ["postgres", "restore", "-dhost=127.0.0.1"],
         ["postgres", "restore", "-upostgresql:gobby_test@127.0.0.1"],
+        ["config", "set", "database_url=postgresql:gobby_test@127.0.0.1:60892/gobby_test"],
+        ["pipelines", "run", "probe", "-i", "dsn=host=127.0.0.1"],
+        ["pipelines", "run", "probe", "-i", "next=http:192.0.2.10:61234/x"],
     ],
     ids=[
         "absolute-outside",
@@ -266,6 +271,9 @@ def test_a_live_case_whose_paths_stay_under_the_home_and_cwd_is_admitted(
         "option-equals-keyword-dsn",
         "short-option-attached-keyword-dsn",
         "short-option-attached-scheme-without-slashes",
+        "positional-key-value-database-url-without-slashes",
+        "positional-key-value-keyword-dsn",
+        "positional-key-value-off-loopback-url-without-slashes",
     ],
 )
 def test_an_argv_that_reaches_outside_the_run_home_and_cwd_is_refused(
@@ -273,6 +281,16 @@ def test_an_argv_that_reaches_outside_the_run_home_and_cwd_is_refused(
 ) -> None:
     with pytest.raises(CliSendRefusedError, match="cli_probe_case"):
         _check(tmp_path, _case(argv))
+
+
+@pytest.mark.parametrize("mode", ["live", "test_hub"])
+def test_a_run_database_placeholder_is_refused_when_the_run_has_no_database(
+    tmp_path: Path, mode: str
+) -> None:
+    home, cwd, _database_url = _roots(tmp_path)
+    case = _case(["postgres", "restore", "@run:database_url@"], mode=mode)
+    with pytest.raises(CliSendRefusedError, match="no database URL"):
+        cli_send_policy.check_cli_send(case, home=home, cwd=cwd, database_url="", policy=_policy())
 
 
 def test_a_symlink_under_the_home_that_leaves_it_is_refused(tmp_path: Path) -> None:
@@ -304,8 +322,14 @@ def test_a_test_hub_case_may_name_only_the_runs_own_database(tmp_path: Path) -> 
         "postgresql:gobby_test:gobby_test@127.0.0.1:60892/{name}",
         "host=127.0.0.1 port=60892 user=gobby_test dbname={name}",
         "--dsn=dbname={name} host=127.0.0.1",
+        "database_url=postgresql:gobby_test:gobby_test@127.0.0.1:60892/{name}",
     ],
-    ids=["scheme-without-slashes", "keyword-dsn", "option-equals-keyword-dsn"],
+    ids=[
+        "scheme-without-slashes",
+        "keyword-dsn",
+        "option-equals-keyword-dsn",
+        "positional-key-value-scheme-without-slashes",
+    ],
 )
 def test_a_test_hub_case_names_its_run_database_only_by_the_exact_run_url(
     tmp_path: Path, spelling: str
@@ -462,6 +486,25 @@ def test_the_bare_cli_sender_refuses_an_argv_outside_the_policy_before_it_spawns
     with pytest.raises(CliSendRefusedError, match="short option"):
         recorder_v3.send_cli(
             ["memory", "export", "-o/etc/hosts"],
+            stdin=None,
+            scratch=tmp_path,
+            daemon_url="http://127.0.0.1:61234",
+        )
+    assert spawned == []
+
+
+def test_the_bare_cli_sender_refuses_the_run_database_placeholder_it_has_no_value_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned: list[Any] = []
+
+    def fake_run(argv: Any, **kwargs: Any) -> None:
+        spawned.append(argv)
+
+    monkeypatch.setattr(recorder_v3, "subprocess", SimpleNamespace(run=fake_run))
+    with pytest.raises(CliSendRefusedError, match="no database URL"):
+        recorder_v3.send_cli(
+            ["postgres", "restore", "@run:database_url@"],
             stdin=None,
             scratch=tmp_path,
             daemon_url="http://127.0.0.1:61234",
