@@ -423,10 +423,13 @@ def _worker_imports(tree: ast.Module, package: str) -> Iterator[tuple[str, str]]
 
 
 STORAGE_MODULE = "src/gobby/runner_init/storage.py"
+SERVICES_MODULE = "src/gobby/runner_init/services.py"
 
 
 def _may_import_worker(rel: str) -> bool:
-    return rel in ("src/gobby/runner.py", STORAGE_MODULE) or rel.startswith("src/gobby/worker/")
+    return rel in ("src/gobby/runner.py", STORAGE_MODULE, SERVICES_MODULE) or rel.startswith(
+        "src/gobby/worker/"
+    )
 
 
 def test_only_runner_imports_worker() -> None:
@@ -460,6 +463,10 @@ def test_only_runner_imports_worker() -> None:
         ("gobby.worker.gate", "run_startup_content_sync"),
         ("gobby.worker.gate", "_verify_worker_schema"),
     }
+    # The MCP manager builder reads the stdlib-only gate at call time, to leave the
+    # create-time OAuth keepalive unscheduled in a marked worker.
+    services_hits = {(module, scope) for rel, module, scope in hits if rel == SERVICES_MODULE}
+    assert services_hits == {("gobby.worker.gate", "_build_mcp_manager")}
 
 
 _PROBE = """

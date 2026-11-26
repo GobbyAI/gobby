@@ -481,7 +481,12 @@ def _build_mcp_manager(
         oauth_authorizer=automatic_oauth_authorization,
         stdio_errlog_path=str(resolved_log_path(config.logging, RUNTIME_LOG_FILENAME)),
     )
-    schedule_oauth_keepalive(manager, loop)
+    # A marked worker runs the keepalive as a periodic group instead. The stdlib-only gate
+    # is read at call time, as the storage phase reads it.
+    from gobby.worker.gate import in_worker
+
+    if not in_worker():
+        schedule_oauth_keepalive(manager, loop)
 
     def _dispose_mcp_manager() -> None:
         cancel_oauth_keepalive(manager, loop)
