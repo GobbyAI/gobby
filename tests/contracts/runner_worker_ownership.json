@@ -624,7 +624,7 @@
       "note": "built by _initialize_runtime_services; the vector_store entry initializes it"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:183",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:194",
       "owner_kind": "lifespan",
       "note": "session change broadcasts, scheduled per event",
       "loop_list_id": "session-change-broadcast",
@@ -632,7 +632,7 @@
       "cut": "CP-PREDELETE-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:246",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:258",
       "owner_kind": "lifespan",
       "note": "the vision temp sweep",
       "lifespan_entry": "vision_temp_sweep",
@@ -641,7 +641,7 @@
       "cut": "CP-WAVE1-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:277",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:289",
       "owner_kind": "lifespan",
       "note": "the existing Codex session sync",
       "loop_list_id": "codex-session-sync",
@@ -649,7 +649,7 @@
       "cut": "CP-PREDELETE-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:307",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:326",
       "owner_kind": "lifespan",
       "note": "the interactive attention monitor",
       "lifespan_entry": "interactive_attention_monitor",
@@ -658,7 +658,7 @@
       "cut": "CP-WAVE2-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:332",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:354",
       "owner_kind": "lifespan",
       "note": "the session liveness monitor",
       "lifespan_entry": "session_liveness_monitor",
@@ -667,7 +667,7 @@
       "cut": "CP-WAVE5-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:98",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:108",
       "owner_kind": "lifespan",
       "note": "the evaluation runtime thread, born with the lifespan's HookManager",
       "loop_list_id": "evaluation-runtime",

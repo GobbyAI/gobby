@@ -131,10 +131,15 @@ def start_spies() -> Iterator[dict[str, MagicMock]]:
         yield spies
 
 
-def _delegating_runner() -> SimpleNamespace:
+def _run_mode_config(run_mode: str = "hub") -> SimpleNamespace:
+    return SimpleNamespace(run_mode=lambda: run_mode)
+
+
+def _delegating_runner(run_mode: str = "hub") -> SimpleNamespace:
     return SimpleNamespace(
         _shutdown_requested=False,
         http_server=SimpleNamespace(services=SimpleNamespace(shutdown_in_progress=False)),
+        bootstrap_config=_run_mode_config(run_mode),
     )
 
 
@@ -172,6 +177,30 @@ async def test_code_index_tasks_runs_only_when_bm25_is_ready(
     started = await _invoke(runner, "code_index_tasks", bm25_ready=True)
     assert started["ran"] is True
     start_spies["code_index_tasks"].assert_called_once()
+
+
+HUB_ONLY_ENTRIES = frozenset({"code_index_bm25", "expansion_cleanup", "vector_store"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", sorted(DELEGATING_ENTRIES))
+async def test_a_node_runner_skips_only_the_hub_only_start_ops(
+    start_spies: dict[str, MagicMock], entry: str
+) -> None:
+    runner = _delegating_runner(run_mode="node")
+    params: dict[str, object] = {"bm25_ready": True} if entry == "code_index_tasks" else {}
+
+    outcome = await _invoke(runner, entry, **params)
+
+    if entry in HUB_ONLY_ENTRIES:
+        assert outcome["ran"] is False
+        start_spies[entry].assert_not_called()
+    else:
+        assert outcome["ran"] is True
+        assert start_spies[entry].call_count == 1
+    if entry == "code_index_bm25":
+        # A skipped projection is not ready, so the code index tasks are skipped too.
+        assert outcome["result"] is False
 
 
 @pytest.mark.asyncio
@@ -782,7 +811,9 @@ async def test_communications_start_holds_inbound_before_it_starts_once() -> Non
         _lifecycle=lifecycle, start=AsyncMock(side_effect=lambda: order.append("start"))
     )
 
-    with owner_scope(SimpleNamespace(communications_manager=manager)):
+    with owner_scope(
+        SimpleNamespace(communications_manager=manager, bootstrap_config=_run_mode_config())
+    ):
         await services.communications_start()
 
     assert order == ["hold", "start"]
@@ -795,7 +826,9 @@ async def test_communications_start_records_a_failure_and_a_missing_manager_is_a
 ) -> None:
     tracker = StartupTracker()
     monkeypatch.setattr("gobby.runner_lifecycle._startup_tracker", tracker)
-    with owner_scope(SimpleNamespace(communications_manager=None)):
+    with owner_scope(
+        SimpleNamespace(communications_manager=None, bootstrap_config=_run_mode_config())
+    ):
         await services.communications_start()
     assert tracker.errors == []
 
@@ -804,10 +837,32 @@ async def test_communications_start_records_a_failure_and_a_missing_manager_is_a
         _lifecycle=SimpleNamespace(hold_inbound=hold),
         start=AsyncMock(side_effect=RuntimeError("comms start failed")),
     )
-    with owner_scope(SimpleNamespace(communications_manager=manager)):
+    with owner_scope(
+        SimpleNamespace(communications_manager=manager, bootstrap_config=_run_mode_config())
+    ):
         await services.communications_start()
 
     hold.assert_called_once_with()
     assert tracker.errors == [
         {"subsystem": "Communications manager", "error": "comms start failed"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_node_runner_skips_communications_start() -> None:
+    order: list[str] = []
+
+    async def start() -> None:
+        order.append("start")
+
+    manager = SimpleNamespace(
+        _lifecycle=SimpleNamespace(hold_inbound=lambda: order.append("hold")), start=start
+    )
+    runner = SimpleNamespace(
+        communications_manager=manager, bootstrap_config=_run_mode_config("node")
+    )
+
+    with owner_scope(runner):
+        await services.communications_start()
+
+    assert order == [], "a node runner held inbound or started the manager"

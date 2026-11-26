@@ -3269,6 +3269,15 @@
     },
     {
       "raised_by": {
+        "module": "gobby.runner",
+        "qualname": "run_gobby"
+      },
+      "exception": "SystemExit",
+      "exit_code": null,
+      "effect": "crash exit 1"
+    },
+    {
+      "raised_by": {
         "module": "gobby.runner_lifecycle",
         "qualname": "run_daemon"
       },

@@ -5,9 +5,12 @@ compiled worker start list (``tests/contracts/worker_start_list.json``) by calli
 Python function that starts it in Python mode. Every domain module is imported at call
 time inside the op that uses it, so importing this module loads no other gobby module.
 
-An op returns ``{"entry": <id>, "ran": <bool>, "result": <value>}``. Only the tracked
-starts Python mode degrades (``_run_tracked_start`` and ``_run_tracked_start_async``)
-swallow a failure; any other raise reaches the facade as ``op_failed``.
+An op returns ``{"entry": <id>, "ran": <bool>, "result": <value>}``. A failure is swallowed
+only where Python mode degrades it: the tracked starts (``_run_tracked_start``,
+``_run_tracked_start_async`` and ``_start_tracked_service``) and the message processor's
+start, which logs, clears the processor and returns ``ran`` false. Any other raise reaches
+the facade as ``op_failed``. A node runner skips the hub-only phases
+(``HUB_ONLY_STARTUP_PHASES``) as Python mode's ``hub_only_phase`` does.
 """
 
 from __future__ import annotations
@@ -42,8 +45,18 @@ def _ran(entry: str, result: object = None) -> dict[str, Any]:
     return {"entry": entry, "ran": True, "result": result}
 
 
-def _not_run(entry: str) -> dict[str, Any]:
-    return {"entry": entry, "ran": False, "result": None}
+def _not_run(entry: str, result: object = None) -> dict[str, Any]:
+    return {"entry": entry, "ran": False, "result": result}
+
+
+def _skips_hub_only(runner: Any, name: str) -> bool:
+    """Whether a node runner skips the hub-only phase ``name``, as hub_only_phase does."""
+    from gobby.runner_lifecycle_subsystems import HUB_ONLY_STARTUP_PHASES
+
+    if name in HUB_ONLY_STARTUP_PHASES and runner.bootstrap_config.run_mode() == "node":
+        logger.info("skipping hub-only %s in node mode", name)
+        return True
+    return False
 
 
 def _runner() -> Any:
@@ -239,6 +252,9 @@ async def start_code_index_bm25() -> dict[str, Any]:
     from gobby.runner_lifecycle_startup import timed_startup_phase
 
     runner = _runner()
+    if _skips_hub_only(runner, "code_index_bm25"):
+        # Not ready, so the code index tasks are skipped too.
+        return _not_run("code_index_bm25", False)
     ready = await timed_startup_phase(
         "code_index_bm25", subsystems._repair_code_index_bm25(runner, _tracker())
     )
@@ -263,6 +279,8 @@ async def start_expansion_cleanup() -> dict[str, Any]:
     from gobby.runner_lifecycle_startup import timed_startup_phase
 
     runner = _runner()
+    if _skips_hub_only(runner, "expansion_cleanup"):
+        return _not_run("expansion_cleanup")
     await timed_startup_phase(
         "expansion_cleanup", subsystems._cleanup_stale_expansion_runs_on_startup(runner)
     )
@@ -276,6 +294,8 @@ async def start_vector_store() -> dict[str, Any]:
     from gobby.runner_maintenance import rebuild_vector_store
 
     runner = _runner()
+    if _skips_hub_only(runner, "vector_store"):
+        return _not_run("vector_store")
     await timed_startup_phase(
         "vector_store",
         subsystems._initialize_vector_store(runner, rebuild_vector_store, _tracker()),
@@ -339,11 +359,15 @@ async def communications_start() -> None:
 
     Outbound setup completes, so the barrier's replay can send; inbound polling and pushed
     deliveries wait for ``communications_inbound_open``. A start failure is recorded on the
-    startup tracker and returns normally, as Python mode's tracked start does.
+    startup tracker and returns normally, as Python mode's tracked start does. A node runner
+    skips it, as Python mode's hub_only_phase does.
     """
     from gobby import runner_lifecycle_subsystems as subsystems
 
-    manager = getattr(_runner(), "communications_manager", None)
+    runner = _runner()
+    if _skips_hub_only(runner, "communications_start"):
+        return
+    manager = getattr(runner, "communications_manager", None)
     if manager is None:
         return
     manager._lifecycle.hold_inbound()

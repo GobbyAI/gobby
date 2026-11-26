@@ -74,7 +74,7 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         func="gobby.worker.recovery:restart_recovery_ready",
         params={"failed_steps": StrArray()},
     ),
-    # R5: one start op per worker start-list entry, in start order.
+    # One start op per worker start-list entry, in start order.
     DomainOp(
         name="services.start.message_processor",
         func="gobby.worker.services:start_message_processor",
@@ -160,7 +160,7 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         func="gobby.worker.services:start_startup_ready",
         params={},
     ),
-    # R5: the communications slot of the recovery order and its inbound open.
+    # The communications slot of the recovery order and its inbound open.
     DomainOp(
         name="services.communications_start",
         func="gobby.worker.services:communications_start",
