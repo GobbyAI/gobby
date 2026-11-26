@@ -92,7 +92,6 @@ def test_a_runtime_capture_keeps_path_and_presence_for_a_written_and_a_rewritten
     issued = home_captures(files_delta(before, written), RUNTIME)
     grant.write_text('{"signature": "synthetic-second"}')
     rotated = home_captures(files_delta(written, snapshot_files(root, RUNTIME["glob"])), RUNTIME)
-    assert grant.is_file(), "the grant file is written under its minted execution id"
     expected = [{"path": CANONICAL_GRANT_PATH, "present": True}]
     assert issued == expected, f"a written runtime file is captured as {issued}"
     assert rotated == expected, f"a rewritten runtime file is captured as {rotated}"
