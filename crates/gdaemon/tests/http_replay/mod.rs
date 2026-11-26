@@ -20,6 +20,8 @@ mod differential;
 #[cfg(test)]
 mod driver_tests;
 mod large_body;
+#[cfg(test)]
+mod mcp_session_tests;
 mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
