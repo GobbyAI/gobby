@@ -683,7 +683,12 @@ pub fn parse_pattern(spec: &Value) -> Option<Result<String, NormalizeError>> {
     let Some(pattern) = map
         .get("pattern")
         .and_then(Value::as_str)
-        .filter(|pattern| !pattern.is_empty() && map.len() == 2)
+        .filter(|pattern| {
+            !pattern.is_empty()
+                && map
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "name" | "pattern" | "sample"))
+        })
     else {
         return Some(Err(NormalizeError::BadSpec(spec.to_string())));
     };

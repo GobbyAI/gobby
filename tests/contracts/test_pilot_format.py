@@ -654,6 +654,26 @@ def test_pattern_normalizer_vectors(vector: dict[str, Any]) -> None:
     assert problem is None, f"a pattern vector does not hold: {problem}"
 
 
+def _pattern_rule_problem(rule: Mapping[str, Any]) -> str | None:
+    """Why a pattern declaration from the shared rules list does not hold in the normalizer."""
+    try:
+        normalizers_v3.pattern_of(rule["spec"])
+    except NormalizationError as error:
+        if rule["expect"] == "fail" and rule["error"] in str(error):
+            return None
+        return f"refused with {error}"
+    return None if rule["expect"] == "pass" else "admitted"
+
+
+def test_a_pattern_rule_needs_its_sample_and_refuses_a_zero_width_match() -> None:
+    problems = {
+        rule["id"]: problem
+        for rule in PATTERN_VECTORS["rules"]
+        if (problem := _pattern_rule_problem(rule)) is not None
+    }
+    assert problems == {}, f"these pattern declarations do not hold: {problems}"
+
+
 def test_tags_key_vocabulary(tmp_path: Path) -> None:
     good = [
         HEAD_TAG,

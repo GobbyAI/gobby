@@ -655,7 +655,7 @@ def _check_pattern_spec(spec: Mapping[str, Any], file_name: str) -> None:
     holds at least one character.
     """
     pattern = spec.get("pattern")
-    if set(spec) != {"name", "pattern"} or not isinstance(pattern, str) or not pattern:
+    if set(spec) - {"sample"} != {"name", "pattern"} or not isinstance(pattern, str) or not pattern:
         raise CorpusError(
             f"{file_name}: normalizer {dict(spec)!r} needs exactly a name and a pattern"
         )

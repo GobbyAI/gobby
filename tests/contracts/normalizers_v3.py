@@ -155,7 +155,7 @@ def pattern_of(spec: Any) -> re.Pattern[str] | None:
     if not (isinstance(spec, Mapping) and spec.get("name") == PATTERN):
         return None
     text = spec.get("pattern")
-    if set(spec) != {"name", "pattern"} or not isinstance(text, str) or not text:
+    if set(spec) - {"sample"} != {"name", "pattern"} or not isinstance(text, str) or not text:
         raise NormalizationError(f"normalizer {dict(spec)!r} needs exactly a name and a pattern")
     try:
         compiled = re.compile(text)

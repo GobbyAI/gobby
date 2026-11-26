@@ -14,7 +14,7 @@ use super::corpus_pilot::{
 };
 use super::db_delta::{Row, table_delta};
 use super::differential::parse_response_for_case;
-use super::normalize::{Window, run_vector};
+use super::normalize::{Window, parse_pattern, run_vector};
 
 /// A minimal valid HTTP case; `extra` keys go right after `credential`.
 fn case(name: &str, credential: &str, extra: &[(&str, Value)]) -> Value {
@@ -350,7 +350,10 @@ fn the_loader_takes_a_pattern_normalizer() {
         Value::Object(object)
     };
     let uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-    let parsed = parse_case(&with(json!({"name": "pattern", "pattern": uuid})));
+    let sample = "00000000-0000-4000-8000-000000000001";
+    let parsed = parse_case(&with(
+        json!({"name": "pattern", "pattern": uuid, "sample": sample}),
+    ));
     assert!(
         parsed.is_ok(),
         "the loader refused a pattern normalizer: {parsed:?}"
@@ -376,6 +379,107 @@ fn the_loader_takes_a_pattern_normalizer() {
     assert!(
         admitted.is_empty(),
         "the loader admitted these pattern normalizer shapes: {admitted:?}"
+    );
+}
+
+/// Why one declaration of the shared rules list does not hold, given the refusal it met.
+fn pattern_rule_problem(rule: &Value, refusal: Option<String>) -> Option<String> {
+    let id = rule["id"].as_str().unwrap_or("rule");
+    match (rule["expect"].as_str(), refusal) {
+        (Some("pass"), None) => None,
+        (Some("fail"), Some(text)) if text.contains(rule["error"].as_str().unwrap_or("\u{0}")) => {
+            None
+        }
+        (_, Some(text)) => Some(format!("{id}: refused with {text}")),
+        (_, None) => Some(format!("{id}: admitted")),
+    }
+}
+
+#[test]
+fn a_pattern_rule_needs_its_sample_and_refuses_a_zero_width_match() {
+    let file = pattern_vector_file();
+    let problems: Vec<String> = file["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .filter_map(|rule| {
+            let refusal = match parse_pattern(&rule["spec"]) {
+                Some(Ok(_)) => None,
+                Some(Err(error)) => Some(error.to_string()),
+                None => Some("not a pattern declaration".to_owned()),
+            };
+            pattern_rule_problem(rule, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "these pattern declarations do not hold: {problems:?}"
+    );
+}
+
+#[test]
+fn the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match() {
+    let with = |spec: &Value| {
+        let mut object = case("pilot_probe_rule", "operator", &[])
+            .as_object()
+            .expect("case object")
+            .clone();
+        let mask = object.remove("mask").expect("mask");
+        object.insert("normalizers".into(), json!({"/body/text": spec}));
+        object.insert("mask".into(), mask);
+        Value::Object(object)
+    };
+    let file = pattern_vector_file();
+    let problems: Vec<String> = file["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .filter_map(|rule| {
+            let refusal = parse_case(&with(&rule["spec"]))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(rule, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "the loader does not hold these pattern declarations: {problems:?}"
+    );
+}
+
+#[test]
+fn a_later_seed_step_cannot_capture_into_a_bound_placeholder() {
+    let step = |header: &str, placeholder: &str| {
+        json!({"http": {
+            "method": "POST",
+            "path": "/probe/stream",
+            "credential": "none",
+            "body": {"open": true},
+            "capture_header": {header: placeholder}
+        }})
+    };
+    let seeded = |first: &str, second: &str| {
+        let mut object = case("pilot_probe_two_steps", "operator", &[])
+            .as_object()
+            .expect("case object")
+            .clone();
+        object.insert(
+            "seed".into(),
+            json!([step("Probe-Session", first), step("Probe-Other", second)]),
+        );
+        reorder_seed(object)
+    };
+    let distinct = parse_case(&seeded("@probe_first@", "@probe_second@"));
+    assert!(
+        distinct.is_ok(),
+        "the loader refused two distinct captures: {distinct:?}"
+    );
+    let rebound = parse_case(&seeded("@probe_first@", "@probe_first@"));
+    assert!(
+        rebound
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("capture_header")),
+        "the loader admitted a placeholder that an earlier seed step bound: {rebound:?}"
     );
 }
 

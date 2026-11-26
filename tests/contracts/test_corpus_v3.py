@@ -1165,12 +1165,46 @@ def test_a_seed_step_captures_a_header_into_a_placeholder(tmp_path: Path) -> Non
     assert refusal is None, f"the loader refused a capture_header: {refusal}"
 
 
+def _two_captures(first: str, second: str) -> dict[str, Any]:
+    def step(header: str, placeholder: str) -> dict[str, Any]:
+        return {
+            "http": {
+                "method": "POST",
+                "path": "/probe/stream",
+                "credential": "none",
+                "body": {"open": True},
+                "capture_header": {header: placeholder},
+            }
+        }
+
+    return _v3_http(
+        name="probe_two_steps",
+        seed=[step("Probe-Session", first), step("Probe-Other", second)],
+    )
+
+
+@pytest.mark.unit
+def test_a_later_seed_step_cannot_capture_into_a_bound_placeholder(tmp_path: Path) -> None:
+    distinct = _two_captures("@probe_first@", "@probe_second@")
+    refusal = _refusal(_write_corpus(tmp_path / "distinct", version=3, cases=[distinct]))
+    assert refusal is None, f"the loader refused two distinct captures: {refusal}"
+    rebound = _two_captures("@probe_first@", "@probe_first@")
+    text = _refusal(_write_corpus(tmp_path / "rebound", version=3, cases=[rebound]))
+    assert text is not None and "capture_header" in text, (
+        f"the loader admitted a placeholder that an earlier seed step bound: {text}"
+    )
+
+
 UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+UUID_SAMPLE = "00000000-0000-4000-8000-000000000001"
+PATTERN_RULES: list[dict[str, Any]] = json.loads(
+    (Path(__file__).parent / "pattern_normalizer_vectors.json").read_text()
+)["rules"]
 
 
 @pytest.mark.unit
 def test_the_loader_takes_a_pattern_normalizer(tmp_path: Path) -> None:
-    declared = {"/body/text": {"name": "pattern", "pattern": UUID_PATTERN}}
+    declared = {"/body/text": {"name": "pattern", "pattern": UUID_PATTERN, "sample": UUID_SAMPLE}}
     refusal = _refusal(
         _write_corpus(tmp_path / "ok", version=3, cases=[_v3_http(normalizers=declared)])
     )
@@ -1193,3 +1227,18 @@ def test_the_loader_takes_a_pattern_normalizer(tmp_path: Path) -> None:
         is None
     ]
     assert admitted == [], f"the loader admitted these pattern normalizer shapes: {admitted}"
+
+
+@pytest.mark.unit
+def test_the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match(
+    tmp_path: Path,
+) -> None:
+    problems: dict[str, str] = {}
+    for rule in PATTERN_RULES:
+        case = _v3_http(normalizers={"/body/text": rule["spec"]})
+        text = _refusal(_write_corpus(tmp_path / rule["id"], version=3, cases=[case]))
+        if rule["expect"] == "pass" and text is not None:
+            problems[rule["id"]] = f"refused with {text}"
+        elif rule["expect"] == "fail" and (text is None or rule["error"] not in text):
+            problems[rule["id"]] = f"refused with {text}" if text else "admitted"
+    assert problems == {}, f"the loader does not hold these pattern declarations: {problems}"

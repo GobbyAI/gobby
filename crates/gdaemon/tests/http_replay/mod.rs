@@ -805,6 +805,53 @@ async fn v3_cases_proxy_self_replay() {
     );
 }
 
+/// `file` with a pattern rule on the string at `pointer` (under `/response`), whose recorded value
+/// becomes `recorded`: the recording carries the `@pattern@` token where the run had its matches.
+fn with_pattern_rule(file: &str, pointer: &str, recorded: &str) -> Case {
+    let (mut value, _) = v3_case(file);
+    *value
+        .pointer_mut(pointer)
+        .expect("the pointer names a recorded string") = json!(recorded);
+    value["normalizers"] = json!({pointer: {
+        "name": "pattern",
+        "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        "sample": "00000000-0000-4000-8000-000000000001"
+    }});
+    parse_case(&value).expect("a case with a pattern rule loads")
+}
+
+#[tokio::test]
+async fn a_pattern_token_self_replays_through_its_rules_sample() {
+    let cases = [
+        with_pattern_rule(
+            "comms_channel_status.json",
+            "/response/body/name",
+            "corpus-@pattern@ then @pattern@",
+        ),
+        with_pattern_rule(
+            "voice_mcp_list_vocab.json",
+            "/response/result/whisper_prompt",
+            "Gobby @pattern@ and @pattern@",
+        ),
+    ];
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let mut problems = Vec::new();
+    for case in &cases {
+        let replay = match observe(case, home.path(), &window, &Transports::recorded()).await {
+            Ok(observed) => classify(case, &no_waivers(), &observed, &window),
+            Err(error) => Err(error),
+        };
+        if !matches!(replay, Ok(Replay::Match)) {
+            problems.push(format!("{}: {replay:?}", case.name));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a recorded @pattern@ does not self-replay: {problems:?}"
+    );
+}
+
 #[test]
 fn cited_kinds_replay_waived() {
     // One synthetic cited case per kind (rule 16: synthetic definitions for behaviour). Its
