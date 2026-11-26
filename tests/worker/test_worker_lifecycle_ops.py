@@ -46,8 +46,9 @@ HTTP_SERVE_OP = "services.start.http_serve"
 BLOCKED_MARKER = "notice-blocked"
 RELEASED_MARKER = "notice-released"
 
-# The child blocks the BACK notice until it is cancelled, marking both moments in its home, and
-# then runs the shared marked-worker child. Other notices take Python's own path.
+# The child runs the shared marked-worker child with its BACK notice blocked until cancelled,
+# marking both moments in its home. The serving mode installs its own notice recorder, so the
+# block wraps that recorder once it is installed; other notices are recorded as before.
 _BLOCKED_NOTICE_SCRIPT = f"""
 import asyncio
 import os
@@ -55,25 +56,30 @@ import sys
 from pathlib import Path
 
 from gobby.sessions import daemon_notices
+from tests.worker import worker_child
 
-real = daemon_notices.send_daemon_notice
 home = Path(os.environ["GOBBY_HOME"])
+install_recorders = worker_child._install_sequence_recorders
 
 
-async def blocked(runner, content, *, timeout_seconds=daemon_notices.NOTICE_TIMEOUT_SECONDS):
-    if content != daemon_notices.BACK_NOTICE:
-        return await real(runner, content, timeout_seconds=timeout_seconds)
-    (home / {BLOCKED_MARKER!r}).write_text(str(timeout_seconds), encoding="utf-8")
-    try:
-        await asyncio.Event().wait()
-    finally:
-        (home / {RELEASED_MARKER!r}).touch()
+def install_with_blocked_back(record):
+    install_recorders(record)
+    recorded = daemon_notices.send_daemon_notice
+
+    async def blocked(runner, content, **kwargs):
+        if content != daemon_notices.BACK_NOTICE:
+            return await recorded(runner, content, **kwargs)
+        (home / {BLOCKED_MARKER!r}).write_text(str(kwargs.get("timeout_seconds")), encoding="utf-8")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            (home / {RELEASED_MARKER!r}).touch()
+
+    vars(daemon_notices)["send_daemon_notice"] = blocked
 
 
-vars(daemon_notices)["send_daemon_notice"] = blocked
-from tests.worker.worker_child import child_main
-
-child_main(sys.argv[1:])
+vars(worker_child)["_install_sequence_recorders"] = install_with_blocked_back
+worker_child.child_main(sys.argv[1:])
 """
 
 
@@ -245,6 +251,7 @@ def test_initialized_worker_with_blocked_notice_finishes_python_sequence_inside_
     early = _wait_for_blocked_notice(child, gobby_home / BLOCKED_MARKER)
     assert early is None, f"the op replied before its notice blocked: {early}"
     assert (gobby_home / BLOCKED_MARKER).exists(), "the BACK notice never started"
+    assert (gobby_home / BLOCKED_MARKER).read_text(encoding="utf-8") == str(NOTICE_CAP_SECONDS)
 
     sent_at = child.sigterm()
 
