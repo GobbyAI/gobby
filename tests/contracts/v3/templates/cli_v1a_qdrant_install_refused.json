@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_qdrant_install_refused",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby qdrant install",
+  "invocation": {
+    "argv": [
+      "qdrant",
+      "install",
+      "--port",
+      "16333"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

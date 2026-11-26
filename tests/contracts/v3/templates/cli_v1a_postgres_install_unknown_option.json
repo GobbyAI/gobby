@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_install_unknown_option",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby postgres install",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "install",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_qdrant_status",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby qdrant status",
+  "invocation": {
+    "argv": [
+      "qdrant",
+      "status"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

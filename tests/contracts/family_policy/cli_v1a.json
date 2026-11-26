@@ -1,0 +1,24 @@
+{
+  "family": "cli_v1a",
+  "cannot_record": [
+    {"item": "CLI gobby cutover success path", "reason": "Runs cargo builds, gdaemon schema plan and a promotion of the installed binaries; only its refusals and preflight run in the sandbox", "owner": "V1A native tests and the live cutovers"},
+    {"item": "CLI gobby datastores expose success path", "reason": "Needs a tailscale address and managed containers; tailscale and docker are stubs and docker calls are refused under GOBBY_TEST_PROTECT", "owner": "V1A native tests"},
+    {"item": "CLI gobby datastores rotate-password success path", "reason": "Alters the role password of the hub credential the test hub shares", "owner": "V1A native tests"},
+    {"item": "CLI gobby health success path", "reason": "The CLI home holds no daemon pid file; the family daemon runs from its own home", "owner": "V1A native tests"},
+    {"item": "CLI gobby hub-backup success path", "reason": "Backs up through docker exec on managed containers; docker calls are refused under GOBBY_TEST_PROTECT", "owner": "V1A native tests"},
+    {"item": "CLI gobby hub-backup restore success path", "reason": "Restores through docker exec pg_restore into a target database; docker calls are refused under GOBBY_TEST_PROTECT", "owner": "V1A native tests"},
+    {"item": "CLI gobby postgres backup success path", "reason": "Dumps through docker exec pg_dump on the managed container; docker calls are refused under GOBBY_TEST_PROTECT", "owner": "V1A native tests"},
+    {"item": "CLI gobby postgres install success path", "reason": "Runs docker compose up on the managed services; docker calls are refused under GOBBY_TEST_PROTECT", "owner": "V1A native tests"},
+    {"item": "CLI gobby postgres restore success path", "reason": "Drops and restores the configured database through docker exec pg_restore", "owner": "V1A native tests"},
+    {"item": "CLI gobby qdrant install success path", "reason": "Runs docker compose up on the managed services; docker calls are refused under GOBBY_TEST_PROTECT", "owner": "V1A native tests"},
+    {"item": "CLI gobby restart success path", "reason": "Stops and starts a real daemon process", "owner": "V1A native tests"},
+    {"item": "CLI gobby start success path", "reason": "Spawns a real gdaemon serve process", "owner": "V1A native tests"},
+    {"item": "CLI gobby rollback burn success path", "reason": "Needs a retained generation in the CLI home, and no seed writes one", "owner": "V1A native tests"},
+    {"item": "CLI gobby rollback pin success path", "reason": "Needs a retained generation in the CLI home, and no seed writes one", "owner": "V1A native tests"},
+    {"item": "CLI gobby rollback pin extend success path", "reason": "Needs a pinned retained generation in the CLI home, and no seed writes one", "owner": "V1A native tests"},
+    {"item": "CLI gobby rollback unpin success path", "reason": "Needs a retained generation in the CLI home, and no seed writes one", "owner": "V1A native tests"},
+    {"item": "CLI gobby rollback hold extend success path", "reason": "Needs the random token an earlier hold set printed, which no argv can name", "owner": "V1A native tests"},
+    {"item": "CLI gobby rollback restore success path", "reason": "Promotes a retained generation and stops and starts a real daemon process", "owner": "V1A native tests"}
+  ],
+  "admits": []
+}

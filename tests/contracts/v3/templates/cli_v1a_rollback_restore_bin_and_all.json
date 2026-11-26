@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_restore_bin_and_all",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rollback restore",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "restore",
+      "1",
+      "--bin",
+      "gdaemon",
+      "--all"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

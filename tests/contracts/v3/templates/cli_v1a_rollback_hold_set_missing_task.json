@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_hold_set_missing_task",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rollback hold set",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "hold",
+      "set",
+      "--until",
+      "2099-01-01T00:00:00+00:00"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}
