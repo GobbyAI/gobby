@@ -109,10 +109,25 @@ fn an_unproven_bound_refuses_the_fallback_scan() {
     assert_eq!(error.raw_os_error(), Some(libc::ENOTRECOVERABLE), "{error}");
 }
 
-/// Whether this host offers the fast path: the macOS listing always.
+/// Whether this host offers the fast path: on macOS, a descriptor listing of this process that
+/// succeeds and fits the buffer of the unproven plan the test hands its child.
 #[cfg(target_os = "macos")]
 fn fast_path_available() -> bool {
-    true
+    let mut listing = plan_without_descriptor_directory().listing;
+    let Ok(room) = libc::c_int::try_from(std::mem::size_of_val(listing.as_slice())) else {
+        return false;
+    };
+    // SAFETY: proc_pidinfo writes at most `room` bytes into `listing`, which holds that many.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            listing.as_mut_ptr().cast(),
+            room,
+        )
+    };
+    filled > 0 && filled < room
 }
 
 /// Whether this host offers the fast path: Linux `close_range` only where the kernel and any
