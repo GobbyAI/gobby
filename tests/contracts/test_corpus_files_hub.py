@@ -428,6 +428,35 @@ def test_uploads_answer_and_write_the_minted_id_at_the_project_locator() -> None
     )
 
 
+UPLOAD_PREFIX = f"{PREFIX}upload_"
+UPLOAD_CASE_COUNT = 12
+FIELD_PART_KEYS = frozenset({"name", "value"})
+FILE_PART_KEYS = frozenset({"name", "filename", "content_type", "content_base64"})
+
+
+def test_upload_cases_and_templates_send_only_field_and_file_parts() -> None:
+    recorded = {name: case for name, case in _by_name().items() if name.startswith(UPLOAD_PREFIX)}
+    templates = {
+        path.stem: json.loads(path.read_text())
+        for path in sorted((pilot_family.V3_DIR / "templates").glob(f"{UPLOAD_PREFIX}*.json"))
+    }
+    found = (len(recorded), sorted(templates))
+    assert found == (UPLOAD_CASE_COUNT, sorted(recorded)), (
+        f"upload (recorded count, templates) {found}"
+    )
+    off_shape = {
+        f"{source} {name}": [
+            sorted(part)
+            for part in case["request"].get("multipart", [])
+            if frozenset(part) not in (FIELD_PART_KEYS, FILE_PART_KEYS)
+        ]
+        for source, cases in (("case", recorded), ("template", templates))
+        for name, case in cases.items()
+    }
+    unshaped = {name: keys for name, keys in off_shape.items() if keys}
+    assert unshaped == {}, f"upload parts off the field and file shapes: {unshaped}"
+
+
 def test_attachment_content_answers_its_bytes_and_disposition() -> None:
     by_name = _by_name()
     found = {

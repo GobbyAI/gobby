@@ -532,3 +532,106 @@ fn the_loader_refuses_request_base64_that_does_not_decode_strictly() {
         }
     }
 }
+
+/// A field part and a file part in the request part shapes every corpus case shares.
+fn shared_shape_parts() -> Value {
+    json!([
+        {"name": "purpose", "value": "chat"},
+        {"name": "file", "filename": "note.txt", "content_type": "text/plain",
+         "content_base64": "aGVsbG8gcHJvYmU="}
+    ])
+}
+
+/// The loader's refusal of a platform probe case whose request lists `parts`, or None.
+fn parts_refusal(parts: Value) -> Option<String> {
+    let value = platform_case(Some(json!(true)), probe_request(&[("multipart", parts)]));
+    parse_case(&value)
+        .and_then(|_| check_pilot_keys(&value))
+        .err()
+        .map(|error| error.to_string())
+}
+
+#[test]
+fn a_platform_case_takes_the_shared_field_and_file_part_shapes() {
+    // Python corpus_v3: each part is exactly a field {name, value} or a file {name, filename,
+    // content_type, content_base64}, every key but a field's value non-empty, and the bytes base64.
+    let accepted = parts_refusal(shared_shape_parts());
+    assert!(
+        accepted.is_none(),
+        "the loader refuses the shared part shapes: {accepted:?}"
+    );
+    let file = shared_shape_parts()[1].clone();
+    let mut without_type = file.clone();
+    without_type
+        .as_object_mut()
+        .expect("file part")
+        .remove("content_type");
+    let mut blank_filename = file.clone();
+    blank_filename["filename"] = json!("");
+    let mut not_base64 = file;
+    not_base64["content_base64"] = json!("not base64!");
+    let mut unknown_key = shared_shape_parts()[0].clone();
+    unknown_key["extra"] = json!("x");
+    let loaded: Vec<&str> = [
+        (
+            "a field with an empty name",
+            json!({"name": "", "value": "chat"}),
+        ),
+        (
+            "a field with a filename",
+            json!({"name": "purpose", "filename": "note.txt", "value": "chat"}),
+        ),
+        ("a file without its content type", without_type),
+        ("a file with an empty filename", blank_filename),
+        ("a file whose bytes are not base64", not_base64),
+        ("a part with an unknown key", unknown_key),
+    ]
+    .into_iter()
+    .filter(|(_, part)| {
+        !parts_refusal(json!([part]))
+            .as_deref()
+            .is_some_and(|text| text.contains("multipart"))
+    })
+    .map(|(what, _)| what)
+    .collect();
+    assert!(
+        loaded.is_empty(),
+        "the loader takes parts off the shared shapes: {loaded:?}"
+    );
+}
+
+#[test]
+fn a_platform_case_refuses_the_text_and_base64_part_forms() {
+    let loaded: Vec<&str> = [
+        (
+            "a field as text",
+            json!({"name": "purpose", "text": "chat"}),
+        ),
+        (
+            "a file as text",
+            json!({"name": "file", "filename": "note.txt", "content_type": "text/plain",
+                   "text": "hello probe"}),
+        ),
+        (
+            "a file as base64",
+            json!({"name": "file", "filename": "note.txt", "content_type": "text/plain",
+                   "base64": "aGVsbG8gcHJvYmU="}),
+        ),
+        (
+            "a file as text without a content type",
+            json!({"name": "file", "filename": "note.txt", "text": "hello probe"}),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, part)| {
+        !parts_refusal(json!([part]))
+            .as_deref()
+            .is_some_and(|text| text.contains("multipart"))
+    })
+    .map(|(what, _)| what)
+    .collect();
+    assert!(
+        loaded.is_empty(),
+        "the loader accepts the text and base64 part forms: {loaded:?}"
+    );
+}

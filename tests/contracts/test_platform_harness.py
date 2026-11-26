@@ -528,6 +528,91 @@ def test_the_loader_takes_platform_http_only_as_true_on_an_http_case(tmp_path: P
     assert _load_refusal(tmp_path / "m", [rest]) is not None, "an mcp case takes platform_http"
 
 
+PROBE_BYTES = b"hello probe"
+# A field part and a file part in the request part shapes every corpus case shares.
+SHARED_PARTS = [
+    {"name": "purpose", "value": "chat"},
+    {
+        "name": "file",
+        "filename": "note.txt",
+        "content_type": "text/plain",
+        "content_base64": base64.b64encode(PROBE_BYTES).decode(),
+    },
+]
+_FILE_PART = SHARED_PARTS[1]
+# Parts that are neither exactly a field nor exactly a file of the shared shapes.
+OFF_SHAPE_PARTS = {
+    "a field with an empty name": {"name": "", "value": "chat"},
+    "a field with a filename": {"name": "purpose", "filename": "note.txt", "value": "chat"},
+    "a file without its content type": {
+        key: value for key, value in _FILE_PART.items() if key != "content_type"
+    },
+    "a file with an empty filename": {**_FILE_PART, "filename": ""},
+    "a file whose bytes are not base64": {**_FILE_PART, "content_base64": "not base64!"},
+    "a part with an unknown key": {**SHARED_PARTS[0], "extra": "x"},
+}
+# The text and base64 part forms the shared shapes replace.
+TEXT_FORM_PARTS = {
+    "a field as text": {"name": "purpose", "text": "chat"},
+    "a file as text": {
+        "name": "file",
+        "filename": "note.txt",
+        "content_type": "text/plain",
+        "text": "hello probe",
+    },
+    "a file as base64": {
+        "name": "file",
+        "filename": "note.txt",
+        "content_type": "text/plain",
+        "base64": base64.b64encode(PROBE_BYTES).decode(),
+    },
+    "a file as text without a content type": {
+        "name": "file",
+        "filename": "note.txt",
+        "text": "hello probe",
+    },
+}
+
+
+def _parts_case(name: str, parts: list[dict[str, str]]) -> dict[str, Any]:
+    request = _request("POST", PROBE_ROUTE, multipart=parts)
+    return _corpus_case(name, request=request, platform_http=True)
+
+
+def test_a_platform_case_takes_the_shared_field_and_file_part_shapes(tmp_path: Path) -> None:
+    accepted = _load_refusal(
+        tmp_path / "shared", [_parts_case("platform_probe_parts", SHARED_PARTS)]
+    )
+    assert accepted is None, f"the loader refuses the shared part shapes: {accepted}"
+    refusals = {
+        what: _load_refusal(tmp_path / f"off-{index}", [_parts_case("platform_probe_bad", [part])])
+        for index, (what, part) in enumerate(OFF_SHAPE_PARTS.items())
+    }
+    loaded = sorted(
+        what for what, refusal in refusals.items() if refusal is None or "multipart" not in refusal
+    )
+    assert loaded == [], f"the loader takes parts off the shared shapes: {loaded}"
+
+
+@pytest.mark.parametrize("form", list(TEXT_FORM_PARTS))
+def test_a_platform_case_refuses_the_text_and_base64_part_forms(tmp_path: Path, form: str) -> None:
+    case = _parts_case("platform_probe_bad", [TEXT_FORM_PARTS[form]])
+    refusal = _load_refusal(tmp_path / "corpus", [case])
+    assert refusal is not None and "multipart" in refusal, f"the loader accepts {form}: {refusal}"
+
+
+def test_shared_shape_parts_are_sent_as_form_fields_and_files() -> None:
+    request = _request("POST", PROBE_ROUTE, multipart=SHARED_PARTS)
+    arguments = http_corpus.request_body_arguments(request)
+    expected = {
+        "files": [
+            ("purpose", (None, b"chat", None)),
+            ("file", ("note.txt", PROBE_BYTES, "text/plain")),
+        ]
+    }
+    assert arguments == expected, f"the shared parts are sent as {arguments}"
+
+
 @contextmanager
 def _migrated(tmp_path: Path) -> Iterator[tuple[PostgresHubDatabase, str]]:
     """A per-run database on the isolated hub with the checkout's schema; yields its run token."""
