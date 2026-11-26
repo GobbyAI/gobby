@@ -1286,22 +1286,22 @@
           ],
           "sessions": [
             {
-              "id": "@uuid:3@",
-              "parent_session_id": "@parent@",
-              "machine_id": "@remote-machine@",
-              "source": "claude",
-              "status": "active",
-              "agent_run_id": "@uuid:2@",
-              "workflow_name": null,
-              "agent_depth": 1
-            },
-            {
               "id": "@uuid:5@",
               "parent_session_id": "@parent@",
               "machine_id": "@remote-machine@",
               "source": "claude",
               "status": "active",
               "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            },
+            {
+              "id": "@uuid:3@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:2@",
               "workflow_name": null,
               "agent_depth": 1
             },

@@ -82,6 +82,14 @@ _TABLES: dict[str, tuple[str, ...]] = {
     "terminals": _TERMINAL_COLUMNS,
     "tasks": _TASK_COLUMNS,
 }
+# Rows written under the frozen clock can share a creation time, and their random ids would
+# then decide the order. Sessions and tasks carry a per-project sequence in creation order.
+_ROW_ORDER: dict[str, str] = {
+    "agent_runs": "created_at, id",
+    "sessions": "created_at, seq_num NULLS LAST, id",
+    "terminals": "created_at, id",
+    "tasks": "created_at, seq_num NULLS LAST, id",
+}
 
 
 @dataclass
@@ -182,7 +190,7 @@ class CaseContext:
         snapshot: dict[str, list[dict[str, Any]]] = {}
         for table, columns in _TABLES.items():
             rows = self.db.fetchall(
-                f"SELECT {', '.join(columns)} FROM {table} ORDER BY created_at, id", ()
+                f"SELECT {', '.join(columns)} FROM {table} ORDER BY {_ROW_ORDER[table]}", ()
             )
             snapshot[table] = [{column: row[column] for column in columns} for row in rows]
         mutex = self.db.fetchall(

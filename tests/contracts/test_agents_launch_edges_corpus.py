@@ -405,7 +405,7 @@ def test_wait_match_is_answered_before_the_terminal_status() -> None:
     assert statuses == ["cancelled"], "the run had already ended when the wait matched"
 
 
-def test_wait_capture_failures_are_answered_before_the_deadline() -> None:
+def test_wait_capture_failure_takes_precedence_over_the_deadline() -> None:
     case = find_case("wait-output-capture-failure-precedes-deadline")
     assert case is not None, "the corpus has no case wait-output-capture-failure-precedes-deadline"
     expect = case.get("expect", {})

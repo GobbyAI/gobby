@@ -7,8 +7,9 @@ frozen clock, a migrated isolated test-hub schema and the process globals reset 
 reported-pane store, the node report inbox and the capture locks). Spawn kinds run here; the
 termination, output, result, node-verdict and pane kinds run in ``agents_launch_terminate``,
 ``agents_launch_output``, ``agents_launch_results``, ``agents_launch_node`` and
-``agents_launch_panes``. The observed output is the call's result, the node frames sent, the collaborator call log, the fake
-runtime's launch record and the row deltas, with UUIDs written as ordinals.
+``agents_launch_panes``. The observed output is the call's result, the node frames sent, the
+collaborator call log, the fake runtime's launch record and the row deltas, with UUIDs written as
+ordinals.
 
 The schema is migrated once per ``hub_schema`` block, because migrating runs the schema tool as
 a process, and every replay resets it to its migrated state before seeding. Each replay also
