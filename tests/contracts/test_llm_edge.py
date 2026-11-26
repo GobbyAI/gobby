@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from gobby.agents.sandbox import web_chat_sandbox_config
 from gobby.ai.embedding_switch import (
@@ -37,11 +38,12 @@ from gobby.llm.local_provider_adapters import OpenAICompatibleLocalProviderAdapt
 from gobby.storage.config_repository import ConfigReadSnapshot, ConfigRepository
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
-from tests.contracts import recorder_v3_engines, recorder_v3_stores
+from tests.contracts import llm_edge, recorder_v3_engines, recorder_v3_stores
 from tests.contracts.llm_edge import (
     COMPLETIONS_PATH,
     EMBEDDINGS_PATH,
     LlmEdge,
+    LlmEdgeError,
     embedding_for_text,
     load_completions,
 )
@@ -192,6 +194,21 @@ def test_completion_script_file_loads_its_routes(tmp_path: Path) -> None:
     assert load_completions(script) == list(ROUTES)
 
 
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [("[]", "is not a JSON object"), ("{not json", "is not JSON")],
+    ids=["array", "garbage"],
+)
+def test_edge_refuses_a_reply_template_that_is_not_a_json_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, message: str
+) -> None:
+    reply = tmp_path / "llm_edge_reply.json"
+    reply.write_text(text)
+    monkeypatch.setattr(llm_edge, "REPLY_MESSAGE_PATH", reply)
+    with pytest.raises(LlmEdgeError, match=f"llm_edge_reply.json: the reply message {message}"):
+        LlmEdge(dim=DIM)
+
+
 def test_a_route_whose_pages_are_used_up_is_refused(edge: LlmEdge) -> None:
     with _client(edge) as client:
         statuses = [
@@ -245,24 +262,95 @@ def _closed_loopback_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def test_store_cleanup_failures_are_logged_per_run_and_the_rest_still_run(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+class _FakeGraphs:
+    """A FalkorDB stand-in that lists the given graphs and records each graph it deletes."""
+
+    def __init__(self, listed: list[str], *, fail: bool = False) -> None:
+        self.listed = listed
+        self.fail = fail
+        self.deleted: list[str] = []
+
+    def connect(self, **_options: object) -> _FakeGraphs:
+        return self
+
+    def list_graphs(self) -> list[str]:
+        if self.fail:
+            raise RedisConnectionError("the graph store is unreachable")
+        return list(self.listed)
+
+    def select_graph(self, name: str) -> _FakeGraph:
+        return _FakeGraph(self, name)
+
+
+@dataclasses.dataclass
+class _FakeGraph:
+    graphs: _FakeGraphs
+    name: str
+
+    def delete(self) -> None:
+        self.graphs.deleted.append(self.name)
+
+
+def _unreachable_qdrant_runs(*tokens: str) -> list[recorder_v3_stores.RunStores]:
     unreachable = f"http://127.0.0.1:{_closed_loopback_port()}"
-    issued = [
+    return [
         dataclasses.replace(recorder_v3_stores.run_stores(token), qdrant_url=unreachable)
-        for token in ("run_e5", "run_f6")
+        for token in tokens
     ]
-    with caplog.at_level(logging.ERROR, logger=recorder_v3_engines.__name__):
-        failed = recorder_v3_engines.remove_issued_stores(issued)
-    assert failed == ["run_e5", "run_f6"], f"the failed cleanups are {failed}"
-    logged = [
+
+
+def _logged_failures(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
         record.getMessage()
         for record in caplog.records
         if record.name == recorder_v3_engines.__name__ and record.exc_info is not None
     ]
+
+
+def test_store_cleanup_failures_are_logged_per_run_and_the_rest_still_run(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    issued = _unreachable_qdrant_runs("run_e5", "run_f6")
+    graphs = _FakeGraphs([])
+    monkeypatch.setattr(recorder_v3_engines, "FalkorDB", graphs.connect)
+    with caplog.at_level(logging.ERROR, logger=recorder_v3_engines.__name__):
+        failed = recorder_v3_engines.remove_issued_stores(issued)
+    assert failed == ["run_e5", "run_f6"], f"the failed cleanups are {failed}"
+    logged = _logged_failures(caplog)
     assert len(logged) == 2, f"the cleanup logged {logged}"
     assert "run_e5" in logged[0] and "run_f6" in logged[1], f"the cleanup logged {logged}"
+
+
+def test_a_qdrant_cleanup_failure_still_deletes_the_runs_graph(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    issued = _unreachable_qdrant_runs("run_g7", "run_h8")
+    names = [stores.graph_name for stores in issued]
+    graphs = _FakeGraphs(names)
+    monkeypatch.setattr(recorder_v3_engines, "FalkorDB", graphs.connect)
+    with caplog.at_level(logging.ERROR, logger=recorder_v3_engines.__name__):
+        failed = recorder_v3_engines.remove_issued_stores(issued)
+    assert graphs.deleted == names, f"after the Qdrant failure the cleanup deleted {graphs.deleted}"
+    assert failed == ["run_g7", "run_h8"], f"the failed cleanups are {failed}"
+    logged = _logged_failures(caplog)
+    assert len(logged) == 2, f"the cleanup logged {logged}"
+    assert "Qdrant" in logged[0] and "run_g7" in logged[0], f"the cleanup logged {logged}"
+
+
+def test_a_run_whose_both_stores_fail_is_reported_once_with_each_failure_logged(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    issued = _unreachable_qdrant_runs("run_i9")
+    graphs = _FakeGraphs([], fail=True)
+    monkeypatch.setattr(recorder_v3_engines, "FalkorDB", graphs.connect)
+    with caplog.at_level(logging.ERROR, logger=recorder_v3_engines.__name__):
+        failed = recorder_v3_engines.remove_issued_stores(issued)
+    assert failed == ["run_i9"], f"the failed cleanups are {failed}"
+    logged = _logged_failures(caplog)
+    assert [("Qdrant" in line, "FalkorDB" in line) for line in logged] == [
+        (True, False),
+        (False, True),
+    ], f"the cleanup logged {logged}"
 
 
 def _resolved_config(

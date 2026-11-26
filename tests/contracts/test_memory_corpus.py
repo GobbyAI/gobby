@@ -31,9 +31,11 @@ import re
 from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
 from jsonschema import Draft202012Validator
 
 from gobby.mcp_proxy.models import ToolProxyErrorCode
@@ -782,15 +784,41 @@ def _inventory() -> list[Behaviour]:
     return behaviours
 
 
-def _waiver_map() -> Mapping[str, Any]:
-    """The pinned map from each inventory id to the case that records its baseline."""
+def _waiver_map(module_name: str = WAIVER_MAP_MODULE) -> Mapping[str, Any]:
+    """The pinned map from each inventory id to the case that records its baseline.
+
+    Only the absence of the map module itself reads as no map; a missing import inside it is
+    the module's own error and propagates.
+    """
     try:
-        module = importlib.import_module(WAIVER_MAP_MODULE)
-    except ModuleNotFoundError:
+        module = importlib.import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
         module = None
     mapping = getattr(module, WAIVER_MAP_NAME, None)
-    assert isinstance(mapping, Mapping), f"{WAIVER_MAP_MODULE} holds no {WAIVER_MAP_NAME} map"
+    assert isinstance(mapping, Mapping), f"{module_name} holds no {WAIVER_MAP_NAME} map"
     return mapping
+
+
+def test_waiver_map_reports_an_absent_map_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with pytest.raises(AssertionError, match=f"waiver_probe_absent holds no {WAIVER_MAP_NAME}"):
+        _waiver_map("waiver_probe_absent")
+
+
+def test_waiver_map_reraises_a_missing_import_inside_the_map_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "waiver_probe_broken.py").write_text("import waiver_probe_missing_dependency\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with pytest.raises(ModuleNotFoundError) as raised:
+        _waiver_map("waiver_probe_broken")
+    assert raised.value.name == "waiver_probe_missing_dependency", (
+        f"the map module's own broken import was reported as {raised.value.name!r}"
+    )
 
 
 def _cannot_record_rows() -> list[Mapping[str, Any]]:

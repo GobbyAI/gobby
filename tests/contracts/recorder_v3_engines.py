@@ -87,8 +87,8 @@ def apply_engines(
     return stores
 
 
-def remove_stores(stores: RunStores) -> None:
-    """Drop the run's Qdrant collections and FalkorDB graph from the test stack, if present."""
+def remove_collections(stores: RunStores) -> None:
+    """Drop the run's Qdrant collections from the test stack, if present."""
     with httpx.Client(
         base_url=stores.qdrant_url, timeout=STORE_CLEANUP_TIMEOUT_SECONDS, trust_env=False
     ) as client:
@@ -98,6 +98,10 @@ def remove_stores(stores: RunStores) -> None:
         for name in sorted(names):
             if stores.token in name:
                 client.delete(f"/collections/{name}").raise_for_status()
+
+
+def remove_graph(stores: RunStores) -> None:
+    """Drop the run's FalkorDB graph from the test stack, if present."""
     graphs = FalkorDB(
         host=stores.falkor_host, port=stores.falkor_port, password=falkor_test_password()
     )
@@ -108,20 +112,26 @@ def remove_stores(stores: RunStores) -> None:
 def remove_issued_stores(issued: Sequence[RunStores]) -> list[str]:
     """Remove each run's stores in turn and return the tokens whose removal failed.
 
-    A failure is logged with the run's token and graph name, and the remaining runs are still
-    removed, so one unreachable store neither hides the others' errors nor leaves them behind.
+    Each store of a run is removed on its own: a Qdrant failure is logged and the run's FalkorDB
+    graph is still deleted. A failure is logged with the store, the run's token and graph name,
+    and the remaining runs are still removed, so one unreachable store neither hides the others'
+    errors nor leaves them behind. A run is returned once however many of its stores failed.
     """
     failed: list[str] = []
     for stores in issued:
-        try:
-            remove_stores(stores)
-        except (httpx.HTTPError, OSError, ValueError, RedisError):
-            logger.exception(
-                "could not remove the test-stack stores of run %s (graph %s); remove them by hand",
-                stores.token,
-                stores.graph_name,
-            )
-            failed.append(stores.token)
+        removals = (("Qdrant collections", remove_collections), ("FalkorDB graph", remove_graph))
+        for store, remove in removals:
+            try:
+                remove(stores)
+            except (httpx.HTTPError, OSError, ValueError, RedisError):
+                logger.exception(
+                    "could not remove the test-stack %s of run %s (graph %s); remove it by hand",
+                    store,
+                    stores.token,
+                    stores.graph_name,
+                )
+                if stores.token not in failed:
+                    failed.append(stores.token)
     return failed
 
 

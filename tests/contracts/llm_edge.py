@@ -47,7 +47,7 @@ Answer = tuple[int, dict[str, Any]]
 
 
 class LlmEdgeError(RuntimeError):
-    """The edge was used before it started, or a completion script is malformed."""
+    """The edge was used before it started, or a completion script or reply message is malformed."""
 
 
 def embedding_for_text(text: str, dim: int) -> list[float]:
@@ -107,6 +107,17 @@ def load_completions(path: Path) -> list[dict[str, Any]]:
     return _checked_routes(document, path.name)
 
 
+def _load_reply_message(path: Path) -> dict[str, Any]:
+    """Read the wire data every completion reply message carries; it must be a JSON object."""
+    try:
+        document = json.loads(path.read_text())
+    except json.JSONDecodeError as error:
+        raise LlmEdgeError(f"{path.name}: the reply message is not JSON") from error
+    if not isinstance(document, dict):
+        raise LlmEdgeError(f"{path.name}: the reply message is not a JSON object")
+    return document
+
+
 def _system_text(messages: Any) -> str:
     """The text of every system message, parts joined; other roles are ignored."""
     if not isinstance(messages, list):
@@ -162,7 +173,7 @@ class LlmEdge:
 
     def __init__(self, *, dim: int, completions: Sequence[Mapping[str, Any]] = ()) -> None:
         self._dim = dim
-        self._reply_message: dict[str, Any] = json.loads(REPLY_MESSAGE_PATH.read_text())
+        self._reply_message = _load_reply_message(REPLY_MESSAGE_PATH)
         self._lock = threading.Lock()
         self._completions = _checked_routes({"completions": list(completions)}, "edge routes")
         self._cursors = [0] * len(self._completions)
