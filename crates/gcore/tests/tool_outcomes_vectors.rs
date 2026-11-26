@@ -18,7 +18,10 @@
 //!   is a present error, look-alikes inside string literals stay intact, bracket-leading
 //!   text `serde_json` refuses for its nesting depth fails a raw result closed, and an
 //!   event's output field holding such text takes Python's answer where Python gives one
-//!   and fails closed where Python raises;
+//!   and fails closed where Python raises; the depths around `serde_json`'s limit are
+//!   pinned on both paths;
+//! - the beyond-`f64` integer tests: integer text beyond `f64` in JSON text reads as
+//!   Python's big int on both paths, in any value position;
 //! - [`SPELLING_CASES`]: Python's answers where its reading of a number or its `str()`
 //!   spelling decides the outcome. A float literal in JSON text is no exit code, also
 //!   beyond `f64`; a number in object-key position is not JSON; and a truthy scalar
@@ -160,8 +163,8 @@ const PARITY_CASES: &str = r#"[
 ///
 /// The `null_alias` group and those parsed float values differ from Python's outcome;
 /// the out-of-range integers differ only in the exit code, and the `canonical_provenance`
-/// and `parsed_big_integer_provenance` groups only in the provenance. Deep JSON needs inputs too long for this table; its test
-/// builds them.
+/// and `parsed_big_integer_provenance` groups only in the provenance. Deep JSON needs
+/// inputs too long for this table; its test builds them.
 const DEBT_CASES: &str = r#"[
 {"name": "null_camel_case_is_error_falls_through_in_a_raw_result", "fn": "classify_raw_tool_result", "args": [{"isError": null, "is_error": true, "content": [{"type": "text", "text": "x"}]}], "kwargs": {}, "group": "null_alias", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.is_error"}},
 {"name": "null_camel_case_is_error_falls_through_in_a_wrapped_body", "fn": "classify_raw_tool_result", "args": [{"isError": false, "structuredContent": {"isError": null, "is_error": true}}], "kwargs": {}, "group": "null_alias", "expect": {"status": "failed", "exit_code": null, "provenance": "raw_result.wrapped_failure"}},
@@ -193,10 +196,11 @@ const DEBT_CASES: &str = r#"[
 /// `lone_surrogate` groups is Python's answer, except that a lone surrogate Python keeps
 /// in a `str` surfaces natively as U+FFFD. A `non_finite_error` case holds a bare token as
 /// the `error` of a wrapper's single text block: Python's float is a present error there,
-/// so the wrapper fails as `raw_result.wrapped_failure`, though the token parses as null. A `string_literal` or `lone_surrogate` case observes the parsed string
-/// through a canonical status's `provenance`, so a rewrite inside a string literal shows,
-/// and each holds a bare token or a lone surrogate elsewhere, so the text needs the
-/// rewrite to parse at all. `-NaN` is not JSON to Python either and stays a plain string.
+/// so the wrapper fails as `raw_result.wrapped_failure`, though the token parses as null.
+/// A `string_literal` or `lone_surrogate` case observes the parsed string through a
+/// canonical status's `provenance`, so a rewrite inside a string literal shows, and each
+/// holds a bare token or a lone surrogate elsewhere, so the text needs the rewrite to
+/// parse at all. `-NaN` is not JSON to Python either and stays a plain string.
 const PARSE_CASES: &str = r#"[
 {"name": "nan_beside_success_false_fails", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"x\": NaN}"], "kwargs": {}, "group": "non_finite", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.success"}},
 {"name": "infinity_beside_success_false_fails", "fn": "classify_raw_tool_result", "args": ["{\"success\": false, \"x\": Infinity}"], "kwargs": {}, "group": "non_finite", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.success"}},
@@ -842,6 +846,277 @@ fn refused_container_text_fails_a_gobby_call_the_provider_reported_successful() 
             "exit_code": null,
             "provenance": "adapter.explicit_tool_outcome.mcp_payload_failure",
         })
+    );
+}
+
+/// `{"n": <text>}` as JSON text.
+fn lone_number(text: &str) -> String {
+    format!(r#"{{"n": {text}}}"#)
+}
+
+/// Integer text beyond `f64` in a raw result's JSON text is read as Python reads it, a
+/// big int, in any value position: alone, in a list, nested, beside a flag, under a
+/// nested field and in a wrapper's single text block. With no flag, exit code or
+/// provenance it keeps the default success; beside a flag the flag decides; a wrapper's
+/// text block holding it as its `error` fails the wrapper, as Python's truthy int does. As
+/// an exit code it fails on that exit code's path, as in Python, without the exit code
+/// itself, which Python keeps as its exact integer. A provenance beside it keeps Python's
+/// digits.
+#[test]
+fn raw_text_holding_integer_text_beyond_f64_reads_as_python_reads_it() {
+    let big = big_integer("", 401);
+    let negative = big_integer("-", 401);
+    let provenance = format!("7{}", "0".repeat(400));
+    let outcome = |status: &str, provenance: &str| json!({"status": status, "exit_code": null, "provenance": provenance});
+    let default_success = outcome("succeeded", "raw_result.default_success");
+    let text_block =
+        |body: String| json!({"isError": false, "content": [{"type": "text", "text": body}]});
+    let cases = [
+        ("alone", json!(lone_number(&big)), default_success.clone()),
+        (
+            "negative alone",
+            json!(lone_number(&negative)),
+            default_success.clone(),
+        ),
+        (
+            "a list item",
+            json!(format!("[{big}]")),
+            default_success.clone(),
+        ),
+        (
+            "in a nested list",
+            json!(format!(r#"{{"n": {{"m": [{big}]}}}}"#)),
+            default_success.clone(),
+        ),
+        (
+            "beside success false",
+            json!(format!(r#"{{"success": false, "x": {big}}}"#)),
+            outcome("failed", "tool_output.json.success"),
+        ),
+        (
+            "beside success true",
+            json!(format!(r#"{{"success": true, "x": {big}}}"#)),
+            outcome("succeeded", "tool_output.json.success"),
+        ),
+        (
+            "a list item before success false",
+            json!(format!(r#"[{big}, {{"success": false}}]"#)),
+            outcome("failed", "tool_output.json[1].success"),
+        ),
+        (
+            "an exit code",
+            json!(format!(r#"{{"exit_code": {big}}}"#)),
+            outcome("failed", "tool_output.json.exit_code"),
+        ),
+        (
+            "a negative exit code",
+            json!(format!(r#"{{"exit_code": {negative}}}"#)),
+            outcome("failed", "tool_output.json.exit_code"),
+        ),
+        (
+            "an exit code in a list",
+            json!(format!(r#"[{{"exit_code": {big}}}]"#)),
+            outcome("failed", "tool_output.json[0].exit_code"),
+        ),
+        (
+            "beside an integer provenance beyond f64",
+            json!(format!(
+                r#"{{"status": "failed", "provenance": {provenance}, "n": {big}}}"#
+            )),
+            outcome("failed", &provenance),
+        ),
+        (
+            "an integer provenance beyond f64 alone",
+            json!(format!(
+                r#"{{"status": "failed", "provenance": {provenance}}}"#
+            )),
+            outcome("failed", &provenance),
+        ),
+        (
+            "under a nested field",
+            json!({"result": lone_number(&big)}),
+            default_success,
+        ),
+        (
+            "in a wrapper's single text block",
+            text_block(lone_number(&big)),
+            outcome("succeeded", "tool_output.isError"),
+        ),
+        (
+            "as the error of a wrapper's single text block",
+            text_block(format!(r#"{{"error": {big}}}"#)),
+            outcome("failed", "raw_result.wrapped_failure"),
+        ),
+    ];
+    let mismatches: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, input, want)| {
+            let got = replay_form(&classify_raw_tool_result(input));
+            (got != *want).then(|| format!("{name}: got {} want {}", short(&got), short(want)))
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} raw beyond-f64 integer cases differ:\n{}",
+        mismatches.len(),
+        cases.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// Integer text beyond `f64` in an event's output text is read as Python reads it. A
+/// Gobby call the provider reported successful keeps that success when its payload holds
+/// such an integer and no failure, and fails on its payload check when the payload also
+/// holds `success: false`; either way the explicit flag writes its `provider_contract`
+/// trust. An event's own output text reads the integer beside a flag, in a list or beside
+/// a provenance as Python does, and a negative exit code beyond `f64` fails on its path
+/// without the exit code, which Python keeps.
+#[test]
+fn event_text_holding_integer_text_beyond_f64_reads_as_python_reads_it() {
+    let big = big_integer("", 401);
+    let provenance = format!("7{}", "0".repeat(400));
+    let event = |tool: &str, output: Value| json!({"tool_name": tool, "tool_output": output});
+    let outcome = |status: &str, provenance: &str| json!({"status": status, "exit_code": null, "provenance": provenance});
+    let cases = [
+        (
+            "a Gobby call's payload, explicit success",
+            event("call_tool", json!(lone_number(&big))),
+            Some(true),
+            outcome("succeeded", "adapter.explicit_tool_outcome"),
+            true,
+        ),
+        (
+            "a Gobby tool's wrapped text block, explicit success",
+            event(
+                "mcp__gobby__call_tool",
+                json!({"isError": false, "content": [{"type": "text", "text": lone_number(&big)}]}),
+            ),
+            Some(true),
+            outcome("succeeded", "adapter.explicit_tool_outcome"),
+            true,
+        ),
+        (
+            "a Gobby call's payload beside success false, explicit success",
+            event(
+                "call_tool",
+                json!(format!(r#"{{"success": false, "n": {big}}}"#)),
+            ),
+            Some(true),
+            outcome(
+                "failed",
+                "adapter.explicit_tool_outcome.mcp_payload_failure",
+            ),
+            true,
+        ),
+        (
+            "beside success false",
+            event(
+                "Bash",
+                json!(format!(r#"{{"success": false, "x": {big}}}"#)),
+            ),
+            None,
+            outcome("failed", "tool_output.json.success"),
+            false,
+        ),
+        (
+            "a list item before success false",
+            event("Bash", json!(format!(r#"[{big}, {{"success": false}}]"#))),
+            None,
+            outcome("failed", "tool_output.json[1].success"),
+            false,
+        ),
+        (
+            "beside an integer provenance beyond f64",
+            event(
+                "Bash",
+                json!(format!(
+                    r#"{{"status": "failed", "provenance": {provenance}, "n": {big}}}"#
+                )),
+            ),
+            None,
+            outcome("failed", &provenance),
+            false,
+        ),
+        (
+            "a negative exit code",
+            event("Bash", json!(format!(r#"{{"exit_code": -{big}}}"#))),
+            None,
+            outcome("failed", "tool_output.json.exit_code"),
+            false,
+        ),
+    ];
+    let mismatches: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, data, explicit_success, want, trust)| {
+            let normalized = normalize_tool_outcome(object(data), *explicit_success, None);
+            let got = (
+                replay_form(&normalized.outcome),
+                normalized.writes.provider_contract_trust,
+            );
+            (got != (want.clone(), *trust)).then(|| {
+                format!(
+                    "{name}: got {} trust {} want {} trust {trust}",
+                    short(&got.0),
+                    got.1,
+                    short(want)
+                )
+            })
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} event beyond-f64 integer cases differ:\n{}",
+        mismatches.len(),
+        cases.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// An object holding 126, 127 and 128 nested arrays beside a flag, the depths around the
+/// one where `serde_json` stops parsing: it parses the object and 126 arrays (127 levels)
+/// and refuses the object and 127 arrays (128 levels). Python parses every one and reads
+/// the flag, failing on `tool_output.json.success` beside `success: false` and
+/// succeeding on it beside `success: true`. An event's output text takes Python's answer
+/// at each depth, read past `serde_json`'s limit. A raw result takes Python's answer at
+/// 126 arrays and fails closed as `raw_result.unparsed_container` from 127, where
+/// `serde_json` refuses the text for its depth.
+#[test]
+fn container_text_around_the_serde_json_depth_limit_is_pinned_on_both_paths() {
+    let flag_outcome = |success: bool| {
+        let status = if success { "succeeded" } else { "failed" };
+        json!({"status": status, "exit_code": null, "provenance": "tool_output.json.success"})
+    };
+    let mut mismatches = Vec::new();
+    let mut count = 0;
+    for arrays in [126, 127, 128] {
+        for success in [false, true] {
+            let text = nested_beside_success(success, arrays);
+            let raw_want = if arrays < 127 {
+                flag_outcome(success)
+            } else {
+                unparsed_container()
+            };
+            let raw_got = replay_form(&classify_raw_tool_result(&Value::String(text.clone())));
+            let data = json!({"tool_name": "Bash", "tool_output": text});
+            let event_got = replay_form(&normalize_tool_outcome(object(&data), None, None).outcome);
+            for (path, got, want) in [
+                ("raw", raw_got, raw_want),
+                ("event", event_got, flag_outcome(success)),
+            ] {
+                count += 1;
+                if got != want {
+                    mismatches.push(format!(
+                        "{path}, {arrays} arrays beside success {success}: got {got} want {want}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {count} depth-limit cases differ:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
     );
 }
 
