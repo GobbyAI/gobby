@@ -1,9 +1,9 @@
-"""Allow-listed domain-invocation op table (R0 design 5.9, 5.10).
+"""Allow-listed domain-invocation op table.
 
-R0 registered no op (R11). Each chunk adds one ``DomainOp(...)`` line to
-``_REGISTRATIONS`` for each op it serves.
+The table started empty. Each served op is registered by one ``DomainOp(...)`` line in
+``_REGISTRATIONS``.
 
-Caller ownership (R19, design 5.20). The facade binds no caller and no daemon-owned
+Caller ownership. The facade binds no caller and no daemon-owned
 execution for an op. Unless the op binds a caller itself, ``require_machine_owned``
 returns at once because no caller scope is bound (``gobby.hub.caller_scope``), and
 ``is_daemon_execution`` reads False (``gobby.utils.session_context``). A native route that

@@ -40,7 +40,13 @@ from gobby.hub.node_client import NodeCommandError
 from gobby.mcp_proxy.manager import MCPClientManager
 from gobby.mcp_proxy.models import MCPServerConfig
 from gobby.mcp_proxy.server import GobbyDaemonTools
-from gobby.mcp_proxy.services.output_repair import DEVIATIONS_KEY
+from gobby.mcp_proxy.services import tool_execution
+from gobby.mcp_proxy.services.output_repair import (
+    DEVIATIONS_KEY,
+    NULL_POLICY_DROP,
+    get_schema_index,
+    repair_call_result,
+)
 from gobby.mcp_proxy.tools.communications import create_communications_registry
 from gobby.mcp_proxy.tools.internal import InternalRegistryManager, InternalToolRegistry
 from gobby.mcp_proxy.wait_tools import (
@@ -81,7 +87,7 @@ OTHER_MACHINE_ID = "21000000-0000-4000-8000-0000000000c2"
 OTHER_USER_ID = "20000000-0000-4000-8000-0000000000c2"
 FIXTURE_SERVER = "compat-fixture"
 EXTERNAL_SERVER = "compat-external"
-OPENAPI_SERVER = "compat-openapi"
+REPAIRED_SERVER = "compat-repaired"
 LOOPBACK = ("127.0.0.1", 50000)
 HOST = "127.0.0.1:43210"
 PROOF = {"X-Gobby-Internal-Call": SECRET}
@@ -99,7 +105,7 @@ COMPOSE_ARGUMENTS = {
     # Far above any real load so the test never depends on the machine it runs on.
     "load_threshold": 10_000.0,
 }
-_OPENAPI_SPEC: dict[str, Any] = {
+_SALES_SPEC: dict[str, Any] = {
     "openapi": "3.0.3",
     "paths": {
         "/sales": {
@@ -264,6 +270,7 @@ class World:
     run_id: str
     agent_token: str
     cron_session_id: str
+    repaired_server_id: str
 
     @property
     def agent(self) -> dict[str, str]:
@@ -514,9 +521,14 @@ def world(temp_db: HubDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     internal.add_registry(
         create_communications_registry(comms, db=temp_db, workspace_root=Path(checkout.root_path))
     )
-    spec_file = tmp_path / "compat-openapi.json"
-    spec_file.write_text(json.dumps(_OPENAPI_SPEC), encoding="utf-8")
     metrics = MagicMock()
+    repaired = MCPServerConfig(
+        name=REPAIRED_SERVER,
+        project_id=project_id,
+        transport="http",
+        url="https://repaired.example.test",
+        tools=[{"name": "ListSales", "description": "List sales"}],
+    )
     manager = MCPClientManager(
         server_configs=[
             MCPServerConfig(
@@ -525,14 +537,7 @@ def world(temp_db: HubDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
                 transport="http",
                 url="https://external.example.test",
             ),
-            MCPServerConfig(
-                name=OPENAPI_SERVER,
-                project_id=project_id,
-                url="https://openapi.example.test",
-                template="openapi",
-                template_values={"spec_path": str(spec_file), "output_validation": "repair"},
-                tools=[{"name": "ListSales", "description": "List sales"}],
-            ),
+            repaired,
         ],
         project_id=project_id,
         metrics_manager=metrics,
@@ -604,6 +609,7 @@ def world(temp_db: HubDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         run_id=run.id,
         agent_token=token,
         cron_session_id=cron.id,
+        repaired_server_id=repaired.id,
     )
 
 
@@ -661,7 +667,7 @@ def _browser_cookie(world: World) -> str:
 
 
 async def _confined_cookie(world: World) -> str:
-    """A browser-testing cookie confined to the world's project, minted by its agent.
+    """A confined browser cookie scoped to the world's project, minted by its agent.
 
     It is BrowserConfined, not class A: it has no outbound form, so gdaemon relays its
     requests whole and never presents it to the compat endpoint.
@@ -1226,12 +1232,41 @@ async def test_create_task_under_a_decided_project_lands_in_it(world: World) -> 
     assert reply.json()["project_id"] == world.other_project_id
 
 
-async def test_an_openapi_result_is_repaired(world: World) -> None:
+async def test_an_external_result_is_repaired_under_the_dispatched_config_id(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_file = tmp_path / "compat-sales-spec.json"
+    spec_file.write_text(json.dumps(_SALES_SPEC), encoding="utf-8")
+    seen: list[tuple[str, str | None]] = []
+
+    async def repairing(
+        *,
+        service: Any,
+        server_name: str,
+        tool_name: str,
+        result: Any,
+        project_id: str | None,
+        dispatch_id: str | None = None,
+    ) -> Any:
+        """A synthetic repairer: the real schema repair, keyed by the dispatched config id."""
+        seen.append((server_name, dispatch_id))
+        if dispatch_id != world.repaired_server_id:
+            return result
+        index = await get_schema_index(str(spec_file))
+        assert index is not None
+        repaired, _deviations = repair_call_result(
+            result, index.tools[tool_name], index, null_policy=NULL_POLICY_DROP
+        )
+        return repaired
+
+    monkeypatch.setattr(tool_execution, "maybe_repair_output", repairing)
+
     reply = await _compat(
-        world, "tools/call", _call(OPENAPI_SERVER, "ListSales", {}), world.operator
+        world, "tools/call", _call(REPAIRED_SERVER, "ListSales", {}), world.operator
     )
 
     assert reply.status == 200, reply.body
+    assert seen == [(REPAIRED_SERVER, world.repaired_server_id)]
     body = reply.json()
     assert body["result_type"] == "call_tool_result"
     assert body["result"]["structuredContent"] == {
@@ -1442,7 +1477,7 @@ async def test_a_missing_tool_proxy_answers_503(world: World) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Bounded replies (M5)
+# Bounded replies
 # ---------------------------------------------------------------------------
 
 
@@ -1499,7 +1534,7 @@ async def test_an_oversized_result_answers_too_large_with_one_effect(
 
 
 # ---------------------------------------------------------------------------
-# D121: daemon-owned calls
+# Daemon-owned calls
 # ---------------------------------------------------------------------------
 
 
@@ -1692,7 +1727,7 @@ async def test_the_launcher_scope_binds_the_daemon_owned_tool_and_is_reset(
 
 
 # ---------------------------------------------------------------------------
-# D121: the daemon-run report tools
+# The daemon-run report tools
 # ---------------------------------------------------------------------------
 
 

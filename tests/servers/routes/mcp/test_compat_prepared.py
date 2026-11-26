@@ -403,7 +403,7 @@ def external(world: PreparedWorld) -> MCPServerConfig:
 # ---------------------------------------------------------------------------
 
 
-async def test_t1_a_rewritten_create_task_reaches_the_handler_without_a_project(
+async def test_a_rewritten_create_task_reaches_the_handler_without_a_project(
     world: PreparedWorld,
 ) -> None:
     arguments = {"title": "rewritten"}
@@ -420,7 +420,7 @@ async def test_t1_a_rewritten_create_task_reaches_the_handler_without_a_project(
     assert "project" not in body["arguments"]
 
 
-async def test_t1c_a_direct_create_task_gets_the_pair_project_once(world: PreparedWorld) -> None:
+async def test_a_direct_create_task_gets_the_pair_project_once(world: PreparedWorld) -> None:
     reply = await _post(world, _payload(world, TASKS, "create_task", {"title": "direct"}, None))
 
     assert reply.status_code == 200, reply.text
@@ -428,7 +428,7 @@ async def test_t1c_a_direct_create_task_gets_the_pair_project_once(world: Prepar
     assert world.probes.create_task == [{"title": "direct", "project": world.project_id}]
 
 
-async def test_t6_a_prepared_session_reference_reaches_the_handler_unresolved(
+async def test_a_prepared_session_reference_reaches_the_handler_unresolved(
     world: PreparedWorld,
 ) -> None:
     arguments = {"value": "session", "session_id": f"#{world.session_seq}"}
@@ -446,7 +446,7 @@ async def test_t6_a_prepared_session_reference_reaches_the_handler_unresolved(
 # ---------------------------------------------------------------------------
 
 
-async def test_t3_a_prepared_alias_key_is_not_dispatched(
+async def test_a_prepared_alias_key_is_not_dispatched(
     world: PreparedWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     aliases = {**world.service._SERVER_SUGGESTIONS, ALIAS: NOTES}
@@ -460,7 +460,7 @@ async def test_t3_a_prepared_alias_key_is_not_dispatched(
     assert world.probes.notes == []
 
 
-async def test_t4_a_prepared_proxy_namespace_is_not_dispatched(world: PreparedWorld) -> None:
+async def test_a_prepared_proxy_namespace_is_not_dispatched(world: PreparedWorld) -> None:
     arguments = {"value": "namespace"}
     ticket = _issue(world, "gobby", "note", arguments, _notes_target(world))
 
@@ -470,7 +470,7 @@ async def test_t4_a_prepared_proxy_namespace_is_not_dispatched(world: PreparedWo
     assert world.probes.notes == []
 
 
-async def test_t5a_a_removed_external_target_is_not_dispatched(
+async def test_a_removed_external_target_is_not_dispatched(
     world: PreparedWorld, external: MCPServerConfig
 ) -> None:
     arguments = {"query": "removed"}
@@ -483,7 +483,7 @@ async def test_t5a_a_removed_external_target_is_not_dispatched(
     assert world.probes.external == []
 
 
-async def test_t5b_a_renamed_external_target_is_not_dispatched_on_either_name(
+async def test_a_renamed_external_target_is_not_dispatched_on_either_name(
     world: PreparedWorld, external: MCPServerConfig
 ) -> None:
     arguments = {"query": "renamed"}
@@ -502,7 +502,7 @@ async def test_t5b_a_renamed_external_target_is_not_dispatched_on_either_name(
     assert world.calls_to(renamed.id) == 0
 
 
-async def test_t5c_an_external_target_re_added_under_its_name_is_replaced(
+async def test_an_external_target_re_added_under_its_name_is_replaced(
     world: PreparedWorld, external: MCPServerConfig
 ) -> None:
     arguments = {"query": "re-added"}
@@ -518,7 +518,7 @@ async def test_t5c_an_external_target_re_added_under_its_name_is_replaced(
     assert world.calls_to(readded.id) == 0
 
 
-async def test_t5d_an_external_row_edited_in_place_dispatches_to_the_edited_row(
+async def test_an_external_row_edited_in_place_dispatches_to_the_edited_row(
     world: PreparedWorld, external: MCPServerConfig
 ) -> None:
     arguments = {"query": "edited"}
@@ -540,7 +540,7 @@ async def test_t5d_an_external_row_edited_in_place_dispatches_to_the_edited_row(
     ]
 
 
-async def test_t5e_a_replaced_internal_registry_is_not_dispatched(world: PreparedWorld) -> None:
+async def test_a_replaced_internal_registry_is_not_dispatched(world: PreparedWorld) -> None:
     arguments = {"value": "replaced"}
     ticket = _issue(world, NOTES, "note", arguments, _notes_target(world))
     _replace_registry(world)
@@ -552,7 +552,7 @@ async def test_t5e_a_replaced_internal_registry_is_not_dispatched(world: Prepare
     assert world.probes.replacement_notes == []
 
 
-async def test_t5f_an_external_target_replaced_during_validation_is_not_invoked(
+async def test_an_external_target_replaced_during_validation_is_not_invoked(
     world: PreparedWorld, external: MCPServerConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     arguments = {"query": "late"}
@@ -573,7 +573,7 @@ async def test_t5f_an_external_target_replaced_during_validation_is_not_invoked(
     assert world.calls_to(readded[0].id) == 0
 
 
-async def test_t5g_an_internal_registry_replaced_during_validation_is_not_invoked(
+async def test_an_internal_registry_replaced_during_validation_is_not_invoked(
     world: PreparedWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     arguments = {"value": "late"}
@@ -588,7 +588,7 @@ async def test_t5g_an_internal_registry_replaced_during_validation_is_not_invoke
     assert world.probes.replacement_notes == []
 
 
-async def test_t5h_an_external_call_reaches_the_ticket_config_id(
+async def test_an_external_call_reaches_the_ticket_config_id(
     world: PreparedWorld, external: MCPServerConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     arguments = {"query": "carried"}
@@ -603,7 +603,7 @@ async def test_t5h_an_external_call_reaches_the_ticket_config_id(
     assert [record["server_id"] for record in world.probes.external] == [external.id]
 
 
-async def test_t5h_an_internal_call_invokes_the_ticket_registry(
+async def test_an_internal_call_invokes_the_ticket_registry(
     world: PreparedWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     arguments = {"value": "carried"}
@@ -742,7 +742,7 @@ async def test_a_ticket_for_another_call_is_refused(
     assert world.probes.notes == []
 
 
-async def test_parity_an_unrewritten_prepared_call_answers_as_the_unprepared_call(
+async def test_an_unrewritten_prepared_call_answers_as_the_unprepared_call(
     world: PreparedWorld,
 ) -> None:
     arguments = {"value": "same"}
