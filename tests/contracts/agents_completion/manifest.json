@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "layer": "agents_completion",
+  "case_kinds": [
+    "terminal_delivery",
+    "completion_wait",
+    "wait_for_agent"
+  ],
+  "required": {
+    "case": [
+      "complete-and-notify-delivers-the-composed-result-once",
+      "complete-and-notify-missing-run-returns-false",
+      "completion-wait-after-notify-returns-at-once",
+      "completion-wait-resolved-by-terminal-delivery",
+      "completion-wait-result-evicted-before-resume",
+      "completion-wait-returns-the-notified-result",
+      "completion-wait-timeout-evicts-the-registration",
+      "completion-wait-unregistered-id-is-refused",
+      "delivery-acked-wakes-remove-their-rows",
+      "delivery-after-restart-wakes-durable-rows-once",
+      "delivery-attempted-session-is-not-woken-twice",
+      "delivery-concurrent-acked-callers-coalesce",
+      "delivery-concurrent-caller-reruns-an-unacked-attempt",
+      "delivery-continuation-prompt-is-the-persisted-content",
+      "delivery-message-persist-failure-retains-its-row",
+      "delivery-missing-session-counts-as-delivered",
+      "delivery-notify-failure-still-wakes-durable-rows",
+      "delivery-plain-result-persists-its-message",
+      "delivery-repeated-completion-persists-one-message",
+      "delivery-signoff-message-is-the-persisted-content",
+      "delivery-stopped-owner-loop-keeps-rows",
+      "delivery-subscriber-read-failure-still-notifies",
+      "delivery-unacked-wake-retains-its-row",
+      "delivery-unregistered-run-removes-no-row",
+      "existing-run-missing-delivers-nothing",
+      "existing-run-non-terminal-delivers-nothing",
+      "existing-run-with-closed-admission-returns-false",
+      "existing-run-with-failed-wakes-returns-true",
+      "pipeline-wait-step-invalid-timeout-waits-the-default",
+      "pipeline-wait-step-returns-the-completion-result",
+      "wait-for-agent-active-run-advertises-live-output",
+      "wait-for-agent-active-run-registers-a-durable-subscription",
+      "wait-for-agent-headless-run-is-refused",
+      "wait-for-agent-repeated-call-keeps-one-subscription",
+      "wait-for-agent-run-settles-during-subscription",
+      "wait-for-agent-services-unavailable-is-refused",
+      "wait-for-agent-subscription-persistence-failure-is-refused",
+      "wait-for-agent-terminal-run-returns-its-result",
+      "wait-for-agent-unknown-run-is-refused",
+      "wait-for-agent-without-session-context-is-refused"
+    ]
+  },
+  "cannot_record": [
+    {
+      "code": "retained_row_repost_timer",
+      "citation": ".gobby/plans/agents-family.md:363",
+      "reason": "Python has no timer that posts a run with retained completion_subscribers rows again; a retained row is retried only by a later delivery caller or the startup recovery, so no Python replay can observe the 5 second repost gdaemon owns."
+    }
+  ]
+}

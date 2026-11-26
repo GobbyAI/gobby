@@ -1,0 +1,2844 @@
+{
+  "cases": [
+    {
+      "id": "delivery-acked-wakes-remove-their-rows",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "Two subscribers, registered in memory and durable, both persist their notification: both rows are removed after notify and before the registration is evicted.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            },
+            "sub-b": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a",
+          "sub-b"
+        ],
+        "durable": [
+          "sub-a",
+          "sub-b"
+        ],
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true,
+          "@session:sub-b@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 2
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@",
+                "@session:sub-b@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-b@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@",
+                "@session:sub-b@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-b@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            },
+            {
+              "from_session": "@session:sub-b@",
+              "to_session": "@session:sub-b@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-unacked-wake-retains-its-row",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "A wake answers without a persisted notification: its durable row is kept and the registration is still evicted.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "wake": "scripted",
+        "wake_outcomes": {
+          "sub-a": {
+            "delivered": false,
+            "ism_persisted": false
+          }
+        },
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": false
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@session:sub-a@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "delivery-missing-session-counts-as-delivered",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "The subscriber's session no longer exists: the dispatcher answers session_not_found, which counts as delivered, so the row is removed.",
+      "input": {
+        "absent_sessions": [
+          "gone"
+        ],
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "gone"
+        ],
+        "durable": [
+          "gone"
+        ],
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:gone@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:gone@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:gone@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:gone@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "delivery-message-persist-failure-retains-its-row",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "The notification write fails after the duplicate check: the dispatcher answers ism_persist_failed, no message is stored and the row is kept.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "persist": "fails",
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": false
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "messages",
+            "method": "create_message",
+            "args": [],
+            "kwargs": {},
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@session:sub-a@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "delivery-unregistered-run-removes-no-row",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "Nobody subscribed in memory or durably: notify returns no delivery map, no row is removed and the registration is evicted once.",
+      "input": {
+        "run": {
+          "status": "success"
+        },
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": null,
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "delivery-notify-failure-still-wakes-durable-rows",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "The registry's notify raises: the durable row is still woken through wake_sessions and removed, and no registration is evicted.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "registry_fails": [
+          "notify"
+        ],
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [
+            "@run@"
+          ],
+          "results": {},
+          "subscribers": {
+            "@run@": [
+              "@session:sub-a@"
+            ]
+          }
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-after-restart-wakes-durable-rows-once",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "A fresh registry after a restart holds no registration: both durable rows are woken directly, each gets one message, and both rows are removed.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            },
+            "sub-b": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "durable": [
+          "sub-a",
+          "sub-b"
+        ],
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true,
+          "@session:sub-b@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 2
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@",
+                "@session:sub-b@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-b@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@",
+                "@session:sub-b@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-b@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            },
+            {
+              "from_session": "@session:sub-b@",
+              "to_session": "@session:sub-b@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-attempted-session-is-not-woken-twice",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "One subscriber is registered in memory and durable, another only durable: notify wakes the first, the durable pass wakes only the second.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            },
+            "sub-b": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a",
+          "sub-b"
+        ],
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true,
+          "@session:sub-b@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 2
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-b@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-b@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@",
+                "@session:sub-b@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-b@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            },
+            {
+              "from_session": "@session:sub-b@",
+              "to_session": "@session:sub-b@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-subscriber-read-failure-still-notifies",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "The durable subscriber read fails: the in-memory registration is still notified and its delivery map returned.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "read_fails": true,
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true
+        },
+        "calls": [
+          {
+            "collaborator": "subscribers",
+            "method": "read",
+            "args": [],
+            "kwargs": {},
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-signoff-message-is-the-persisted-content",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "A result carrying a signoff message persists that message as the notification content.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "result": {
+          "status": "success",
+          "signoff_message": "Synthetic signoff: approved"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "signoff_message": "Synthetic signoff: approved",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic signoff: approved",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"signoff_message\":\"Synthetic signoff: approved\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-continuation-prompt-is-the-persisted-content",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "A registration with a continuation prompt persists that prompt as the notification content.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "continuation_prompt": "Synthetic continuation: review the result",
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic continuation: review the result",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"continuation_prompt\":\"Synthetic continuation: review the result\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-plain-result-persists-its-message",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "A result with neither signoff nor continuation persists the delivery message as the notification content.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished with a plain result"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished with a plain result",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished with a plain result"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic run finished with a plain result",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished with a plain result\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-repeated-completion-persists-one-message",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "The run is delivered twice, its subscriber registered again before the second delivery: the duplicate check keeps one message.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "repeat": 2,
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": {
+          "@session:sub-a@": true
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-concurrent-acked-callers-coalesce",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "A second caller arrives while the first one's wake is held; the first attempt is acknowledged, so the second joins it and notify runs once.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "entry": "concurrent",
+        "hold_first_wake": true,
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": [
+          {
+            "@session:sub-a@": true
+          },
+          {
+            "@session:sub-a@": true
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic run finished",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delivery-concurrent-caller-reruns-an-unacked-attempt",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "A second caller arrives while the first one's wake is held; that wake is not acknowledged, so the second caller makes its own attempt.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "entry": "concurrent",
+        "hold_first_wake": true,
+        "wake": "scripted",
+        "wake_outcomes": {
+          "sub-a": {
+            "delivered": false,
+            "ism_persisted": false
+          }
+        },
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "result": [
+          {
+            "@session:sub-a@": false
+          },
+          {
+            "@session:sub-a@": false
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run finished"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@session:sub-a@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "delivery-stopped-owner-loop-keeps-rows",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "The configured owner loop is not running: the delivery is refused before admission, nobody is notified and the durable row waits for startup recovery.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "durable": [
+          "sub-a"
+        ],
+        "entry": "owner_loop_stopped",
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "error": {
+          "type": "TerminalDeliveryAdmissionClosedError",
+          "message": "Terminal delivery owner loop is not running for agent @run@"
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@session:sub-a@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "existing-run-missing-delivers-nothing",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "deliver_existing_terminal_run for a run with no row answers False before any delivery; the durable row is kept.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "missing"
+        },
+        "durable": [
+          "sub-a"
+        ],
+        "entry": "existing"
+      },
+      "expect": {
+        "result": false,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@session:sub-a@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "existing-run-non-terminal-delivers-nothing",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "deliver_existing_terminal_run for a running run answers False before any delivery; the durable row is kept.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "running"
+        },
+        "durable": [
+          "sub-a"
+        ],
+        "entry": "existing"
+      },
+      "expect": {
+        "result": false,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@session:sub-a@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "existing-run-with-failed-wakes-returns-true",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "deliver_existing_terminal_run for a terminal run answers True although its only wake is not acknowledged; the row is kept.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "error"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "wake": "scripted",
+        "wake_outcomes": {
+          "sub-a": {
+            "delivered": false,
+            "ism_persisted": false
+          }
+        },
+        "entry": "existing"
+      },
+      "expect": {
+        "result": true,
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "error",
+                "run_id": "@run@",
+                "error": "synthetic failure"
+              },
+              "message": "Agent @run@ error",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Agent @run@ error"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": "synthetic failure",
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@session:sub-a@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "existing-run-with-closed-admission-returns-false",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "With the delivery admission closed, deliver_existing_terminal_run answers False for a terminal run without reading it; the row is kept.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "success"
+        },
+        "durable": [
+          "sub-a"
+        ],
+        "entry": "existing",
+        "admission": "closed"
+      },
+      "expect": {
+        "result": false,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@session:sub-a@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "complete-and-notify-delivers-the-composed-result-once",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "complete_and_notify_agent_run completes a running run and delivers its composed result once; the notification carries the signoff message.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "run": {
+          "status": "running"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "entry": "complete_and_notify",
+        "notify_result": {
+          "status": "success",
+          "signoff_message": "Synthetic signoff: approved"
+        },
+        "message": "Synthetic run completed"
+      },
+      "expect": {
+        "result": true,
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "signoff_message": "Synthetic signoff: approved",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run completed",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Synthetic run completed"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Synthetic signoff: approved",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run completed\",\"run_id\":\"@run@\",\"signoff_message\":\"Synthetic signoff: approved\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "complete-and-notify-missing-run-returns-false",
+      "kind": "terminal_delivery",
+      "provenance": "synthetic",
+      "description": "complete_and_notify_agent_run for a run with no row answers False before completing or delivering anything.",
+      "input": {
+        "run": {
+          "status": "missing"
+        },
+        "entry": "complete_and_notify",
+        "notify_result": {
+          "status": "success"
+        },
+        "message": "Synthetic run completed"
+      },
+      "expect": {
+        "result": false,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    }
+  ]
+}

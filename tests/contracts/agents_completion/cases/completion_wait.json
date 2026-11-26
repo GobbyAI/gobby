@@ -1,0 +1,701 @@
+{
+  "cases": [
+    {
+      "id": "completion-wait-returns-the-notified-result",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "A waiter blocks on a registered completion; the notified result is its answer.",
+      "input": {
+        "op": "wait_then_notify",
+        "result": {
+          "status": "success",
+          "summary": "synthetic summary"
+        }
+      },
+      "expect": {
+        "result": {
+          "status": "success",
+          "summary": "synthetic summary"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "timeout": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "summary": "synthetic summary"
+              },
+              "message": "",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@completion@",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [
+            "@completion@"
+          ],
+          "results": {
+            "@completion@": {
+              "status": "success",
+              "summary": "synthetic summary"
+            }
+          },
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "completion-wait-after-notify-returns-at-once",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "A waiter that starts after the notification answers with the stored result at once.",
+      "input": {
+        "op": "notify_then_wait",
+        "result": {
+          "status": "error",
+          "error": "synthetic failure"
+        }
+      },
+      "expect": {
+        "result": {
+          "status": "error",
+          "error": "synthetic failure"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "error",
+                "error": "synthetic failure"
+              },
+              "message": "",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@completion@",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "timeout": null
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [
+            "@completion@"
+          ],
+          "results": {
+            "@completion@": {
+              "status": "error",
+              "error": "synthetic failure"
+            }
+          },
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "completion-wait-timeout-evicts-the-registration",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "A wait times out with no notification: it raises TimeoutError and evicts the whole registration, subscribers included.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "op": "timeout",
+        "timeout": 0.05,
+        "registered": [
+          "sub-a"
+        ]
+      },
+      "expect": {
+        "error": {
+          "type": "TimeoutError",
+          "message": ""
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "timeout": 0.05
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "completion-wait-result-evicted-before-resume",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "The result is notified and cleaned up before the blocked waiter resumes: the waiter raises CompletionResultEvictedError.",
+      "input": {
+        "op": "evicted",
+        "result": {
+          "status": "success"
+        }
+      },
+      "expect": {
+        "error": {
+          "type": "CompletionResultEvictedError",
+          "message": "Completion result '@completion@' was removed before the waiter resumed"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "timeout": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success"
+              },
+              "message": "",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@completion@",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "completion-wait-unregistered-id-is-refused",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "A wait on an id nobody registered raises KeyError.",
+      "input": {
+        "op": "unregistered"
+      },
+      "expect": {
+        "error": {
+          "type": "KeyError",
+          "message": "\"Completion event '@completion@' not registered\""
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "timeout": null
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "completion-wait-resolved-by-terminal-delivery",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "A waiter blocks on a terminal run's completion; deliver_existing_terminal_run notifies it with the run's status before evicting the registration.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "op": "delivery",
+        "run": {
+          "status": "success"
+        },
+        "registered": [
+          "sub-a"
+        ],
+        "durable": [
+          "sub-a"
+        ]
+      },
+      "expect": {
+        "result": {
+          "status": "success",
+          "run_id": "@run@",
+          "error": null
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "timeout": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@",
+                "error": null
+              },
+              "message": "Agent @run@ success",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Agent @run@ success"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Agent @run@ success",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Agent @run@ success\",\"error\":null,\"run_id\":\"@run@\",\"status\":\"success\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pipeline-wait-step-returns-the-completion-result",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "A pipeline wait step blocks on its completion id with its own timeout and returns the notified result.",
+      "input": {
+        "op": "step",
+        "wait": {
+          "completion_id": "@completion@",
+          "timeout": 30
+        },
+        "result": {
+          "status": "success",
+          "summary": "synthetic step result"
+        }
+      },
+      "expect": {
+        "result": {
+          "status": "success",
+          "summary": "synthetic step result"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "timeout": 30.0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "summary": "synthetic step result"
+              },
+              "message": "",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@completion@",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [
+            "@completion@"
+          ],
+          "results": {
+            "@completion@": {
+              "status": "success",
+              "summary": "synthetic step result"
+            }
+          },
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "pipeline-wait-step-invalid-timeout-waits-the-default",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "A pipeline wait step whose timeout is not a number waits the 600 second default.",
+      "input": {
+        "op": "step",
+        "wait": {
+          "completion_id": "@completion@",
+          "timeout": "synthetic-not-a-number"
+        },
+        "result": {
+          "status": "success"
+        }
+      },
+      "expect": {
+        "result": {
+          "status": "success"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "timeout": 600.0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@completion@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success"
+              },
+              "message": "",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@completion@",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [
+            "@completion@"
+          ],
+          "results": {
+            "@completion@": {
+              "status": "success"
+            }
+          },
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    }
+  ]
+}
