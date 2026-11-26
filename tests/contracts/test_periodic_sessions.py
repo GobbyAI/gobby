@@ -462,8 +462,14 @@ async def _record(case: Mapping[str, Any], run: RunDatabase, workdir: Path) -> O
         return _outcome(case, recording, iterations)
 
 
+def _assert_built(group: str, owner: object) -> None:
+    built = [built_group.name for built_group in sessions.groups(owner)]
+    assert group in built, f"{group} is not built for this owner: {built}"
+
+
 async def _replay(case: Mapping[str, Any], run: RunDatabase, workdir: Path) -> Outcome:
     with _case_run(run, case, workdir) as replay:
+        _assert_built(case["group"], replay.owner)
         iterations = await periodic_corpus.replay_group(
             run,
             sessions.groups,
@@ -501,6 +507,7 @@ async def _attempts(done: CaseRun, group: str, count: int) -> list[Reply]:
 
     Before attempt k the capture answers the case's k-th config, when the case has several.
     """
+    _assert_built(group, done.owner)
     runner = AttemptRunner(GENERATION, sessions.groups(done.owner))
     runner.schedule([])
     replies: list[Reply] = []
