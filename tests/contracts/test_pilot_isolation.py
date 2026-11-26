@@ -14,13 +14,18 @@ import pwd
 import secrets
 import subprocess
 import sys
+import threading
+import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 import psycopg
 import pytest
 from psycopg import sql
@@ -39,8 +44,11 @@ from tests.contracts.pilot_replay import RecordedCase, RecordHooks
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_isolation import (
     NATIVE_MEMBERS,
+    RESTART_RECOVERY_KEY,
+    RESTART_RECOVERY_ROUTE,
     SYSTEM_PATH_DIRS,
     RemovalRefusedError,
+    RestartRecoveryPendingError,
     RoleProvenanceError,
 )
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_grant_file, placeholder
@@ -782,3 +790,176 @@ def test_launcher_passes_no_pipe_and_captures_hold_no_proof_shaped_value(tmp_pat
     )
     assert recording.cases, "no synthetic case was served"
     assert hits == [], "a capture file holds an unregistered proof-shaped value"
+
+
+HealthReply = tuple[int, dict[str, Any]]
+RECOVERY_SETTLE_SECONDS = 120.0
+
+
+@contextmanager
+def _scripted_health(replies: list[HealthReply]) -> Iterator[tuple[int, list[str]]]:
+    """A loopback server answering each GET with the next reply; the last one repeats.
+
+    Yields its port and the request paths it served, in order.
+    """
+    served: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            served.append(self.path)
+            status, body = replies[min(len(served), len(replies)) - 1]
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield int(server.server_address[1]), served
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_restart_recovery_wait_polls_health_until_recovery_reports_finished() -> None:
+    replies: list[HealthReply] = [
+        (503, {"detail": "backend starting"}),
+        (200, {"status": "ok"}),
+        (200, {"status": "ok", RESTART_RECOVERY_KEY: True}),
+        (200, {"status": "ok", RESTART_RECOVERY_KEY: False}),
+    ]
+    with _scripted_health(replies) as (port, served):
+        recorder_v3_isolation.await_restart_recovery(port, timeout=30.0)
+    assert served == [RESTART_RECOVERY_ROUTE] * len(replies), (
+        "the wait returned before the health route reported restart recovery finished"
+    )
+
+
+def _recovery_wait_failure(port: int) -> str:
+    """The pending error's message, or a marker naming that the wait returned instead."""
+    try:
+        recorder_v3_isolation.await_restart_recovery(port, timeout=1.0)
+    except RestartRecoveryPendingError as error:
+        return str(error)
+    return "<the wait returned>"
+
+
+@pytest.mark.parametrize(
+    ("body", "state"),
+    [
+        pytest.param({"status": "ok", RESTART_RECOVERY_KEY: True}, "true", id="pending"),
+        pytest.param({"status": "ok"}, "absent", id="key-absent"),
+    ],
+)
+def test_restart_recovery_wait_fails_at_its_deadline_naming_the_pending_state(
+    body: dict[str, Any], state: str
+) -> None:
+    with _scripted_health([(200, body)]) as (port, served):
+        failure = _recovery_wait_failure(port)
+    assert RESTART_RECOVERY_KEY in failure and state in failure, (
+        f"a wait whose health route kept restart recovery {state} did not fail naming it: {failure}"
+    )
+    assert served, "the wait never asked the health route"
+
+
+def _exited_daemon_failure(port: int, process: subprocess.Popen[bytes]) -> str:
+    """The exit error's message, or a marker naming the deadline error or a return instead."""
+    try:
+        recorder_v3_isolation.await_restart_recovery(port, process=process, timeout=30.0)
+    except RestartRecoveryPendingError as error:
+        return f"<the deadline error instead: {error}>"
+    except RuntimeError as error:
+        return str(error)
+    return "<the wait returned>"
+
+
+def test_restart_recovery_wait_fails_at_once_when_the_daemon_exits_mid_wait() -> None:
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait(timeout=30.0)
+    with _scripted_health([(200, {"status": "ok", RESTART_RECOVERY_KEY: True})]) as (port, _):
+        begun = time.monotonic()
+        failure = _exited_daemon_failure(port, process)
+        elapsed = time.monotonic() - begun
+    assert "exited" in failure and RESTART_RECOVERY_KEY in failure and "true" in failure, (
+        f"a wait on an exited daemon did not fail naming the exit and the pending state: {failure}"
+    )
+    assert elapsed < 10.0, "the wait kept polling after the daemon had exited"
+
+
+def _seed_pending_cron_run(run: Any, home: Path) -> str:
+    """A disabled synthetic cron job with one pending run owned by the daemon's machine."""
+    machine_id = (home / "machine_id").read_text().strip()
+    project_id, job_id, run_id = (str(uuid.uuid4()) for _ in range(3))
+    with run.connect() as connection:
+        registered = connection.execute(
+            "SELECT 1 FROM machines WHERE id = %s", (machine_id,)
+        ).fetchone()
+        assert registered is not None, "the daemon's machine is not registered at its start"
+        connection.execute(
+            "INSERT INTO projects (id, name) VALUES (%s, %s)",
+            (project_id, "synthetic-recovery-probe"),
+        )
+        connection.execute(
+            "INSERT INTO cron_jobs (id, project_id, name, schedule_type, interval_seconds,"
+            " action_type, action_config, enabled, next_run_at)"
+            " VALUES (%s, %s, %s, 'interval', 86400, 'shell', '{}'::jsonb, false, NULL)",
+            (job_id, project_id, "synthetic-recovery-probe"),
+        )
+        connection.execute(
+            "INSERT INTO cron_runs (id, cron_job_id, machine_id, triggered_at, status)"
+            " VALUES (%s, %s, %s, NOW(), 'pending')",
+            (run_id, job_id, machine_id),
+        )
+    return run_id
+
+
+def _recovery_finished_within(http_url: str, timeout: float) -> bool:
+    """Whether the daemon's health route reports restart recovery finished before ``timeout``."""
+    deadline = time.monotonic() + timeout
+    with httpx.Client(trust_env=False, verify=False) as client:
+        while time.monotonic() < deadline:
+            try:
+                response = client.get(f"{http_url}{RESTART_RECOVERY_ROUTE}", timeout=5.0)
+            except httpx.HTTPError:
+                response = None
+            if response is not None and response.status_code == 200:
+                if response.json().get(RESTART_RECOVERY_KEY) is False:
+                    return True
+            time.sleep(0.2)
+    return False
+
+
+def _cron_run_status(run: Any, run_id: str) -> str:
+    with run.connect() as connection:
+        row = connection.execute("SELECT status FROM cron_runs WHERE id = %s", (run_id,)).fetchone()
+    return "<missing>" if row is None else str(row[0])
+
+
+@pytest.mark.integration
+def test_isolated_daemon_start_waits_for_restart_recovery_so_a_seeded_pending_row_survives(
+    tmp_path: Path,
+) -> None:
+    run_root = tmp_path / "run"
+    with (
+        recorder_v3.open_run_database() as run,
+        recorder_v3_isolation.isolated_recorder_daemon(
+            run, run_root=run_root, audit_root=run_root / ".gobby-home"
+        ) as daemon,
+    ):
+        assert daemon is not None, "the launcher started no daemon"
+        run_id = _seed_pending_cron_run(run, daemon.home)
+        settled = _recovery_finished_within(daemon.http_url, RECOVERY_SETTLE_SECONDS)
+        assert settled, "the daemon's restart recovery never finished"
+        status = _cron_run_status(run, run_id)
+    assert status == "pending", (
+        f"a pending cron run seeded once the daemon start returned was closed as {status}: "
+        "the start returned before restart recovery finished"
+    )
