@@ -3,8 +3,9 @@
 The committed manifest is read through ``sessions_transcripts_corpus.load_corpus``. The
 expectation kinds, CLI formats and synthesized edge cases it must declare are constants in this
 file, so editing the committed JSON cannot relax them. Loader refusals and the recorder run
-against small synthetic corpora written to ``tmp_path`` from the dictionaries below, never
-against a copy of the committed corpus.
+against small synthetic corpora written to ``tmp_path`` from the dictionaries below and the
+two-line transcript in ``synthetic/claude-minimal.jsonl``, never against a copy of the
+committed corpus.
 
 The committed cases are checked against ``REQUIRED_CASES`` and ``REQUIRED_LIVE_CASES`` (windows,
 search, status, cursors, Codex compact boundaries and the live processor): each required id
@@ -66,17 +67,10 @@ EDGE_CASES = (
 PROVENANCES = ("provider_fixture", "synthetic")
 RECORD_ENV = "GOBBY_CORPUS_RECORD"
 FIXTURE_NAME = "claude-minimal"
+# The two-line Claude transcript every synthetic corpus pins as its one fixture.
 FIXTURE_TEXT = (
-    json.dumps({"type": "user", "message": {"role": "user", "content": "Say hello."}})
-    + "\n"
-    + json.dumps(
-        {
-            "type": "assistant",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello."}]},
-        }
-    )
-    + "\n"
-)
+    sessions_transcripts_corpus.CORPUS_DIR / "synthetic" / f"{FIXTURE_NAME}.jsonl"
+).read_text()
 
 
 def _manifest(fixture_sha: str) -> dict[str, Any]:

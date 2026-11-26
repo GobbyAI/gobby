@@ -1,13 +1,13 @@
 """Rendered-read replays for the sessions transcripts corpus: windows, search and status.
 
 - ``window`` (by ``operation``): ``tail`` and ``head`` page a provider fixture through
-  ``render_window`` until every group is returned, advancing by ``returned_count``;
-  ``incremental`` feeds ``render_incremental`` in batches against ``render_transcript``;
-  ``reader_limit`` reads ``TranscriptReader.get_rendered_messages`` per limit; ``gzip``
-  windows a blocked gzip archive, directly and through the reader's archive fallback;
-  ``budget`` windows a transcript larger than the case's required ``max_span``; a window
-  query may carry its own ``max_span`` in place of the case's, and the head and tail pages
-  read the case's.
+  ``render_window`` at the production window span until every group is returned, advancing
+  by ``returned_count``; ``incremental`` feeds ``render_incremental`` in batches against
+  ``render_transcript``; ``reader_limit`` reads ``TranscriptReader.get_rendered_messages`` per
+  limit; ``gzip`` windows a blocked gzip archive, directly and through the reader's archive
+  fallback; ``budget`` windows a transcript larger than the case's required ``max_span``; a
+  window query may carry its own ``max_span`` in place of the case's, and the head and tail
+  pages page at the case's ``max_span``.
 - ``search``: ``search_rendered_messages`` per query over the full render.
 - ``status``: ``TranscriptReader.get_transcript_status`` per queried session id.
 

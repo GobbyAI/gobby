@@ -24,19 +24,26 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import os
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any, NoReturn
 from unittest import mock
 
+import psutil
 import pytest
 
+import gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery as handoff_delivery
+import gobby.sessions.liveness_monitor as liveness_monitor
+import gobby.terminal_ownership as terminal_ownership
 from gobby.sessions.handoff_shutdown import HANDOFF_IN_FLIGHT_MINUTES
 from gobby.storage.sessions._constants import SESSION_REVIVAL_HORIZON_HOURS
 from scripts import parity_waivers
 from tests.contracts import sessions_lifecycle_corpus
+from tests.contracts.sessions_lifecycle_seed import synthetic_process_table
 
 LAYER = "sessions_lifecycle"
 SCHEMA_VERSION = 1
@@ -239,25 +246,17 @@ def _required(kind: str, operation: str, **fields: str) -> dict[str, str]:
 
 
 CLI_SUMMARIZE_WAIVER = "sessions.cli-summarize.remote-owner-served"
-# The dropped surfaces, each an exact ledger key.
-DROPPED_SURFACES = (
-    "CLI gobby sessions renumber",
-    "CLI gobby sessions backfill-context-windows",
-    "HTTP POST /api/sessions/{session_id}/rename",
-    "MCP gobby-sessions:set_title",
-)
+# Each dropped surface, an exact ledger key, with the decision that drops it. A ledger row that
+# records the drop must name the same decision; the two CLI verbs' rows still read proxied, so
+# for them this table is the only record the drop case is checked against.
+DROP_DECISIONS = {
+    "CLI gobby sessions renumber": "#25253",
+    "CLI gobby sessions backfill-context-windows": "#25253",
+    "HTTP POST /api/sessions/{session_id}/rename": "#25485",
+    "MCP gobby-sessions:set_title": "#25485",
+}
 LEDGER_DROPPED = "dropped by decision "
 _DECISION = re.compile(r"#[1-9][0-9]*")
-# The sessions family plan, whose debt table records the decision that drops each CLI verb
-# the ledger still lists as proxied; an archived plan moves under ``completed/``.
-SESSIONS_PLAN_PATHS = (
-    REPO_ROOT / ".gobby" / "plans" / "sessions-family.md",
-    REPO_ROOT / ".gobby" / "plans" / "completed" / "sessions-family.md",
-)
-# A debt-table row: its backticked CLI command, then the decision that drops it.
-_PLAN_DROP_ROW = re.compile(
-    r"^\| B[0-9]+ \| `([^`]+)`.*`dropped by decision (#[1-9][0-9]*)`", re.MULTILINE
-)
 # Each required case id with the attributes its committed case must carry.
 REQUIRED_CASES: dict[str, dict[str, str]] = {
     "expiry_cycle_step_order": _required("expiry", "cycle_order"),
@@ -551,6 +550,63 @@ def test_unvouched_pid_case_seeds_a_live_synthetic_process_with_another_identity
     )
 
 
+# A declared synthetic seat process, and the pid of one no case declares.
+SEAT_PID, SEAT_STARTED, UNDECLARED_PID = MAX_HOST_PID + 101, 7.0, MAX_HOST_PID + 102
+
+
+def _seat(pid: int, started: float) -> SimpleNamespace:
+    return SimpleNamespace(terminal_context={"parent_pid": pid, "parent_create_time": started})
+
+
+def _bound(module: ModuleType, name: str) -> Callable[..., Any]:
+    """The callable ``module`` binds as ``name``, as its own code reads it."""
+    bound: object = vars(module)[name]
+    assert callable(bound), f"{module.__name__}.{name} is not callable"
+    return bound
+
+
+def _foreground_answers(session: SimpleNamespace) -> dict[str, object]:
+    """The foreground-ownership answer at each production binding, with real factories passed."""
+    return {
+        "terminal_ownership": terminal_ownership.inspect_foreground_ownership(
+            session,
+            process_factory=psutil.Process,
+            process_group_factory=os.getpgid,
+            foreground_group_factory=terminal_ownership.foreground_process_group,
+        ).state,
+        "liveness_monitor": _bound(liveness_monitor, "inspect_foreground_ownership")(session).state,
+        "seat_left": terminal_ownership.recorded_seat_left(session),
+        "delivery_seat_left": _bound(handoff_delivery, "recorded_seat_left")(session),
+    }
+
+
+@pytest.mark.parametrize(
+    ("session", "state", "seat_left"),
+    [
+        (_seat(SEAT_PID, SEAT_STARTED), terminal_ownership.OwnershipState.OWNED, False),
+        (_seat(SEAT_PID, SEAT_STARTED + 5), terminal_ownership.OwnershipState.OWNERLESS, True),
+        (_seat(UNDECLARED_PID, SEAT_STARTED), terminal_ownership.OwnershipState.OWNERLESS, True),
+    ],
+    ids=["declared_identity", "mismatching_identity", "undeclared_pid"],
+)
+def test_synthetic_process_table_answers_the_foreground_probe_at_every_binding(
+    session: SimpleNamespace, state: terminal_ownership.OwnershipState, seat_left: bool
+) -> None:
+    original = terminal_ownership.inspect_foreground_ownership
+    case = {"processes": [{"pid": SEAT_PID, "create_time": SEAT_STARTED}]}
+    with synthetic_process_table(case):
+        answers = _foreground_answers(session)
+    assert answers == {
+        "terminal_ownership": state,
+        "liveness_monitor": state,
+        "seat_left": seat_left,
+        "delivery_seat_left": seat_left,
+    }, f"foreground answers {answers} off the synthetic table"
+    assert terminal_ownership.inspect_foreground_ownership is original, (
+        "the foreground probe must be restored when the table closes"
+    )
+
+
 def _ledger() -> dict[str, dict[str, Any]]:
     """Every ledger key with its status entry, across the status group files."""
     rows: dict[str, dict[str, Any]] = {}
@@ -564,37 +620,25 @@ def _ledger_keys() -> frozenset[str]:
     return frozenset(_ledger())
 
 
-def _plan_drop_decisions() -> dict[str, str]:
-    """Each CLI surface the sessions plan's debt table drops, with the decision it names."""
-    plan = next((path for path in SESSIONS_PLAN_PATHS if path.is_file()), None)
-    assert plan is not None, f"no sessions family plan at {[str(p) for p in SESSIONS_PLAN_PATHS]}"
-    rows = _PLAN_DROP_ROW.findall(plan.read_text())
-    assert rows, f"the sessions family plan {plan} records no dropped CLI verb"
-    return {f"CLI {command}": decision for command, decision in rows}
-
-
-def _recorded_decision(
-    surface: str, ledger: dict[str, dict[str, Any]], plan: dict[str, str]
-) -> str | None:
-    """The decision the ledger records for ``surface``, else the plan's debt table."""
+def _ledger_drop_decision(surface: str, ledger: dict[str, dict[str, Any]]) -> str | None:
+    """The decision the ledger row for ``surface`` records as dropping it, if it records one."""
     status = str(ledger.get(surface, {}).get("status", ""))
     if status.startswith(LEDGER_DROPPED):
         return status.removeprefix(LEDGER_DROPPED)
-    return plan.get(surface)
+    return None
 
 
-def _drop_problems(
-    case: dict[str, Any], ledger: dict[str, dict[str, Any]], plan: dict[str, str]
-) -> list[str]:
+def _drop_problems(case: dict[str, Any], ledger: dict[str, dict[str, Any]]) -> list[str]:
     surface = str(case.get("surface"))
     decision = str(case.get("decision"))
-    recorded = _recorded_decision(surface, ledger, plan)
+    pinned = DROP_DECISIONS.get(surface)
+    in_ledger = _ledger_drop_decision(surface, ledger)
     checks = {
         "surface is not an exact ledger key": surface in ledger,
         f"decision {decision!r} is not a #N reference": _DECISION.fullmatch(decision) is not None,
-        "neither the ledger nor the sessions plan records its drop decision": recorded is not None,
-        f"decision {decision!r} differs from the recorded {recorded!r}": (
-            recorded is None or decision == recorded
+        f"decision {decision!r} differs from the pinned {pinned!r}": decision == pinned,
+        f"the ledger's drop decision {in_ledger!r} differs from the pinned {pinned!r}": (
+            in_ledger is None or in_ledger == pinned
         ),
         "carries a native expectation": "native" not in case,
         "records no Python answer": bool(case.get("expect")),
@@ -606,12 +650,11 @@ def test_drop_cases_name_their_dropped_surface_and_no_native_expectation() -> No
     cases = _required_cases()
     drops = [case for case in cases.values() if case.get("kind") == "drop"]
     surfaces = sorted(str(case.get("surface")) for case in drops)
-    assert surfaces == sorted(DROPPED_SURFACES), (
+    assert surfaces == sorted(DROP_DECISIONS), (
         f"the drop cases cover {surfaces}, not the dropped surfaces"
     )
     ledger = _ledger()
-    plan = _plan_drop_decisions()
-    wrong = [problem for case in drops for problem in _drop_problems(case, ledger, plan)]
+    wrong = [problem for case in drops for problem in _drop_problems(case, ledger)]
     assert not wrong, f"drop cases off their contract: {wrong}"
 
 

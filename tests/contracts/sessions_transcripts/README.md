@@ -15,6 +15,8 @@ the live message processor. Nothing here reaches a daemon, a terminal or a provi
   `tests/sessions/fixtures/agy/print_tool_calls_terminal.jsonl`). The Droid parser reads the
   `<stem>.settings.json` beside its transcript, so `droid-golden-path.settings.json` sits next
   to the Droid fixture; it is not a manifest fixture and carries no pinned hash.
+- `synthetic/claude-minimal.jsonl` is the two-line Claude transcript the corpus contract tests
+  pin as the one fixture of the small corpora they write; it is not a manifest fixture.
 - `cases/*.json` each hold `{"cases": [...]}`. A case carries `id`, `kind` (one of the manifest's
   case kinds), `provenance` and the inputs its kind reads, plus the recorded `expect` block.
 
@@ -96,16 +98,16 @@ Kinds the recorder replays:
   gzip archive and `iter_gzip_block_raw_lines` from each block against a full scan) and
   `gzip_stale` (`load_gzip_block_index` refusals and `ensure_gzip_block_index` rewrites).
 - `window` (by `operation`): `tail` and `head` page a provider fixture through `render_window`
-  by `limit`, advancing by `returned_count`, and compare the pages with `render_transcript`;
-  `incremental` feeds `render_incremental` in each of `batch_sizes`; `reader_limit` reads
-  `TranscriptReader.get_rendered_messages` per query (the limit clamp, offsets, an unknown and
-  a remote-owned session); `gzip` windows a blocked gzip archive directly and through the
-  reader's archive fallback; `budget` (the above-rendered-size-limit edge case) windows a
-  transcript larger than the case's required `max_span`, recording the degraded window and the
-  shrinking head and tail pages; a `windows` query may carry its own `max_span`, which replaces
-  the case's for that query only (the size-limit case widens one query past the text size).
-  `tail` and `head` page at the production window span. Groups are recorded by their wire
-  form, `to_dict()`.
+  at the production window span by `limit`, advancing by `returned_count`, and compare the
+  pages with `render_transcript`; `incremental` feeds `render_incremental` in each of
+  `batch_sizes`; `reader_limit` reads `TranscriptReader.get_rendered_messages` per query (the
+  limit clamp, offsets, an unknown and a remote-owned session); `gzip` windows a blocked gzip
+  archive directly and through the reader's archive fallback; `budget` (the
+  above-rendered-size-limit edge case) windows a transcript larger than the case's required
+  `max_span`, recording the degraded windows and the shrinking head and tail pages, which page
+  at the case's `max_span`; a `windows` query may carry its own `max_span`, which replaces the
+  case's for that query only (the size-limit case widens one query past the text size).
+  Groups are recorded by their wire form, `to_dict()`.
 - `search`: `search_rendered_messages` per query over the full render.
 - `status`: `TranscriptReader.get_transcript_status` per queried session id.
 - `cursor` (by `operation`): `tail`, `fresh_records`, `queued_prompt`, `interrupt_observer`

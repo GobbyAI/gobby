@@ -18,22 +18,25 @@ after every row exists, so a seeded parent cycle is possible. In ``terminal_cont
 host's largest pid; the seed refuses any other value, so no row can name a real process.
 
 A case's ``processes`` (``pid`` and ``create_time``) are the live synthetic processes the
-recorded-process probe sees while the case runs (``synthetic_process_table``): a row whose
-``parent_create_time`` differs from its process's ``create_time`` is a live pid with a
-mismatching identity. Any other pid answers as no such process, and no real process is ever
-inspected.
+recorded-process and foreground-ownership probes see while the case runs
+(``synthetic_process_table``): a row whose ``parent_create_time`` differs from its process's
+``create_time`` is a live pid with a mismatching identity, and a declared process holds its
+own terminal's foreground. Any other pid answers as no such process, and no real process is
+ever inspected.
 """
 
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
+import sys
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -134,7 +137,7 @@ def synthetic_pid(value: object) -> int:
     return value
 
 
-@dataclass(frozen=True)
+@dataclass
 class _SyntheticProcess:
     pid: int
     started: float
@@ -142,14 +145,42 @@ class _SyntheticProcess:
     def create_time(self) -> float:
         return self.started
 
+    def parents(self) -> list[Any]:
+        return []
+
+
+# The modules that bind the foreground-ownership probes by name, imported before the probes are
+# replaced so that no module first binds a replacement that outlives the case.
+_PROBE_BINDERS = (
+    "gobby.sessions.liveness_monitor",
+    "gobby.sessions.terminal_binding",
+    "gobby.mcp_proxy.tools.sessions._terminal_handoff_delivery",
+)
+
+
+def _bindings(original: object) -> list[tuple[ModuleType, str]]:
+    """Every loaded ``gobby`` module attribute bound to ``original``."""
+    return [
+        (module, name)
+        for module_name, module in list(sys.modules.items())
+        if module_name.startswith("gobby") and isinstance(module, ModuleType)
+        for name, value in list(vars(module).items())
+        if value is original
+    ]
+
 
 @contextlib.contextmanager
 def synthetic_process_table(case: Mapping[str, Any]) -> Iterator[None]:
-    """Answer the recorded-process probe from the case's ``processes`` only.
+    """Answer the recorded-process and foreground-ownership probes from ``processes`` only.
 
-    The probe's ``psutil`` name is replaced by a view whose ``Process`` serves each declared
-    synthetic process and raises ``NoSuchProcess`` for every other pid, so a replay never
-    inspects a real process.
+    The recorded-process probe's ``psutil`` name is replaced by a view whose ``Process`` serves
+    each declared synthetic process and raises ``NoSuchProcess`` for every other pid. The
+    foreground-ownership probe and the seat-left check bind ``psutil.Process``, ``os.getpgid``
+    and the ``ps`` foreground-group query as defaults, and callers pass them explicitly, so
+    each is replaced in every loaded module that binds it by one that ignores the factories it
+    is given. There a declared process is the foreground group of its own terminal (its group
+    is its pid), and every other pid is no such process, so a replay never inspects a real
+    process or runs ``ps``.
     """
     table = {
         synthetic_pid(entry["pid"]): float(entry["create_time"])
@@ -161,13 +192,43 @@ def synthetic_process_table(case: Mapping[str, Any]) -> Iterator[None]:
             raise psutil.NoSuchProcess(pid)
         return _SyntheticProcess(pid, table[pid])
 
+    def process_group(pid: int) -> int:
+        if pid not in table:
+            raise ProcessLookupError(pid)
+        return pid
+
+    probe = terminal_ownership.inspect_foreground_ownership
+    seat_left = terminal_ownership.recorded_seat_left
+
+    def synthetic_inspect(
+        session: object, **_factories: object
+    ) -> terminal_ownership.ForegroundOwnershipInspection:
+        return probe(
+            session,
+            process_factory=process,
+            process_group_factory=process_group,
+            foreground_group_factory=process_group,
+        )
+
+    def synthetic_seat_left(session: object, **_inspect: object) -> bool:
+        return seat_left(session, inspect=synthetic_inspect)
+
     view = SimpleNamespace(
         Process=process,
         NoSuchProcess=psutil.NoSuchProcess,
         ZombieProcess=psutil.ZombieProcess,
         AccessDenied=psutil.AccessDenied,
     )
-    with mock.patch.object(terminal_ownership, "psutil", view):
+    for binder in _PROBE_BINDERS:
+        importlib.import_module(binder)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(terminal_ownership, "psutil", view))
+        for original, replacement in (
+            (probe, synthetic_inspect),
+            (seat_left, synthetic_seat_left),
+        ):
+            for module, name in _bindings(original):
+                stack.enter_context(mock.patch.object(module, name, replacement))
         yield
 
 

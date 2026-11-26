@@ -38,9 +38,11 @@ shared helpers in `sessions_lifecycle_support.py`, and the replays in
 A seeded `terminal_context.parent_pid` is a synthetic pid above any host's largest pid
 (4,194,304); the seed refuses any other value, so no row names the test runner or another
 real process. A case's `processes` (`pid`, `create_time`) are the live synthetic processes the
-recorded-process probe answers for while the case runs; every other pid answers as no such
-process. A row whose `parent_create_time` differs from its process's `create_time` is a live
-pid with a mismatching identity.
+recorded-process and foreground-ownership probes answer for while the case runs; every other
+pid answers as no such process. A row whose `parent_create_time` differs from its process's
+`create_time` is a live pid with a mismatching identity. On the foreground-ownership probe
+(the seat-left check and terminal binding), a declared process is the foreground group of its
+own terminal, so a row whose identity matches a declared process owns its seat.
 
 `expect` is written by the recorder, never by hand: `GOBBY_CORPUS_RECORD=1` fills every case's
 `expect` block from a fresh replay; a default run leaves the case files unchanged. To
