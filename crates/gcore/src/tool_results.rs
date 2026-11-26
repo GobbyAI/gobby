@@ -2,3 +2,4 @@
 //! `gobby.mcp_proxy.services.result_offload`, shared by the gateway's completion step.
 
 pub mod config;
+pub mod envelope;

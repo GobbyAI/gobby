@@ -41,3 +41,6 @@ mod tool_error_text_vectors;
 
 #[path = "tool_results_config.rs"]
 mod tool_results_config;
+
+#[path = "tool_results_offload.rs"]
+mod tool_results_offload;
