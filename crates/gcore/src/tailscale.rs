@@ -6,11 +6,12 @@
 //! `tailscale`. The child inherits this process's environment, as Python's
 //! call passes no `env=`. On Unix every descriptor beyond stdio is marked
 //! close-on-exec in the child, as Python's default `close_fds=True` closes
-//! them. Where `close_range` serves, that covers every descriptor. Elsewhere
-//! the descriptors are listed from /dev/fd before fork, so one another thread
-//! opens without close-on-exec between that listing and the fork can still
-//! reach the child; std opens every descriptor close-on-exec, so only a raw
-//! open can. Every failure answers none and
+//! them. Where `close_range` serves, one call in the child marks every
+//! descriptor. Elsewhere, or when the child's call fails, the child marks the
+//! descriptors listed from /dev/fd before fork. A descriptor that another
+//! thread opens without close-on-exec after that listing and before the fork
+//! is not in the list, so it can reach the child; std opens every descriptor
+//! close-on-exec, so only a raw open leaves one. Every failure answers none and
 //! logs one warning, as `_admitted_mcp_hosts` in src/gobby/servers/app_factory.py
 //! does; no failure panics.
 
@@ -169,140 +170,8 @@ fn drain(
     Ok(receiver)
 }
 
-/// Leaves the child only stdio: every other descriptor closes at its exec.
 #[cfg(unix)]
-mod stdio_only {
-    use std::io;
-    use std::os::unix::process::CommandExt;
-    use std::process::Command;
-
-    pub(super) fn apply(command: &mut Command) -> io::Result<()> {
-        let seal = Seal::choose()?;
-        // SAFETY: the closure runs only in the fork child before exec. It reads
-        // captured state, allocates nothing, and calls only async-signal-safe
-        // descriptor operations.
-        unsafe {
-            command.pre_exec(move || seal.run());
-        }
-        Ok(())
-    }
-
-    /// How the fork child marks its descriptors, chosen before fork.
-    enum Seal {
-        /// One `close_range` call over 3 and up, which this process has just
-        /// made successfully on a descriptor of its own. Should the child's call
-        /// still fail, the spawn fails, so no descriptor is left unmarked.
-        #[cfg(target_os = "linux")]
-        Range,
-        /// The descriptors listed from /dev/fd, each marked in turn.
-        Listed(Vec<i32>),
-    }
-
-    impl Seal {
-        /// `close_range` when this process can make the call, which needs no
-        /// listing. On any error of that call, or where it does not exist, the
-        /// listing.
-        fn choose() -> io::Result<Self> {
-            #[cfg(target_os = "linux")]
-            {
-                if close_range_serves() {
-                    return Ok(Self::Range);
-                }
-            }
-            Ok(Self::Listed(open_descriptors()?))
-        }
-
-        fn run(&self) -> io::Result<()> {
-            match self {
-                #[cfg(target_os = "linux")]
-                Self::Range => close_range_cloexec(3, u32::MAX),
-                Self::Listed(open) => mark_listed(open),
-            }
-        }
-    }
-
-    /// Marks `first..=last` close-on-exec with one `close_range` call.
-    #[cfg(target_os = "linux")]
-    fn close_range_cloexec(first: u32, last: u32) -> io::Result<()> {
-        // SAFETY: this syscall changes only descriptor flags in the range given.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                first,
-                last,
-                libc::CLOSE_RANGE_CLOEXEC,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    /// Whether `close_range` with close-on-exec succeeds here. The probe runs on
-    /// a descriptor std opened close-on-exec, so success changes nothing; a
-    /// kernel without the call or the flag, or a filter that refuses it, answers
-    /// false.
-    #[cfg(target_os = "linux")]
-    fn close_range_serves() -> bool {
-        use std::os::fd::AsRawFd;
-
-        let Ok(probe) = std::fs::File::open("/dev/null") else {
-            return false;
-        };
-        let Ok(fd) = u32::try_from(probe.as_raw_fd()) else {
-            return false;
-        };
-        close_range_cloexec(fd, fd).is_ok()
-    }
-
-    /// This process's open descriptors from 3 up, listed before fork because a
-    /// directory read allocates. Walking only these, not every number below the
-    /// descriptor limit, keeps the spawn fast under a limit of a million or more.
-    /// A descriptor another thread opens without close-on-exec between this
-    /// listing and the fork is not in the list.
-    fn open_descriptors() -> io::Result<Vec<i32>> {
-        let mut open = Vec::new();
-        for entry in std::fs::read_dir("/dev/fd")? {
-            if let Some(fd) = entry?
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<i32>().ok())
-                .filter(|fd| *fd > 2)
-            {
-                open.push(fd);
-            }
-        }
-        Ok(open)
-    }
-
-    /// Marks each listed descriptor close-on-exec. Marking, not closing, keeps
-    /// std's exec-status pipe open until exec reports its outcome.
-    fn mark_listed(open: &[i32]) -> io::Result<()> {
-        for &fd in open {
-            // SAFETY: fcntl is async-signal-safe and checks each integer descriptor.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if flags < 0 {
-                let error = io::Error::last_os_error();
-                // The listing's own directory descriptor is closed by now.
-                if error.raw_os_error() == Some(libc::EBADF) {
-                    continue;
-                }
-                return Err(error);
-            }
-            if flags & libc::FD_CLOEXEC != 0 {
-                continue;
-            }
-            // SAFETY: the descriptor is open in this fork child; its flags are kept
-            // and close-on-exec is added.
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-}
+mod stdio_only;
 
 /// Waits for the child until `deadline`, killing it once the deadline passes.
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String> {

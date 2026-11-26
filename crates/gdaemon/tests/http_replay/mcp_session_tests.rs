@@ -36,7 +36,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use super::corpus::{Case, Kind};
-use super::differential::{DifferentialError, Extras, Verdict, run_differential, run_leg};
+use super::differential::{
+    DifferentialError, Extras, Verdict, run_differential, run_leg, spawn_listener_target,
+};
 use super::{
     DriverError, Replay, Transports, classify, expanded, mcp_session, no_waivers, observe,
     open_window, v3_case,
@@ -621,6 +623,27 @@ async fn a_proxy_leg_admits_every_message_as_the_resolved_api_key() {
             vec![replay_identity(); 3]
         ),
         "a differential leg sends the bearer key and is admitted as its resolved identity"
+    );
+}
+
+#[tokio::test]
+async fn a_serve_error_in_the_session_stub_fails_the_observation() {
+    let (_, case) = v3_case(HTTP_CASE);
+    let home = tempfile::tempdir().expect("home");
+    let observed =
+        mcp_session::observe_through_stub(&case, home.path(), &open_window(), None, |_| async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the failing stub");
+            spawn_listener_target(listener, |stream| async move {
+                drop(stream);
+                Err(std::io::Error::other("injected stub serve error"))
+            })
+        })
+        .await;
+    assert!(
+        matches!(&observed, Err(DriverError::Io(error)) if error.to_string() == "injected stub serve error"),
+        "the stub's serve error fails the observation: {observed:?}"
     );
 }
 

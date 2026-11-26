@@ -373,6 +373,22 @@ pub(super) async fn mcp_session_observe(
     window: &Window,
     backend: Option<SocketAddr>,
 ) -> Result<Observation, DriverError> {
+    observe_through_stub(case, home, window, backend, session_stub).await
+}
+
+/// [`mcp_session_observe`] with the self-replay target started by `stub` from the call answer it
+/// is to give, so a test can start a target whose accept or serve fails.
+pub(super) async fn observe_through_stub<F, Fut>(
+    case: &Case,
+    home: &Path,
+    window: &Window,
+    backend: Option<SocketAddr>,
+    stub: F,
+) -> Result<Observation, DriverError>
+where
+    F: FnOnce(Value) -> Fut,
+    Fut: Future<Output = RecordedTarget>,
+{
     let invocation = case
         .invocation
         .as_ref()
@@ -383,7 +399,7 @@ pub(super) async fn mcp_session_observe(
     let (target, stub) = if let Some(backend) = backend {
         (backend, None)
     } else if case.backend == "up" {
-        let stub = session_stub(expanded(recording, window)).await;
+        let stub = stub(expanded(recording, window)).await;
         (stub.addr, Some(stub))
     } else {
         (crate::common::refused_addr().await, None)
