@@ -10,8 +10,8 @@ holds, with the loop's own callees, catch sets and log lines:
   ``ok: false`` with the cache kept, and the next attempt fetches again a day later.
 - provider capability refresh (``CapabilityRefreshCoordinator.run``): one ``refresh_all``.
 - MCP OAuth keepalive (``oauth_keepalive_loop``): one pass over the runner's MCP manager
-  and its server registry, its failure caught. In a worker the create-time keepalive task is not scheduled, so this step is
-  the only keepalive.
+  and its server registry, its failure caught. In a worker the create-time keepalive task is
+  not scheduled, so this step is the only keepalive.
 - code-index maintenance (``code_index_maintenance_loop``): one pass with the attempt's
   code-index config, its failure caught; the missing-root observations carry across attempts.
 
