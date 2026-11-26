@@ -18,9 +18,9 @@
 //!   is a present error, look-alikes inside string literals stay intact, bracket-leading
 //!   text `serde_json` refuses for its nesting depth fails a raw result closed, and an
 //!   event's output field holding such text takes Python's answer up to 10,000 levels and
-//!   fails closed past them, where Python may still answer; the depths around
-//!   `serde_json`'s limit are pinned on both paths, and the event edge at 10,000 and
-//!   10,001 levels;
+//!   fails closed past them, where Python may still answer, as raw result text past
+//!   them does whatever integer it holds; the depths around `serde_json`'s limit are
+//!   pinned on both paths, and so is the edge at 10,000 and 10,001 levels;
 //! - the beyond-`f64` integer tests: integer text beyond `f64` in JSON text reads as
 //!   Python's big int on both paths, in any value position;
 //! - [`SPELLING_CASES`]: Python's answers where its reading of a number or its `str()`
@@ -863,46 +863,106 @@ fn integer_after_nesting(success: bool, arrays: usize, integer: &str) -> String 
     )
 }
 
-/// Text nested past 10,000 levels, counting the outer object, that holds integer text of
-/// more than 4,300 digits after its deepest nesting. Python parses the nesting at 10,001
-/// levels and at 60,000 arrays, then its `int()` refuses the integer, so `json.loads`
-/// refuses the text and a raw result reads it as plain text with its default success,
-/// whatever the flag beside the arrays. An event's output field holding the same text
-/// fails closed as `event.unparsed_container`, with no trust written, because the port
-/// reads no event output text past 10,000 levels; Python reads it as plain text and the
-/// event has no signal.
+/// `{"success": <flag>, "n": <integer text>, "x": <arrays nested arrays>}` as JSON text,
+/// so the integer comes before any nesting.
+fn integer_before_nesting(success: bool, arrays: usize, integer: &str) -> String {
+    format!(
+        r#"{{"success": {success}, "n": {integer}, "x": {}{}}}"#,
+        "[".repeat(arrays),
+        "]".repeat(arrays)
+    )
+}
+
+/// One deep-text cell: its name, the text, the raw result's outcome wanted in replay
+/// form, and the outcome wanted for an event whose output field holds the text, when the
+/// cell pins the event path too.
+type DeepTextCell = (String, String, Value, Option<Value>);
+
+/// Text nested 10,000 levels deep or less, counting the outer object, keeps its answer
+/// on both paths: integer text of more than 4,300 digits, which Python's `int()` refuses,
+/// makes it plain text, so a raw result keeps its default success and the event has no
+/// signal, whether the integer comes before or after the nesting; without such an integer
+/// a raw result fails closed as `raw_result.unparsed_container`, as `serde_json` refuses
+/// the nesting. From 10,001 levels the text fails closed on both paths, as
+/// `raw_result.unparsed_container` and `event.unparsed_container` with no trust written,
+/// whatever the flag beside the arrays and whatever integer the text holds, before or
+/// after the nesting. Python parses such text up to its stack limit, which moves with
+/// the calling thread and the host, and reads it as plain text where its `int()` refuses
+/// the integer, so past 10,000 levels the port fails closed where Python answers.
 #[test]
-fn raw_text_past_ten_thousand_levels_holding_an_integer_python_refuses_reads_as_plain_text() {
+fn raw_text_past_ten_thousand_levels_fails_closed_like_event_text_whatever_integer_it_holds() {
     let default_success = json!({"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"});
+    let no_signal = json!({"status": "unknown", "exit_code": null, "provenance": null});
     let event_unparsed =
         json!({"status": "failed", "exit_code": null, "provenance": "event.unparsed_container"});
     let digits = big_integer("", 4_301);
-    let cells = [
-        ("10,001 levels beside success false", false, 10_000),
-        ("10,001 levels beside success true", true, 10_000),
-        ("60,000 arrays beside success false", false, 60_000),
-        ("60,000 arrays beside success true", true, 60_000),
-    ];
-    let mut mismatches = Vec::new();
-    for (name, success, arrays) in cells {
-        let text = integer_after_nesting(success, arrays, &digits);
-        let raw = replay_form(&classify_raw_tool_result(&Value::String(text.clone())));
-        if raw != default_success {
-            mismatches.push(format!("raw {name}: got {}", short(&raw)));
+    let mut cells: Vec<DeepTextCell> = Vec::new();
+    for (depth, arrays) in [
+        ("10,000 levels", 9_999),
+        ("10,001 levels", 10_000),
+        ("60,000 arrays", 60_000),
+        ("100,000 arrays", 100_000),
+    ] {
+        let (raw_want, event_want) = if arrays < 10_000 {
+            (default_success.clone(), no_signal.clone())
+        } else {
+            (unparsed_container(), event_unparsed.clone())
+        };
+        for success in [false, true] {
+            cells.push((
+                format!("{depth} then the integer, beside success {success}"),
+                integer_after_nesting(success, arrays, &digits),
+                raw_want.clone(),
+                Some(event_want.clone()),
+            ));
+            cells.push((
+                format!("the integer then {depth}, beside success {success}"),
+                integer_before_nesting(success, arrays, &digits),
+                raw_want.clone(),
+                Some(event_want.clone()),
+            ));
         }
+    }
+    for (depth, arrays) in [("10,000 levels", 9_999), ("10,001 levels", 10_000)] {
+        for success in [false, true] {
+            cells.push((
+                format!("{depth} with no integer, beside success {success}"),
+                nested_beside_success(success, arrays),
+                unparsed_container(),
+                None,
+            ));
+        }
+    }
+    let mut mismatches = Vec::new();
+    for (name, text, raw_want, event_want) in &cells {
+        let raw = replay_form(&classify_raw_tool_result(&Value::String(text.clone())));
+        if raw != *raw_want {
+            mismatches.push(format!(
+                "raw {name}: got {} want {}",
+                short(&raw),
+                short(raw_want)
+            ));
+        }
+        let Some(event_want) = event_want else {
+            continue;
+        };
         let data = json!({"tool_name": "Bash", "tool_output": text});
         let normalized = normalize_tool_outcome(object(&data), None, None);
         let event = replay_form(&normalized.outcome);
         let trust = normalized.writes.provider_contract_trust;
-        if event != event_unparsed || trust {
-            mismatches.push(format!("event {name}: got {} trust {trust}", short(&event)));
+        if event != *event_want || trust {
+            mismatches.push(format!(
+                "event {name}: got {} trust {trust} want {}",
+                short(&event),
+                short(event_want)
+            ));
         }
     }
+    let checks = cells.len() + cells.iter().filter(|cell| cell.3.is_some()).count();
     assert!(
         mismatches.is_empty(),
-        "{} of {} cases differ:\n{}",
+        "{} of {checks} deep text checks differ:\n{}",
         mismatches.len(),
-        cells.len() * 2,
         mismatches.join("\n")
     );
 }
