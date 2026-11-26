@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from fastapi.encoders import jsonable_encoder
+
 from gobby.mcp_proxy.manager import MCPClientManager
 from gobby.utils.json_helpers import json_dumps
 
@@ -73,7 +75,10 @@ class HandlerMixin:
                 "server_name": mcp_name,
                 "tool_name": tool_name,
             }
-        return await self.mcp_manager.call_tool(server_id, tool_name=tool_name, arguments=args)
+        result = await self.mcp_manager.call_tool(server_id, tool_name=tool_name, arguments=args)
+        # The same encoder FastAPI applies to POST /api/mcp/tools/call, so an MCP
+        # CallToolResult reaches the frame in the REST route's JSON form.
+        return jsonable_encoder(result)
 
     async def _handle_tool_call(self, websocket: Any, data: dict[str, Any]) -> None:
         """
