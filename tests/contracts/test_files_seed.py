@@ -232,3 +232,48 @@ def test_a_refused_symlink_step_writes_nothing_and_a_plain_directory_step_still_
             ["lin", "linked", "linked/sub", "linked/sub/file.txt"],
         ),
     }, f"the refused steps left (files home, link target) and the plain step wrote {found}"
+
+
+def _link_spelling_steps() -> dict[str, tuple[dict[str, Any], str]]:
+    """Steps that reach through their own symlink entry by another spelling, with the path the
+    refusal names: a case variant of the link's path, and an entry at the link's own path."""
+    link = {"path": "link", "symlink": "../../elsewhere"}
+    variant = {"path": "Link", "symlink": "../../elsewhere"}
+    return {
+        "case_variant_first": (
+            {"root": "files_home", "entries": [variant, {"path": UNDER_LINK, "text": "x"}]},
+            UNDER_LINK,
+        ),
+        "case_variant_after": (
+            {"root": "files_home", "entries": [{"path": UNDER_LINK, "text": "x"}, variant]},
+            UNDER_LINK,
+        ),
+        "same_path_first": (
+            {"root": "files_home", "entries": [link, {"path": "link", "text": "x"}]},
+            "link",
+        ),
+        "same_path_after": (
+            {"root": "files_home", "entries": [{"path": "link", "text": "x"}, link]},
+            "link",
+        ),
+    }
+
+
+def test_a_step_reaching_its_own_symlink_by_another_spelling_is_refused_and_writes_nothing(
+    tmp_path: Path,
+) -> None:
+    found: dict[str, tuple[str | None, bool, bool, list[str], list[str]]] = {}
+    for label, (step, named) in _link_spelling_steps().items():
+        outcome, files, elsewhere = _apply_under_link(tmp_path / label, step)
+        found[label] = (
+            None if outcome is None else outcome[0],
+            outcome is not None and CASE in outcome[1],
+            outcome is not None and repr(named) in outcome[1],
+            files,
+            elsewhere,
+        )
+    expected = ("FilesSeedError", True, True, [], [])
+    assert found == dict.fromkeys(found, expected), (
+        "a step reaching its own symlink by a case variant or at the link's own path is refused "
+        f"as (error, names the case, names the path, files home, link target) {found}"
+    )
