@@ -14,16 +14,17 @@
 //! the rewrites made before `serde_json` parses it). A float literal of magnitude at least
 //! 2^63 or beyond `f64` becomes a string of Python's repr of it, so it is no exit code, as
 //! Python's float is, and a canonical provenance keeps Python's `str()` spelling of it.
+//! Integer text beyond `f64`, which Python reads as a big int, is read in any value
+//! position as an integer beyond `i64`, so it stays a present integer.
 //!
 //! A truthy scalar canonical provenance is spelled as Python's `str()` spells it: a
 //! string as is, an integer in decimal (integer text in JSON text keeps its own digits,
 //! also beyond `u64` or below `i64`), `true` as `True`, and a float in Python's repr.
 //!
 //! Native answers where Python's differ:
-//! - bracket-leading text that `serde_json` refuses for its nesting depth, or that holds
-//!   integer text beyond `f64`, both of which Python parses (or, very deep, raises
-//!   `RecursionError` on), fails a raw result closed as `raw_result.unparsed_container`
-//!   unless an explicit top-level success flag decides it;
+//! - bracket-leading text that `serde_json` refuses for its nesting depth, which Python
+//!   parses (or, very deep, raises `RecursionError` on), fails a raw result closed as
+//!   `raw_result.unparsed_container` unless an explicit top-level success flag decides it;
 //! - an event's own output field holding such text is read as Python reads it, past
 //!   `serde_json`'s depth limit up to the depth at which Python's parser was measured to
 //!   run out of an 8 MB stack; from there the event fails as `event.unparsed_container`,

@@ -39,12 +39,11 @@ pub(super) enum ContainerText {
 /// Whose rules refused text follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reading {
-    /// A raw result's text: text `serde_json` refuses for its nesting depth, and integer
-    /// text beyond `f64`, both of which Python parses, are refused.
+    /// A raw result's text: text `serde_json` refuses for its nesting depth, which Python
+    /// parses, is refused.
     Raw,
     /// An event's output text: text `serde_json` refuses only for its nesting depth is
-    /// read past that limit, as Python reads it, up to [`EVENT_DEPTH_CEILING`], and integer
-    /// text beyond `f64` is read as the rewrite spells it.
+    /// read past that limit, as Python reads it, up to [`EVENT_DEPTH_CEILING`].
     Event,
 }
 
@@ -82,7 +81,6 @@ pub(super) fn parse_json_container(value: &Value, reading: Reading) -> Container
         return ContainerText::Plain;
     }
     match serde_json::from_str::<Value>(&spelled.text) {
-        Ok(_) if reading == Reading::Raw && spelled.beyond_f64_integer => ContainerText::Refused,
         Ok(parsed) => container(parsed),
         Err(error) => {
             let reason = error.to_string();
@@ -256,35 +254,28 @@ fn json_number(token: &[u8]) -> Option<NumberToken> {
     (at == token.len()).then_some(kind)
 }
 
-/// How a number token in value position is rewritten.
-enum NumberSpelling {
-    /// A JSON string: Python's repr of a float literal of magnitude at least 2^63
-    /// (infinity beyond `f64`), or the digits of integer text beyond `u64` or below `i64`
-    /// held by a `provenance` key.
-    Quoted(String),
-    /// Other integer text beyond `f64`, spelled as an integer `serde_json` reads.
-    BeyondF64Integer(String),
-}
-
-/// The rewrite of a number token in value position, if any.
-fn number_spelling(token: &str, key: impl FnOnce() -> Option<String>) -> Option<NumberSpelling> {
+/// The rewrite of a number token in value position, if any: a JSON string of Python's
+/// repr of a float literal of magnitude at least 2^63 (infinity beyond `f64`), a JSON
+/// string of the digits of integer text beyond `u64` or below `i64` held by a
+/// `provenance` key, or, for other integer text beyond `f64`, an integer of the same sign
+/// that `serde_json` reads.
+fn number_spelling(token: &str, key: impl FnOnce() -> Option<String>) -> Option<String> {
     match json_number(token.as_bytes())? {
         NumberToken::Float => {
             let float: f64 = token.parse().ok()?;
-            (float.abs() >= I64_MAGNITUDE)
-                .then(|| NumberSpelling::Quoted(format!("\"{}\"", python_float_repr(float))))
+            (float.abs() >= I64_MAGNITUDE).then(|| format!("\"{}\"", python_float_repr(float)))
         }
         NumberToken::Integer => {
             if token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok() {
                 return None;
             }
             if key().as_deref() == Some("provenance") {
-                return Some(NumberSpelling::Quoted(format!("\"{token}\"")));
+                return Some(format!("\"{token}\""));
             }
             let beyond_f64 = token.parse::<f64>().is_ok_and(f64::is_infinite);
             beyond_f64.then(|| {
                 let sign = if token.starts_with('-') { "-" } else { "" };
-                NumberSpelling::BeyondF64Integer(format!("{sign}1{}", "0".repeat(BEYOND_F64_ZEROS)))
+                format!("{sign}1{}", "0".repeat(BEYOND_F64_ZEROS))
             })
         }
     }
@@ -306,8 +297,6 @@ fn key_name(text: &str, span: Option<(usize, usize)>) -> Option<String> {
 struct Spelled<'a> {
     text: Cow<'a, str>,
     max_depth: usize,
-    /// Integer text beyond `f64` was rewritten.
-    beyond_f64_integer: bool,
     /// Integer text Python's `int()` refuses comes before nesting Python's parser runs
     /// out of stack on, so Python's `json.loads` refuses the text.
     python_refuses: bool,
@@ -333,7 +322,6 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
     // Whether each open container is an object, innermost last.
     let mut objects: Vec<bool> = Vec::new();
     let mut max_depth = 0;
-    let mut beyond_f64_integer = false;
     let mut python_refuses = false;
     // An object key belongs at the next token.
     let mut expect_key = false;
@@ -397,15 +385,10 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
                 if max_depth < EVENT_DEPTH_CEILING && python_refuses_integer(token) {
                     python_refuses = true;
                 }
-                if !expect_key {
-                    match number_spelling(token, || key_name(text, value_key)) {
-                        Some(NumberSpelling::Quoted(spelling)) => replace(at, end, &spelling),
-                        Some(NumberSpelling::BeyondF64Integer(spelling)) => {
-                            replace(at, end, &spelling);
-                            beyond_f64_integer = true;
-                        }
-                        None => {}
-                    }
+                if !expect_key
+                    && let Some(spelling) = number_spelling(token, || key_name(text, value_key))
+                {
+                    replace(at, end, &spelling);
                 }
                 value_key = None;
                 at = end;
@@ -449,7 +432,6 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
     Spelled {
         text,
         max_depth,
-        beyond_f64_integer,
         python_refuses,
     }
 }

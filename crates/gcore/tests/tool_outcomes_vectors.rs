@@ -757,15 +757,12 @@ fn raw_text_holding_an_integer_python_refuses_keeps_the_default_success() {
 /// in its provenance (Python's is `tool_output.json.success`,
 /// `tool_output.result.json.success` or `raw_result.wrapped_failure`). An explicit
 /// top-level success flag stays authoritative beside such text, as in Python. Text that
-/// is not JSON to Python either stays a plain string, as in Python. An integer beyond
-/// `f64` (Python's big int) is refused the same way and fails closed; a float literal
-/// beyond `f64` is a `beyond_f64` spelling case. A wrapper's single block without a text
-/// type is read for its body as in Python, so its depth-refused text fails closed too,
-/// where Python answers `raw_result.wrapped_failure`.
+/// is not JSON to Python either stays a plain string, as in Python. A wrapper's single
+/// block without a text type is read for its body as in Python, so its depth-refused text
+/// fails closed too, where Python answers `raw_result.wrapped_failure`.
 #[test]
 fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
     let deep_failure = nested_beside_success(false, 130);
-    let huge_integer = format!(r#"{{"success": false, "x": 1{}}}"#, "0".repeat(400));
     let default_success = json!({"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"});
     let cases = [
         (
@@ -808,11 +805,6 @@ fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
             "130 deep under a nested field beside an explicit success flag",
             json!({"success": true, "result": deep_failure}),
             json!({"status": "succeeded", "exit_code": null, "provenance": "tool_output.success"}),
-        ),
-        (
-            "integer beyond f64 beside success false",
-            Value::String(huge_integer),
-            unparsed_container(),
         ),
     ];
     let mismatches: Vec<String> = cases
