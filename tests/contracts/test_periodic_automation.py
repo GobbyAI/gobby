@@ -1,4 +1,4 @@
-"""Corpus cases for the system automation group (plan commit 15).
+"""Corpus cases for the system automation group.
 
 One iteration of ``SystemAutomationLoop`` is the stale-claim sweep, then pipeline maintenance,
 both under the loop's tick lock, with a claim-sweep failure skipping pipeline maintenance and a
