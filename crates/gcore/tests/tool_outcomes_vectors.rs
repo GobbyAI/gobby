@@ -153,9 +153,14 @@ const PARITY_CASES: &str = r#"[
 /// A `canonical_provenance` status whose `provenance` is a mapping or a list takes
 /// `<path>.status`, where Python writes `str()` of the value ("{'a': 1}", "[1]").
 ///
+/// A `parsed_big_integer_provenance` status holds an already parsed integer beyond `u64`,
+/// which `serde_json` keeps as an `f64` with no digits left to spell, so its provenance is
+/// Python's repr of that float, where Python spells the integer's digits
+/// ("1180591620717411303424").
+///
 /// The `null_alias` group and those parsed float values differ from Python's outcome;
 /// the out-of-range integers differ only in the exit code, and the `canonical_provenance`
-/// group only in the provenance. Deep JSON needs inputs too long for this table; its test
+/// and `parsed_big_integer_provenance` groups only in the provenance. Deep JSON needs inputs too long for this table; its test
 /// builds them.
 const DEBT_CASES: &str = r#"[
 {"name": "null_camel_case_is_error_falls_through_in_a_raw_result", "fn": "classify_raw_tool_result", "args": [{"isError": null, "is_error": true, "content": [{"type": "text", "text": "x"}]}], "kwargs": {}, "group": "null_alias", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.is_error"}},
@@ -179,6 +184,7 @@ const DEBT_CASES: &str = r#"[
 {"name": "exit_code_text_below_i64_min_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"exit_code\": -9223372036854775809}"], "kwargs": {}, "group": "exit_code_text_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.exit_code"}},
 {"name": "exit_code_text_beyond_u64_fails_without_an_exit_code", "fn": "classify_raw_tool_result", "args": ["{\"exit_code\": 1180591620717411303424}"], "kwargs": {}, "group": "exit_code_text_range", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.json.exit_code"}},
 {"name": "canonical_status_with_a_mapping_provenance_takes_the_path", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": {"a": 1}}], "kwargs": {}, "group": "canonical_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}},
+{"name": "parsed_integer_provenance_beyond_u64_is_spelled_as_its_float", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": 1180591620717411303424}], "kwargs": {}, "group": "parsed_big_integer_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "1.1805916207174113e+21"}},
 {"name": "canonical_status_with_a_list_provenance_takes_the_path", "fn": "classify_raw_tool_result", "args": [{"status": "failed", "provenance": [1]}], "kwargs": {}, "group": "canonical_provenance", "expect": {"status": "failed", "exit_code": null, "provenance": "tool_output.status"}}
 ]"#;
 
@@ -504,6 +510,242 @@ fn deep_container_text_in_an_event_output_field_fails() {
     );
 }
 
+/// A value's JSON text cut to 160 characters, so a mismatch names a long provenance
+/// without printing all of it.
+fn short(value: &Value) -> String {
+    value.to_string().chars().take(160).collect()
+}
+
+/// `1` and `digits - 1` zeros, after `sign`.
+fn big_integer(sign: &str, digits: usize) -> String {
+    format!("{sign}1{}", "0".repeat(digits - 1))
+}
+
+/// An event's output field holding container text Python parses, deep past `serde_json`'s
+/// limit or holding integer text beyond `f64`, is read as Python reads it: the event's
+/// own signals and an explicit provider flag decide as in Python, and the explicit flag
+/// writes its `provider_contract` trust. Python raises `RecursionError` on 100,000-deep
+/// text whatever the flag says, so that text still fails closed as
+/// `event.unparsed_container` with no trust written. Integer text of more than 4,300
+/// digits is refused by Python's `int()`, so the text is not JSON and the event has no
+/// signal; a float literal that long is read as a float. An integer exit code beyond
+/// `f64` fails without its exit code, as an integer exit code beyond `i64` does.
+#[test]
+fn event_output_text_python_parses_is_read_as_python_reads_it() {
+    let event = |text: String| json!({"tool_name": "Bash", "tool_output": text});
+    let outcome = |status: &str, provenance: Option<&str>| json!({"status": status, "exit_code": null, "provenance": provenance});
+    let explicit = Some("adapter.explicit_tool_outcome");
+    let json_success = Some("tool_output.json.success");
+    let unparsed = outcome("failed", Some("event.unparsed_container"));
+    let beside_false = |digits: String| format!(r#"{{"success": false, "n": {digits}}}"#);
+    let lone = |digits: String| format!(r#"{{"n": {digits}}}"#);
+    let digits_4300 = big_integer("", 4_300);
+    let cases = [
+        (
+            "9,999 deep beside success false",
+            event(nested_beside_success(false, 9_999)),
+            None,
+            outcome("failed", json_success),
+            false,
+        ),
+        (
+            "9,999 deep beside success false, explicit success",
+            event(nested_beside_success(false, 9_999)),
+            Some(true),
+            outcome("succeeded", explicit),
+            true,
+        ),
+        (
+            "60,000 deep beside success false",
+            event(nested_beside_success(false, 60_000)),
+            None,
+            outcome("failed", json_success),
+            false,
+        ),
+        (
+            "60,000 deep beside success false, explicit success",
+            event(nested_beside_success(false, 60_000)),
+            Some(true),
+            outcome("succeeded", explicit),
+            true,
+        ),
+        (
+            "60,000 deep beside success true",
+            event(nested_beside_success(true, 60_000)),
+            None,
+            outcome("succeeded", json_success),
+            false,
+        ),
+        (
+            "60,000 deep and unterminated",
+            event("[".repeat(60_000)),
+            None,
+            outcome("unknown", None),
+            false,
+        ),
+        (
+            "100,000 deep beside success false, explicit success",
+            event(nested_beside_success(false, 100_000)),
+            Some(true),
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "100,000 deep beside success true, explicit failure",
+            event(nested_beside_success(true, 100_000)),
+            Some(false),
+            unparsed,
+            false,
+        ),
+        (
+            "401-digit integer",
+            event(lone(big_integer("", 401))),
+            None,
+            outcome("unknown", None),
+            false,
+        ),
+        (
+            "401-digit integer, explicit success",
+            event(lone(big_integer("", 401))),
+            Some(true),
+            outcome("succeeded", explicit),
+            true,
+        ),
+        (
+            "401-digit integer, explicit failure",
+            event(lone(big_integer("", 401))),
+            Some(false),
+            outcome("failed", explicit),
+            true,
+        ),
+        (
+            "negative 401-digit integer",
+            event(lone(big_integer("-", 401))),
+            None,
+            outcome("unknown", None),
+            false,
+        ),
+        (
+            "401-digit exit code",
+            event(format!(r#"{{"exit_code": {}}}"#, big_integer("", 401))),
+            None,
+            outcome("failed", Some("tool_output.json.exit_code")),
+            false,
+        ),
+        (
+            "401-digit exit code in a list",
+            event(format!(r#"[{{"exit_code": {}}}]"#, big_integer("", 401))),
+            None,
+            outcome("failed", Some("tool_output.json[0].exit_code")),
+            false,
+        ),
+        (
+            "401-digit exit code, explicit success",
+            event(format!(r#"{{"exit_code": {}}}"#, big_integer("", 401))),
+            Some(true),
+            outcome("succeeded", explicit),
+            true,
+        ),
+        (
+            "4,300-digit integer beside success false",
+            event(beside_false(digits_4300.clone())),
+            None,
+            outcome("failed", json_success),
+            false,
+        ),
+        (
+            "4,301-digit integer beside success false",
+            event(beside_false(big_integer("", 4_301))),
+            None,
+            outcome("unknown", None),
+            false,
+        ),
+        (
+            "negative 4,301-digit integer beside success false",
+            event(beside_false(big_integer("-", 4_301))),
+            None,
+            outcome("unknown", None),
+            false,
+        ),
+        (
+            "4,301-digit float literal beside success false",
+            event(beside_false(format!("{}.5", big_integer("", 4_301)))),
+            None,
+            outcome("failed", json_success),
+            false,
+        ),
+        (
+            "4,300-digit provenance",
+            event(format!(
+                r#"{{"status": "failed", "provenance": {digits_4300}}}"#
+            )),
+            None,
+            outcome("failed", Some(&digits_4300)),
+            false,
+        ),
+        (
+            "4,301-digit provenance",
+            event(format!(
+                r#"{{"status": "failed", "provenance": {}}}"#,
+                big_integer("", 4_301)
+            )),
+            None,
+            outcome("unknown", None),
+            false,
+        ),
+    ];
+    let mismatches: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, data, explicit_success, want, trust)| {
+            let normalized = normalize_tool_outcome(object(data), *explicit_success, None);
+            let got = (
+                replay_form(&normalized.outcome),
+                normalized.writes.provider_contract_trust,
+            );
+            (got != (want.clone(), *trust)).then(|| {
+                format!(
+                    "{name}: got {} trust {} want {} trust {trust}",
+                    short(&got.0),
+                    got.1,
+                    short(want)
+                )
+            })
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} event cases differ:\n{}",
+        mismatches.len(),
+        cases.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// Python's `int()` refuses integer text of more than 4,300 digits, so `json.loads`
+/// refuses the text holding it and a raw result keeps its default success, under any key.
+#[test]
+fn raw_text_holding_an_integer_python_refuses_keeps_the_default_success() {
+    let default_success = json!({"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"});
+    let digits = big_integer("", 4_301);
+    let cases = [
+        format!(r#"{{"success": false, "n": {digits}}}"#),
+        format!(r#"{{"success": false, "n": -{digits}}}"#),
+        format!(r#"{{"status": "failed", "provenance": {digits}}}"#),
+    ];
+    let mismatches: Vec<String> = cases
+        .iter()
+        .filter_map(|text| {
+            let got = replay_form(&classify_raw_tool_result(&Value::String(text.clone())));
+            (got != default_success).then(|| format!("{}: got {}", &text[..40], short(&got)))
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "raw cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
 /// Bracket-leading text that `serde_json` refuses for its nesting depth fails closed
 /// wherever a raw result holds it: as the whole result, under a nested field, or as a
 /// wrapper's single text block. Python parses 130-deep text and reads its flag, so every
@@ -649,6 +891,16 @@ fn mapping_or_list_canonical_provenance_takes_the_status_path() {
     assert!(
         mismatches.is_empty(),
         "canonical provenance cases differ:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn parsed_integer_provenance_beyond_u64_is_spelled_as_its_float() {
+    let mismatches = outcome_mismatches(&debt_cases("parsed_big_integer_provenance"));
+    assert!(
+        mismatches.is_empty(),
+        "parsed big-integer provenance cases differ:\n{}",
         mismatches.join("\n")
     );
 }

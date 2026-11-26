@@ -16,16 +16,19 @@
 //! Python's float is, and a canonical provenance keeps Python's `str()` spelling of it.
 //!
 //! A truthy scalar canonical provenance is spelled as Python's `str()` spells it: a
-//! string as is, an integer in decimal, `true` as `True`, and a float in Python's repr.
+//! string as is, an integer in decimal (integer text in JSON text keeps its own digits,
+//! also beyond `u64` or below `i64`), `true` as `True`, and a float in Python's repr.
 //!
 //! Native answers where Python's differ:
-//! - bracket-leading text that `serde_json` refuses for its nesting depth or for integer
-//!   text beyond `f64`, both of which Python parses (or, very deep, raises
+//! - bracket-leading text that `serde_json` refuses for its nesting depth, or that holds
+//!   integer text beyond `f64`, both of which Python parses (or, very deep, raises
 //!   `RecursionError` on), fails a raw result closed as `raw_result.unparsed_container`
 //!   unless an explicit top-level success flag decides it;
-//! - an event's own output field holding such text is read past `serde_json`'s depth
-//!   limit, as Python reads it, up to 10,000 levels; from there, or for integer text
-//!   beyond `f64`, the event fails as `event.unparsed_container`, whatever else it holds;
+//! - an event's own output field holding such text is read as Python reads it, past
+//!   `serde_json`'s depth limit up to the depth at which Python's parser was measured to
+//!   run out of an 8 MB stack; from there the event fails as `event.unparsed_container`,
+//!   whatever else it holds, as Python raises whatever else it holds, though Python on a
+//!   thread with a larger stack parses deeper;
 //! - a non-finite number other than an `error` value reads as null, so a `NaN` `isError`
 //!   falls through to `is_error` and a `NaN` provenance takes the path;
 //! - a lone surrogate Python keeps in a `str` surfaces as U+FFFD;
@@ -36,7 +39,10 @@
 //!   integral `f64` of magnitude at least 2^63 reads as such an integer, where Python
 //!   holding a float reads no exit code;
 //! - a canonical status whose `provenance` is a non-empty mapping or list takes the
-//!   path, not Python's `str()` of the value.
+//!   path, not Python's `str()` of the value;
+//! - an already parsed integer `provenance` beyond `u64` or below `i64`, which
+//!   `serde_json` holds as an `f64` with no digits left, is spelled as Python spells that
+//!   float, not as Python's digits.
 
 mod json_text;
 
@@ -497,9 +503,11 @@ fn resolve_outcome(signals: &Signals) -> ToolOutcome {
 /// Derive a canonical outcome from an event's structured result fields.
 ///
 /// An empty `provenance` counts as none, as Python's `provenance or ...` does. An output
-/// field holding container text the port cannot read as Python reads it (Python raises
-/// on it before resolving anything) fails the event as `event.unparsed_container`,
-/// whatever the explicit flag or the event's other fields say.
+/// field holding container text nested as deep as Python's parser runs out of stack on
+/// (Python raises on it before resolving anything) fails the event as
+/// `event.unparsed_container`, whatever the explicit flag or the event's other fields
+/// say. Container text Python parses, however deep below that or however large its
+/// integers, is read as Python reads it.
 pub fn normalize_tool_outcome(
     data: &Map<String, Value>,
     explicit_success: Option<bool>,

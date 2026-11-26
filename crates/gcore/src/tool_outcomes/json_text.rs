@@ -9,10 +9,15 @@
 //! - a float literal in value position whose value has a magnitude of at least 2^63, or
 //!   lies beyond `f64` (Python's infinity), becomes a string of Python's repr of it;
 //! - integer text beyond `u64` or below `i64` as the value of a `provenance` key becomes a
-//!   string of its own digits, Python's `str()` of that integer.
+//!   string of its own digits, Python's `str()` of that integer;
+//! - other integer text in value position beyond `f64`, which Python reads as a big int,
+//!   becomes an integer of the same sign that `serde_json` reads as an integral `f64` of
+//!   magnitude 10^300, so it stays a present integer beyond `i64`.
 //!
 //! A number in object-key position is left alone, so the text stays as invalid as Python
-//! finds it. Inside string literals a lone surrogate escape becomes `�`.
+//! finds it. Integer text of more than 4,300 digits, which Python's `int()` refuses, makes
+//! the text plain, as it is to Python. Inside string literals a lone surrogate escape
+//! becomes `�`.
 
 use std::borrow::Cow;
 
@@ -34,21 +39,32 @@ pub(super) enum ContainerText {
 /// Whose rules refused text follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reading {
-    /// A raw result's text: every `serde_json` refusal of text Python parses is refused.
+    /// A raw result's text: text `serde_json` refuses for its nesting depth, and integer
+    /// text beyond `f64`, both of which Python parses, are refused.
     Raw,
     /// An event's output text: text `serde_json` refuses only for its nesting depth is
-    /// read past that limit, as Python reads it, up to [`EVENT_DEPTH_CEILING`].
+    /// read past that limit, as Python reads it, up to [`EVENT_DEPTH_CEILING`], and integer
+    /// text beyond `f64` is read as the rewrite spells it.
     Event,
 }
 
 /// `serde_json`'s refusal of text nested past its depth limit, which Python parses.
 const DEPTH_REFUSAL: &str = "recursion limit exceeded";
-/// `serde_json`'s refusal of a number beyond `f64`, which Python reads as a big int.
+/// `serde_json`'s refusal of a number beyond `f64`. The rewrite leaves none in value
+/// position, so the refusal is kept only as a fail-closed answer.
 const RANGE_REFUSAL: &str = "number out of range";
 /// The nesting depth, outer container included, from which event output text is refused
-/// as text Python's parser runs out of stack on. Python 3.14 raises near 74,000 levels on
-/// an 8 MB stack and sooner on a smaller one, so the port refuses well below that.
-pub(super) const EVENT_DEPTH_CEILING: usize = 10_000;
+/// as text Python's parser runs out of stack on: the shallowest depth at which Python
+/// 3.14 was measured to raise `RecursionError` on an 8 MB stack. Python's limit follows
+/// the calling thread's stack, so a thread with a larger stack parses deeper text, which
+/// the port refuses.
+pub(super) const EVENT_DEPTH_CEILING: usize = 74_377;
+/// The most digits Python's `int()` reads from text; `json.loads` refuses longer integer
+/// text with a `ValueError`.
+const PYTHON_INT_DIGITS: usize = 4_300;
+/// The zeros after the `1` of integer text beyond `f64` once rewritten: `serde_json` reads
+/// the result as `1e300`, beyond `i64` as the original is, and never zero.
+const BEYOND_F64_ZEROS: usize = 300;
 /// The nesting kept when text is read past `serde_json`'s limit. The walk reads no deeper
 /// than ten levels, so a container below this depth is read as `null`.
 const KEPT_DEPTH: usize = 100;
@@ -62,7 +78,11 @@ pub(super) fn parse_json_container(value: &Value, reading: Reading) -> Container
         return ContainerText::Plain;
     }
     let spelled = python_json_spellings(stripped);
+    if spelled.python_refuses {
+        return ContainerText::Plain;
+    }
     match serde_json::from_str::<Value>(&spelled.text) {
+        Ok(_) if reading == Reading::Raw && spelled.beyond_f64_integer => ContainerText::Refused,
         Ok(parsed) => container(parsed),
         Err(error) => {
             let reason = error.to_string();
@@ -98,6 +118,7 @@ fn read_past_depth(spelled: &Spelled<'_>) -> ContainerText {
     }
     match serde_json::from_str::<Value>(&elide_below(&spelled.text, KEPT_DEPTH)) {
         Ok(parsed) => container(parsed),
+        // The rewrite leaves no integer text beyond `f64` in value position.
         Err(error) if error.to_string().starts_with(RANGE_REFUSAL) => ContainerText::Refused,
         Err(_) => ContainerText::Plain,
     }
@@ -235,20 +256,44 @@ fn json_number(token: &[u8]) -> Option<NumberToken> {
     (at == token.len()).then_some(kind)
 }
 
-/// The string a number token in value position is rewritten to, if any: Python's repr of
-/// a float literal of magnitude at least 2^63 (infinity beyond `f64`), and the digits of
-/// integer text beyond `u64` or below `i64` held by a `provenance` key.
-fn number_spelling(token: &str, key: impl FnOnce() -> Option<String>) -> Option<String> {
+/// How a number token in value position is rewritten.
+enum NumberSpelling {
+    /// A JSON string: Python's repr of a float literal of magnitude at least 2^63
+    /// (infinity beyond `f64`), or the digits of integer text beyond `u64` or below `i64`
+    /// held by a `provenance` key.
+    Quoted(String),
+    /// Other integer text beyond `f64`, spelled as an integer `serde_json` reads.
+    BeyondF64Integer(String),
+}
+
+/// The rewrite of a number token in value position, if any.
+fn number_spelling(token: &str, key: impl FnOnce() -> Option<String>) -> Option<NumberSpelling> {
     match json_number(token.as_bytes())? {
         NumberToken::Float => {
             let float: f64 = token.parse().ok()?;
-            (float.abs() >= I64_MAGNITUDE).then(|| format!("\"{}\"", python_float_repr(float)))
+            (float.abs() >= I64_MAGNITUDE)
+                .then(|| NumberSpelling::Quoted(format!("\"{}\"", python_float_repr(float))))
         }
         NumberToken::Integer => {
-            let in_range = token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok();
-            (!in_range && key().as_deref() == Some("provenance")).then(|| format!("\"{token}\""))
+            if token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok() {
+                return None;
+            }
+            if key().as_deref() == Some("provenance") {
+                return Some(NumberSpelling::Quoted(format!("\"{token}\"")));
+            }
+            let beyond_f64 = token.parse::<f64>().is_ok_and(f64::is_infinite);
+            beyond_f64.then(|| {
+                let sign = if token.starts_with('-') { "-" } else { "" };
+                NumberSpelling::BeyondF64Integer(format!("{sign}1{}", "0".repeat(BEYOND_F64_ZEROS)))
+            })
         }
     }
+}
+
+/// Whether `token` is integer text with more digits than Python's `int()` reads.
+fn python_refuses_integer(token: &str) -> bool {
+    json_number(token.as_bytes()) == Some(NumberToken::Integer)
+        && token.trim_start_matches('-').len() > PYTHON_INT_DIGITS
 }
 
 /// The decoded name of the key string spanning `span`, when it decodes.
@@ -261,6 +306,11 @@ fn key_name(text: &str, span: Option<(usize, usize)>) -> Option<String> {
 struct Spelled<'a> {
     text: Cow<'a, str>,
     max_depth: usize,
+    /// Integer text beyond `f64` was rewritten.
+    beyond_f64_integer: bool,
+    /// Integer text Python's `int()` refuses comes before nesting Python's parser runs
+    /// out of stack on, so Python's `json.loads` refuses the text.
+    python_refuses: bool,
 }
 
 /// Rewrites the spellings Python's `json.loads` accepts and `serde_json` refuses or reads
@@ -283,6 +333,8 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
     // Whether each open container is an object, innermost last.
     let mut objects: Vec<bool> = Vec::new();
     let mut max_depth = 0;
+    let mut beyond_f64_integer = false;
+    let mut python_refuses = false;
     // An object key belongs at the next token.
     let mut expect_key = false;
     // The span of the last key string, and of the key whose value comes next.
@@ -341,11 +393,19 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
                         !matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
                     })
                     .map_or(bytes.len(), |length| at + length);
-                if !expect_key
-                    && let Some(spelling) =
-                        number_spelling(&text[at..end], || key_name(text, value_key))
-                {
-                    replace(at, end, &spelling);
+                let token = &text[at..end];
+                if max_depth < EVENT_DEPTH_CEILING && python_refuses_integer(token) {
+                    python_refuses = true;
+                }
+                if !expect_key {
+                    match number_spelling(token, || key_name(text, value_key)) {
+                        Some(NumberSpelling::Quoted(spelling)) => replace(at, end, &spelling),
+                        Some(NumberSpelling::BeyondF64Integer(spelling)) => {
+                            replace(at, end, &spelling);
+                            beyond_f64_integer = true;
+                        }
+                        None => {}
+                    }
                 }
                 value_key = None;
                 at = end;
@@ -386,5 +446,10 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
         rewritten.push_str(&text[copied..]);
         Cow::Owned(rewritten)
     };
-    Spelled { text, max_depth }
+    Spelled {
+        text,
+        max_depth,
+        beyond_f64_integer,
+        python_refuses,
+    }
 }
