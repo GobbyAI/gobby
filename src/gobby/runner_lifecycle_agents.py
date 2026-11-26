@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from gobby.agents.recovery_state import (
@@ -84,6 +84,18 @@ async def _rehydrate_active_agent_completion_subscribers(runner: GobbyRunner) ->
     return rehydrated
 
 
+def _worker_form_wake_reached_subscriber(outcome: object) -> bool:
+    """Return whether a worker-form wake outcome resolves a subscriber row.
+
+    A persisted notification that found no live transport has not reached the subscriber,
+    so the row stays and a later pass delivers it. Python mode keeps
+    ``wake_result_is_delivered``, which also accepts ``ism_persisted``.
+    """
+    if not isinstance(outcome, Mapping):
+        return False
+    return outcome.get("delivered") is True or outcome.get("error_code") == "session_not_found"
+
+
 async def _cleanup_terminal_agent_completion_subscribers(runner: GobbyRunner) -> int:
     """Redeliver retained terminal notifications and remove acknowledged rows."""
     db = getattr(runner, "database", None)
@@ -95,6 +107,11 @@ async def _cleanup_terminal_agent_completion_subscribers(runner: GobbyRunner) ->
     subscriber_manager = CompletionSubscriberManager(db)
     run_manager = LocalAgentRunManager(db)
     machine_id = require_machine_id()
+    resolves_subscriber = (
+        _worker_form_wake_reached_subscriber
+        if getattr(runner, "worker_form", False) is True
+        else wake_result_is_delivered
+    )
     delivered_count = 0
     completion_ids = await _run_db(runner, subscriber_manager.list_completion_ids)
     for run_id in completion_ids:
@@ -126,7 +143,7 @@ async def _cleanup_terminal_agent_completion_subscribers(runner: GobbyRunner) ->
                     exc_info=True,
                 )
                 continue
-            if wake_result_is_delivered(outcome):
+            if resolves_subscriber(outcome):
                 acknowledged.append(session_id)
         if acknowledged:
             await _run_db(
