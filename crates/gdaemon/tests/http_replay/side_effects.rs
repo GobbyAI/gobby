@@ -5,7 +5,8 @@
 //! created, modified and removed paths whose relative path matches the case's glob, in path order.
 //! A capture may name another root under the home (`backups`, `runtime`); a `runtime` capture
 //! keeps each path with its presence only. `tests/contracts/home_capture_vectors.json` holds the
-//! vectors the Python recorder and this module both replay. `pg_notify` and `ws_publish` captures need a live listener and join the full-daemon leg.
+//! vectors the Python recorder and this module both replay. `pg_notify` and `ws_publish` captures
+//! need a live listener and join the full-daemon leg.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -110,10 +111,50 @@ fn change_of(before: &FileSnapshot, after: &FileSnapshot, path: &str) -> Option<
     }
 }
 
+/// The roots under the run home a `files_home_write` capture may name, as `HOME_CAPTURE_ROOTS` of
+/// `corpus_v3` lists them.
+const FILES_ROOT: &str = "files";
+const RUNTIME_ROOT: &str = "runtime";
+const HOME_CAPTURE_ROOTS: [&str; 3] = [FILES_ROOT, "backups", RUNTIME_ROOT];
+
+/// The token a whole UUID segment sorts under before the segments are numbered.
+const SEGMENT_MASK: &str = "@uuid@";
+
+/// The root a capture names (`match.root`), `files` when it names none.
+fn capture_root(capture_match: &Value) -> &str {
+    capture_match
+        .get("root")
+        .and_then(Value::as_str)
+        .unwrap_or(FILES_ROOT)
+}
+
 /// Hash every regular file under the root a capture names (`match.root`, `files` by default).
-/// An unknown root, or a root that resolves outside the run home, is refused.
-pub fn home_root_snapshot(_home: &Path, _capture_match: &Value) -> io::Result<FileSnapshot> {
-    Ok(FileSnapshot::new())
+/// An unknown root, or a root that resolves outside the run home, is refused. A missing root is
+/// an empty snapshot.
+pub fn home_root_snapshot(home: &Path, capture_match: &Value) -> io::Result<FileSnapshot> {
+    let root = capture_root(capture_match);
+    if !HOME_CAPTURE_ROOTS.contains(&root) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a files_home_write capture names an unknown root {root:?}"),
+        ));
+    }
+    let target = home.join(root);
+    let mut snapshot = FileSnapshot::new();
+    if std::fs::symlink_metadata(&target).is_err() {
+        return Ok(snapshot);
+    }
+    let resolved = target.canonicalize()?;
+    if !resolved.starts_with(home.canonicalize()?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the {root} capture root lies outside the run home"),
+        ));
+    }
+    if resolved.is_dir() {
+        collect_files(&resolved, &resolved, &mut snapshot)?;
+    }
+    Ok(snapshot)
 }
 
 /// The captures of one `files_home_write` effect between two snapshots of its root. A `files` or
@@ -122,11 +163,69 @@ pub fn home_root_snapshot(_home: &Path, _capture_match: &Value) -> io::Result<Fi
 /// sorted on the path with those segments masked and then on presence, N numbering ids by first
 /// appearance in that order.
 pub fn home_captures(
-    _before: &FileSnapshot,
-    _after: &FileSnapshot,
-    _capture_match: &Value,
+    before: &FileSnapshot,
+    after: &FileSnapshot,
+    capture_match: &Value,
 ) -> Vec<Value> {
-    Vec::new()
+    let glob = capture_match
+        .get("glob")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if capture_root(capture_match) != RUNTIME_ROOT {
+        return files_home_captures(before, after, glob);
+    }
+    let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut changed: Vec<(&str, bool)> = paths
+        .into_iter()
+        .filter(|path| glob_matches(glob, path) && change_of(before, after, path).is_some())
+        .map(|path| (path.as_str(), after.contains_key(path)))
+        .collect();
+    changed.sort_by_cached_key(|(path, present)| (masked(path), *present));
+    let mut ordinals: BTreeMap<&str, usize> = BTreeMap::new();
+    changed
+        .into_iter()
+        .map(|(path, present)| {
+            let segments: Vec<String> = path
+                .split('/')
+                .map(|segment| {
+                    if is_uuid_segment(segment) {
+                        let next = ordinals.len() + 1;
+                        let number = *ordinals.entry(segment).or_insert(next);
+                        format!("@uuid:{number}@")
+                    } else {
+                        segment.to_owned()
+                    }
+                })
+                .collect();
+            json!({"path": segments.join("/"), "present": present})
+        })
+        .collect()
+}
+
+/// `path` with each whole UUID segment replaced by the sort mask.
+fn masked(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if is_uuid_segment(segment) {
+                SEGMENT_MASK
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether `segment` is a whole canonical UUID: lowercase hex in groups of 8, 4, 4, 4 and 12.
+fn is_uuid_segment(segment: &str) -> bool {
+    let groups: Vec<&str> = segment.split('-').collect();
+    groups.len() == 5
+        && groups.iter().zip([8, 4, 4, 4, 12]).all(|(group, width)| {
+            group.len() == width
+                && group
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
 }
 
 /// Whether `path` matches `pattern`. `*` matches any run of characters within one path segment,
