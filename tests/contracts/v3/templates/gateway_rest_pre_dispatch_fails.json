@@ -1,0 +1,69 @@
+{
+  "schema_version": 3,
+  "name": "gateway_rest_pre_dispatch_fails",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/corpus-stdio/tools/rewrite_me",
+    "query": {},
+    "headers": {},
+    "body": {
+      "text": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "workflow_audit_log",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "event_type",
+        "tool_name",
+        "rule_id",
+        "result",
+        "reason"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/after/open_tool_errors/0/last_at",
+    "/db_delta/0/recorded/changed/0/after/open_tool_errors/0/first_at"
+  ]
+}

@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "description": "Pattern normalizer vectors: each match of a declared regex inside a string value becomes @pattern@ and the rest of the string stays. Replayed by the Python normalizers and by normalize.rs. The rules list holds pattern declarations alone: a declaration carries a sample its regex matches in full, and a regex that can match an empty string anywhere is refused. Both loaders and both normalizer engines read the rules.",
+  "window": {"start": "2026-03-01T12:00:00+00:00", "end": "2026-03-01T12:00:05+00:00"},
+  "vectors": [
+    {
+      "id": "P01",
+      "kind": "document",
+      "normalizers": {
+        "/result/guidance": {"name": "pattern", "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "sample": "00000000-0000-4000-8000-000000000001"}
+      },
+      "document": {
+        "result": {
+          "guidance": "Search it: call_tool('synthetic','search',{'result_id':'0f1e2d3c-4b5a-4697-8877-665544332211','query':'...'}).",
+          "result_id": "0f1e2d3c-4b5a-4697-8877-665544332211"
+        }
+      },
+      "expect": "pass",
+      "normalized": {
+        "result": {
+          "guidance": "Search it: call_tool('synthetic','search',{'result_id':'@pattern@','query':'...'}).",
+          "result_id": "0f1e2d3c-4b5a-4697-8877-665544332211"
+        }
+      }
+    },
+    {
+      "id": "P02",
+      "kind": "document",
+      "normalizers": {
+        "/content/0/text": {"name": "pattern", "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "sample": "00000000-0000-4000-8000-000000000001"}
+      },
+      "document": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"guidance\": \"id 0f1e2d3c-4b5a-4697-8877-665544332211 here\", \"result_id\": \"a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d\"}"
+          }
+        ]
+      },
+      "expect": "pass",
+      "normalized": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"guidance\": \"id @pattern@ here\", \"result_id\": \"@pattern@\"}"
+          }
+        ]
+      }
+    },
+    {
+      "id": "P03",
+      "kind": "document",
+      "normalizers": {"/text": {"name": "pattern", "pattern": "id-[0-9]+", "sample": "id-7"}},
+      "document": {"text": "no identifier in this text"},
+      "expect": "fail",
+      "error": "pattern matches nothing in the string at /text"
+    },
+    {
+      "id": "P04",
+      "kind": "document",
+      "normalizers": {"/count": {"name": "pattern", "pattern": "[0-9]+", "sample": "12"}},
+      "document": {"count": 12},
+      "expect": "fail",
+      "error": "pattern needs a string at /count"
+    },
+    {
+      "id": "P05",
+      "kind": "document",
+      "normalizers": {"/text": {"name": "pattern", "pattern": "x*", "sample": "xx"}},
+      "document": {"text": "xx"},
+      "expect": "fail",
+      "error": "matches the empty string"
+    }
+  ],
+  "rules": [
+    {
+      "id": "R01",
+      "spec": {"name": "pattern", "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "sample": "00000000-0000-4000-8000-000000000001"},
+      "expect": "pass"
+    },
+    {
+      "id": "R02",
+      "spec": {"name": "pattern", "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"},
+      "expect": "fail",
+      "error": "sample"
+    },
+    {
+      "id": "R03",
+      "spec": {"name": "pattern", "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "sample": 7},
+      "expect": "fail",
+      "error": "sample"
+    },
+    {
+      "id": "R04",
+      "spec": {"name": "pattern", "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "sample": "id 00000000-0000-4000-8000-000000000001"},
+      "expect": "fail",
+      "error": "sample"
+    },
+    {
+      "id": "R05",
+      "spec": {"name": "pattern", "pattern": "id-[0-9]+", "sample": ""},
+      "expect": "fail",
+      "error": "sample"
+    },
+    {
+      "id": "R06",
+      "spec": {"name": "pattern", "pattern": "x+|\\b", "sample": "x"},
+      "expect": "fail",
+      "error": "matches the empty string"
+    },
+    {
+      "id": "R07",
+      "spec": {"name": "pattern", "pattern": "[0-9]*\\b", "sample": "12"},
+      "expect": "fail",
+      "error": "matches the empty string"
+    },
+    {
+      "id": "R08",
+      "spec": {"name": "pattern", "pattern": "x*", "sample": "xx"},
+      "expect": "fail",
+      "error": "matches the empty string"
+    }
+  ]
+}

@@ -1569,14 +1569,14 @@
       "scope": "case"
     },
     {
-      "state": "tool_metrics",
+      "state": "tool_metrics (written under the global project, not the case project)",
       "cases": [
         "gateway_call_proxied_ok",
         "gateway_rest_echo_after_schema",
         "gateway_mcp_call_proxied_ok"
       ],
-      "handling": "scope",
-      "scope": "project"
+      "handling": "isolated",
+      "daemon": "own"
     },
     {
       "state": "session_variables",
@@ -2014,6 +2014,10 @@
     {
       "row": "P-1",
       "case": "gateway_pipeline_big_step"
+    },
+    {
+      "row": "P-1",
+      "case": "gateway_pipeline_agent_run_refused"
     }
   ],
   "transport_pairs": [

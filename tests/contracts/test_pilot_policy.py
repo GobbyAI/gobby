@@ -622,7 +622,7 @@ HANDSHAKES = {
 def test_closed_blocks_are_complete_and_agree() -> None:
     policy = pilot_policy.load_policy()
     gateway = [row["case"] for row in policy["gateway_cases"]]
-    assert len(gateway) == 71 and len(set(gateway)) == 71, "the gateway enumeration is not 71"
+    assert len(gateway) == 72 and len(set(gateway)) == 72, "the gateway enumeration is not 72"
     assert all(name.startswith("gateway_") for name in gateway), "a gateway case lacks its prefix"
     pairs = policy["transport_pairs"]
     assert len(pairs) == 16, "the transport pair table differs from its pin"

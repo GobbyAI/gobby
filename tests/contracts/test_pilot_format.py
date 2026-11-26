@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import sys
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -20,6 +21,8 @@ import httpx
 import pytest
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.mcp import LocalMCPManager
+from gobby.storage.projects import GLOBAL_PROJECT_ID
 from gobby.utils.break_glass import break_glass_path
 from tests.contracts import (
     corpus_v3,
@@ -434,6 +437,128 @@ def test_group_startup_adds_its_definitions_to_the_family_startup() -> None:
     assert pilot_replay.group_startup(FAMILY, FAMILY, manifest) == family
 
 
+FIXTURE_SERVER = {
+    "name": "corpus-stdio",
+    "transport": "stdio",
+    "command": "@python@",
+    "args": ["-I", "@fixtures@/gateway/fixture_mcp_server.py"],
+}
+# The file that creates the table sorts after the file that fills it, so a run in sorted order
+# fails where the listed order (make, then fill) applies.
+STARTUP_SQL = {
+    "make_marker.sql": "CREATE TABLE synthetic_startup_marker (label text);\n",
+    "fill_marker.sql": "INSERT INTO synthetic_startup_marker VALUES ('applied');\n",
+    "broken.sql": "SELECT label FROM synthetic_absent_table;\n",
+}
+
+
+def _startup_seed_dir(tmp_path: Path) -> Path:
+    seed_dir = tmp_path / "seeds"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    for name, text in STARTUP_SQL.items():
+        (seed_dir / name).write_text(text)
+    return seed_dir
+
+
+def _apply_family_startup(
+    entry: Mapping[str, Any], tmp_path: Path, database: PostgresHubDatabase
+) -> str | None:
+    """Apply ``entry`` as one daemon's startup; the refusal text, or None when it applies."""
+    try:
+        recorder_v3_startup.apply_family_startup(
+            entry,
+            database=database,
+            home=tmp_path / "home",
+            project_root=tmp_path / "project",
+            machine_id=str(uuid.uuid4()),
+            seed_dir=_startup_seed_dir(tmp_path),
+        )
+    except StartupError as error:
+        return str(error)
+    return None
+
+
+def _startup_markers(database: PostgresHubDatabase) -> list[str]:
+    with database.transaction() as connection:
+        table = connection.execute(
+            "SELECT to_regclass('synthetic_startup_marker') AS name"
+        ).fetchone()
+        if table is None or table["name"] is None:
+            return []
+        rows = connection.execute("SELECT label FROM synthetic_startup_marker").fetchall()
+    return [str(row["label"]) for row in rows]
+
+
+def _stored_fixture_server_problems(database: PostgresHubDatabase) -> list[str]:
+    """What is wrong with the stored fixture server row, as text that names no host path."""
+    server = LocalMCPManager(database).get_server("corpus-stdio", project_id=GLOBAL_PROJECT_ID)
+    if server is None:
+        return ["the startup MCP server row is not stored as a global server"]
+    problems: list[str] = []
+    if server.transport != "stdio":
+        problems.append(f"the stored transport is {server.transport!r}")
+    if server.command != sys.executable:
+        problems.append("the stored command is not the running interpreter")
+    fixture = str(CONTRACTS / "gateway" / "fixture_mcp_server.py")
+    if list(server.args or []) != ["-I", fixture]:
+        problems.append("the stored arguments do not name the fixture server under the contracts")
+    stored = [server.command or "", *(server.args or [])]
+    if any("@python@" in text or "@fixtures@" in text for text in stored):
+        problems.append("a placeholder is stored unresolved")
+    return problems
+
+
+def test_startup_mcp_server_row_is_stored_with_interpreter_and_fixture_directory_resolved(
+    tmp_path: Path,
+) -> None:
+    entry = {"mcp_servers": [dict(FIXTURE_SERVER)]}
+    declared = json.dumps(entry, sort_keys=True)
+    with _migrated(tmp_path) as (database, _token):
+        refusal = _apply_family_startup(entry, tmp_path, database)
+        problems = _stored_fixture_server_problems(database)
+    assert refusal is None, f"a startup with an MCP server row is refused: {refusal}"
+    assert problems == [], f"the stored MCP server row is wrong: {problems}"
+    unchanged = json.dumps(entry, sort_keys=True) == declared
+    assert unchanged, "the applier wrote a resolved value back into the declared entry"
+
+
+def test_startup_sql_files_run_in_listed_order_before_the_daemon_starts(tmp_path: Path) -> None:
+    entry = {"sql": ["make_marker.sql", "fill_marker.sql"]}
+    with _migrated(tmp_path) as (database, _token):
+        refusal = _apply_family_startup(entry, tmp_path, database)
+        markers = _startup_markers(database)
+    assert refusal is None, f"a startup with sql files is refused: {refusal}"
+    assert markers == ["applied"], f"the startup sql left the markers {markers}"
+
+
+def test_a_failing_startup_sql_file_is_refused_by_its_name(tmp_path: Path) -> None:
+    with _migrated(tmp_path) as (database, _token):
+        refusal = _apply_family_startup({"sql": ["broken.sql"]}, tmp_path, database)
+    named = refusal is not None and "broken.sql" in refusal
+    assert named, f"a failing startup sql file is not refused by its name: {refusal}"
+
+
+def test_group_addition_sql_applies_with_the_family_mcp_servers_and_definitions(
+    tmp_path: Path,
+) -> None:
+    family = {
+        "mcp_servers": [dict(FIXTURE_SERVER)],
+        "definitions": {"rules": PROBE_DEFINITIONS["rules"]},
+    }
+    added = {"sql": ["make_marker.sql", "fill_marker.sql"]}
+    manifest = {"startup": {FAMILY: family}, "groups": {FAMILY: {"variant": added}}}
+    merged = dict(pilot_replay.group_startup(f"{FAMILY}/variant", FAMILY, manifest) or {})
+    with _migrated(tmp_path) as (database, _token):
+        refusal = _apply_family_startup(merged, tmp_path, database)
+        markers = _startup_markers(database)
+        problems = _stored_fixture_server_problems(database)
+        rules = recorder_v3_startup.definition_inventory(database).get("rules")
+    assert refusal is None, f"a group startup with sql is refused: {refusal}"
+    assert markers == ["applied"], f"the group's startup sql left the markers {markers}"
+    assert problems == [], f"the family MCP server row under the group is wrong: {problems}"
+    assert rules == ["synthetic-probe-rule"], f"the group startup rules are {rules}"
+
+
 def test_seed_accepts_201() -> None:
     created = httpx.MockTransport(lambda _request: httpx.Response(201, json={"id": "t-1"}))
     step = {"method": "POST", "path": "/api/tasks", "credential": "operator", "body": {}}
@@ -515,6 +640,38 @@ def test_seq_rank_vectors(vector: dict[str, Any]) -> None:
 @pytest.mark.parametrize("vector", _vectors("alias"), ids=lambda vector: vector["id"])
 def test_alias_vectors(vector: dict[str, Any]) -> None:
     assert _vector_problem(vector) is None, "an alias vector does not hold"
+
+
+PATTERN_VECTORS: dict[str, Any] = json.loads(
+    (CONTRACTS / "pattern_normalizer_vectors.json").read_text()
+)
+
+
+@pytest.mark.parametrize("vector", PATTERN_VECTORS["vectors"], ids=lambda vector: vector["id"])
+def test_pattern_normalizer_vectors(vector: dict[str, Any]) -> None:
+    assert PATTERN_VECTORS["window"] == VECTORS["window"], "the two vector files differ in window"
+    problem = _vector_problem(vector)
+    assert problem is None, f"a pattern vector does not hold: {problem}"
+
+
+def _pattern_rule_problem(rule: Mapping[str, Any]) -> str | None:
+    """Why a pattern declaration from the shared rules list does not hold in the normalizer."""
+    try:
+        normalizers_v3.pattern_of(rule["spec"])
+    except NormalizationError as error:
+        if rule["expect"] == "fail" and rule["error"] in str(error):
+            return None
+        return f"refused with {error}"
+    return None if rule["expect"] == "pass" else "admitted"
+
+
+def test_a_pattern_rule_needs_its_sample_and_refuses_a_zero_width_match() -> None:
+    problems = {
+        rule["id"]: problem
+        for rule in PATTERN_VECTORS["rules"]
+        if (problem := _pattern_rule_problem(rule)) is not None
+    }
+    assert problems == {}, f"these pattern declarations do not hold: {problems}"
 
 
 def test_tags_key_vocabulary(tmp_path: Path) -> None:

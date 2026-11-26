@@ -24,8 +24,10 @@ use time::format_description::well_known::Rfc3339;
 
 /// One closed-set normalizer. `set` is a per-table ordering declaration, not a field normalizer,
 /// so it is refused here (see `db_delta`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Normalizer {
+    /// Every match of the regex inside a string value becomes `@pattern@`; the rest is kept.
+    Pattern(String),
     Bytes,
     NoOp,
     UuidOrdinal,
@@ -88,6 +90,13 @@ pub enum NormalizeError {
     AliasUuid { pointer: String },
     /// A side-effect entry's recorded value is not a list of captures.
     NotAList { pointer: String },
+    /// A pattern value is not a string at this pointer.
+    PatternNotString { pointer: String },
+    /// A pattern's regex matches nothing inside the string at this pointer.
+    PatternNoMatch { pointer: String },
+    /// A pattern's regex does not compile, matches the empty string, or lacks a sample it matches
+    /// in full.
+    BadPattern { pattern: String, detail: String },
 }
 
 impl fmt::Display for NormalizeError {
@@ -147,6 +156,15 @@ impl fmt::Display for NormalizeError {
             }
             NormalizeError::AliasUuid { pointer } => write!(f, "alias refuses a UUID at {pointer}"),
             NormalizeError::NotAList { pointer } => write!(f, "{pointer} must be a list"),
+            NormalizeError::PatternNotString { pointer } => {
+                write!(f, "pattern needs a string at {pointer}")
+            }
+            NormalizeError::PatternNoMatch { pointer } => {
+                write!(f, "pattern matches nothing in the string at {pointer}")
+            }
+            NormalizeError::BadPattern { pattern, detail } => {
+                write!(f, "normalizer pattern {pattern:?} {detail}")
+            }
         }
     }
 }
@@ -192,7 +210,7 @@ pub fn normalize_document(
             (
                 pointer.clone(),
                 Spec {
-                    normalizer: *normalizer,
+                    normalizer: normalizer.clone(),
                     after: None,
                 },
             )
@@ -336,8 +354,16 @@ fn apply_rules(
             .ok_or_else(|| NormalizeError::NoMatch {
                 pointer: where_.clone(),
             })?;
-        match spec.normalizer {
+        match &spec.normalizer {
             Normalizer::Bytes | Normalizer::NoOp => {}
+            Normalizer::Pattern(pattern) => {
+                let Value::String(text) = value else {
+                    return Err(NormalizeError::PatternNotString { pointer: where_ });
+                };
+                let replaced = replace_pattern(pattern, text)?
+                    .ok_or(NormalizeError::PatternNoMatch { pointer: where_ })?;
+                writes.push((pointer.clone(), json!(replaced)));
+            }
             Normalizer::Monotonic => {
                 if !sequence {
                     return Err(NormalizeError::MonotonicInDocument { pointer: where_ });
@@ -612,6 +638,12 @@ pub fn parse_order(text: &str) -> Result<Order, NormalizeError> {
 /// timestamp. `allow_after` is true for db_delta columns and false for documents and captures.
 pub fn parse_spec(spec: &Value, allow_after: bool) -> Result<Spec, NormalizeError> {
     let refused = || NormalizeError::BadSpec(spec.to_string());
+    if let Some(pattern) = parse_pattern(spec) {
+        return Ok(Spec {
+            normalizer: Normalizer::Pattern(pattern?),
+            after: None,
+        });
+    }
     let (name, after) = match spec {
         Value::String(name) => (name.as_str(), None),
         Value::Object(map) if map.keys().all(|key| key == "name" || key == "after") => {
@@ -634,6 +666,120 @@ pub fn parse_spec(spec: &Value, allow_after: bool) -> Result<Spec, NormalizeErro
         return Err(refused());
     }
     Ok(Spec { normalizer, after })
+}
+
+/// The name of the in-string rule `{"name": "pattern", "pattern": <regex>, "sample": <text>}`
+/// (Python `normalizers_v3.PATTERN`), and the token each match becomes.
+pub const PATTERN: &str = "pattern";
+pub const PATTERN_TOKEN: &str = "@pattern@";
+
+/// The texts a pattern is searched in, from every offset, for an empty match. The sample is
+/// searched alone and inside surrounding text as well (Python `normalizers_v3.ZERO_WIDTH_PROBES`).
+const ZERO_WIDTH_PROBES: [&str; 7] = ["", " ", "a", "0", "_", "-", "a b-c_0.1:/\n"];
+
+/// The regex of a `pattern` rule, or `None` when `spec` is not one. A spec named `pattern` must be
+/// exactly `{"name": "pattern", "pattern": <regex>, "sample": <text>}`. Its regex must compile,
+/// must match its sample in full, and must not match the empty string at any offset of the
+/// zero-width probes (Python `normalizers_v3.pattern_of`).
+pub fn parse_pattern(spec: &Value) -> Option<Result<String, NormalizeError>> {
+    let map = spec.as_object()?;
+    if map.get("name").and_then(Value::as_str) != Some(PATTERN) {
+        return None;
+    }
+    let Some(pattern) = map
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|pattern| {
+            !pattern.is_empty()
+                && map
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "name" | "pattern" | "sample"))
+        })
+    else {
+        return Some(Err(NormalizeError::BadSpec(spec.to_string())));
+    };
+    let bad = |detail: String| NormalizeError::BadPattern {
+        pattern: pattern.to_owned(),
+        detail,
+    };
+    let Some(sample) = map.get("sample").and_then(Value::as_str) else {
+        return Some(Err(bad(
+            "needs a sample string that it matches in full".to_owned()
+        )));
+    };
+    Some(check_pattern(pattern, sample).map(|()| pattern.to_owned()))
+}
+
+/// The checks of a declared pattern beyond its shape: it compiles, it finds no empty match from
+/// any offset of a probe, and it matches `sample` in full.
+fn check_pattern(pattern: &str, sample: &str) -> Result<(), NormalizeError> {
+    let bad = |detail: String| NormalizeError::BadPattern {
+        pattern: pattern.to_owned(),
+        detail,
+    };
+    let compiled = compile_pattern(pattern)?;
+    let framed = [format!(" {sample} "), format!("a{sample}a")];
+    let probes = ZERO_WIDTH_PROBES
+        .into_iter()
+        .chain([sample])
+        .chain(framed.iter().map(String::as_str));
+    for probe in probes {
+        let offsets = probe
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain([probe.len()]);
+        for offset in offsets {
+            let found = compiled
+                .find_from_pos(probe, offset)
+                .map_err(|_| bad("failed while matching".to_owned()))?;
+            if found.is_some_and(|found| found.start() == found.end()) {
+                return Err(bad("matches the empty string".to_owned()));
+            }
+        }
+    }
+    let whole = fancy_regex::Regex::new(&format!(r"\A(?:{pattern})\z"))
+        .map_err(|_| bad("does not compile".to_owned()))?;
+    if !whole
+        .is_match(sample)
+        .map_err(|_| bad("failed while matching".to_owned()))?
+    {
+        return Err(bad(format!("does not match its sample {sample:?} in full")));
+    }
+    Ok(())
+}
+
+fn compile_pattern(pattern: &str) -> Result<fancy_regex::Regex, NormalizeError> {
+    let bad = |detail: &str| NormalizeError::BadPattern {
+        pattern: pattern.to_owned(),
+        detail: detail.to_owned(),
+    };
+    let compiled = fancy_regex::Regex::new(pattern).map_err(|_| bad("does not compile"))?;
+    let whole = fancy_regex::Regex::new(&format!("^(?:{pattern})$"))
+        .map_err(|_| bad("does not compile"))?;
+    if whole.is_match("").map_err(|_| bad("does not compile"))? {
+        return Err(bad("matches the empty string"));
+    }
+    Ok(compiled)
+}
+
+/// `text` with every match of `pattern` replaced by the fixed token, or `None` when nothing matched.
+fn replace_pattern(pattern: &str, text: &str) -> Result<Option<String>, NormalizeError> {
+    let compiled = compile_pattern(pattern)?;
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut matched = false;
+    for found in compiled.find_iter(text) {
+        let found = found.map_err(|_| NormalizeError::BadPattern {
+            pattern: pattern.to_owned(),
+            detail: "failed while matching".to_owned(),
+        })?;
+        out.push_str(&text[last..found.start()]);
+        out.push_str(PATTERN_TOKEN);
+        last = found.end();
+        matched = true;
+    }
+    out.push_str(&text[last..]);
+    Ok(matched.then_some(out))
 }
 
 /// Normalize one db_delta table's images (Python `normalize_images`): one unit, in the order

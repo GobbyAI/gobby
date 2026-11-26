@@ -1,4 +1,5 @@
-"""The pilot family recorder: shared-family daemons, order independence, flags, writes and groups.
+"""The pilot family recorder: shared-family daemons, order independence, flags, writes, groups,
+and the after-pass block and response secret fields each recorded case is observed with.
 
 The shared-family tests record one synthetic probe corpus in both orders through module-scoped
 fixtures, each order on a daemon of its own started through the recorder's family mode.
@@ -8,13 +9,14 @@ from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.contracts import pilot_replay, pilot_writer, recorder_v3
+from tests.contracts import corpus_v3, pilot_replay, pilot_writer, recorder_v3
 from tests.contracts.pilot_format_cases import FAMILY, _case, _loads, _refused
 from tests.contracts.pilot_replay import RecordedCase, RecordHooks
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
@@ -181,3 +183,171 @@ def test_group_key_and_group_daemons(tmp_path: Path) -> None:
     )
     assert pids["pilot_probe_g1"] == pids["pilot_probe_g2"], "a group's cases use two daemons"
     assert pids["pilot_probe_main"] != pids["pilot_probe_g1"], "the group shares the main daemon"
+
+
+SYNTHETIC_AFTER_PASS: dict[str, Any] = {
+    "cases": ["pilot_probe_a"],
+    "server": "pilot-probe-server",
+    "tool": "pilot_probe_after",
+    "exception_class": "SecurityError",
+}
+SYNTHETIC_SECRET_FIELDS: list[dict[str, Any]] = [
+    {"route": "POST /api/pilot-probe", "pointer": "/body/token", "kind": "probe_token"}
+]
+OBSERVED_TAG = f"{pilot_replay.OBSERVED_TAG_PREFIX}SecurityError"
+
+
+class _NoDaemon:
+    pid = 4343
+
+    def operator_headers(self) -> dict[str, str]:
+        return {}
+
+
+def _fake_family_run(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Run the family recorder over fakes; return the keywords each per-case recording got.
+
+    The policy the recorder loads carries a synthetic after-pass block and secret field list.
+    """
+    from tests.contracts import pilot_policy, recorder_v3_isolation
+
+    real = pilot_policy.load_policy()
+    calls: list[dict[str, Any]] = []
+
+    @contextmanager
+    def fake_daemon(run: object, *, run_root: Path, startup: object = None) -> Iterator[Any]:
+        yield _NoDaemon()
+
+    @contextmanager
+    def fake_database() -> Iterator[object]:
+        yield object()
+
+    @contextmanager
+    def no_audit(home: Path, log: Path) -> Iterator[None]:
+        yield None
+
+    def fake_record(run: object, daemon: object, template: Any, **keywords: Any) -> Any:
+        calls.append(keywords)
+        return dict(template)
+
+    def synthetic_policy(*_: Any, **__: Any) -> dict[str, Any]:
+        return {
+            **real,
+            "after_pass_observation": SYNTHETIC_AFTER_PASS,
+            "RESPONSE_SECRET_FIELDS": SYNTHETIC_SECRET_FIELDS,
+        }
+
+    monkeypatch.setattr(recorder_v3_isolation, "isolated_recorder_daemon", fake_daemon)
+    monkeypatch.setattr(recorder_v3_isolation, "observed_writes", no_audit)
+    monkeypatch.setattr(recorder_v3, "open_run_database", fake_database)
+    monkeypatch.setattr(recorder_v3, "record_template", fake_record)
+    monkeypatch.setattr(pilot_replay, "_seed_registry", lambda registry, daemon, run: None)
+    monkeypatch.setattr(pilot_replay, "_recording_head", lambda: "3" * 40)
+    monkeypatch.setattr(pilot_policy, "load_policy", synthetic_policy)
+    return calls
+
+
+def test_family_recorder_passes_the_after_pass_block_and_secret_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_family_run(monkeypatch)
+    pilot_replay.record_family(
+        FAMILY,
+        corpus_dir=_probe_corpus(tmp_path / "corpus", SHARED),
+        scratch=tmp_path / "scratch",
+        real_home=tmp_path / "home",
+    )
+    assert len(calls) == len(SHARED), f"{len(calls)} cases recorded of {len(SHARED)}"
+    observations = [call.get("after_pass_observation") for call in calls]
+    assert observations == [SYNTHETIC_AFTER_PASS] * len(SHARED), (
+        f"the family recorder does not pass the loaded after-pass block: {observations}"
+    )
+    fields = [call.get("response_secret_fields") for call in calls]
+    assert fields == [SYNTHETIC_SECRET_FIELDS] * len(SHARED), (
+        f"the family recorder does not pass the loaded response secret fields: {fields}"
+    )
+
+
+def _observed(monkeypatch: pytest.MonkeyPatch, tags: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Replace the per-case observation with one that derives ``tags``; return its keywords."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_observe(
+        run: object, daemon: object, template: Any, **keywords: Any
+    ) -> tuple[dict[str, Any], tuple[str, ...]]:
+        calls.append(keywords)
+        recorded = {**template, "response": {"status": 200, "headers": {}, "body": {}}}
+        ordered = {key: recorded[key] for key in corpus_v3.V3_KEY_ORDER if key in recorded}
+        return ordered, tags
+
+    monkeypatch.setattr(recorder_v3, "observe_template", fake_observe)
+    return calls
+
+
+def _template(name: str, tags: list[str] | None = None) -> dict[str, Any]:
+    template = _case(name)
+    template.pop("response")
+    template.pop("tags", None)
+    if tags is not None:
+        template["tags"] = list(tags)
+    return template
+
+
+def _record(template: dict[str, Any], tmp_path: Path, **keywords: Any) -> dict[str, Any]:
+    run: Any = object()
+    return recorder_v3.record_template(
+        run, _NoDaemon(), template, operator={}, scratch=tmp_path, **keywords
+    )
+
+
+def test_template_recording_forwards_the_after_pass_block_and_secret_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _observed(monkeypatch, ())
+    _record(
+        _template("pilot_probe_b"),
+        tmp_path,
+        after_pass_observation=SYNTHETIC_AFTER_PASS,
+        response_secret_fields=SYNTHETIC_SECRET_FIELDS,
+    )
+    forwarded = [
+        (call.get("after_pass_observation"), call.get("response_secret_fields")) for call in calls
+    ]
+    assert forwarded == [(SYNTHETIC_AFTER_PASS, SYNTHETIC_SECRET_FIELDS)], (
+        f"the template recorder does not forward both blocks to the observation: {forwarded}"
+    )
+
+
+@pytest.mark.parametrize(
+    "tags", [None, ["scope:case"]], ids=["template_without_tags", "template_with_tags"]
+)
+def test_template_recording_writes_the_derived_tags_into_the_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tags: list[str] | None
+) -> None:
+    _observed(monkeypatch, (OBSERVED_TAG,))
+    template = _template("pilot_probe_a", tags)
+    case = _record(template, tmp_path, after_pass_observation=SYNTHETIC_AFTER_PASS)
+    assert case.get("tags") == [*(tags or []), OBSERVED_TAG], (
+        f"the recorded case does not carry the derived tag after its own: {case.get('tags')}"
+    )
+    order = [key for key in corpus_v3.V3_KEY_ORDER if key in case]
+    assert list(case) == order, f"the recorded case keys are out of the frozen order: {list(case)}"
+
+
+@pytest.mark.parametrize(
+    "derived",
+    [(), (f"{pilot_replay.OBSERVED_TAG_PREFIX}TypeError",)],
+    ids=["no_marker", "marker_of_another_class"],
+)
+def test_after_pass_case_without_its_marker_is_not_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, derived: tuple[str, ...]
+) -> None:
+    _observed(monkeypatch, derived)
+    refusal: str | None = None
+    try:
+        _record(_template("pilot_probe_a"), tmp_path, after_pass_observation=SYNTHETIC_AFTER_PASS)
+    except recorder_v3.RecorderError as error:
+        refusal = str(error)
+    assert refusal is not None and "marker" in refusal, (
+        f"an after-pass case whose derived marker is {list(derived)} was recorded: {refusal}"
+    )
