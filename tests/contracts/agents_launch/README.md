@@ -4,8 +4,8 @@ This directory holds the committed contract for launching an agent run and for e
 watching it: a local spawn through `execute_spawn`, a remote spawn through
 `spawn_remote_agent`, a call of the `spawn_agent` tool for either machine, a remote cancel
 through `remote_cancel.cancel`, local cancel and stop, the capture barrier, a remote stop and a
-node's terminate post, live output, agent capture, `wait_for_output`, the remote idle verdicts
-and the health pass. Every case is replayed in process; none starts a process, a terminal or
+node's terminate post, live output, agent capture and result payloads, `wait_for_output`, the
+remote and local idle verdicts, reported pane state and the health pass. Every case is replayed in process; none starts a process, a terminal or
 a provider CLI, and none signals a process.
 
 - `manifest.json` names the schema version, the case kinds, the required case ids and the
@@ -44,6 +44,30 @@ a provider CLI, and none signals a process.
 - `cases/remote_idle.json`: a reprompt through the node, exhausted reprompts, a full context
   and a held draft.
 - `cases/health_pass.json`: one health pass calling the remote run reconciler.
+- The edge cases, beside the files above:
+  - `cases/remote_cancel_edges.json`: a cancel refused as `no_terminal` or `machine_not_owned`
+    before any node command, and one whose node is offline.
+  - `cases/remote_stop_edges.json`: stops of a node terminal bound to no run, or naming a run
+    that is gone, which send the node nothing.
+  - `cases/remote_terminate_edges.json`: a post for a run bound to a closed task, and a doom
+    loop post.
+  - `cases/capture_barrier_edges.json`: the synchronous capture-before-kill losing its slot to
+    a competing terminator.
+  - `cases/live_output_edges.json`: a running run's result advertising live output without a
+    terminal snapshot.
+  - `cases/agent_capture_edges.json`: the page limits, Unicode and out-of-range offsets, a
+    missing start or end marker, embedded and legacy bare end markers, and a health-fail
+    capture read whole.
+  - `cases/agent_result.json`: the result payload's capture rules: a truncated tail excerpt, a
+    stored report, an agent-end handoff, a capture surfaced as the result, and sandbox
+    diagnostics.
+  - `cases/wait_for_output_edges.json`: a non-numeric argument, a match on an ended run, a
+    third failed read on the deadline, and a wait cancelled during a pane read.
+  - `cases/remote_idle_edges.json`: a reported quota hint that reprompts and never fails.
+  - `cases/local_idle.json`: a local run reprompted from its own pane.
+  - `cases/reported_pane.json`: a stale revision, tails stored before an accepted report, a
+    stopped pane, an injection clearing attention, and an unknown attention kind that does
+    not block the pane after it.
 
 `expect` holds the call's result, the node frames sent, the collaborator call log, each fake
 runtime's launch record (argv, working directory, environment keys, title) and the rows of

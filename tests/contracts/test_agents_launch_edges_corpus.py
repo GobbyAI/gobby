@@ -1,8 +1,9 @@
 """Agents launch vector family: the edge cases beside the termination, output and verdict set.
 
 These cases cover the refusals that send no node command, the closed bound task terminate
-retry and the doom loop terminate post, the synchronous capture conflict, live output advertised by a result read, every capture page variant and the result
-payload's capture rules, the ``wait_for_output`` argument refusal and its ordering rules, the
+retry and the doom loop terminate post, the synchronous capture conflict, live output
+advertised by a result read, every capture page variant and the result payload's capture
+rules, the ``wait_for_output`` argument refusal and its ordering rules, the
 reported pane quota and local idle verdicts, and the gates that decide which reported pane
 facts apply.
 
@@ -24,6 +25,7 @@ from tests.contracts.agents_launch_checks import (
     SIGNAL_CALLS,
     Required,
     Tripwires,
+    calls_named,
     expect_of,
     find_case,
     install_tripwires,
@@ -65,7 +67,8 @@ EDGE_KINDS = (
     "local_idle",
     "reported_pane",
 )
-"""The case kinds the edge cases use; the last three are new to the family."""
+"""The case kinds the edge cases use; ``agent_result``, ``local_idle`` and ``reported_pane``
+are the ones only edge cases use."""
 
 EDGE_CASES: dict[str, Required] = {
     "remote-stop-terminal-without-run-sends-nothing": Required(
@@ -175,6 +178,8 @@ UNSENT_CANCELS: dict[str, str] = {
 
 CAPTURE_REFUSAL = "invalid_arguments"
 CAPTURE_CORRUPT = "capture_corrupt"
+STORED_REPORT = "Partial synthetic worker result."
+"""The report the stored-report case keeps ahead of its capture."""
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -343,6 +348,10 @@ def test_missing_start_marker_capture_is_bounded_and_corrupt() -> None:
     assert pages, "the case records its page"
     assert pages[0].get("error_code") == CAPTURE_CORRUPT, "the page reports a corrupt capture"
     assert pages[0].get("malformed") is True, "the page is marked malformed"
+    limit = pages[0].get("limit")
+    assert isinstance(limit, int), "the page records its limit"
+    assert len(pages[0].get("content", "")) == limit, "the page is cut at its limit"
+    assert limit < int(pages[0].get("total_chars", 0)), "the capture is longer than the page"
 
 
 @pytest.mark.parametrize(
@@ -378,21 +387,36 @@ def test_result_payload_prefers_the_stored_report_and_keeps_the_capture_apart() 
 
     capture = result.get("capture") or {}
     assert capture.get("retrieval_tool") == "get_agent_capture", "the capture is referenced"
+    assert capture.get("capture_id"), "the capture reference names its capture"
     assert str(capture.get("capture_id")) not in str(result.get("result")), (
-        "the result text is the stored report, not the capture"
+        "the result text holds no capture"
     )
+    assert result.get("result") == STORED_REPORT, "the result text is the stored report"
+    assert capture.get("excerpt_lines") == 0, "no capture lines are excerpted into the result"
 
 
 def test_wait_match_is_answered_before_the_terminal_status() -> None:
-    result = _result("wait-output-match-precedes-terminal")
+    expect = expect_of("wait-output-match-precedes-terminal")
 
+    result = expect.get("result") or {}
     assert result.get("matched") is True, "a match on an ended run is still a match"
+    assert "reason" not in result, "the answer is the match, not the terminal reason"
+    statuses = [row.get("status") for row in expect.get("rows", {}).get("agent_runs", [])]
+    assert statuses == ["cancelled"], "the run had already ended when the wait matched"
 
 
 def test_wait_capture_failures_are_answered_before_the_deadline() -> None:
-    result = _result("wait-output-capture-failure-precedes-deadline")
+    case = find_case("wait-output-capture-failure-precedes-deadline")
+    assert case is not None, "the corpus has no case wait-output-capture-failure-precedes-deadline"
+    expect = case.get("expect", {})
 
-    assert result.get("error") == "capture_failed", "the third failure ends the wait"
+    assert (expect.get("result") or {}).get("error") == "capture_failed", (
+        "the third failure ends the wait"
+    )
+    slept = sum(float(call["args"][0]) for call in calls_named(expect, "sleep"))
+    assert slept == float(case["input"]["arguments"]["timeout_seconds"]), (
+        "the third failure lands when the wait's whole timeout has been slept"
+    )
 
 
 def test_cancelled_wait_finishes_its_capture_cleanup() -> None:
@@ -410,6 +434,9 @@ def test_reported_pane_quota_reprompts_and_never_fails_the_run() -> None:
     ]
     assert len(texts) == 1, "the run is reprompted through its node"
     assert sent(expect, "agent.cancel") == [], "the run is not cancelled"
+    assert calls_named(expect, "cleanup_agent") == [], "the run is never handed to cleanup"
+    statuses = [row.get("status") for row in expect.get("rows", {}).get("agent_runs", [])]
+    assert statuses == ["running"], "the run is still running"
 
 
 def test_local_idle_reprompts_through_its_own_terminal() -> None:
@@ -417,6 +444,8 @@ def test_local_idle_reprompts_through_its_own_terminal() -> None:
 
     assert expect.get("frames", []) == [], "a local run sends its node nothing"
     assert (expect.get("result") or {}).get("handled") == 1, "the local run is reprompted"
+    writes = [entry for launch in expect.get("launches", []) for entry in launch["write_log"]]
+    assert any(entry[0] == "text" for entry in writes), "the reprompt is typed into its terminal"
 
 
 def test_stale_pane_revision_is_refused() -> None:

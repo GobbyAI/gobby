@@ -5,11 +5,14 @@ real ``AgentRunner`` and child session manager on the case's database; the node 
 answers ``agent.spawn`` from the case's ``node`` scripts and records every frame. A
 ``remote_cancel`` case first launches one remote run that the node accepts, then cancels it
 through ``remote_cancel.cancel``; its result is the cancel reply, with the launch under
-``spawn``.
+``spawn``. With ``bind_terminal: false`` the run is cancelled before its terminal is bound
+to it, and with ``caller: "foreign"`` the cancel goes through ``kill_agent`` under a caller
+scope bound to a user who does not own the remote machine.
 
 Inputs: ``request`` (``RemoteSpawnRequest`` fields, with ``@role@`` tokens), ``daemon_config``
 (``DaemonConfig`` fields), ``runner_max_depth`` and ``session_max_depth`` (the depth limits
-the runner's admission and the child session manager's preparation enforce), ``node`` (answers in order), ``lease``
+the runner's admission and the child session manager's preparation enforce), ``node``
+(answers in order), ``lease``
 (``"task"`` for the real task lease on ``@task:main@``, ``"attach_refused"`` for a lease
 whose attach reports a missing mutex row), ``fill_remote`` (that many pending terminal rows
 on the remote machine), ``occupied_spawn_keys`` (exited rows already holding those spawn
@@ -25,11 +28,13 @@ from typing import Any
 from unittest import mock
 
 from gobby.agents import local_model
+from gobby.agents.kill import kill_agent
 from gobby.agents.runner import AgentRunner
 from gobby.agents.session import ChildSessionManager
 from gobby.config.ai import GenerationEndpointConfig
 from gobby.config.app import DaemonConfig
 from gobby.hub import remote_cancel
+from gobby.hub.caller_scope import bind_caller, reset_caller
 from gobby.hub.machine_routing import RoutedMachine
 from gobby.hub.node_client import DeliveryStage
 from gobby.hub.remote_spawn import RemoteSpawnRequest, spawn_remote_agent
@@ -45,6 +50,7 @@ from tests.contracts.agents_launch_cases import REMOTE_CHECKOUT, REMOTE_MACHINE_
 from tests.contracts.vector_support import CallLog
 
 SYNTHETIC_CONTEXT_LIMIT = 32_768
+FOREIGN_USER_ID = "a1a00000-0000-4000-8006-000000000001"
 DEFAULT_NODE_ANSWERS: tuple[Mapping[str, Any], ...] = (
     {"command": "agent.spawn", "result": {"accepted": True}},
 )
@@ -204,17 +210,26 @@ async def run_remote_cancel(context: CaseContext, case_input: Mapping[str, Any])
     """Launch one remote run the node accepts, then cancel it through the node."""
     spawned = await _spawn(context, case_input)
     runner = AgentRunner(context.db, SessionManager(context.db))
-    # The node's launch report binds the terminal row to the run, as reconciliation does.
-    runner.run_storage.update_runtime(
-        str(spawned["run_id"]), pid=None, terminal_id=str(spawned["terminal_id"])
-    )
+    if case_input.get("bind_terminal", True):
+        # The node's launch report binds the terminal row to the run, as reconciliation does.
+        runner.run_storage.update_runtime(
+            str(spawned["run_id"]), pid=None, terminal_id=str(spawned["terminal_id"])
+        )
     run = runner.get_run(str(spawned["run_id"]))
     if run is None:
         raise AssertionError("the remote launch recorded no run to cancel")
-    cancelled = await remote_cancel.cancel(
-        run,
-        context.db,
-        signal_name=str(case_input.get("signal", "TERM")),
-        close_terminal=bool(case_input.get("close_terminal", True)),
-    )
+    signal_name = str(case_input.get("signal", "TERM"))
+    close_terminal = bool(case_input.get("close_terminal", True))
+    if case_input.get("caller") == "foreign":
+        token = bind_caller(context.seeded.alias(FOREIGN_USER_ID, "foreign-user"), context.db)
+        try:
+            cancelled = await kill_agent(
+                run, context.db, signal_name=signal_name, close_terminal=close_terminal
+            )
+        finally:
+            reset_caller(token)
+    else:
+        cancelled = await remote_cancel.cancel(
+            run, context.db, signal_name=signal_name, close_terminal=close_terminal
+        )
     return {**cancelled, "spawn": spawned}

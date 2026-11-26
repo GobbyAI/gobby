@@ -13,7 +13,8 @@ and every terminal transition the capture policy writes is logged as ``terminali
 - ``capture_barrier`` (``input.fault``): one ``terminate_managed_runtime_async`` call whose
   capture storage fails the termination intent (``intent``) or the capture write
   (``slot``), loses the capture slot to a competing terminator (``competing``), or whose
-  capture lock is already held (``lock_held``).
+  capture lock is already held (``lock_held``). With ``input.mode`` ``sync`` the attempt is
+  one ``capture_then_kill_sync`` call whose kill callback is logged as ``kill``.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from gobby.mcp_proxy.tools.agents_runtime import facade
 from gobby.storage.agents import AgentRun, LocalAgentRunManager
 from gobby.storage.sessions import SessionManager
 from gobby.storage.terminals import Terminal, TerminalManager
+from gobby.terminals.runtime import SnapshotMode, SnapshotResult
 from gobby.terminals.services import TerminalServices
 from tests.contracts.agents_launch_cases import LOCAL_MACHINE_ID, CaseContext
 from tests.contracts.vector_support import CallLog
@@ -48,11 +50,22 @@ COMPETING_PANE = "synthetic competing terminator capture\n"
 
 @dataclass
 class KillRecordingRuntime(FakeRuntime):
-    """A fake runtime that logs each terminate as ``kill``; it can hold the first one."""
+    """A fake runtime that logs each terminate as ``kill``; it can hold the first one.
+
+    With ``log_snapshots`` it also logs each terminal snapshot as ``snapshot``.
+    """
 
     calls: CallLog = field(default_factory=CallLog)
     hold_first_kill: bool = False
     kill_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    log_snapshots: bool = False
+
+    async def snapshot(
+        self, terminal: Terminal, lines: int = 50, *, mode: SnapshotMode = "text"
+    ) -> SnapshotResult:
+        if self.log_snapshots:
+            self.calls.record("runtime", "snapshot", (terminal.id, lines))
+        return await super().snapshot(terminal, lines, mode=mode)
 
     async def terminate(self, terminal: Terminal, grace_seconds: float) -> None:
         self.calls.record("runtime", "kill", (terminal.id,))
@@ -297,6 +310,8 @@ async def run_capture_barrier(
         held = capture._capture_locks.setdefault(TERMINAL_ID, threading.Lock())
         held.acquire()
     storage = _FaultyCaptureStorage(LocalAgentRunManager(context.db), context.calls, fault)
+    if case_input.get("mode") == "sync":
+        return _barrier_result(_sync_attempt(context, storage, run))
     try:
         with terminal_transitions_logged(context.calls):
             result = await capture.terminate_managed_runtime_async(
@@ -311,6 +326,32 @@ async def run_capture_barrier(
     finally:
         if held is not None:
             held.release()
+    return _barrier_result(result)
+
+
+def _sync_attempt(
+    context: CaseContext, storage: _FaultyCaptureStorage, run: AgentRun
+) -> capture.CaptureTerminationResult:
+    """One synchronous capture-before-kill attempt whose kill callback is logged as ``kill``."""
+
+    def kill() -> bool:
+        context.calls.record("runtime", "kill", (TERMINAL_ID,))
+        return True
+
+    with terminal_transitions_logged(context.calls):
+        return capture.capture_then_kill_sync(
+            storage=storage,
+            run_id=run.id,
+            session_name=TERMINAL_ID,
+            action="cancel",
+            session_alive=lambda: True,
+            capture=lambda: LOCAL_PANE,
+            kill=kill,
+            reason="user_cancelled",
+        )
+
+
+def _barrier_result(result: capture.CaptureTerminationResult) -> dict[str, Any]:
     return {
         "success": result.success,
         "error_code": None if result.error_code is None else str(result.error_code),

@@ -5,9 +5,9 @@ Each case runs inside ``agents_launcher.fake_launcher`` (the no-subprocess guard
 scripted ``shutil.which``), with ``node_double.NodeDouble`` installed for node commands, a
 frozen clock, a migrated isolated test-hub schema and the process globals reset (including the
 reported-pane store, the node report inbox and the capture locks). Spawn kinds run here; the
-termination, output and node-verdict kinds run in ``agents_launch_terminate``,
-``agents_launch_output`` and ``agents_launch_node``. The observed
-output is the call's result, the node frames sent, the collaborator call log, the fake
+termination, output, result, node-verdict and pane kinds run in ``agents_launch_terminate``,
+``agents_launch_output``, ``agents_launch_results``, ``agents_launch_node`` and
+``agents_launch_panes``. The observed output is the call's result, the node frames sent, the collaborator call log, the fake
 runtime's launch record and the row deltas, with UUIDs written as ordinals.
 
 The schema is migrated once per ``hub_schema`` block, because migrating runs the schema tool as
@@ -149,7 +149,9 @@ def _runner(kind: str) -> Runner:
         agents_launch_local,
         agents_launch_node,
         agents_launch_output,
+        agents_launch_panes,
         agents_launch_remote,
+        agents_launch_results,
         agents_launch_terminate,
         agents_launch_tool,
     )
@@ -169,6 +171,9 @@ def _runner(kind: str) -> Runner:
         "wait_for_output": agents_launch_output.run_wait_for_output,
         "remote_idle": agents_launch_node.run_remote_idle,
         "health_pass": agents_launch_node.run_health_pass,
+        "agent_result": agents_launch_results.run_agent_result,
+        "local_idle": agents_launch_panes.run_local_idle,
+        "reported_pane": agents_launch_panes.run_reported_pane,
     }
     return runners[kind]
 

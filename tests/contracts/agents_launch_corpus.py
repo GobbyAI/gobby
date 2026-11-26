@@ -3,8 +3,10 @@
 A case is one local spawn through ``execute_spawn``, one remote spawn through
 ``spawn_remote_agent``, one local or remote call of the ``spawn_agent`` tool (placed launches,
 ``resume_session_id``, the project cap and the task refusals, which are decided before either
-entry point) or one remote cancel through ``remote_cancel.cancel``, recorded in process by
-``agents_launch_recorder``. Its ``expect`` block is recorded from Python, never
+entry point), or one call that ends, watches or reads back a run (cancel, stop, the capture
+barrier, a node's terminate post, live output, capture pages, result payloads,
+``wait_for_output``, idle passes, reported pane state and the health pass), recorded in
+process by ``agents_launch_recorder``. Its ``expect`` block is recorded from Python, never
 written by hand. Every name a case gives an agent, workflow, definition, pipeline, rule or
 team starts with ``synthetic-``.
 """

@@ -7,10 +7,13 @@ pending node terminal. The node double then answers the case's other node comman
 - ``remote_stop``: the node has reported the run's pane, and the hub's
   ``RemoteTerminalRuntime.terminate`` stops it with ``agent.cancel`` frames, sleeping its
   grace period between a refused TERM and the KILL. Each grace sleep is logged as ``sleep``;
-  the result is whether the reported pane is marked stopped afterwards.
+  the result is whether the reported pane is marked stopped afterwards. With ``input.setup``
+  ``no_run`` (a node terminal row bound to no run) or ``run_gone`` (a terminal naming a run
+  that no longer exists) nothing is launched and the stop sends no node command.
 - ``remote_terminate``: the node posts ``/api/nodes/runs/terminate`` for the run, and the
   result is the hub's verdict. ``input.setup`` settles the run first (``settled``), marks it
-  recovery protected (``recovery_protected``), or wires no terminal services
+  recovery protected (``recovery_protected``), binds it to a closed task
+  (``closed_bound_task``, the seeded ``main`` task), or wires no terminal services
   (``no_terminal_services``); ``timeout_seconds`` and ``now_offset_seconds`` age the run
   against a frozen route clock, and the child session's timestamps are fixed for the case.
 - ``remote_idle``: the node has reported idle facts for the pane, idle tracking started long
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import time
 import types
 from collections.abc import Iterator, Mapping
@@ -54,11 +58,14 @@ from tests.contracts.agents_launch_cases import REMOTE_MACHINE_ID, CaseContext
 from tests.contracts.agents_launch_remote import run_remote_spawn
 from tests.contracts.vector_clock import FIXED_INSTANT, frozen_clock
 from tests.contracts.vector_support import CallLog
+from tests.terminals.fakes import FakeRuntime
 
 REMOTE_TAIL = "Reading files...\n"
 TERMINATE_ROUTE = "/api/nodes/runs/terminate"
 MAX_REPROMPTS = 2
 IDLE_LONG_AGO_SECONDS = 10_000
+NODE_TERMINAL_ID = "a1a00000-0000-4000-8004-000000000002"
+GONE_RUN_ID = "a1a00000-0000-4000-8003-000000000002"
 LIVENESS_MODULE = "gobby.storage.agents._liveness"
 
 
@@ -141,8 +148,33 @@ def grace_sleeps_logged(calls: CallLog) -> Iterator[None]:
         yield
 
 
+def _unbound_node_terminal(context: CaseContext, setup: str) -> Terminal:
+    """A node terminal row bound to no run; ``run_gone`` names a run that does not exist."""
+    seeded = context.seeded
+    terminals = TerminalManager(context.db)
+    terminal = terminals.create_pending(
+        seeded.alias(NODE_TERMINAL_ID, "node-terminal"),
+        seeded.project_id,
+        "native",
+        "gobby",
+        "synthetic-node-spawn-key",
+        machine_id=REMOTE_MACHINE_ID,
+    )
+    if setup == "run_gone":
+        # The row's run reference would be cleared with the run, so the stop is handed a
+        # terminal that still names it.
+        return dataclasses.replace(terminal, agent_run_id=seeded.alias(GONE_RUN_ID, "gone-run"))
+    return terminal
+
+
 async def run_remote_stop(context: CaseContext, case_input: Mapping[str, Any]) -> dict[str, Any]:
     """Stop one reported remote run through the hub's remote terminal runtime."""
+    setup = case_input.get("setup")
+    if setup in ("no_run", "run_gone"):
+        unbound = _unbound_node_terminal(context, str(setup))
+        await remote_runtime.RemoteTerminalRuntime(context.db).terminate(unbound, grace_seconds=5.0)
+        entry = remote_pane_store().get(unbound.id, unbound.machine_id)
+        return {"stopped": None if entry is None else entry.stopped}
     run, terminal = await launch_remote_run(context, case_input)
     report_pane(context, run, terminal)
     with grace_sleeps_logged(context.calls):
@@ -194,6 +226,11 @@ def _prepare_terminate(context: CaseContext, run: AgentRun, case_input: Mapping[
         runs.cancel(run.id, terminal_reason="user_cancelled")
     if setup == "recovery_protected":
         runs.merge_resume_metadata(run.id, {"reconciliation_pending": True})
+    if setup == "closed_bound_task":
+        context.db.execute(
+            "UPDATE agent_runs SET task_id = %s WHERE id = %s",
+            (context.seeded.tasks["main"], run.id),
+        )
     if "timeout_seconds" in case_input:
         context.db.execute(
             "UPDATE agent_runs SET timeout_seconds = %s WHERE id = %s",
@@ -258,7 +295,17 @@ async def run_remote_idle(context: CaseContext, case_input: Mapping[str, Any]) -
         idle=case_input["idle"],
         composer=str(case_input.get("composer", "empty")),
     )
-    manager, registry, coordinator, _fake = context.terminal_services()
+    return await idle_pass(context, run, int(case_input.get("reprompts", 0)))
+
+
+async def idle_pass(
+    context: CaseContext, run: AgentRun, reprompts: int, runtime: FakeRuntime | None = None
+) -> dict[str, Any]:
+    """One ``check_idle_agents`` pass by the real idle handler, idle since long ago.
+
+    ``runtime`` serves the case's terminal rows; without one a plain fake runtime does.
+    """
+    manager, registry, coordinator, _fake = context.terminal_services(runtime)
     detection = BundledDetectionRegistry()
     detector = IdleDetector(detection, run.provider)
     handler = IdleCheckHandler(
@@ -282,7 +329,7 @@ async def run_remote_idle(context: CaseContext, case_input: Mapping[str, Any]) -
     )
     state = detector.get_state(run.id)
     state.first_idle_at = time.monotonic() - IDLE_LONG_AGO_SECONDS
-    state.reprompt_count = int(case_input.get("reprompts", 0))
+    state.reprompt_count = reprompts
     # The failed run handed to cleanup carries a read-time progress age, so the pass is frozen.
     with frozen_clock(utc_now_modules=(LIVENESS_MODULE,)):
         handled = await handler.check_idle_agents()

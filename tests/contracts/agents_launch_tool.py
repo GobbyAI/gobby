@@ -5,7 +5,8 @@ A ``local_spawn_tool`` case calls ``spawn_agent_impl`` for the local machine wit
 a ``FakeRuntime`` as the runner's terminal runtime, so placement, resume and launch run their
 production paths; the result carries the reply plus the workspace's tabs and panes after it.
 The launch runs under the default managed sandbox with the local runner's provider doubles and
-pins ``SPAWN_MODEL``, so it resolves a model without a stored definition. Inputs: ``placement`` (a ``@workspace@`` value names the case's workspace), ``seat`` (a stored
+pins ``SPAWN_MODEL``, so it resolves a model without a stored definition. Inputs:
+``placement`` (a ``@workspace@`` value names the case's workspace), ``seat`` (a stored
 seat to resume: ``status`` and a recorded ``placement`` of ``none``, ``empty_tab`` or
 ``no_workspace``), ``resume`` (``"seat"`` resumes it) and ``workspace_fault`` (the workspace
 method that raises ``WorkspaceBusyError``, logged in the call log).
