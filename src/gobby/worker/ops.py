@@ -74,6 +74,103 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         func="gobby.worker.recovery:restart_recovery_ready",
         params={"failed_steps": StrArray()},
     ),
+    # R5: one start op per worker start-list entry, in start order.
+    DomainOp(
+        name="services.start.message_processor",
+        func="gobby.worker.services:start_message_processor",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.owner_loop_bindings",
+        func="gobby.worker.services:start_owner_loop_bindings",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.coordination_waits",
+        func="gobby.worker.services:start_coordination_waits",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.http_serve",
+        func="gobby.worker.services:start_http_serve",
+        params={"lifespan": StrArray()},
+    ),
+    DomainOp(
+        name="services.start.web_chat_runtime",
+        func="gobby.worker.services:start_web_chat_runtime",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.generation_endpoint_health",
+        func="gobby.worker.services:start_generation_endpoint_health",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.terminal_host",
+        func="gobby.worker.services:start_terminal_host",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.websocket_server",
+        func="gobby.worker.services:start_websocket_server",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.mcp_connections",
+        func="gobby.worker.services:start_mcp_connections",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.code_index_bm25",
+        func="gobby.worker.services:start_code_index_bm25",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.embedding_check",
+        func="gobby.worker.services:start_embedding_check",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.expansion_cleanup",
+        func="gobby.worker.services:start_expansion_cleanup",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.vector_store",
+        func="gobby.worker.services:start_vector_store",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.code_index_tasks",
+        func="gobby.worker.services:start_code_index_tasks",
+        params={"bm25_ready": Bool()},
+    ),
+    DomainOp(
+        name="services.start.ui_development_server",
+        func="gobby.worker.services:start_ui_development_server",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.transcript_pool_prewarm",
+        func="gobby.worker.services:start_transcript_pool_prewarm",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.startup_ready",
+        func="gobby.worker.services:start_startup_ready",
+        params={},
+    ),
+    # R5: the communications slot of the recovery order and its inbound open.
+    DomainOp(
+        name="services.communications_start",
+        func="gobby.worker.services:communications_start",
+        params={},
+    ),
+    DomainOp(
+        name="services.communications_inbound_open",
+        func="gobby.worker.services:communications_inbound_open",
+        params={},
+    ),
 )
 
 OPS: Mapping[str, DomainOp] = _build(_REGISTRATIONS)

@@ -452,6 +452,8 @@ def test_only_runner_imports_worker() -> None:
         # attributes these names are read from, so they stay out of module scope.
         ("gobby.worker.channel", "main"),
         ("gobby.worker.channel", "run_gobby"),
+        # The worker branch asks whether a cancel came from a lost listener (exit 1).
+        ("gobby.worker.services", "run_gobby"),
     }
     # The storage phase reads the stdlib-only gate at call time: the content steps of the
     # initialize request, and whether a worker gate is active for the schema verify.

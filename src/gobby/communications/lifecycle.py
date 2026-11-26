@@ -87,12 +87,35 @@ class AdapterLifecycleOperations:
         self._retry_tasks: dict[str, asyncio.Task[None]] = {}
         self._retry_state: dict[str, _InitRetry] = {}
         self._stopping = False
+        # Set means inbound is open. Python mode never clears it; a marked worker holds
+        # inbound from its communications start until its generation's admission opens.
+        self._inbound_open = asyncio.Event()
+        self._inbound_open.set()
+        # The polls a held lifecycle did not start, by channel name: (adapter, interval).
+        self._held_polls: dict[str, tuple[BaseChannelAdapter, Any]] = {}
 
     def hold_inbound(self) -> None:
         """Hold inbound delivery and polling until open_inbound(). Unheld by default."""
+        self._inbound_open.clear()
 
     def open_inbound(self) -> None:
-        """Release the inbound hold and start the polls recorded while it was held."""
+        """Release the inbound hold and start the polls recorded while it was held.
+
+        Opens once; a later call starts nothing. A recorded poll whose adapter is no longer
+        the channel's active adapter (deactivated or replaced while held) is not started.
+        """
+        if self._inbound_open.is_set():
+            return
+        self._inbound_open.set()
+        held, self._held_polls = self._held_polls, {}
+        manager = self._manager
+        for channel_name, (adapter, interval) in held.items():
+            if manager._adapters.get(channel_name) is adapter:
+                manager._polling_manager.start_polling(channel_name, adapter, interval)
+
+    async def wait_inbound_open(self) -> None:
+        """Return once inbound is open. Returns at once unless a hold is in place."""
+        await self._inbound_open.wait()
 
     async def start(self) -> None:
         """Load enabled channels from DB, initialize adapters, configure rate limiter."""
@@ -239,6 +262,7 @@ class AdapterLifecycleOperations:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._retry_tasks.clear()
         self._retry_state.clear()
+        self._held_polls.clear()
         manager._polling_manager.stop_all()
         for name, adapter in list(manager._adapters.items()):
             try:
@@ -596,4 +620,7 @@ class AdapterLifecycleOperations:
         manager = self._manager
         if should_poll(adapter, manager._config.webhook_base_url):
             interval = channel.config_json.get("poll_interval")
+            if not self._inbound_open.is_set():
+                self._held_polls[channel_name] = (adapter, interval)
+                return
             manager._polling_manager.start_polling(channel_name, adapter, interval)

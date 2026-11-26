@@ -715,16 +715,18 @@ async def test_listener_loss_after_bind_exits_the_worker_one_and_an_announced_st
 
     boot = WorkerBoot(channel_fd=UNUSED_DESCRIPTOR, credential="services-test-credential")
 
+    # Each leg runs in its own task, as the worker's serve task, and the exit code is read
+    # inside it: a SystemExit that left a task would escape the test's event loop.
     monkeypatch.setattr("gobby.worker.channel.serve_worker", serving(announced=True))
-    announced_code = await _exit_code(
-        asyncio.create_task(run_gobby(config_path=config_path, worker=boot))
+    announced_code = await asyncio.create_task(
+        _exit_code(run_gobby(config_path=config_path, worker=boot))
     )
     assert announced_code == 0
     assert served == ["announced"], "an announced stop cancelled the serve task"
 
     monkeypatch.setattr("gobby.worker.channel.serve_worker", serving(announced=False))
-    lost_code = await _exit_code(
-        asyncio.create_task(run_gobby(config_path=config_path, worker=boot))
+    lost_code = await asyncio.create_task(
+        _exit_code(run_gobby(config_path=config_path, worker=boot))
     )
     assert lost_code == 1, f"listener loss after bind ended the worker with {lost_code!r}"
     assert served == ["announced"], "the serve task outlived its lost listener"

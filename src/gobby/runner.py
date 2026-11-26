@@ -435,8 +435,19 @@ async def run_gobby(
     if worker is not None:
         # A marked start serves the worker and owns no lifecycle: no PID claim, no runner.
         from gobby.worker.channel import serve_worker
+        from gobby.worker.services import listener_lost
 
-        await serve_worker(worker, config_path=config_path, verbose=verbose)
+        try:
+            await serve_worker(worker, config_path=config_path, verbose=verbose)
+        except asyncio.CancelledError:
+            # http_serve cancels this task when its bound listener ends unannounced. That
+            # cancel exits the worker 1, as Python mode exits on listener loss; any other
+            # cancel stays a cancel.
+            serving = asyncio.current_task()
+            if serving is None or not listener_lost(serving):
+                raise
+            serving.uncancel()
+            raise SystemExit(1) from None
         return
     if ownership_resolution is None:
         if supervisor_fd() is not None:
