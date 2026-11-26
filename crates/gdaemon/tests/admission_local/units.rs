@@ -1,0 +1,285 @@
+//! The break-glass decision, the selector-header predicate and the grant-route table on
+//! their own, against Python's `break_glass_admits` and `break_glass_matches`
+//! (auth_service.py, utils/break_glass.py), `presents_session_selector`, and
+//! `_GRANT_ROUTES` with `match_grant_route` (grant_auth.py).
+
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt as _;
+
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+use gobby_daemon::front_door::admission::grant_route::{GRANT_ROUTES, match_grant_route};
+use gobby_daemon::front_door::admission::local::{
+    BreakGlassRequest, break_glass_admits, presents_session_selector,
+};
+
+use super::{BREAK_GLASS, CredentialHome, REMOTE};
+
+fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in pairs {
+        headers.append(
+            HeaderName::from_bytes(name.as_bytes()).expect("a fixture header name"),
+            HeaderValue::from_str(value).expect("a fixture header value"),
+        );
+    }
+    headers
+}
+
+fn ip(text: &str) -> IpAddr {
+    text.parse().expect("a fixture address")
+}
+
+/// One break-glass case: its label, the socket peer, whether it is an upgrade, and the
+/// break-glass header values in order.
+type PeerCase<'a> = (&'a str, Option<&'a str>, bool, Vec<&'a str>);
+
+#[test]
+fn break_glass_admits_only_a_loopback_socket_peer_presenting_the_credential_first() {
+    let home = CredentialHome::new(BREAK_GLASS);
+    let wrong = "bg-0123456789abcdefghijklmnopqrstuvwxyzABCE";
+    let prefix = &BREAK_GLASS[..20];
+    let padded = format!("{BREAK_GLASS} ");
+    let cases: Vec<PeerCase<'_>> = vec![
+        ("ipv4 loopback", Some("127.0.0.1"), false, vec![BREAK_GLASS]),
+        (
+            "any 127/8 address",
+            Some("127.8.9.10"),
+            false,
+            vec![BREAK_GLASS],
+        ),
+        ("ipv6 loopback", Some("::1"), false, vec![BREAK_GLASS]),
+        (
+            "ipv4-mapped loopback",
+            Some("::ffff:127.0.0.1"),
+            false,
+            vec![BREAK_GLASS],
+        ),
+        ("a remote peer", Some(REMOTE), false, vec![BREAK_GLASS]),
+        ("no observed peer", None, false, vec![BREAK_GLASS]),
+        (
+            "a websocket upgrade",
+            Some("127.0.0.1"),
+            true,
+            vec![BREAK_GLASS],
+        ),
+        ("no header", Some("127.0.0.1"), false, vec![]),
+        ("a wrong value", Some("127.0.0.1"), false, vec![wrong]),
+        (
+            "a prefix of the credential",
+            Some("127.0.0.1"),
+            false,
+            vec![prefix],
+        ),
+        (
+            "the credential padded",
+            Some("127.0.0.1"),
+            false,
+            vec![&padded],
+        ),
+        (
+            "the credential first",
+            Some("127.0.0.1"),
+            false,
+            vec![BREAK_GLASS, wrong],
+        ),
+        (
+            "the credential second",
+            Some("127.0.0.1"),
+            false,
+            vec![wrong, BREAK_GLASS],
+        ),
+    ];
+    let observed: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(label, peer, websocket, values)| {
+            let pairs: Vec<(&str, &str)> = values
+                .iter()
+                .map(|value| ("X-Gobby-Break-Glass", *value))
+                .collect();
+            let headers = headers(&pairs);
+            let request = BreakGlassRequest {
+                peer: peer.map(ip),
+                websocket: *websocket,
+                headers: &headers,
+            };
+            (*label, break_glass_admits(home.path(), &request))
+        })
+        .collect();
+    let admitted = [
+        "ipv4 loopback",
+        "any 127/8 address",
+        "ipv6 loopback",
+        "ipv4-mapped loopback",
+        "the credential first",
+    ];
+    let expected: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(label, ..)| (*label, admitted.contains(label)))
+        .collect();
+    assert_eq!(observed, expected);
+}
+
+/// Whether `presented` is break-glass from a loopback peer against `home`.
+fn admits(home: &CredentialHome, presented: &str) -> bool {
+    let headers = headers(&[("x-gobby-break-glass", presented)]);
+    break_glass_admits(
+        home.path(),
+        &BreakGlassRequest {
+            peer: Some(ip("127.0.0.1")),
+            websocket: false,
+            headers: &headers,
+        },
+    )
+}
+
+#[test]
+fn break_glass_reads_an_owner_only_regular_credential_file_on_every_request() {
+    let stripped = CredentialHome::new(&format!("  {BREAK_GLASS}\n"));
+    let group_readable = CredentialHome::new(BREAK_GLASS);
+    group_readable.chmod(0o640);
+    let other_readable = CredentialHome::new(BREAK_GLASS);
+    other_readable.chmod(0o604);
+    let linked = CredentialHome::empty();
+    let target = linked.path().join("elsewhere");
+    std::fs::write(&target, BREAK_GLASS).expect("write the link target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+        .expect("restrict the link target");
+    std::os::unix::fs::symlink(&target, linked.credential()).expect("link the credential");
+    let directory = CredentialHome::empty();
+    std::fs::create_dir(directory.credential()).expect("a directory in the credential's place");
+    let fifo = CredentialHome::empty();
+    fifo.mkfifo();
+    let missing = CredentialHome::empty();
+    let blank = CredentialHome::new(" \n");
+    let observed = vec![
+        (
+            "surrounding whitespace is stripped",
+            admits(&stripped, BREAK_GLASS),
+        ),
+        (
+            "a group-readable file",
+            admits(&group_readable, BREAK_GLASS),
+        ),
+        (
+            "an other-readable file",
+            admits(&other_readable, BREAK_GLASS),
+        ),
+        ("a symlink to the credential", admits(&linked, BREAK_GLASS)),
+        ("a directory", admits(&directory, BREAK_GLASS)),
+        ("a fifo", admits(&fifo, BREAK_GLASS)),
+        ("a missing file", admits(&missing, BREAK_GLASS)),
+        ("a blank file and an empty header", admits(&blank, "")),
+    ];
+    let expected = vec![
+        ("surrounding whitespace is stripped", true),
+        ("a group-readable file", false),
+        ("an other-readable file", false),
+        ("a symlink to the credential", false),
+        ("a directory", false),
+        ("a fifo", false),
+        ("a missing file", false),
+        ("a blank file and an empty header", false),
+    ];
+    assert_eq!(observed, expected);
+
+    // The file is read again for every request, so a rotated credential takes effect at
+    // once and the old one stops admitting.
+    let rotated = "bg-ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxwv";
+    let home = CredentialHome::new(BREAK_GLASS);
+    let before = (admits(&home, BREAK_GLASS), admits(&home, rotated));
+    home.replace(rotated);
+    let after = (admits(&home, BREAK_GLASS), admits(&home, rotated));
+    assert_eq!((before, after), ((true, false), (false, true)));
+}
+
+#[test]
+fn every_session_selector_header_counts_even_with_an_empty_value() {
+    let cases = [
+        ("x-gobby-session-id", "sess-1"),
+        ("X-Gobby-Agent-Run-Id", "run-1"),
+        ("x-gobby-managed-execution-id", "exec-1"),
+        ("X-GOBBY-TERMINAL-CONTEXT", "{}"),
+        ("x-gobby-session-id", ""),
+        ("x-gobby-terminal-context", ""),
+    ];
+    let observed: Vec<bool> = cases
+        .iter()
+        .map(|pair| presents_session_selector(&headers(&[*pair])))
+        .collect();
+    assert_eq!(observed, vec![true; cases.len()]);
+    // Project headers and the owner-free identity headers select no session.
+    assert!(!presents_session_selector(&headers(&[
+        ("x-gobby-project-id", "proj-a"),
+        ("x-gobby-caller-project-id", "proj-a"),
+        ("x-gobby-break-glass", BREAK_GLASS),
+    ])));
+}
+
+#[test]
+fn the_grant_routes_are_pythons_thirteen_in_order() {
+    let observed: Vec<(&str, &str)> = GRANT_ROUTES
+        .iter()
+        .map(|route| (route.method, route.route))
+        .collect();
+    assert_eq!(
+        observed,
+        vec![
+            ("POST", "/api/embeddings"),
+            ("GET", "/api/embeddings/status"),
+            ("GET", "/api/embeddings/doctor"),
+            ("GET", "/api/llm/status"),
+            ("POST", "/api/llm/generate"),
+            ("POST", "/api/llm/chat/completions"),
+            ("GET", "/api/llm/vision/status"),
+            ("POST", "/api/llm/vision/extract"),
+            ("GET", "/api/voice/status"),
+            ("POST", "/api/voice/transcribe"),
+            ("POST", "/api/code-index/graph/clear"),
+            ("POST", "/api/code-index/graph/rebuild"),
+            ("POST", "/api/code-index/invalidate"),
+        ]
+    );
+}
+
+#[test]
+fn grant_routes_match_segment_for_segment_on_the_stripped_path() {
+    let lowercase_post = Method::from_bytes(b"post").expect("an extension method");
+    let cases: Vec<(&str, Method, &str)> = vec![
+        ("exact", Method::POST, "/api/embeddings"),
+        ("a lowercase method", lowercase_post, "/api/embeddings"),
+        ("a trailing slash", Method::POST, "/api/embeddings/"),
+        ("doubled leading slashes", Method::POST, "//api/embeddings"),
+        ("a nested route", Method::GET, "/api/llm/vision/status"),
+        ("the last route", Method::POST, "/api/code-index/invalidate"),
+        ("another method", Method::GET, "/api/embeddings"),
+        ("a longer path", Method::POST, "/api/embeddings/extra"),
+        ("an empty segment", Method::POST, "/api//embeddings"),
+        ("a shorter path", Method::POST, "/api/llm"),
+        ("not a grant route", Method::GET, "/api/projects"),
+    ];
+    let observed: Vec<(&str, Option<&str>)> = cases
+        .iter()
+        .map(|(label, method, path)| {
+            (
+                *label,
+                match_grant_route(method, path).map(|route| route.route),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![
+            ("exact", Some("/api/embeddings")),
+            ("a lowercase method", Some("/api/embeddings")),
+            ("a trailing slash", Some("/api/embeddings")),
+            ("doubled leading slashes", Some("/api/embeddings")),
+            ("a nested route", Some("/api/llm/vision/status")),
+            ("the last route", Some("/api/code-index/invalidate")),
+            ("another method", None),
+            ("a longer path", None),
+            ("an empty segment", None),
+            ("a shorter path", None),
+            ("not a grant route", None),
+        ]
+    );
+}

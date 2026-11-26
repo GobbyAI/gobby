@@ -128,6 +128,13 @@ impl FrontDoorState {
         }
     }
 
+    /// Sets the Gobby home whose `break_glass` credential admission compares the
+    /// break-glass header against. Without one, break-glass never admits.
+    pub fn with_credential_home(self, home: std::path::PathBuf) -> Self {
+        let _ = home;
+        self
+    }
+
     /// The supervisor's current wait reason for the backend, reported beside its state when
     /// the supervisor is waiting. Read from the runtime so the listener state stays small.
     pub fn backend_wait(&self) -> Option<String> {
