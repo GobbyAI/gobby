@@ -1,10 +1,10 @@
 {
   "schema_version": 3,
-  "name": "admin_admission_browser_testing_live_shutdown",
+  "name": "admin_admission_browser_cookie_live_shutdown",
   "kind": "http",
   "family": "admin_lifecycle",
   "backend": "up",
-  "credential": "browser_testing_live",
+  "credential": "browser_cookie_live",
   "ledger_key": "HTTP POST /api/admin/shutdown",
   "request": {
     "method": "POST",

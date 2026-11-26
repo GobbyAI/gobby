@@ -113,7 +113,7 @@ the recorder materializes, at send time, from the run's home and database
 (`tests/contracts/recorder_admin.py`); no value is ever persisted, and the schema 2 sender refuses
 them. `api_key` mints a key in the run database. `break_glass` reads the run home's file, and
 `break_glass_wrong` sends a well-formed wrong value. `cookie_live` and `cookie_expired` create an
-auth session that expires in an hour or expired an hour ago. `browser_testing_live` is minted by a
+auth session that expires in an hour or expired an hour ago. `browser_cookie_live` is minted by a
 live seat through Python's own sign-in link. `agent_bearer` and `holder_bearer` are live managed
 tokens for two synthetic definitions created for the run, `corpus-plain-seat` (no
 `activate_daemon`) and `corpus-activation-holder` (holds it), sent with the project and session

@@ -1,10 +1,10 @@
 {
   "schema_version": 3,
-  "name": "admin_admission_browser_testing_live_lease",
+  "name": "admin_admission_browser_cookie_live_lease",
   "kind": "http",
   "family": "admin_lifecycle",
   "backend": "up",
-  "credential": "browser_testing_live",
+  "credential": "browser_cookie_live",
   "ledger_key": "HTTP POST /api/admin/lease/handoff",
   "request": {
     "method": "POST",
@@ -13,12 +13,23 @@
     "headers": {},
     "body": null
   },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
   "side_effects": [
     {
       "channel": "shutdown_marker",
       "match": {
         "file": "shutdown_source.json"
-      }
+      },
+      "recorded": []
     }
   ],
   "normalizers": {},

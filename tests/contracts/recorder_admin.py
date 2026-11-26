@@ -167,7 +167,7 @@ def _cookie_expired(context: AdminContext) -> dict[str, str]:
     return _cookie(context, timedelta(hours=-1))
 
 
-def _browser_testing_live(context: AdminContext) -> dict[str, str]:
+def _browser_cookie_live(context: AdminContext) -> dict[str, str]:
     """A browser sign-in cookie minted by a live seat through Python's own sign-in link."""
     origin = str(context.client.base_url).rstrip("/")
     seat = context.seat(PLAIN_DEFINITION)
@@ -231,7 +231,7 @@ RECIPES: dict[str, Callable[[AdminContext], dict[str, str]]] = {
     "break_glass_wrong": _break_glass_wrong,
     "cookie_live": _cookie_live,
     "cookie_expired": _cookie_expired,
-    "browser_testing_live": _browser_testing_live,
+    "browser_cookie_live": _browser_cookie_live,
     "agent_bearer": _agent_bearer,
     "signed_restart": _signed_restart,
     "holder_bearer": _holder_bearer,

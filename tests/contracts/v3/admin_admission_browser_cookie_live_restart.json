@@ -1,14 +1,14 @@
 {
   "schema_version": 3,
-  "name": "admin_admission_browser_testing_live_shutdown",
+  "name": "admin_admission_browser_cookie_live_restart",
   "kind": "http",
   "family": "admin_lifecycle",
   "backend": "up",
-  "credential": "browser_testing_live",
-  "ledger_key": "HTTP POST /api/admin/shutdown",
+  "credential": "browser_cookie_live",
+  "ledger_key": "HTTP POST /api/admin/restart",
   "request": {
     "method": "POST",
-    "path": "/api/admin/shutdown",
+    "path": "/api/admin/restart",
     "query": {},
     "headers": {},
     "body": null

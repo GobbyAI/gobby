@@ -608,7 +608,7 @@ def test_record_http_contracts(boundary: BoundaryHarness) -> None:
         "break_glass_wrong",
         "cookie_live",
         "cookie_expired",
-        "browser_testing_live",
+        "browser_cookie_live",
         "agent_bearer",
         "signed_restart",
         "holder_bearer",
