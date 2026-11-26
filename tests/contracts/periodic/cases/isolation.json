@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "Corpus cases for the isolation module's periodic group. The group is recorded by running its original Python loop for two iterations on one retained instance, and replayed through the worker's periodic ops on the same seed. The loop sleeps before its first pass. Seeds use fixed timestamps: expired cleanup windows in 2020, so no value depends on when a case runs. A seed statement takes the named parameters project_id, machine_id, session_id, present_path (a directory that exists) and absent_path (a directory that does not). The seeded project is the checkout-free personal project, so every Git-verified deletion is refused with a logged error inside its own per-candidate try, and only records whose directory is gone are removed by the later missing-record step. tables lists every table the seed writes, cleared in that order before each seeding. failure names the callee the failure case makes raise, as a dotted import path.",
+  "about": "Corpus cases for the isolation module's periodic group. The group is recorded by running its original Python loop for two iterations on one retained instance, and replayed through the worker's periodic ops on the same seed. The loop sleeps before its first pass. Seeds use fixed timestamps: expired cleanup windows in 2020, so no value depends on when a case runs. A seed statement takes the named parameters project_id, machine_id, session_id, present_path (a directory that exists) and absent_path (a directory that does not). The seeded project is the checkout-free personal project, so every Git-verified deletion is refused with a logged error inside its own per-candidate try, and only records whose directory is gone are removed by the later missing-record step. tables lists every table the seed writes, cleared in that order before each seeding. failure names the callee the failure case makes raise, as a dotted import path. failure_outcome states what a raising callee does: the loop catches the error, logs it and sleeps to its next pass, while the worker's step raises, so each attempt finishes with the attempt fields given and the next attempt still runs.",
   "aged": "2020-01-01T00:00:00+00:00",
   "groups": {
     "expired-isolation-cleanup": {
@@ -17,7 +17,11 @@
       "expired_clone": "2a000000-0000-4000-8000-000000000003",
       "failure": "gobby.storage.worktrees.LocalWorktreeManager.find_expired",
       "next_delay_ms": 3600000,
-      "failure_next_delay_ms": 3600000
+      "failure_next_delay_ms": 3600000,
+      "failure_outcome": {
+        "loop": "catches the candidate query's error, logs it, skips the rest of that pass and sleeps to the next pass",
+        "attempt": {"status": "finished", "ok": false, "skip_rest": true}
+      }
     }
   }
 }

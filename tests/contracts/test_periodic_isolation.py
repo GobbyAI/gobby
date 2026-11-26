@@ -301,7 +301,10 @@ async def test_a_failing_candidate_query_ends_the_pass_and_the_next_still_runs(
     _seed(temp_db, case, paths)
     async with _failing(case):
         replies = await _attempts(_owner(temp_db), ITERATIONS)
-    assert [reply["ok"] for reply in replies] == [False, False], f"{replies}"
+    expected = case["failure_outcome"]["attempt"]
+    assert [{key: reply[key] for key in expected} for reply in replies] == [
+        expected
+    ] * ITERATIONS, f"each attempt finishes not ok and the next still runs: {replies}"
     assert all(FAILURE in str(reply["error"]) for reply in replies), f"{replies}"
     assert [reply["next_delay_ms"] for reply in replies] == [
         case["failure_next_delay_ms"]

@@ -12,6 +12,11 @@ sleep ends the loop there: a recorded run holds exactly the passes it observes.
 The owner is a stand-in for the runner with the attribute names ``start_periodic_tasks`` reads.
 Every directory the loops touch, the hook inbox and the communication attachment store, lives
 under the test's temporary home, and the bootstrap carries no API key, so no hook is replayed.
+
+Each group also has a dependency case: a file root it reads is absent, or the owner holds a
+database executor that every other case lacks. The hook inbox drain's API key gate has a case
+with a key, in which the drain consumes only delivery receipts and posts no hook. When the comms
+cleanup's stores fail to build, only that group fails.
 """
 
 from __future__ import annotations
@@ -55,7 +60,7 @@ from gobby.worker.periodic.runtime import AttemptRunner, GroupDef, Reply
 from gobby.worker.periodic.schedule import first_run_ms
 from tests.contracts import periodic_corpus
 from tests.contracts.periodic_corpus import IsShutdownRequested, Iteration, LoopRun, Sleep
-from tests.contracts.recorder_v3 import RunDatabase, files_delta, snapshot_files
+from tests.contracts.recorder_v3 import RunDatabase, files_delta, snapshot_files, snapshot_table
 
 pytestmark = pytest.mark.integration
 
@@ -77,6 +82,12 @@ AGES = {
 SKIP_REST_GROUPS = ("comms-message-cleanup", "hook-inbox-drain")
 INBOX_GROUP = "hook-inbox-drain"
 INBOX_ITERATIONS = 3
+COMMS_GROUP = "comms-message-cleanup"
+DEPENDENCY_KINDS = ("absent_root", "db_executor")
+ABSENT_ROOT_GROUPS = [
+    g for g in GROUPS if CASES["groups"][g]["dependency"]["kind"] == "absent_root"
+]
+EXECUTOR_GROUPS = [g for g in GROUPS if CASES["groups"][g]["dependency"]["kind"] == "db_executor"]
 
 Files = dict[str, str]
 
@@ -116,12 +127,25 @@ def _ending(sleep: Sleep, shutdown: IsShutdownRequested) -> Sleep:
     return ending
 
 
-def _owner(db: HubDatabase, *, mode: str = "hub") -> SimpleNamespace:
+class _Executor:
+    """A database executor stand-in that counts the calls handed to it."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def run(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        self.calls += 1
+        return await asyncio.to_thread(func, *args, **kwargs)
+
+
+def _owner(
+    db: HubDatabase, *, mode: str = "hub", executor: _Executor | None = None
+) -> SimpleNamespace:
     """A runner stand-in carrying the instances ``start_periodic_tasks`` reads."""
     return SimpleNamespace(
         effects=[],
         database=db,
-        db_executor=None,
+        db_executor=executor,
         http_server=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace())),
         bootstrap_config=SimpleNamespace(run_mode=lambda: mode),
         _shutdown_requested=False,
@@ -131,6 +155,7 @@ def _owner(db: HubDatabase, *, mode: str = "hub") -> SimpleNamespace:
 def _original_loop(group: str, owner: SimpleNamespace) -> LoopRun:
     """The group's Python loop, started with the arguments ``start_periodic_tasks`` passes."""
     db = owner.database
+    run_db = getattr(owner.db_executor, "run", None)
 
     async def run(shutdown: IsShutdownRequested, sleep: Sleep) -> None:
         ending = _ending(sleep, shutdown)
@@ -143,12 +168,12 @@ def _original_loop(group: str, owner: SimpleNamespace) -> LoopRun:
                     await hook_quarantine_retention_loop(shutdown)
             case "hook-receipt-retention":
                 with _sleep_seam(messaging_loops, ending):
-                    await hook_receipt_retention_loop(db, shutdown, run_db=None)
+                    await hook_receipt_retention_loop(db, shutdown, run_db=run_db)
             case "zombie-message-cleanup":
                 with _sleep_seam(messaging_loops, ending):
                     await cleanup_zombie_messages_loop(db, shutdown)
             case "comms-message-cleanup":
-                await cleanup_comms_messages_loop(db, shutdown, run_db=None, sleep=ending)
+                await cleanup_comms_messages_loop(db, shutdown, run_db=run_db, sleep=ending)
             case _:
                 raise AssertionError(f"no original loop is wired for {group!r}")
 
@@ -296,12 +321,14 @@ async def _attempts(
     *,
     before_attempt: Callable[[int], None] | None = None,
     after_attempt: Callable[[int], None] | None = None,
+    groups: tuple[GroupDef, ...] | None = None,
 ) -> list[Reply]:
     """Run ``count`` attempts of ``group`` on one attempt runner; return each finished reply.
 
     ``before_attempt`` and ``after_attempt`` are called with each attempt's sequence number.
+    ``groups`` is the group table already built for ``owner``, built here when not given.
     """
-    runner = AttemptRunner(GENERATION, messaging.groups(owner))
+    runner = AttemptRunner(GENERATION, messaging.groups(owner) if groups is None else groups)
     runner.schedule([])
     replies: list[Reply] = []
     try:
@@ -363,12 +390,17 @@ def _assert_next_delay(reply: Reply, case: dict[str, Any], key: str, group: str)
     assert abs(delay - case[key]) <= case.get("next_jitter_ms", 0), f"{group}: {key} {reply}"
 
 
+@pytest.mark.usefixtures("home")
 def test_cases_cover_every_messaging_group_of_the_loop_list(temp_db: HubDatabase) -> None:
     built = _built(_owner(temp_db))
 
     assert sorted(built) == sorted(LISTED), "the hub owner serves every messaging group"
     assert sorted(CASES["groups"]) == sorted(LISTED), "every messaging group has a case set"
     for name, row in LISTED.items():
+        case = CASES["groups"][name]
+        assert case["dependency"]["kind"] in DEPENDENCY_KINDS, f"{name}: a dependency case"
+        assert case["failure_outcome"]["attempt"]["ok"] is False, f"{name}: failure outcome"
+        assert row["gates"]["config"] == [], f"{name}: the loop reads no config gate"
         definition = built[name]
         listed_steps = [step for segment in row["segments"] for step in segment["steps"]]
         assert [step.name for step in definition.steps] == [s["step"] for s in listed_steps], name
@@ -438,10 +470,12 @@ async def test_a_failing_iteration_is_reported_and_the_next_still_runs(
     attempt_owner = _owner(temp_db)
     async with _failing(case, attempt_owner):
         replies = await _attempts(attempt_owner, group, ITERATIONS)
-    assert [reply["ok"] for reply in replies] == [False, False], f"{group}: {replies}"
-    assert all(FAILURE in str(reply["error"]) for reply in replies), f"{group}: {replies}"
+    expected = case["failure_outcome"]["attempt"]
     for reply in replies:
+        assert {key: reply[key] for key in expected} == expected, f"{group}: {reply}"
+        assert FAILURE in str(reply["error"]), f"{group}: {reply}"
         _assert_next_delay(reply, case, "failure_next_delay_ms", group)
+    assert len(replies) == ITERATIONS, f"{group}: the attempt after a failure still runs"
 
 
 @pytest.mark.parametrize("group", SKIP_REST_GROUPS)
@@ -536,6 +570,7 @@ async def test_hook_inbox_prunes_on_the_first_loop_pass_and_then_holds_its_curso
     )
 
 
+@pytest.mark.usefixtures("home")
 def test_a_node_owner_builds_only_the_machine_local_groups(temp_db: HubDatabase) -> None:
     machine_local = {name for name, row in LISTED.items() if not row["gates"]["hub_only"]}
     assert machine_local == set(LISTED) - HUB_ONLY_PERIODIC_TASKS, "the list follows Python"
@@ -544,3 +579,162 @@ def test_a_node_owner_builds_only_the_machine_local_groups(temp_db: HubDatabase)
     assert hub == set(LISTED), "a hub owner builds every messaging group"
     node = set(_built(_owner(temp_db, mode="node")))
     assert node == machine_local, "a node owner skips the hub-only groups"
+
+
+@pytest.mark.parametrize("group", ABSENT_ROOT_GROUPS)
+async def test_a_missing_file_root_gives_the_pass_nothing_to_change(
+    group: str, temp_db: HubDatabase, messaging_run: RunDatabase, home: _Home
+) -> None:
+    case = CASES["groups"][group]
+    root = _root(home, case["dependency"]["root"])
+
+    _seed(temp_db, case, home)
+    shutil.rmtree(root)
+    recorded = await _record(messaging_run, group, _owner(temp_db), case)
+    assert not any(_changed(iteration) for iteration in recorded), f"{group}: no table change"
+    assert _files(home) == {}, f"{group}: the loop finds and creates no file"
+
+    _seed(temp_db, case, home)
+    shutil.rmtree(root)
+    observed = await _replay(messaging_run, group, _owner(temp_db), case)
+    assert periodic_corpus.diff_iterations(recorded, observed) == [], f"{group}: table deltas"
+    assert _files(home) == {}, f"{group}: the group finds and creates no file"
+
+    _seed(temp_db, case, home)
+    shutil.rmtree(root)
+    replies = await _attempts(_owner(temp_db), group, ITERATIONS)
+    assert [reply["ok"] for reply in replies] == [True] * ITERATIONS, f"{group}: {replies}"
+    for reply in replies:
+        _assert_next_delay(reply, case, "next_delay_ms", group)
+
+
+@pytest.mark.parametrize("group", EXECUTOR_GROUPS)
+async def test_a_database_executor_gets_the_calls_the_loop_hands_it(
+    group: str, temp_db: HubDatabase, messaging_run: RunDatabase, home: _Home
+) -> None:
+    case = CASES["groups"][group]
+    calls = case["dependency"]["executor_calls_per_pass"] * ITERATIONS
+
+    _seed(temp_db, case, home)
+    recording_executor = _Executor()
+    recording_owner = _owner(temp_db, executor=recording_executor)
+    files_before = _files(home)
+    recorded = await _record(messaging_run, group, recording_owner, case)
+    recorded_files = files_delta(files_before, _files(home))
+    assert _changed(recorded[0]) or not _no_files_change(recorded_files), (
+        f"{group}: with an executor the seed still gives the loop work to do"
+    )
+    assert recording_executor.calls == calls, f"{group}: the loop's executor calls"
+
+    _seed(temp_db, case, home)
+    replay_executor = _Executor()
+    replay_owner = _owner(temp_db, executor=replay_executor)
+    files_before = _files(home)
+    observed = await _replay(messaging_run, group, replay_owner, case)
+    assert periodic_corpus.diff_iterations(recorded, observed) == [], f"{group}: table deltas"
+    assert files_delta(files_before, _files(home)) == recorded_files, f"{group}: files"
+    assert replay_executor.calls == calls, f"{group}: the group's executor calls"
+
+
+async def test_the_hook_inbox_drain_consumes_receipts_only_with_an_api_key(
+    temp_db: HubDatabase, messaging_run: RunDatabase, home: _Home
+) -> None:
+    case = CASES["groups"][INBOX_GROUP]
+    token: dict[str, Any] = case["token"]
+    token_case = {**case, "files": token["files"]}
+    posted = mock.patch(
+        "gobby.hooks.inbox._post_envelope",
+        autospec=True,
+        side_effect=AssertionError("a delivery receipt posts no hook"),
+    )
+
+    with posted as post:
+        _seed(temp_db, token_case, home)
+        files_before = _files(home)
+        await _record(messaging_run, INBOX_GROUP, _owner(temp_db), token_case)
+        assert _files(home) == files_before, "with no API key the loop leaves the receipt"
+
+        _seed(temp_db, token_case, home)
+        await _replay(messaging_run, INBOX_GROUP, _owner(temp_db), token_case)
+        assert _files(home) == files_before, "with no API key the group leaves the receipt"
+
+        bootstrap = daemon_bootstrap_path()
+        bootstrap.write_text(
+            bootstrap.read_text(encoding="utf-8") + f"api_key: {token['api_key']}\n",
+            encoding="utf-8",
+        )
+        assert read_local_api_token() == token["api_key"], "the bootstrap now carries a key"
+
+        _seed(temp_db, token_case, home)
+        files_before = _files(home)
+        await _record(messaging_run, INBOX_GROUP, _owner(temp_db), token_case)
+        recorded_files = files_delta(files_before, _files(home))
+        assert token["consumed"] in recorded_files["removed"], "the loop consumes the receipt"
+
+        _seed(temp_db, token_case, home)
+        files_before = _files(home)
+        await _replay(messaging_run, INBOX_GROUP, _owner(temp_db), token_case)
+        assert files_delta(files_before, _files(home)) == recorded_files, "the group consumes it"
+    assert post.call_count == 0, "no hook envelope was posted"
+
+
+async def _unreached_sleep(seconds: float) -> None:
+    raise AssertionError(f"the loop slept {seconds} s after its stores failed to build")
+
+
+async def test_a_comms_store_build_failure_fails_only_the_comms_group(
+    temp_db: HubDatabase, messaging_run: RunDatabase, home: _Home
+) -> None:
+    case = CASES["groups"][COMMS_GROUP]
+    build_failure: dict[str, Any] = case["build_failure"]
+    blocked = _root(home, build_failure["root"])
+
+    def seed_blocked() -> list[list[dict[str, Any]]]:
+        if blocked.is_file():
+            blocked.unlink()
+        _seed(temp_db, case, home)
+        shutil.rmtree(blocked)
+        blocked.write_text(build_failure["content"], encoding="utf-8")
+        return [snapshot_table(messaging_run, watch) for watch in case["watches"]]
+
+    before = seed_blocked()
+    with pytest.raises(FileExistsError):
+        await _original_loop(COMMS_GROUP, _owner(temp_db))(lambda: False, _unreached_sleep)
+    after = [snapshot_table(messaging_run, watch) for watch in case["watches"]]
+    assert after == before, "the loop's task dies at its start and changes nothing"
+
+    seed_blocked()
+    owner = _owner(temp_db)
+    assert sorted(_built(owner)) == sorted(LISTED), "every group still builds"
+    observed = await _replay(messaging_run, COMMS_GROUP, owner, case)
+    assert not any(_changed(iteration) for iteration in observed), "the comms group changes nothing"
+
+    before = seed_blocked()
+    replies = await _attempts(_owner(temp_db), COMMS_GROUP, ITERATIONS)
+    expected = case["failure_outcome"]["attempt"]
+    for reply in replies:
+        assert {key: reply[key] for key in expected} == expected, f"{reply}"
+        assert str(blocked) in str(reply["error"]), f"the build error is reported: {reply}"
+    after = [snapshot_table(messaging_run, watch) for watch in case["watches"]]
+    assert after == before, "no comms step ran"
+
+    other = next(name for name in GROUPS if name != COMMS_GROUP)
+    (reply,) = await _attempts(_owner(temp_db), other, 1)
+    assert reply["ok"] is True, f"{other} still runs: {reply}"
+
+
+async def test_the_comms_stores_exist_before_the_first_comms_step(
+    temp_db: HubDatabase, messaging_run: RunDatabase, home: _Home
+) -> None:
+    case = CASES["groups"][COMMS_GROUP]
+    messages = next(watch for watch in case["watches"] if watch["table"] == "comms_messages")
+    _seed(temp_db, case, home)
+    shutil.rmtree(home.attachments)
+    owner = _owner(temp_db)
+
+    groups = messaging.groups(owner)
+    assert home.attachments.is_dir(), "building the groups creates the attachment directory"
+    before = snapshot_table(messaging_run, messages)
+    (reply,) = await _attempts(owner, COMMS_GROUP, 1, groups=groups)
+    assert reply["ok"] is True, f"{reply}"
+    assert len(snapshot_table(messaging_run, messages)) < len(before), "the aged message is gone"

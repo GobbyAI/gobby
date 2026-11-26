@@ -2,9 +2,11 @@
 
 Each group is one iteration of its Python loop, run as one segment. Its steps call the loop
 body's callees in the loop's order with the instances ``start_periodic_tasks`` gives the loop,
-built once per generation as the loop builds them once per task. Where the loop logs a failure
-and sleeps, the step raises, so the attempt finishes ``ok`` false with that failure. A step the
-loop runs inside one ``try`` with the steps after it skips the rest of the pass when it fails.
+built once per generation when ``periodic.schedule`` builds the groups, as the loop builds them
+once when its task starts. Where the loop catches a failure, logs it and sleeps, the step
+raises, so the attempt finishes ``ok`` false with that failure and the next attempt still runs.
+A step the loop runs inside one ``try`` with the steps after it skips the rest of the pass when
+it fails.
 
 An attempt's config capture is a ``_Pass``: the delay before the next iteration, with the hook
 inbox drain's jitter drawn once per attempt, and the comms cleanup's one cutoff and the
@@ -109,7 +111,11 @@ def _cutoff(pass_: _Pass) -> datetime:
 
 
 class _Messaging:
-    """The messaging loops' instances for one generation, bound to the runner ``owner``."""
+    """The messaging loops' instances for one generation, bound to the runner ``owner``.
+
+    Built when ``periodic.schedule`` builds the groups. It holds the database handles and the
+    hook inbox drain's pass count and prune cursor, and creates nothing on disk.
+    """
 
     def __init__(self, owner: Any) -> None:
         self.owner = owner
@@ -180,16 +186,46 @@ class _Messaging:
             logger.info("Expired %s zombie messages", expired.rowcount)
 
 
+@dataclass(frozen=True, slots=True)
+class _CommsStores:
+    """The stores ``cleanup_comms_messages_loop`` builds before its startup wait."""
+
+    comms: LocalCommunicationsStore
+    mailbox: InterSessionMessageManager
+    attachments: AttachmentManager
+
+
 class _Comms:
-    """The comms cleanup loop's instances for one generation, built as its loop builds them
-    when it starts, before its startup wait: the attachment store creates its directory.
+    """The comms cleanup loop's instances for one generation.
+
+    The stores are built when ``periodic.schedule`` builds the groups, as the loop builds them
+    when its task starts, before its startup wait, so the attachment store creates its
+    directory at generation start. When building them raises, the loop's task dies with that
+    error and the other loops run on. Here the error is kept and nothing is rebuilt: every
+    other group still builds and runs, and each attempt of this group fails its first step
+    with that error, so the attempt finishes ``ok`` false and its later steps are skipped.
     """
 
     def __init__(self, messaging: _Messaging) -> None:
         self.run_db = messaging.run_db
-        self.comms = LocalCommunicationsStore(messaging.db)
-        self.mailbox = InterSessionMessageManager(messaging.db)
-        self.attachments = AttachmentManager()
+        self._stores: _CommsStores | None = None
+        self._failure = ""
+        try:
+            self._stores = _CommsStores(
+                comms=LocalCommunicationsStore(messaging.db),
+                mailbox=InterSessionMessageManager(messaging.db),
+                attachments=AttachmentManager(),
+            )
+        except Exception as exc:
+            self._failure = f"the comms cleanup stores failed to build: {exc}"
+            logger.error("Error starting the comms message cleanup: %s", exc)
+
+    @property
+    def stores(self) -> _CommsStores:
+        """The built stores; raises the kept build error when building them failed."""
+        if self._stores is None:
+            raise RuntimeError(self._failure)
+        return self._stores
 
     def capture(self) -> _Pass:
         # The loop computes one cutoff per pass for both of its retention deletes.
@@ -199,7 +235,7 @@ class _Comms:
     async def comms_messages(self, pass_: _Pass) -> None:
         deleted, pass_.attachment_paths = await _run_db(
             self.run_db,
-            self.comms.delete_messages_before,
+            self.stores.comms.delete_messages_before,
             _cutoff(pass_),
             limit=_COMMS_CLEANUP_BATCH_LIMIT,
         )
@@ -207,14 +243,16 @@ class _Comms:
             logger.info("Comms message cleanup: removed %s old messages", deleted)
 
     async def comms_message_attachment_files(self, pass_: _Pass) -> None:
-        deleted = await asyncio.to_thread(self.attachments.delete_paths, pass_.attachment_paths)
+        deleted = await asyncio.to_thread(
+            self.stores.attachments.delete_paths, pass_.attachment_paths
+        )
         if deleted > 0:
             logger.info("Comms attachment cleanup: removed %s files for retained messages", deleted)
 
     async def delivered_mailbox_retention(self, pass_: _Pass) -> None:
         deleted = await _run_db(
             self.run_db,
-            self.mailbox.delete_delivered_before,
+            self.stores.mailbox.delete_delivered_before,
             _cutoff(pass_),
             limit=_COMMS_CLEANUP_BATCH_LIMIT,
         )
@@ -223,7 +261,7 @@ class _Comms:
 
     async def comms_old_attachments(self, pass_: _Pass) -> None:
         deleted = await asyncio.to_thread(
-            self.attachments.cleanup_old,
+            self.stores.attachments.cleanup_old,
             days=COMMS_RETENTION_DAYS,
             limit=_COMMS_CLEANUP_BATCH_LIMIT,
         )

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "Corpus cases for the messaging module's periodic groups. Each group is recorded by running its original Python loop for two iterations on one retained instance, and replayed through the worker's periodic ops on the same seed. Seeds use fixed timestamps: aged rows and files in 2020, fresh ones in 2100, so no value depends on when a case runs. A seed statement takes the named parameters project_id, machine_id, session_id, target_session_id and attachments_dir. tables lists every table the seed writes, cleared in that order before each seeding. files are written under a root: inbox is the hook inbox directory, attachments the communication attachment directory; age sets each file's mtime. failure names the callee or callees the failure case makes raise, each a dotted import path or owner:<attribute>.<method> for an object the case's owner holds; every listed path is patched with one shared mock. next_jitter_ms is the loop's own bounded jitter around next_delay_ms.",
+  "about": "Corpus cases for the messaging module's periodic groups. Each group is recorded by running its original Python loop for two iterations on one retained instance, and replayed through the worker's periodic ops on the same seed. Seeds use fixed timestamps: aged rows and files in 2020, fresh ones in 2100, so no value depends on when a case runs. A seed statement takes the named parameters project_id, machine_id, session_id, target_session_id and attachments_dir. tables lists every table the seed writes, cleared in that order before each seeding. files are written under a root: inbox is the hook inbox directory, attachments the communication attachment directory; age sets each file's mtime. failure names the callee or callees the failure case makes raise, each a dotted import path or owner:<attribute>.<method> for an object the case's owner holds; each listed path is patched with its own mock, every mock raises the same error, and the case counts the calls to all of them together. failure_outcome states what a raising callee does: the loop catches the error, logs it and sleeps to its next pass, while the worker's step raises, so each attempt finishes with the attempt fields given and the next attempt still runs. dependency names the one input the dependency case changes from the two-iteration case, which is its positive control: absent_root removes a file root after seeding, so the pass finds nothing and changes nothing; db_executor gives the owner a database executor that every other case lacks, so the loop and the group hand it the same calls per pass, executor_calls_per_pass, with the same effects. token is the hook inbox drain's API key gate: with no key in the bootstrap, as in every other case, a pending envelope is left in place; with a key the drain consumes the case's delivery receipts. build_failure puts a regular file where the communication attachment directory goes, so building the comms cleanup stores fails. next_jitter_ms is the loop's own bounded jitter around next_delay_ms.",
   "aged": "2020-01-01T00:00:00+00:00",
   "fresh": "2100-01-01T00:00:00+00:00",
   "groups": {
@@ -23,7 +23,19 @@
       ],
       "next_delay_ms": 60000,
       "next_jitter_ms": 5000,
-      "failure_next_delay_ms": 60000
+      "failure_next_delay_ms": 60000,
+      "failure_outcome": {
+        "loop": "catches the drain's error, logs it, skips that pass's prune and sleeps to the next pass",
+        "attempt": {"status": "finished", "ok": false, "skip_rest": true}
+      },
+      "dependency": {"kind": "absent_root", "root": "inbox"},
+      "token": {
+        "api_key": "periodic-case-api-key",
+        "files": [
+          {"root": "inbox", "path": "1700000000001-receipt-b.json", "content": "{\"schema_version\": 1, \"kind\": \"delivery-receipt\", \"receipt_id\": \"1d000000-0000-4000-8000-000000000001\", \"delivery_generation\": 1}", "age": "fresh"}
+        ],
+        "consumed": "inbox/1700000000001-receipt-b.json"
+      }
     },
     "hook-quarantine-retention": {
       "leading_sleeps": 0,
@@ -39,7 +51,12 @@
       "watches": [],
       "failure": ["gobby.hooks.quarantine_retention.prune_hook_quarantine"],
       "next_delay_ms": 3600000,
-      "failure_next_delay_ms": 3600000
+      "failure_next_delay_ms": 3600000,
+      "failure_outcome": {
+        "loop": "catches the prune's error, logs it and sleeps to the next pass",
+        "attempt": {"status": "finished", "ok": false, "skip_rest": false}
+      },
+      "dependency": {"kind": "absent_root", "root": "inbox"}
     },
     "hook-receipt-retention": {
       "leading_sleeps": 0,
@@ -54,11 +71,16 @@
       ],
       "failure": ["gobby.storage.hook_receipts.prune_hook_receipts"],
       "next_delay_ms": 3600000,
-      "failure_next_delay_ms": 3600000
+      "failure_next_delay_ms": 3600000,
+      "failure_outcome": {
+        "loop": "catches the prune's error, logs it and sleeps to the next pass",
+        "attempt": {"status": "finished", "ok": false, "skip_rest": false}
+      },
+      "dependency": {"kind": "db_executor", "executor_calls_per_pass": 1}
     },
     "zombie-message-cleanup": {
       "leading_sleeps": 0,
-      "tables": ["inter_session_messages"],
+      "tables": ["inter_session_messages", "sessions"],
       "seed": [
         "UPDATE sessions SET status = 'expired', updated_at = '2020-01-01T00:00:00+00:00' WHERE id = %(target_session_id)s",
         "INSERT INTO inter_session_messages (id, from_session, to_session, content, sent_at, delivered_at) VALUES ('1b000000-0000-4000-8000-000000000001', %(session_id)s, %(target_session_id)s, 'to-expired-undelivered', '2020-01-01T00:00:00+00:00', NULL), ('1b000000-0000-4000-8000-000000000002', %(target_session_id)s, %(session_id)s, 'to-live-undelivered', '2020-01-01T00:00:00+00:00', NULL), ('1b000000-0000-4000-8000-000000000003', %(session_id)s, %(target_session_id)s, 'to-expired-delivered', '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:00+00:00')",
@@ -69,7 +91,12 @@
       ],
       "failure": ["owner:database.execute"],
       "next_delay_ms": 21600000,
-      "failure_next_delay_ms": 21600000
+      "failure_next_delay_ms": 21600000,
+      "failure_outcome": {
+        "loop": "catches the update's error, logs it and sleeps to the next pass",
+        "attempt": {"status": "finished", "ok": false, "skip_rest": false}
+      },
+      "dependency": {"kind": "db_executor", "executor_calls_per_pass": 0}
     },
     "comms-message-cleanup": {
       "leading_sleeps": 1,
@@ -92,7 +119,13 @@
       ],
       "failure": ["gobby.storage.communications.LocalCommunicationsStore.delete_messages_before"],
       "next_delay_ms": 86400000,
-      "failure_next_delay_ms": 86400000
+      "failure_next_delay_ms": 86400000,
+      "failure_outcome": {
+        "loop": "catches the delete's error, logs it, skips the rest of that pass and sleeps to the next pass",
+        "attempt": {"status": "finished", "ok": false, "skip_rest": true}
+      },
+      "dependency": {"kind": "db_executor", "executor_calls_per_pass": 2},
+      "build_failure": {"root": "attachments", "content": "a regular file where the attachment directory goes"}
     }
   }
 }
