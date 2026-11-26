@@ -24,7 +24,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Spec, StrArray
+from gobby.worker.decode import Bool, Int, Literal, Spec, Str, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -170,6 +170,13 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="services.communications_inbound_open",
         func="gobby.worker.services:communications_inbound_open",
         params={},
+    ),
+    # Lifecycle ops of the Rust-mode supervisor. No float decoder exists, so a budget in
+    # seconds travels as decimal text.
+    DomainOp(
+        name="restart_notice",
+        func="gobby.worker.lifecycle_ops:restart_notice",
+        params={"notice": Literal(values=("back",)), "timeout_seconds": Str()},
     ),
 )
 
