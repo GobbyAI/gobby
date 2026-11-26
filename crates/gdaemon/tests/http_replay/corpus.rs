@@ -17,9 +17,10 @@ use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
 use super::corpus_pilot::{
-    check_pilot_keys, check_seed_expect, is_known_credential, is_seed_step, target_of,
+    check_pilot_keys, check_seed_capture, check_seed_expect, is_known_credential, is_seed_step,
+    target_of,
 };
-use super::normalize::parse_unordered;
+use super::normalize::{PATTERN, parse_pattern, parse_unordered};
 
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
 pub const ACCEPTED_SCHEMAS: [u64; 2] = [2, 3];
@@ -299,6 +300,7 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         }
         for step in steps {
             check_seed_expect(step).map_err(|detail| shape(case, detail))?;
+            check_seed_capture(step).map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {
@@ -434,6 +436,10 @@ fn check_normalizers(
 
 /// One normalizer spec: its field normalizer name and its `after` column, if any.
 fn normalizer_spec(spec: &Value, case: &str) -> Result<(String, Option<String>), CorpusError> {
+    if let Some(pattern) = parse_pattern(spec) {
+        pattern.map_err(|error| shape(case, error.to_string()))?;
+        return Ok((PATTERN.to_owned(), None));
+    }
     let (name, after) = match spec {
         Value::String(name) => (name.clone(), None),
         Value::Object(map)
@@ -641,7 +647,12 @@ enum KeyParts<'a> {
     },
 }
 
-/// Parses a ledger key of `kind`: `HTTP <METHOD> <template>`, `MCP <server>:<tool>` or
+/// The ledger's method for a route served under every method: its key admits any request method
+/// (Python `ANY_METHOD`).
+const ANY_METHOD: &str = "*";
+
+/// Parses a ledger key of `kind`: `HTTP <METHOD> <template>` (the method may be `*`),
+/// `MCP <server>:<tool>` or
 /// `MCP HTTP|stdio <server>:<tool>`, `WS message <type>` and `CLI gobby <verb>`. A keyed MCP name
 /// other than `gobby` is refused (Python `_check_ledger_key`).
 fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, CorpusError> {
@@ -658,7 +669,8 @@ fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, C
                 .strip_prefix("HTTP ")
                 .and_then(|rest| rest.split_once(' '))
                 .ok_or_else(&bad)?;
-            let method_ok = !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase());
+            let method_ok = method == ANY_METHOD
+                || (!method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase()));
             if !method_ok || !template.starts_with('/') || !plain(template) {
                 return Err(bad());
             }
@@ -720,7 +732,7 @@ fn check_ledger_key(
             let requested = request
                 .and_then(|request| request["method"].as_str())
                 .unwrap_or_default();
-            if method != requested {
+            if method != ANY_METHOD && method != requested {
                 return Err(shape(
                     case,
                     format!(

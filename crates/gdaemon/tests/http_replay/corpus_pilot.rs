@@ -150,6 +150,40 @@ pub fn check_seed_expect(step: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse an `http` seed step's `capture_header` unless it maps header names to distinct
+/// `@placeholder@` names (Python `_check_seed_capture`).
+pub fn check_seed_capture(step: &Value) -> Result<(), String> {
+    let Some(capture) = step.get("http").and_then(|http| http.get("capture_header")) else {
+        return Ok(());
+    };
+    let refused = || {
+        "a seed step's capture_header maps header names to distinct @placeholder@ names".to_owned()
+    };
+    let map = capture
+        .as_object()
+        .filter(|map| !map.is_empty())
+        .ok_or_else(refused)?;
+    let mut seen = Vec::new();
+    for (name, placeholder) in map {
+        let placeholder = placeholder.as_str().ok_or_else(refused)?;
+        if name.is_empty() || name.trim() != name || !is_placeholder(placeholder) {
+            return Err(refused());
+        }
+        if seen.contains(&placeholder) {
+            return Err(refused());
+        }
+        seen.push(placeholder);
+    }
+    Ok(())
+}
+
+/// Whether `text` is `@<label>@` with a `[a-z][a-z0-9_]*` label.
+fn is_placeholder(text: &str) -> bool {
+    text.strip_prefix('@')
+        .and_then(|rest| rest.strip_suffix('@'))
+        .is_some_and(is_label)
+}
+
 /// The case's `target`, `front_door` when the key is omitted.
 pub fn target_of(case: &Value) -> String {
     case.get("target")

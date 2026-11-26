@@ -433,9 +433,10 @@ def record_family(
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
     worktree places under it, is not counted.
     """
-    from tests.contracts import recorder_v3, recorder_v3_isolation
+    from tests.contracts import pilot_policy, recorder_v3, recorder_v3_isolation
 
     hooks = hooks or RecordHooks()
+    policy = pilot_policy.load_policy()
     manifest = json.loads((corpus_dir / "manifest.json").read_text())
     every = _templates(corpus_dir, manifest)
     plan = select_plan(every, manifest, family=family, cases=cases, reverse=reverse)
@@ -474,6 +475,8 @@ def record_family(
                             edge=edge,
                             registry=registry,
                             role_issuers=issuers,
+                            after_pass_observation=policy["after_pass_observation"],
+                            response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
                         )
                         entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
                         recorded.append(entry)
