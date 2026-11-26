@@ -10,9 +10,12 @@ ports, the database URL and the files home, so it is left out.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
+import logging
 import math
+import socket
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -34,7 +37,7 @@ from gobby.llm.local_provider_adapters import OpenAICompatibleLocalProviderAdapt
 from gobby.storage.config_repository import ConfigReadSnapshot, ConfigRepository
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
-from tests.contracts import recorder_v3_stores
+from tests.contracts import recorder_v3_engines, recorder_v3_stores
 from tests.contracts.llm_edge import (
     COMPLETIONS_PATH,
     EMBEDDINGS_PATH,
@@ -234,6 +237,32 @@ def test_run_stores_are_unique_per_run_on_the_test_stack() -> None:
     assert all("run_a1" in value for value in first_names)
     assert (first.falkor_host, first.falkor_port) == ("127.0.0.1", 26379)
     assert httpx.URL(first.qdrant_url).port == 26333
+
+
+def _closed_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def test_store_cleanup_failures_are_logged_per_run_and_the_rest_still_run(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    unreachable = f"http://127.0.0.1:{_closed_loopback_port()}"
+    issued = [
+        dataclasses.replace(recorder_v3_stores.run_stores(token), qdrant_url=unreachable)
+        for token in ("run_e5", "run_f6")
+    ]
+    with caplog.at_level(logging.ERROR, logger=recorder_v3_engines.__name__):
+        failed = recorder_v3_engines.remove_issued_stores(issued)
+    assert failed == ["run_e5", "run_f6"], f"the failed cleanups are {failed}"
+    logged = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == recorder_v3_engines.__name__ and record.exc_info is not None
+    ]
+    assert len(logged) == 2, f"the cleanup logged {logged}"
+    assert "run_e5" in logged[0] and "run_f6" in logged[1], f"the cleanup logged {logged}"
 
 
 def _resolved_config(

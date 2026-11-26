@@ -6,14 +6,16 @@ the recorder's one loopback LLM edge, and the engine values written after the e2
 (``recorder_v3_stores.apply_engine_startup``). The edge is started on first use and serves every
 daemon of the recording process, as the provider edge does; it stops when the process exits.
 Every store a run was given is removed when the process exits, so no run leaves a Qdrant
-collection or FalkorDB graph behind on the test stack.
+collection or FalkorDB graph behind on the test stack; a store that cannot be removed is logged
+with its run token, and the rest are still removed.
 """
 
 from __future__ import annotations
 
 import atexit
+import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,7 @@ from tests.contracts.recorder_v3_stores import (
 # The embedding dimension of every engine family's daemon; the edge answers vectors of this size.
 EDGE_EMBEDDING_DIM = 64
 STORE_CLEANUP_TIMEOUT_SECONDS = 10.0
+logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _edge: LlmEdge | None = None
 _stores: list[RunStores] = []
@@ -86,12 +89,15 @@ def apply_engines(
 
 def remove_stores(stores: RunStores) -> None:
     """Drop the run's Qdrant collections and FalkorDB graph from the test stack, if present."""
-    with httpx.Client(base_url=stores.qdrant_url, timeout=STORE_CLEANUP_TIMEOUT_SECONDS) as client:
-        listed = client.get("/collections").json().get("result", {}).get("collections", [])
+    with httpx.Client(
+        base_url=stores.qdrant_url, timeout=STORE_CLEANUP_TIMEOUT_SECONDS, trust_env=False
+    ) as client:
+        listing = client.get("/collections").raise_for_status()
+        listed = listing.json().get("result", {}).get("collections", [])
         names = {str(item.get("name")) for item in listed}
         for name in sorted(names):
             if stores.token in name:
-                client.delete(f"/collections/{name}")
+                client.delete(f"/collections/{name}").raise_for_status()
     graphs = FalkorDB(
         host=stores.falkor_host, port=stores.falkor_port, password=falkor_test_password()
     )
@@ -99,15 +105,31 @@ def remove_stores(stores: RunStores) -> None:
         graphs.select_graph(stores.graph_name).delete()
 
 
+def remove_issued_stores(issued: Sequence[RunStores]) -> list[str]:
+    """Remove each run's stores in turn and return the tokens whose removal failed.
+
+    A failure is logged with the run's token and graph name, and the remaining runs are still
+    removed, so one unreachable store neither hides the others' errors nor leaves them behind.
+    """
+    failed: list[str] = []
+    for stores in issued:
+        try:
+            remove_stores(stores)
+        except (httpx.HTTPError, OSError, ValueError, RedisError):
+            logger.exception(
+                "could not remove the test-stack stores of run %s (graph %s); remove them by hand",
+                stores.token,
+                stores.graph_name,
+            )
+            failed.append(stores.token)
+    return failed
+
+
 def _shutdown() -> None:
     global _edge
     with _lock:
         edge, _edge = _edge, None
         issued, _stores[:] = list(_stores), []
-    for stores in issued:
-        try:
-            remove_stores(stores)
-        except (httpx.HTTPError, OSError, ValueError, RedisError):
-            continue
+    remove_issued_stores(issued)
     if edge is not None:
         edge.stop()

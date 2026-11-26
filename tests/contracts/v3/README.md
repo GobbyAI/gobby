@@ -111,22 +111,26 @@ collection prefix on the docker test stack, named from a run token, and embeddin
 loopback fake edge (`tests/contracts/llm_edge.py`). The recording process deletes every store it issued when it exits.
 The graph counts answer names the run graph, so `/response/body/graph` is masked.
 
-The family is shared: the cases without a group run on one daemon. Three named groups run on their
+The family's routes, and the `POST /api/auth/keys` route its minted API key recipe sends, are listed
+in its family policy file, `tests/contracts/family_policy/memory.json`, never in the pilot policy.
+
+The family is shared: the cases without a group run on one daemon. Four named groups run on their
 own daemons: `seeded` (cases that change seeded memories and dream runs, each seeded by SQL with
 fixed ids and timestamps), `jobs` (graph rebuild, invalidate and a dry-run dream, which start
-in-process jobs that a later rebuild status read would observe) and `no_graph` (memory and dream on,
-graph off, for the "FalkorDB not configured" and "KnowledgeGraphService not initialized" answers).
+in-process jobs that a later rebuild status read would observe), `no_graph` (memory and dream on,
+graph off, for the "FalkorDB not configured" and "KnowledgeGraphService not initialized" answers)
+and `graph_clear` (the graph clear success, which requeues its project's seeded memory for graph
+extraction).
 
-Each row has a success case and a failure case, except two rows whose Python answer has one side
-only (`ONE_SIDED_ROWS` in `tests/contracts/test_memory_corpus.py`). `POST /api/memories/graph/clear`
-passes its project id where the storage call reads a memory scope, so with the graph on it answers
-500 and with it off 400. `POST /api/memories/invalidate` takes no typed input and reports vector
-and crossref errors inside a 200 body; its one unguarded step, the FalkorDB clear, fails only on a
-store fault, and the corpus injects no faults.
+Each row has a success case and a failure case. `POST /api/memories/graph/clear` answers 200 with
+the graph on and the memories it marked pending, and 400 with the graph off.
+`POST /api/memories/invalidate` records its success only: it takes an optional project id and
+reports vector and crossref errors inside its 200 body, and its one unguarded step, the FalkorDB
+clear, fails only on a store fault mid-request. Its failure side closes by a cannot-record row of
+the family policy file (owner MEM-1).
 
 The admission matrix (`tests/contracts/memory_admission.py`) records each row once per caller
-class: no credential, a minted second API key (`api_key:minted`, which the pilot policy's
-`POST /api/auth/keys` recipe mints), the local operator, a CLI cookie, a managed browser cookie, a
+class: no credential, a minted second API key (`api_key:minted`), the local operator, a CLI cookie, a managed browser cookie, a
 session token presenting another session's id (`agent_token`) and a session token for its own
 session. Every cell of a row sends the same request: an absent id (404), an invalid typed
 parameter or body (422), an absent project id, or a read. An admitted invalidate cell still clears

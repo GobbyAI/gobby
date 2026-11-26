@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "api_key:minted",
   "tags": [
-    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+    "head:455e4a1cce425b439edc67217744304e81fd9854"
   ],
   "ledger_key": "HTTP POST /api/memories/graph/clear",
   "request": {
@@ -19,12 +19,15 @@
     "body": null
   },
   "response": {
-    "status": 500,
+    "status": 200,
     "headers": {
       "content-type": "application/json"
     },
     "body": {
-      "detail": "'str' object has no attribute 'kind'"
+      "success": true,
+      "memories_marked_pending": 0,
+      "memories_deleted": 0,
+      "entities_deleted": 0
     }
   },
   "mask": []

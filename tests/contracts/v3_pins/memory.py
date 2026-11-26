@@ -29,7 +29,7 @@ MEMORY: tuple[str, ...] = (
     "memory_crossrefs_rebuild_invalid_project.json",
     "memory_embeddings_reindex_ok.json",
     "memory_embeddings_reindex_absent_project.json",
-    "memory_graph_clear_scope_error.json",
+    "memory_graph_clear_ok.json",
     "memory_graph_clear_no_graph.json",
     "memory_graph_rebuild_ok.json",
     "memory_graph_rebuild_background_invalid.json",

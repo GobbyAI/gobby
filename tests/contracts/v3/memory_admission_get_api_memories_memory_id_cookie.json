@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "cookie:caller",
   "tags": [
-    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+    "head:455e4a1cce425b439edc67217744304e81fd9854"
   ],
   "ledger_key": "HTTP GET /api/memories/{memory_id}",
   "request": {

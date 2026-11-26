@@ -95,16 +95,8 @@ CALLER_KINDS: dict[str, frozenset[str]] = {
 SESSION_SELECTOR = "x-gobby-session-id"
 REFUSED = frozenset({401, 403})
 MUTATIONS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-# Rows whose Python answer has one side only, recorded as observed (rulings R5, R11):
-# - graph clear passes its project id where the storage call reads a scope, so with the graph
-#   configured it always answers 500, and with it off 400; it has no success form;
-# - invalidate takes no typed input and reports vector and crossref errors inside a 200 body (an
-#   invalid project id yields a 200 carrying crossrefs_error); its one unguarded step, the FalkorDB
-#   clear, fails only on a store fault, which R5 does not inject, so no request answers a failure.
-ONE_SIDED_ROWS: dict[str, set[bool]] = {
-    "HTTP POST /api/memories/graph/clear": {False},
-    "HTTP POST /api/memories/invalidate": {True},
-}
+GRAPH_CLEAR_KEY = "HTTP POST /api/memories/graph/clear"
+INVALIDATE_KEY = "HTTP POST /api/memories/invalidate"
 _MEMORY_KEY = re.compile(r"^HTTP (GET|POST|PUT|PATCH|DELETE) (/\S+)$")
 
 
@@ -189,7 +181,10 @@ def test_policy_rows_reads_routes_under_a_prefix_once_in_order() -> None:
 def test_memory_http_rows_are_in_the_send_policy() -> None:
     rows = _rows()
     assert len(rows) == HTTP_ROW_COUNT, f"the ledger holds {len(rows)} memory HTTP rows"
-    policy = pilot_policy.load_policy()
+    pilot = pilot_policy.load_policy()
+    families = pilot_policy.load_family_policies(policy=pilot)
+    assert FAMILY in families, f"no family policy file names the {FAMILY} family"
+    policy = pilot_policy.effective_policy(pilot, families)
     listed = {
         row for prefix in ROUTE_PREFIXES for row in memory_admission.policy_rows(policy, prefix)
     }
@@ -219,26 +214,50 @@ def test_every_memory_http_row_has_a_success_and_a_failure_case() -> None:
         and "_admission_" not in str(case["name"])
         and case.get("target", "front_door") != "backend"
     ]
+    excused = _excused_sides()
     missing: list[str] = []
     for method, route in _rows():
         key = f"HTTP {method} {route}"
         outcomes = {pilot_family.succeeded(c) for c in behaviour if c.get("ledger_key") == key}
-        expected = ONE_SIDED_ROWS.get(key, {True, False})
-        if outcomes != expected:
+        needed = {side for side in (True, False) if (key, side) not in excused}
+        if not needed <= outcomes:
             missing.append(key)
     assert not missing, f"memory HTTP rows without a success and a failure case: {missing}"
 
 
-def test_one_sided_rows_record_their_observed_answer() -> None:
-    by_key: dict[str, list[dict[str, Any]]] = {}
-    for case in _cases():
-        if "_admission_" not in str(case["name"]):
-            by_key.setdefault(str(case.get("ledger_key")), []).append(case)
-    assert set(ONE_SIDED_ROWS) <= set(by_key), "a one-sided row has no behaviour case"
-    clear = [_status(case) for case in by_key["HTTP POST /api/memories/graph/clear"]]
-    assert 500 in clear, f"the graph clear scope error is not recorded: {clear}"
-    invalidate = [_status(case) for case in by_key["HTTP POST /api/memories/invalidate"]]
-    assert invalidate == [200], f"the invalidate answers are {invalidate}"
+def _behaviour_statuses(key: str) -> list[int | None]:
+    return sorted(
+        (
+            _status(case)
+            for case in _cases()
+            if case.get("ledger_key") == key and "_admission_" not in str(case["name"])
+        ),
+        key=lambda status: -1 if status is None else status,
+    )
+
+
+def test_graph_clear_records_its_success_and_its_graph_off_refusal() -> None:
+    assert (GRAPH_CLEAR_KEY, True) not in _excused_sides(), "a row excuses the graph clear success"
+    assert (GRAPH_CLEAR_KEY, False) not in _excused_sides(), "a row excuses the graph clear failure"
+    statuses = _behaviour_statuses(GRAPH_CLEAR_KEY)
+    assert statuses == [200, 400], f"the graph clear behaviour answers are {statuses}"
+    requeued = [
+        _body(case).get("memories_marked_pending")
+        for case in _cases()
+        if case.get("ledger_key") == GRAPH_CLEAR_KEY
+        and "_admission_" not in str(case["name"])
+        and case.get("seed")
+        and _status(case) == 200
+    ]
+    assert requeued == [1], f"the seeded graph clear requeued {requeued} memories, not its one"
+
+
+def test_invalidate_failure_closes_by_its_family_row_and_its_success_is_recorded() -> None:
+    rows = [row for row in _cannot_record_rows() if row.get("item") == f"{INVALIDATE_KEY} failure"]
+    assert [row.get("owner") for row in rows] == ["MEM-1"], f"the invalidate rows are {rows}"
+    assert (INVALIDATE_KEY, True) not in _excused_sides(), "a row excuses the invalidate success"
+    statuses = _behaviour_statuses(INVALIDATE_KEY)
+    assert statuses == [200], f"the invalidate behaviour answers are {statuses}"
 
 
 def test_memory_admission_matrix_has_a_case_per_cell() -> None:

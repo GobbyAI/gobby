@@ -1,28 +1,39 @@
 {
   "schema_version": 3,
-  "name": "memory_graph_clear_scope_error",
+  "name": "memory_graph_clear_ok",
   "kind": "http",
   "family": "memory",
   "backend": "up",
   "credential": "operator",
+  "group": "graph_clear",
   "tags": [
-    "head:dba56d1587048254c52ecd2ced5db769d71c195b"
+    "head:455e4a1cce425b439edc67217744304e81fd9854"
   ],
   "ledger_key": "HTTP POST /api/memories/graph/clear",
   "request": {
     "method": "POST",
     "path": "/api/memories/graph/clear",
-    "query": {},
+    "query": {
+      "project_id": "00000000-0000-0000-0000-000000000e2e"
+    },
     "headers": {},
     "body": null
   },
+  "seed": [
+    {
+      "sql": "memory_graph_clear_ok.sql"
+    }
+  ],
   "response": {
-    "status": 500,
+    "status": 200,
     "headers": {
       "content-type": "application/json"
     },
     "body": {
-      "detail": "'NoneType' object has no attribute 'kind'"
+      "success": true,
+      "memories_marked_pending": 1,
+      "memories_deleted": 0,
+      "entities_deleted": 0
     }
   },
   "mask": []

@@ -1,0 +1,45 @@
+{
+  "family": "memory",
+  "cannot_record": [
+    {
+      "item": "HTTP POST /api/memories/invalidate failure",
+      "reason": "invalidate takes only an optional project id and reports vector and crossref errors inside its 200 body; its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off",
+      "owner": "MEM-1"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "recipes": [
+      {
+        "method": "POST",
+        "route": "/api/auth/keys",
+        "reason": "the api_key recipe mints a second key of the operator's user and machine"
+      }
+    ],
+    "http": [
+      {"method": "DELETE", "route": "/api/memories/{memory_id}"},
+      {"method": "GET", "route": "/api/memories"},
+      {"method": "GET", "route": "/api/memories/graph"},
+      {"method": "GET", "route": "/api/memories/graph/entities"},
+      {"method": "GET", "route": "/api/memories/graph/entities/{entity_key}/neighbors"},
+      {"method": "GET", "route": "/api/memories/search"},
+      {"method": "GET", "route": "/api/memories/stats"},
+      {"method": "GET", "route": "/api/memories/{memory_id}"},
+      {"method": "GET", "route": "/memory/dream/{run_id}"},
+      {"method": "POST", "route": "/api/memories"},
+      {"method": "POST", "route": "/api/memories/crossrefs/rebuild"},
+      {"method": "POST", "route": "/api/memories/embeddings/reindex"},
+      {"method": "POST", "route": "/api/memories/graph/clear"},
+      {"method": "POST", "route": "/api/memories/graph/rebuild"},
+      {"method": "POST", "route": "/api/memories/invalidate"},
+      {"method": "POST", "route": "/api/memories/reconcile"},
+      {"method": "POST", "route": "/api/memories/{memory_id}/demote"},
+      {"method": "POST", "route": "/api/memories/{memory_id}/move"},
+      {"method": "POST", "route": "/api/memories/{memory_id}/promote"},
+      {"method": "POST", "route": "/api/memories/{memory_id}/restore"},
+      {"method": "POST", "route": "/memory/dream"},
+      {"method": "POST", "route": "/memory/dream/{run_id}/revert"},
+      {"method": "PUT", "route": "/api/memories/{memory_id}"}
+    ]
+  }
+}
