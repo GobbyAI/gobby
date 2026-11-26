@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "admin_restart_start_refused_forced",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {
+      "force": "true"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "fixture": "stub_schema_plan_refusal"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "start_refused",
+      "message": "gdaemon schema plan failed: corpus stub: schema plan refused. Fix the schema inputs or the hub before restarting"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

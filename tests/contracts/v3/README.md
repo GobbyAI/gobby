@@ -101,3 +101,48 @@ The voice WebSocket rows `tts_stop`, `voice_audio`, `voice_mode_toggle`, `voice_
 `voice_status_request` are not in any HTTP or MCP case. No case in this directory covers them. The
 VOICE chunk's oracle in `docs/port/map-v2.md` records their frame sequences in its own first
 checkpoint, under `tests/contracts/voice/`.
+
+## Admin lifecycle cases (R6)
+
+The `admin_*` cases record Python's `POST /api/admin/restart`, `POST /api/admin/shutdown` and
+`POST /api/admin/lease/handoff` through the recording daemon's own front door, one daemon per
+case, because an admitted case stops or restarts it. The family key is `admin_lifecycle`.
+
+Credential recipes. Besides `none`, `operator` and `grant`, these cases name recipes that only
+the recorder materializes, at send time, from the run's home and database
+(`tests/contracts/recorder_admin.py`); no value is ever persisted, and the schema 2 sender refuses
+them. `api_key` mints a key in the run database. `break_glass` reads the run home's file, and
+`break_glass_wrong` sends a well-formed wrong value. `cookie_live` and `cookie_expired` create an
+auth session that expires in an hour or expired an hour ago. `browser_testing_live` is minted by a
+live seat through Python's own sign-in link. `agent_bearer` and `holder_bearer` are live managed
+tokens for two synthetic definitions created for the run, `corpus-plain-seat` (no
+`activate_daemon`) and `corpus-activation-holder` (holds it), sent with the project and session
+headers. `signed_restart` takes a nonce from the public nonce route and Python's MAC helper over
+the case request, for the holder seat. A remote break-glass cannot be recorded, because the
+recorder's client is loopback; that case is a native test.
+
+Fixture seed steps. A seed step `{"fixture": "<name>"}` runs a recorder fixture before the
+snapshot: `handoff_pending` (a live `set_handoff_pending` marker), `agent_blocker`,
+`cron_blocker` and `both_blockers` (running rows on this machine), `protected_run` (a synthetic
+restart-protected shell cron job whose run the recording daemon's scheduler holds, awaited in
+`GET /api/admin/cron/protected-runs`), `stub_schema_plan_refusal` (the run home's native-bin
+`gdaemon` replaced by a new inode whose `schema plan` exits 1, so the start proof refuses),
+`prime_restart` (one admitted restart before the case's own) and `spend_signed_restart` (the
+case's signed restart sent once, so the case replays its nonce).
+
+The shutdown marker. The `shutdown_marker` side effect captures the `shutdown_source.json`
+marker the route writes before it answers, read as soon as the answer arrives; it is never
+consumed, unlike `shutdown_intent_active.json`. An admitted lease handoff writes one too, with
+source `lease_handoff`. A refusal records an empty capture. The marker's `sender_pid`,
+`timestamp` and `sender_*` details are masked. Restart answers mask `backend_pid`
+and `response_time_ms`, shutdown answers `response_time_ms`, and a protected-run refusal masks
+each run's `run_id`, `job_id`, `started_at`, `elapsed_seconds` and `remaining_seconds`.
+
+Notice rows. The restart cases carry the marker and the answer, not the daemon's HOLD and BACK
+notice rows: Python sends HOLD later in the stop and BACK after the next start, outside the
+case's window. The Rust full-daemon suite asserts BACK; the HOLD row and its order are R5's.
+
+Recording configuration. Both sandbox flags are off in the recording daemon. Its start runs with
+`GOBBY_ALLOW_DIRTY_BUNDLED_CONTENT=1`, set by the recorder only while an `admin_lifecycle`
+daemon starts, so the restart route's start proof does not refuse a worktree whose bundled content
+differs from its index.

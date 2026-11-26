@@ -38,7 +38,23 @@ SECRET = "@secret@"
 PARITY_VALUES = frozenset({"proxy", "native"})
 ORIGIN_VALUES = frozenset({"python", "gdaemon"})
 BACKEND_VALUES = frozenset({"up", "down"})
-CREDENTIALS = frozenset({"none", "operator", "grant"})
+# The admin lifecycle recipes (R6). Only the v3 recorder materializes them, from the run's own
+# home and database at send time; no value is ever persisted, and this module's sender refuses
+# them.
+RECORDER_CREDENTIALS = frozenset(
+    {
+        "api_key",
+        "break_glass",
+        "break_glass_wrong",
+        "cookie_live",
+        "cookie_expired",
+        "browser_testing_live",
+        "agent_bearer",
+        "signed_restart",
+        "holder_bearer",
+    }
+)
+CREDENTIALS = frozenset({"none", "operator", "grant"}) | RECORDER_CREDENTIALS
 SCHEMA_VERSIONS = frozenset({2, 3})
 RESPONSE_HEADER_ALLOWLIST = (
     "cache-control",
@@ -190,6 +206,11 @@ def credential_headers(
         return dict(operator)
     if credential == "grant":
         return dict(grant)
+    if credential in RECORDER_CREDENTIALS:
+        raise CorpusError(
+            f"unknown credential recipe {credential!r} for this sender; the v3 recorder "
+            "materializes it from the run's home and database"
+        )
     raise CorpusError(f"unknown credential recipe {credential!r}")
 
 

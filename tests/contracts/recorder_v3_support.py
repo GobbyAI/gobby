@@ -113,17 +113,32 @@ def mint_runtime_grant(client: httpx.Client, *, operator: Mapping[str, str]) -> 
     return encode_grant_header(grant)
 
 
+class CredentialContext(Protocol):
+    """The run state a recipe is built from: its home, its database and the case's request."""
+
+    def headers_for(self, credential: str) -> dict[str, str]: ...
+
+
 def recorder_credential_headers(
-    client: httpx.Client, credential: str, operator: Mapping[str, str]
+    client: httpx.Client,
+    credential: str,
+    operator: Mapping[str, str],
+    context: CredentialContext | None = None,
 ) -> dict[str, str]:
     """The headers a recorded request sends for its credential.
 
     The grant credential sends the operator bearer with a runtime grant minted by the handshake
-    on the same client, so the grant is the daemon's own and is minted once per request.
+    on the same client, so the grant is the daemon's own and is minted once per request. The
+    recorder-only recipes are built from the run's ``context`` at send time and never persisted;
+    without a context they are refused, never sent bare.
     """
     if credential == "grant":
         header = mint_runtime_grant(client, operator=operator)
         return {**dict(operator), GRANT_HEADER: header}
+    if credential in http_corpus.RECORDER_CREDENTIALS:
+        if context is None:
+            raise RecorderError(f"the {credential} recipe needs the run's home and database")
+        return context.headers_for(credential)
     return http_corpus.credential_headers(credential, operator=operator, grant={})
 
 

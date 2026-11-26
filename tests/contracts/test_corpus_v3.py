@@ -16,6 +16,7 @@ from scripts.parity_waivers import DIFF, PASSED, WAIVED, Waiver
 from tests.contracts import corpus_v3, http_corpus, recorder_v3
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError, classify_replay
+from tests.contracts.recorder_admin import admin_daemon_environment
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 
 V2_CASE_COUNT = 17
@@ -63,6 +64,60 @@ V3_CASE_FILES = (
     "voice_mcp_list_vocab.json",
     "voice_mcp_remove_vocab.json",
     "voice_mcp_clear_vocab.json",
+    "admin_admission_agent_bearer_lease.json",
+    "admin_admission_agent_bearer_restart.json",
+    "admin_admission_agent_bearer_shutdown.json",
+    "admin_admission_api_key_lease.json",
+    "admin_admission_api_key_restart.json",
+    "admin_admission_api_key_shutdown.json",
+    "admin_admission_break_glass_lease.json",
+    "admin_admission_break_glass_restart.json",
+    "admin_admission_break_glass_shutdown.json",
+    "admin_admission_browser_testing_live_lease.json",
+    "admin_admission_browser_testing_live_restart.json",
+    "admin_admission_browser_testing_live_shutdown.json",
+    "admin_admission_cookie_expired_lease.json",
+    "admin_admission_cookie_expired_restart.json",
+    "admin_admission_cookie_expired_shutdown.json",
+    "admin_admission_cookie_live_lease.json",
+    "admin_admission_cookie_live_restart.json",
+    "admin_admission_cookie_live_shutdown.json",
+    "admin_admission_no_credential_lease.json",
+    "admin_admission_no_credential_restart.json",
+    "admin_admission_no_credential_shutdown.json",
+    "admin_admission_selector_with_key_lease.json",
+    "admin_admission_selector_with_key_restart.json",
+    "admin_admission_selector_with_key_shutdown.json",
+    "admin_admission_wrong_break_glass_lease.json",
+    "admin_admission_wrong_break_glass_restart.json",
+    "admin_admission_wrong_break_glass_shutdown.json",
+    "admin_lease_handoff_accepted.json",
+    "admin_lease_handoff_agent_blocker.json",
+    "admin_lease_handoff_both_blockers.json",
+    "admin_lease_handoff_cron_blocker.json",
+    "admin_restart_already_restarting.json",
+    "admin_restart_handoff_pending.json",
+    "admin_restart_handoff_pending_forced.json",
+    "admin_restart_holder_bearer.json",
+    "admin_restart_ok.json",
+    "admin_restart_protected.json",
+    "admin_restart_protected_forced.json",
+    "admin_restart_signed_bad_mac.json",
+    "admin_restart_signed_holder.json",
+    "admin_restart_signed_replayed_nonce.json",
+    "admin_restart_start_refused.json",
+    "admin_restart_start_refused_forced.json",
+    "admin_restart_terminals.json",
+    "admin_shutdown_bad_bool.json",
+    "admin_shutdown_handoff_pending.json",
+    "admin_shutdown_handoff_pending_forced.json",
+    "admin_shutdown_holder_bearer_refused.json",
+    "admin_shutdown_ok.json",
+    "admin_shutdown_protected.json",
+    "admin_shutdown_protected_forced.json",
+    "admin_shutdown_restart_supervisor.json",
+    "admin_shutdown_restart_supervisor_holder_bearer.json",
+    "admin_shutdown_terminals.json",
 )
 FAMILIES: dict[str, dict[str, str]] = {"probe": {"parity": "proxy", "origin": "python"}}
 # The frozen v3 key order, pinned here independently of the loader.
@@ -796,6 +851,7 @@ def test_v3_proxy_self_replay(case: dict[str, Any], v3_replay_edge: tuple[FakeEd
     startup = recorder_v3.startup_for(case["family"], corpus_v3.load_manifest(corpus_v3.V3_DIR))
     with (
         recorder_v3.open_run_database() as run,
+        admin_daemon_environment(case["family"]),
         recorder_daemon(
             base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
         ) as daemon,

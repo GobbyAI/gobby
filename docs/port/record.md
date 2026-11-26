@@ -5347,6 +5347,8 @@ Contract of the SEAM-FAMILY chunk (#25950), as built on its branch. The frozen t
 
 <!-- gport:kept found:R6 -->
 - From R0: docs/port/map-v2.md:610 (the R6 goal) says a break_glass write failure is logged and startup continues, the defect at src/gobby/runner.py:466-469. The goal must change to refuse startup.
+- From R6 commit 36: the map's "a remote break-glass" oracle item is native-only. The v3 recorder's client is loopback and A18 bars a recorder change for a non-loopback peer, so the case is the native test `remote_break_glass_answers_missing_auth` (commit 37) and no `admin_*` v3 case records it.
+- From R6 commit 36: the map's "the restart cases recorded here carry both rows" does not hold. The v3 recorder snapshots each case's `db_delta` tables around the request (`tests/contracts/recorder_v3.py`, `_run_case`), while Python sends HOLD later in the stop (`src/gobby/runner_lifecycle_shutdown.py:858`) and BACK after the next start (`src/gobby/runner_lifecycle.py:84`), so the recorded restart cases carry the marker and the answer only. The full-daemon suite (commits 57-58) asserts BACK against Python's own `send_daemon_notice`; the HOLD row and its order are R5's (R5 commit 14).
 <!-- gport:end found:R6 -->
 
 ### SCHEMA-WINDOW
