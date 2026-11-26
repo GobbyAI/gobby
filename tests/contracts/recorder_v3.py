@@ -48,6 +48,7 @@ from tests.contracts import (
     pilot_writer,
     recorder_v3_pins,
 )
+from tests.contracts.catalog import daemon_cases
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -164,6 +165,8 @@ def open_run_database(
 
 
 # Seeds: ordered, applied before the before-snapshot, results not asserted.
+# The seed kinds a case's preparation applies, besides git, which these steps pass over.
+PER_CASE_SEED_KINDS = ("project", "principal", "team", "file", "symlink")
 
 
 def apply_seed(
@@ -187,7 +190,7 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
-        elif "git" in step or next(iter(step), "") in ("project", "principal", "team"):
+        elif "git" in step or next(iter(step), "") in PER_CASE_SEED_KINDS:
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
         else:
@@ -555,6 +558,8 @@ def _run_case(
             for index, effect in enumerate(effects)
             if effect["channel"] == "files_home_write"
         }
+        checkout = prepared.seeded.checkout
+        git_before = daemon_cases.case_boundary(daemon, effects, checkout)
         if any(effect["channel"] == "provider_edge" for effect in effects):
             if edge is None:
                 raise RecorderError("a provider_edge side effect needs an edge")
@@ -581,6 +586,10 @@ def _run_case(
                     assert edge is not None, "the case boundary above requires the edge"
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
+                    )
+                elif channel == "provider_loopback":
+                    captures[index] = stack.enter_context(
+                        daemon_cases.loopback_capture(daemon, effect)
                     )
 
             def deliver(sent: Mapping[str, Any]) -> Any:
@@ -619,6 +628,8 @@ def _run_case(
             delta = files_delta(files_before[index], snapshot_files(root, effect["match"]["glob"]))
             items: list[Any] = files_captures(delta)
             check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
+        elif effect["channel"] == "git_delta":
+            items = daemon_cases.git_delta_items(daemon, effect, git_before[index], checkout)
         else:
             items = drained[index]
         observed_effects.append(
