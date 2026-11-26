@@ -16,12 +16,10 @@
 //!
 //! A number in object-key position is left alone, so the text stays as invalid as Python
 //! finds it. Integer text of more than 4,300 digits, which Python's `int()` refuses, makes
-//! the text plain, as it is to Python, when the integer comes before the nesting passes
-//! the depth Python reads to. In a raw result that is the depth at which Python's parser
-//! was measured to run out of stack; integer text met only past it leaves deep text
-//! refused for its depth. In an event's output text it is the event ceiling; integer text
-//! met only past it leaves the text refused at the ceiling. Inside string literals a lone
-//! surrogate escape becomes `�`.
+//! the text plain, as it is to Python, when the text is nested no deeper than
+//! [`DEPTH_CEILING`]. Deeper text holding such an integer is refused for its depth in a
+//! raw result and in an event's output text alike, wherever the integer comes. Inside
+//! string literals a lone surrogate escape becomes `�`.
 
 use std::borrow::Cow;
 
@@ -47,7 +45,7 @@ pub(super) enum Reading {
     /// parses, is refused.
     Raw,
     /// An event's output text: text `serde_json` refuses only for its nesting depth is
-    /// read past that limit, as Python reads it, up to [`EVENT_DEPTH_CEILING`].
+    /// read past that limit, as Python reads it, up to [`DEPTH_CEILING`].
     Event,
 }
 
@@ -56,17 +54,13 @@ const DEPTH_REFUSAL: &str = "recursion limit exceeded";
 /// `serde_json`'s refusal of a number beyond `f64`. The rewrite leaves none in value
 /// position, so the refusal is kept only as a fail-closed answer.
 const RANGE_REFUSAL: &str = "number out of range";
-/// The deepest nesting, outer container included, at which event output text is read;
-/// deeper text is refused. Python's parser reads deeper text until it runs out of the
-/// calling thread's stack, a depth that varies with the thread and the host, so the port
-/// fails closed from a fixed depth instead.
-pub(super) const EVENT_DEPTH_CEILING: usize = 10_000;
-/// The nesting depth, outer container included, from which Python's parser was measured
-/// to run out of stack: the shallowest depth at which Python 3.14 raised `RecursionError`
-/// on an 8 MB stack. Raw result text holding integer text Python's `int()` refuses is
-/// plain only when that integer comes before this depth. Python's limit follows the
-/// calling thread's stack and the host, so from here the text is refused for its depth.
-const PYTHON_STACK_DEPTH: usize = 74_377;
+/// The deepest nesting, outer container included, at which container text is read, in a
+/// raw result and in an event's output text alike; deeper text that `serde_json` refuses
+/// for its depth, or that holds integer text Python's `int()` refuses, is refused. Python's
+/// parser reads deeper text until it runs out of the calling thread's stack, a depth that
+/// varies with the thread and the host, so the port fails closed from a fixed depth and is
+/// never more permissive than Python.
+const DEPTH_CEILING: usize = 10_000;
 /// The most digits Python's `int()` reads from text; `json.loads` refuses longer integer
 /// text with a `ValueError`.
 const PYTHON_INT_DIGITS: usize = 4_300;
@@ -86,10 +80,7 @@ pub(super) fn parse_json_container(value: &Value, reading: Reading) -> Container
         return ContainerText::Plain;
     }
     let spelled = python_json_spellings(stripped);
-    if spelled
-        .refused_integer_depth
-        .is_some_and(|depth| python_reaches(reading, depth))
-    {
+    if spelled.holds_refused_integer && spelled.max_depth <= DEPTH_CEILING {
         return ContainerText::Plain;
     }
     match serde_json::from_str::<Value>(&spelled.text) {
@@ -107,15 +98,6 @@ pub(super) fn parse_json_container(value: &Value, reading: Reading) -> Container
     }
 }
 
-/// Whether Python's `json.loads`, as `reading` follows it, reaches integer text met once
-/// the nesting has reached `depth` levels, so that its `int()` refuses the text.
-fn python_reaches(reading: Reading, depth: usize) -> bool {
-    match reading {
-        Reading::Raw => depth < PYTHON_STACK_DEPTH,
-        Reading::Event => depth <= EVENT_DEPTH_CEILING,
-    }
-}
-
 fn container(parsed: Value) -> ContainerText {
     if parsed.is_object() || parsed.is_array() {
         ContainerText::Parsed(parsed)
@@ -124,11 +106,11 @@ fn container(parsed: Value) -> ContainerText {
     }
 }
 
-/// Text `serde_json` refused for its depth: refused past [`EVENT_DEPTH_CEILING`] levels,
+/// Text `serde_json` refused for its depth: refused past [`DEPTH_CEILING`] levels,
 /// plain when it is not JSON, otherwise its value with every container below
 /// [`KEPT_DEPTH`] read as `null`.
 fn read_past_depth(spelled: &Spelled<'_>) -> ContainerText {
-    if spelled.max_depth > EVENT_DEPTH_CEILING {
+    if spelled.max_depth > DEPTH_CEILING {
         return ContainerText::Refused;
     }
     // A raw value is checked for its syntax without a depth limit.
@@ -318,9 +300,8 @@ fn key_name(text: &str, span: Option<(usize, usize)>) -> Option<String> {
 struct Spelled<'a> {
     text: Cow<'a, str>,
     max_depth: usize,
-    /// The deepest nesting seen before the first integer text Python's `int()` refuses,
-    /// if the text holds any.
-    refused_integer_depth: Option<usize>,
+    /// Whether the text holds integer text Python's `int()` refuses.
+    holds_refused_integer: bool,
 }
 
 /// Rewrites the spellings Python's `json.loads` accepts and `serde_json` refuses or reads
@@ -343,7 +324,7 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
     // Whether each open container is an object, innermost last.
     let mut objects: Vec<bool> = Vec::new();
     let mut max_depth = 0;
-    let mut refused_integer_depth = None;
+    let mut holds_refused_integer = false;
     // An object key belongs at the next token.
     let mut expect_key = false;
     // The span of the last key string, and of the key whose value comes next.
@@ -403,9 +384,7 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
                     })
                     .map_or(bytes.len(), |length| at + length);
                 let token = &text[at..end];
-                if refused_integer_depth.is_none() && python_refuses_integer(token) {
-                    refused_integer_depth = Some(max_depth);
-                }
+                holds_refused_integer = holds_refused_integer || python_refuses_integer(token);
                 if !expect_key
                     && let Some(spelling) = number_spelling(token, || key_name(text, value_key))
                 {
@@ -453,6 +432,6 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
     Spelled {
         text,
         max_depth,
-        refused_integer_depth,
+        holds_refused_integer,
     }
 }

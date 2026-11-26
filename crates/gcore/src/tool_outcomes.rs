@@ -26,9 +26,14 @@
 //!   parses (or, very deep, raises `RecursionError` on), fails a raw result closed as
 //!   `raw_result.unparsed_container` unless an explicit top-level success flag decides it;
 //! - an event's own output field holding such text is read as Python reads it, past
-//!   `serde_json`'s depth limit up to 10,000 levels counting the outer container; deeper
-//!   text fails the event as `event.unparsed_container`, whatever else it holds, where
-//!   Python parses on until it runs out of the calling thread's stack and raises;
+//!   `serde_json`'s depth limit up to 10,000 levels counting the outer container;
+//! - one fixed ceiling of 10,000 levels, counting the outer container, applies to raw
+//!   result text and event output text alike: deeper text `serde_json` refuses for its
+//!   depth fails closed as `raw_result.unparsed_container`, unless a raw result's explicit
+//!   top-level success flag decides it, or as `event.unparsed_container`, whatever else
+//!   the text holds, integer text Python's `int()` refuses included, where Python parses
+//!   on until it runs out of the calling thread's stack and may answer, so the port is
+//!   stricter than Python there and never more permissive;
 //! - a non-finite number other than an `error` value reads as null, so a `NaN` `isError`
 //!   falls through to `is_error` and a `NaN` provenance takes the path;
 //! - a lone surrogate Python keeps in a `str` surfaces as U+FFFD;
@@ -504,8 +509,8 @@ fn resolve_outcome(signals: &Signals) -> ToolOutcome {
 ///
 /// An empty `provenance` counts as none, as Python's `provenance or ...` does. An output
 /// field holding container text nested past 10,000 levels fails the event as
-/// `event.unparsed_container`, whatever the explicit flag or the event's other fields
-/// say. Container text Python parses within that depth, however large its integers, is
+/// `event.unparsed_container`, whatever the explicit flag, the event's other fields or
+/// the integers the text holds say. Container text Python parses within that depth, however large its integers, is
 /// read as Python reads it.
 pub fn normalize_tool_outcome(
     data: &Map<String, Value>,
