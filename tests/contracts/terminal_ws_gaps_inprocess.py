@@ -33,7 +33,7 @@ import json
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -186,17 +186,17 @@ class _PagedManager(golden._GoldenManager):
         _project_ids: object,
         *,
         limit: int,
-        states: Sequence[str] = (),
-        cursor_created_at: Any = None,
-        cursor_id: str | None = None,
-        **_kwargs: object,
+        **kwargs: object,
     ) -> tuple[list[golden._GoldenRow], bool]:
+        states = kwargs.get("states")
+        listed = set(states) if isinstance(states, (list, tuple, set, frozenset)) else set()
         matching = sorted(
-            (row for row in self.rows if row.state in states),
+            (row for row in self.rows if row.state in listed),
             key=lambda row: (row.created_at, row.id),
         )
-        if cursor_created_at is not None:
-            after = (cursor_created_at, cursor_id or "")
+        cursor_created_at = kwargs.get("cursor_created_at")
+        if isinstance(cursor_created_at, datetime):
+            after = (cursor_created_at, str(kwargs.get("cursor_id") or ""))
             matching = [row for row in matching if (row.created_at, row.id) > after]
         return matching[:limit], len(matching) > limit
 
