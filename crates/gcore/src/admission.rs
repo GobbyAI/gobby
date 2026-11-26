@@ -10,8 +10,10 @@ use std::borrow::Cow;
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use serde::Serialize;
+
+use crate::route_family::BoxFut;
 
 /// Python's login guidance, the message for a refusal with no code or with one of the
 /// codes `missing_auth`, `invalid_token` and `session_invalid`.
@@ -76,10 +78,25 @@ pub enum Caller {
         /// The caller the family acts for, if any.
         on_behalf: Option<Box<Caller>>,
     },
-    /// Execution the daemon owns, with no principal; never produced from a request.
+    /// Execution the daemon owns, with no principal; never produced from a request. Built
+    /// only through [`Caller::daemon_owned`].
     DaemonOwned {
         /// The pipeline execution the work belongs to, if any.
         pipeline_execution_id: Option<String>,
+        /// The caller scope inherited from the request that launched the work.
+        launcher: LauncherScope,
+    },
+}
+
+/// The caller scope daemon-owned work inherits from the request that launched it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherScope {
+    /// No caller scope is bound: no request launched the work, or its caller binds none.
+    Unbound,
+    /// The launching request bound a caller scope, with this user or with none.
+    Bound {
+        /// The bound user, or `None` when the scope is bound with no user.
+        user_id: Option<String>,
     },
 }
 
@@ -136,6 +153,48 @@ pub struct AgentClaims {
     pub iat: i64,
     /// Expiry, in Unix seconds.
     pub exp: i64,
+}
+
+/// A request a native family sends to the Python backend for the caller of the inbound
+/// request it is serving. It holds no identity: the principal comes only from what the
+/// front door verified on the inbound request.
+#[derive(Debug)]
+pub struct OutboundRequest {
+    /// The request method.
+    pub method: Method,
+    /// The backend path.
+    pub path: String,
+    /// The query string, without the `?`.
+    pub query: Option<String>,
+    /// Headers that carry no identity, credential, selector or execution.
+    pub headers: HeaderMap,
+    /// The request body.
+    pub body: Body,
+}
+
+/// Why an internal call was not sent, or got no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InternalCallError {
+    /// The inbound request carries no credential the front door verified.
+    Unbound,
+    /// Daemon-owned execution has no backend endpoint to call.
+    DaemonOwnedUnsupported,
+    /// The backend refused the connection.
+    Unavailable,
+    /// The request could not be sent or the backend answered malformed.
+    BadGateway(String),
+}
+
+/// The service a native family uses to call the Python backend for the caller of the
+/// inbound request it is serving, reached through the family context.
+pub trait InternalCall: Send + Sync {
+    /// Sends `outbound` to the backend with the credential the front door verified on
+    /// `inbound`, and nothing else that identifies a caller.
+    fn forward<'a>(
+        &'a self,
+        inbound: &'a Parts,
+        outbound: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>>;
 }
 
 /// What an absent admission reads as: a wiring bug, refused rather than served.
@@ -216,6 +275,22 @@ impl Caller {
             Self::Agent(_) => CallerClass::Agent,
             Self::Internal { .. } => CallerClass::Internal,
             Self::DaemonOwned { .. } => CallerClass::DaemonOwned,
+        }
+    }
+
+    /// Daemon-owned execution for `pipeline_execution_id`, inheriting the caller scope of
+    /// the verified `launcher` that started it, or none for work no request launched. An
+    /// agent launcher binds `machine_owner_user_id`, the owner the daemon resolved for its
+    /// machine.
+    pub fn daemon_owned(
+        launcher: Option<&Caller>,
+        machine_owner_user_id: Option<String>,
+        pipeline_execution_id: Option<String>,
+    ) -> Self {
+        let _ = (launcher, machine_owner_user_id, pipeline_execution_id);
+        Self::DaemonOwned {
+            pipeline_execution_id: None,
+            launcher: LauncherScope::Unbound,
         }
     }
 }

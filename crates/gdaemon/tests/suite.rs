@@ -24,6 +24,9 @@ mod admission_cookie;
 #[path = "admission_cors.rs"]
 mod admission_cors;
 
+#[path = "admission_internal.rs"]
+mod admission_internal;
+
 #[path = "admission_local.rs"]
 #[cfg(unix)]
 mod admission_local;

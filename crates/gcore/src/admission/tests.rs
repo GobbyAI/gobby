@@ -76,6 +76,7 @@ fn every_caller() -> Vec<(Caller, CallerClass)> {
         (
             Caller::DaemonOwned {
                 pipeline_execution_id: Some("pe-1".into()),
+                launcher: LauncherScope::Unbound,
             },
             CallerClass::DaemonOwned,
         ),
@@ -260,4 +261,92 @@ fn admitted_outcome_carries_its_callers_class() {
 
         assert_eq!(admission.class(), Some(class), "{admission:?}");
     }
+}
+
+/// The launcher scope daemon-owned work started by `launcher` binds, with the daemon's
+/// resolved machine owner `owner` and pipeline execution `pe-1`.
+fn launched(launcher: Option<&Caller>, owner: Option<&str>) -> Caller {
+    Caller::daemon_owned(launcher, owner.map(str::to_owned), Some("pe-1".into()))
+}
+
+fn bound(user_id: Option<&str>) -> Caller {
+    Caller::DaemonOwned {
+        pipeline_execution_id: Some("pe-1".into()),
+        launcher: LauncherScope::Bound {
+            user_id: user_id.map(str::to_owned),
+        },
+    }
+}
+
+fn unbound() -> Caller {
+    Caller::DaemonOwned {
+        pipeline_execution_id: Some("pe-1".into()),
+        launcher: LauncherScope::Unbound,
+    }
+}
+
+#[test]
+fn daemon_owned_work_inherits_the_launching_callers_scope() {
+    let browser = Caller::Browser {
+        user_id: "user-2".into(),
+    };
+    let internal = Caller::Internal {
+        family: "probe",
+        on_behalf: Some(Box::new(api_key())),
+    };
+    let agent = Caller::Agent(agent_claims());
+    let nested_bound = Caller::DaemonOwned {
+        pipeline_execution_id: Some("pe-0".into()),
+        launcher: LauncherScope::Bound {
+            user_id: Some("user-3".into()),
+        },
+    };
+    let nested_unbound = Caller::DaemonOwned {
+        pipeline_execution_id: Some("pe-0".into()),
+        launcher: LauncherScope::Unbound,
+    };
+    let confined = Caller::BrowserConfined(Confinement {
+        user_id: "user-4".into(),
+        ..confinement()
+    });
+    let owner = Some("owner-9");
+
+    let actual = vec![
+        ("no launcher", launched(None, None)),
+        ("no launcher, a machine owner", launched(None, owner)),
+        ("break-glass", launched(Some(&Caller::BreakGlass), owner)),
+        ("internal", launched(Some(&internal), owner)),
+        ("api key", launched(Some(&api_key()), owner)),
+        ("browser", launched(Some(&browser), owner)),
+        ("confined browser", launched(Some(&confined), owner)),
+        ("agent, a machine owner", launched(Some(&agent), owner)),
+        ("agent, no machine owner", launched(Some(&agent), None)),
+        ("daemon-owned, bound", launched(Some(&nested_bound), owner)),
+        (
+            "daemon-owned, unbound",
+            launched(Some(&nested_unbound), owner),
+        ),
+    ];
+
+    assert_eq!(
+        actual,
+        vec![
+            ("no launcher", unbound()),
+            ("no launcher, a machine owner", unbound()),
+            ("break-glass", unbound()),
+            ("internal", unbound()),
+            ("api key", bound(Some("user-1"))),
+            ("browser", bound(Some("user-2"))),
+            ("confined browser", bound(Some("user-4"))),
+            ("agent, a machine owner", bound(Some("owner-9"))),
+            ("agent, no machine owner", bound(None)),
+            ("daemon-owned, bound", bound(Some("user-3"))),
+            ("daemon-owned, unbound", unbound()),
+        ]
+    );
+    assert!(
+        actual
+            .iter()
+            .all(|(_, caller)| caller.class() == CallerClass::DaemonOwned)
+    );
 }

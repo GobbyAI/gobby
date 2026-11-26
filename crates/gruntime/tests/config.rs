@@ -12,9 +12,10 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
 use futures_util::FutureExt;
+use gobby_core::admission::{self, Admission, CallerClass};
 use gobby_core::grant::{GRANT_HEADER, GrantBundle, deployment_token, encode_grant_header};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_runtime::{Caller, NATIVE_ROUTES, RuntimeFamily};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -451,5 +452,182 @@ async fn claims_follow_the_route_table() -> Result<()> {
             unserved.status()
         );
     }
+    Ok(())
+}
+
+/// One admitted caller of every class the front door's admission names.
+fn admitted_callers() -> Vec<admission::Caller> {
+    let api_key = admission::Caller::ApiKey {
+        user_id: "user-1".into(),
+        machine_id: "machine-1".into(),
+        key_id: "key-1".into(),
+    };
+    vec![
+        api_key.clone(),
+        admission::Caller::BreakGlass,
+        admission::Caller::Browser {
+            user_id: "user-1".into(),
+        },
+        admission::Caller::BrowserConfined(admission::Confinement {
+            user_id: "user-1".into(),
+            project_id: "project-a".into(),
+            session_id: Some("session-1".into()),
+            run_id: None,
+            expires_at: 1_800_000_000,
+        }),
+        admission::Caller::Agent(admission::AgentClaims {
+            kind: "session".into(),
+            session_id: "session-1".into(),
+            project_id: "project-a".into(),
+            machine_id: "machine-1".into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 1_700_000_000,
+            exp: 1_700_003_600,
+        }),
+        admission::Caller::Internal {
+            family: "probe",
+            on_behalf: Some(Box::new(api_key)),
+        },
+        admission::Caller::daemon_owned(None, None, Some("pe-1".into())),
+    ]
+}
+
+/// `method path` as the front door hands it to the family: with the grant a gated row
+/// needs, the key-id header only when `key_header`, and `admitted` attached.
+fn admitted_parts(
+    row: &gobby_runtime::NativeRoute,
+    key_header: bool,
+    admitted: Option<Admission>,
+) -> Parts {
+    let mut presented = parts(row.method.clone(), &concrete(row.path), None);
+    if row.gate.is_some() {
+        presented.headers.insert(
+            GRANT_HEADER,
+            interactive_grant_header().parse().expect("header"),
+        );
+    }
+    if key_header {
+        presented
+            .headers
+            .insert("x-gobby-key-id", "key-1".parse().expect("header"));
+    }
+    if let Some(admitted) = admitted {
+        presented.extensions.insert(admitted);
+    }
+    presented
+}
+
+#[tokio::test]
+async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
+    let agent = admitted_callers()
+        .into_iter()
+        .find(|caller| caller.class() == CallerClass::Agent)
+        .expect("an agent caller");
+
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for row in NATIVE_ROUTES {
+        let route = format!("{} {}", row.method, row.path);
+        for caller in admitted_callers() {
+            let class = caller.class();
+            let presented = admitted_parts(row, false, Some(Admission::Admitted(caller)));
+            actual.push((format!("{route} {class:?}"), claims(&family, &presented)));
+            expected.push((format!("{route} {class:?}"), class == CallerClass::ApiKey));
+        }
+        let unadmitted = [
+            ("unauthenticated", false, Some(Admission::Unauthenticated)),
+            (
+                "rejected",
+                false,
+                Some(Admission::Rejected(admission::Refusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    Some("missing_auth"),
+                ))),
+            ),
+            ("key header, no admission", true, None),
+            (
+                "key header, an agent admitted",
+                true,
+                Some(Admission::Admitted(agent.clone())),
+            ),
+        ];
+        for (label, key_header, admitted) in unadmitted {
+            let presented = admitted_parts(row, key_header, admitted);
+            actual.push((format!("{route} {label}"), claims(&family, &presented)));
+            expected.push((format!("{route} {label}"), false));
+        }
+    }
+
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxied_handshake_check_reads_the_admitted_caller_class_not_the_key_header() -> Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
+    let handshake = NATIVE_ROUTES
+        .iter()
+        .find(|row| row.path == "/api/runtime/handshake")
+        .expect("the handshake row");
+    let agent = admitted_callers()
+        .into_iter()
+        .find(|caller| caller.class() == CallerClass::Agent)
+        .expect("an agent caller");
+    let api_key = admitted_callers()
+        .into_iter()
+        .find(|caller| caller.class() == CallerClass::ApiKey)
+        .expect("an api key caller");
+    let rows = [
+        ("key header, no admission", true, None),
+        (
+            "key header, an agent admitted",
+            true,
+            Some(Admission::Admitted(agent)),
+        ),
+        (
+            "key header, unauthenticated",
+            true,
+            Some(Admission::Unauthenticated),
+        ),
+        (
+            "an api key admitted, no key header",
+            false,
+            Some(Admission::Admitted(api_key)),
+        ),
+    ];
+
+    let mut actual = Vec::new();
+    for (label, key_header, admitted) in rows {
+        let presented = admitted_parts(handshake, key_header, admitted);
+        let checked = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+            &family,
+            &presented,
+            b"{}",
+            StatusCode::OK,
+            b"{}",
+        )
+        .await;
+        actual.push((label, checked));
+    }
+
+    // Only an admitted API key is checked; the unreachable hub then fails the check at
+    // the first published-state read.
+    assert_eq!(
+        actual,
+        vec![
+            ("key header, no admission", ProxiedCheck::Skipped),
+            ("key header, an agent admitted", ProxiedCheck::Skipped),
+            ("key header, unauthenticated", ProxiedCheck::Skipped),
+            (
+                "an api key admitted, no key header",
+                ProxiedCheck::Mismatch("/grant/config_revision".into()),
+            ),
+        ]
+    );
     Ok(())
 }
