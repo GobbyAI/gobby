@@ -284,6 +284,9 @@ def load_project_approval_rules(project_path: str | None) -> list[str]:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         logger.debug("Failed to read project approval rules from %s: %s", project_file, exc)
         return []
+    if not isinstance(data, dict):
+        logger.debug("Project approval rules in %s: not a JSON object", project_file)
+        return []
 
     tool_approvals = data.get(PROJECT_APPROVALS_KEY, {})
     if not isinstance(tool_approvals, dict):
