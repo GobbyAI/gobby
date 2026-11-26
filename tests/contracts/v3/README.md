@@ -147,18 +147,24 @@ case and a failure case on the REST tool route, sent with a session token of a s
 The session's agent is the synthetic seat the family startup defines, which selects no rule. Each
 case seeds its own project (`{"project": {}}`), and its memories, dream runs and tasks are SQL
 rows of that project with fixed ids and timestamps, so cases that share a daemon never observe
-each other. The failure is the tool's own refusal where one exists: an absent memory or run id,
-an invalid memory type, the graph turned off (the `no_graph` group), or a review-learning value
-the service rejects. A tool with no reachable failure (the backups, the embedding reindex, the
-dream trigger, the statistics and `surface_memories`, which answers empty rather than failing)
-records the argument refusal of an unknown parameter or an unlisted value.
+each other. The failure is always the tool's own refusal, never the proxy's argument check, which
+answers before the tool runs: an absent memory or run id, an invalid memory type or project id, a
+blank rationale, the graph turned off (the `no_graph` group), a review-learning value the service
+rejects or a review-learning call with no project to read, the backups and the dream trigger turned off (the `mcp_off` group), or a fault seeded
+state produces in the store (a memory whose `created_at` is `infinity` for the statistics, and a
+trigger refusing the rebuilt row's update for the embedding reindex). A tool none of these
+reaches has a `cannot_record` row in `tests/contracts/family_policy/memory.json`, named
+`<ledger key> failure`, with its reason: `surface_memories`, which answers empty rather than
+failing, and `search_knowledge_graph`, whose reader turns every graph error into an empty result.
 
-The behaviour cases run on the `mcp` group's daemon. Three groups hold the cases whose answers
-or effects cross projects: `mcp_global` (the promote and demote successes, which make a memory
-global or project-only), `mcp_reindex` (the embedding reindex, which counts every memory of the
-database) and `mcp_stats` (the statistics success, whose vector count is the whole run
-collection's). One listing case per server records `list_tools`, and one `get_tool_schema` case per
-tool records its description and input schema, on the family's main daemon.
+The behaviour cases run on the `mcp` group's daemon. Six groups hold the cases whose answers,
+effects or seeded state cross projects or engines: `mcp_global` (the promote and demote
+successes, which make a memory global or project-only), `mcp_reindex` (the embedding reindex,
+which counts every memory of the database), `mcp_stats` (the statistics success, whose vector
+count is the whole run collection's), `mcp_off` (the backup, restore and dream refusals) and one
+group for each seeded fault (`mcp_stats_fault`, `mcp_reindex_fault`). One listing case per
+server records `list_tools`, and one `get_tool_schema` case per tool records its description and
+input schema, on the family's main daemon.
 
 `surface_memories` is recorded at the turn prompt floor: a one-word and a five-word prompt answer
 empty without a search, a substantive six-word prompt is searched, and a six-word skill-load

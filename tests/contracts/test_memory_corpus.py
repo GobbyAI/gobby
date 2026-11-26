@@ -36,6 +36,7 @@ from unittest.mock import MagicMock
 
 from jsonschema import Draft202012Validator
 
+from gobby.mcp_proxy.models import ToolProxyErrorCode
 from gobby.mcp_proxy.schema_hash import compute_schema_hash
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.mcp_proxy.tools.memory import create_memory_registry
@@ -481,6 +482,34 @@ def _accepted_review(answer: Mapping[str, Any]) -> bool:
     )
 
 
+def _argument_refusal(case: Mapping[str, Any]) -> bool:
+    """Whether the proxy refused the call's arguments before the tool ran.
+
+    The proxy's argument check answers ``INVALID_ARGUMENTS`` with the validation errors and the
+    schema. A failure the tool itself raised gets the same code, and the proxy always adds the
+    ``fallback_suggestions`` it looks up after a tool fails, so that key tells the two apart.
+    """
+    response = case.get("response")
+    return (
+        isinstance(response, Mapping)
+        and response.get("error_code") == ToolProxyErrorCode.INVALID_ARGUMENTS.value
+        and "fallback_suggestions" not in response
+    )
+
+
+def _mcp_behaviour(rows: list[tuple[str, str]]) -> dict[str, list[dict[str, Any]]]:
+    """Each MCP row's behaviour cases, keyed by ledger key."""
+    cases = _mcp_cases()
+    return {
+        f"MCP {server}:{tool}": [
+            case
+            for case in cases
+            if case.get("ledger_key") == f"MCP {server}:{tool}" and _tool_of(case) == (server, tool)
+        ]
+        for server, tool in rows
+    }
+
+
 def test_every_memory_mcp_row_has_a_success_and_a_failure_case() -> None:
     rows = _mcp_rows()
     registries = _registries()
@@ -488,19 +517,51 @@ def test_every_memory_mcp_row_has_a_success_and_a_failure_case() -> None:
         served = {str(tool["name"]) for tool in registries[server].list_tools()}
         ledger = {tool for row_server, tool in rows if row_server == server}
         assert served == ledger, f"{server} serves {sorted(served ^ ledger)} unlike the ledger"
-    cases = _mcp_cases()
     excused = _excused_sides()
     missing: list[str] = []
-    for server, tool in rows:
-        key = f"MCP {server}:{tool}"
-        matching = [
-            c for c in cases if c.get("ledger_key") == key and _tool_of(c) == (server, tool)
-        ]
-        outcomes = {pilot_family.succeeded(case) for case in matching}
+    for key, matching in _mcp_behaviour(rows).items():
+        # An argument refusal is the proxy's answer, never the tool's own failure.
+        outcomes = {
+            pilot_family.succeeded(case) for case in matching if not _argument_refusal(case)
+        }
         needed = {side for side in (True, False) if (key, side) not in excused}
         if not needed <= outcomes:
             missing.append(key)
     assert not missing, f"memory MCP rows without a success and a failure case: {missing}"
+
+
+def test_memory_mcp_failure_cases_are_the_tools_own_refusals() -> None:
+    behaviour = _mcp_behaviour(_mcp_rows())
+    refused = sorted(
+        str(case["name"])
+        for cases in behaviour.values()
+        for case in cases
+        if _argument_refusal(case)
+    )
+    assert not refused, f"memory MCP cases that record the proxy's argument refusal: {refused}"
+
+
+def test_excused_memory_mcp_sides_have_a_reason_and_no_recorded_case() -> None:
+    behaviour = _mcp_behaviour(_mcp_rows())
+    rows = {str(row.get("item")): row for row in _cannot_record_rows()}
+    problems: list[str] = []
+    for key, side in sorted(_excused_sides()):
+        if key not in behaviour:
+            continue
+        label = "success" if side else "failure"
+        row = rows[f"{key} {label}"]
+        if not str(row.get("reason") or "").strip() or row.get("owner") not in CANNOT_RECORD_OWNERS:
+            problems.append(
+                f"{key} {label}: reason {row.get('reason')!r}, owner {row.get('owner')}"
+            )
+        recorded = [
+            str(case["name"])
+            for case in behaviour[key]
+            if pilot_family.succeeded(case) is side and not _argument_refusal(case)
+        ]
+        if recorded:
+            problems.append(f"{key} {label}: excused, yet recorded by {recorded}")
+    assert not problems, f"memory MCP cannot-record rows that do not hold: {problems}"
 
 
 def test_memory_mcp_tools_are_in_the_effective_send_policy() -> None:

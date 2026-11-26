@@ -1,18 +1,18 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_backup_memories_unknown_parameter",
+  "name": "memory_mcp_rebuild_crossrefs_invalid_project",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
   "group": "mcp",
-  "ledger_key": "MCP gobby-memory:backup_memories",
+  "ledger_key": "MCP gobby-memory:rebuild_crossrefs",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
-    "tool": "backup_memories",
+    "tool": "rebuild_crossrefs",
     "arguments": {
-      "synthetic_flag": true
+      "project_id": "not-a-uuid"
     }
   },
   "seed": [

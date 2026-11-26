@@ -1,18 +1,19 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_reindex_embeddings_unknown_parameter",
+  "name": "memory_mcp_create_memory_blank_rationale",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
   "group": "mcp",
-  "ledger_key": "MCP gobby-memory:reindex_embeddings",
+  "ledger_key": "MCP gobby-memory:create_memory",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
-    "tool": "reindex_embeddings",
+    "tool": "create_memory",
     "arguments": {
-      "synthetic_flag": true
+      "content": "Corpus memory with a blank rationale.",
+      "rationale": "   "
     }
   },
   "seed": [

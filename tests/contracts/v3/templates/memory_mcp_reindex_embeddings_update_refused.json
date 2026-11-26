@@ -1,19 +1,17 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_memory_dream_unknown_parameter",
+  "name": "memory_mcp_reindex_embeddings_update_refused",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
-  "group": "mcp",
-  "ledger_key": "MCP gobby-memory:memory_dream",
+  "group": "mcp_reindex_fault",
+  "ledger_key": "MCP gobby-memory:reindex_embeddings",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
-    "tool": "memory_dream",
-    "arguments": {
-      "synthetic_flag": true
-    }
+    "tool": "reindex_embeddings",
+    "arguments": {}
   },
   "seed": [
     {
@@ -25,6 +23,9 @@
         "label": "caller",
         "agent": "synthetic-memory-seat"
       }
+    },
+    {
+      "sql": "memory_mcp_reindex_embeddings_update_refused.sql"
     }
   ],
   "mask": []

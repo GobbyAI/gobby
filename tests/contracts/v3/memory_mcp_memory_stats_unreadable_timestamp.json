@@ -1,19 +1,20 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_memory_stats_unknown_parameter",
+  "name": "memory_mcp_memory_stats_unreadable_timestamp",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
-  "group": "mcp",
+  "group": "mcp_stats_fault",
+  "tags": [
+    "head:50fff852f21b1d235ad9b1973d092e56f22bc889"
+  ],
   "ledger_key": "MCP gobby-memory:memory_stats",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
     "tool": "memory_stats",
-    "arguments": {
-      "synthetic_flag": true
-    }
+    "arguments": {}
   },
   "seed": [
     {
@@ -25,7 +26,14 @@
         "label": "caller",
         "agent": "synthetic-memory-seat"
       }
+    },
+    {
+      "sql": "memory_mcp_memory_stats_unreadable_timestamp.sql"
     }
   ],
+  "response": {
+    "success": false,
+    "error": "timestamp too large (after year 10K): 'infinity'"
+  },
   "mask": []
 }

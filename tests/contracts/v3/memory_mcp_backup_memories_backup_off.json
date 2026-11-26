@@ -1,19 +1,20 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_rebuild_crossrefs_invalid_limit",
+  "name": "memory_mcp_backup_memories_backup_off",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
-  "group": "mcp",
-  "ledger_key": "MCP gobby-memory:rebuild_crossrefs",
+  "group": "mcp_off",
+  "tags": [
+    "head:50fff852f21b1d235ad9b1973d092e56f22bc889"
+  ],
+  "ledger_key": "MCP gobby-memory:backup_memories",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
-    "tool": "rebuild_crossrefs",
-    "arguments": {
-      "limit": "many"
-    }
+    "tool": "backup_memories",
+    "arguments": {}
   },
   "seed": [
     {
@@ -27,5 +28,9 @@
       }
     }
   ],
+  "response": {
+    "success": false,
+    "error": "Memory backup manager not available"
+  },
   "mask": []
 }

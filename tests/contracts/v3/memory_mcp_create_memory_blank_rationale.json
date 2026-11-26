@@ -1,18 +1,22 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_create_memory_missing_rationale",
+  "name": "memory_mcp_create_memory_blank_rationale",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
   "group": "mcp",
+  "tags": [
+    "head:50fff852f21b1d235ad9b1973d092e56f22bc889"
+  ],
   "ledger_key": "MCP gobby-memory:create_memory",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
     "tool": "create_memory",
     "arguments": {
-      "content": "Corpus memory with no rationale."
+      "content": "Corpus memory with a blank rationale.",
+      "rationale": "   "
     }
   },
   "seed": [
@@ -27,5 +31,9 @@
       }
     }
   ],
+  "response": {
+    "success": false,
+    "error": "rationale_required: one or two sentences on why this memory should be re-served to future sessions (max 500 chars)"
+  },
   "mask": []
 }

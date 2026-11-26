@@ -1,11 +1,14 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_recall_review_lessons_for_files_invalid_limit",
+  "name": "memory_mcp_recall_review_lessons_for_files_no_scope",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
-  "credential": "session:caller",
+  "credential": "operator",
   "group": "mcp",
+  "tags": [
+    "head:50fff852f21b1d235ad9b1973d092e56f22bc889"
+  ],
   "ledger_key": "MCP gobby-review-learning:recall_review_lessons_for_files",
   "invocation": {
     "transport": "rest",
@@ -14,21 +17,12 @@
     "arguments": {
       "file_paths": [
         "src/synthetic.py"
-      ],
-      "limit": "many"
+      ]
     }
   },
-  "seed": [
-    {
-      "project": {}
-    },
-    {
-      "principal": {
-        "kind": "session",
-        "label": "caller",
-        "agent": "synthetic-memory-seat"
-      }
-    }
-  ],
+  "response": {
+    "success": false,
+    "error": "Review-learning requires a project context or resolvable session_id"
+  },
   "mask": []
 }

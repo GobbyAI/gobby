@@ -1,21 +1,17 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_surface_memories_trigger_not_listed",
+  "name": "memory_mcp_backup_memories_backup_off",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
-  "group": "mcp",
-  "ledger_key": "MCP gobby-memory:surface_memories",
+  "group": "mcp_off",
+  "ledger_key": "MCP gobby-memory:backup_memories",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
-    "tool": "surface_memories",
-    "arguments": {
-      "text": "Explain the synthetic corpus memory floor",
-      "trigger": "synthetic",
-      "session_id": "@session_id:caller@"
-    }
+    "tool": "backup_memories",
+    "arguments": {}
   },
   "seed": [
     {

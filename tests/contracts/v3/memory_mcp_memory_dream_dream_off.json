@@ -1,16 +1,19 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_search_knowledge_graph_missing_query",
+  "name": "memory_mcp_memory_dream_dream_off",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
-  "group": "mcp",
-  "ledger_key": "MCP gobby-memory:search_knowledge_graph",
+  "group": "mcp_off",
+  "tags": [
+    "head:50fff852f21b1d235ad9b1973d092e56f22bc889"
+  ],
+  "ledger_key": "MCP gobby-memory:memory_dream",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
-    "tool": "search_knowledge_graph",
+    "tool": "memory_dream",
     "arguments": {}
   },
   "seed": [
@@ -25,5 +28,9 @@
       }
     }
   ],
+  "response": {
+    "success": false,
+    "error": "memory dream is disabled"
+  },
   "mask": []
 }

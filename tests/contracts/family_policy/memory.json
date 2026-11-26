@@ -5,6 +5,16 @@
       "item": "HTTP POST /api/memories/invalidate failure",
       "reason": "invalidate takes only an optional project id and reports vector and crossref errors inside its 200 body; its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off",
       "owner": "MEM-1"
+    },
+    {
+      "item": "MCP gobby-memory:surface_memories failure",
+      "reason": "surface_memories never fails its caller: every exit of src/gobby/mcp_proxy/tools/memory_surface.py:111-164 answers the empty index (a short prompt, no session or project, no fallback text), and the catch at :157-164 turns any raised error into the same empty index; the only refusal a call gets is the proxy's argument check, which is not the tool's own",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "MCP gobby-memory:search_knowledge_graph failure",
+      "reason": "the tool's catch at src/gobby/mcp_proxy/tools/memory.py:515-516 is reached only when the memory manager is absent (:86-90), which the daemon never is (src/gobby/runner_init/services.py:646-694); with the graph off it answers an empty success (memory.py:505-506), and the reader turns every store and query error, an unreachable FalkorDB included, into an empty result (src/gobby/memory/services/knowledge_graph/reader.py:916-968)",
+      "owner": "MEM-1"
     }
   ],
   "admits": [],

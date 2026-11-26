@@ -1,18 +1,21 @@
 {
   "schema_version": 3,
-  "name": "memory_mcp_restore_memories_unknown_parameter",
+  "name": "memory_mcp_rebuild_crossrefs_invalid_project",
   "kind": "mcp",
   "family": "memory",
   "backend": "up",
   "credential": "session:caller",
   "group": "mcp",
-  "ledger_key": "MCP gobby-memory:restore_memories",
+  "tags": [
+    "head:50fff852f21b1d235ad9b1973d092e56f22bc889"
+  ],
+  "ledger_key": "MCP gobby-memory:rebuild_crossrefs",
   "invocation": {
     "transport": "rest",
     "server": "gobby-memory",
-    "tool": "restore_memories",
+    "tool": "rebuild_crossrefs",
     "arguments": {
-      "synthetic_flag": true
+      "project_id": "not-a-uuid"
     }
   },
   "seed": [
@@ -27,5 +30,9 @@
       }
     }
   ],
+  "response": {
+    "success": false,
+    "error": "invalid input syntax for type uuid: \"not-a-uuid\"\nCONTEXT:  unnamed portal parameter $1 = '...'"
+  },
   "mask": []
 }
