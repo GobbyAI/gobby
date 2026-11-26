@@ -1,6 +1,6 @@
 """The catalog_plans corpus: expansion run daemon cases (start, resume, cancel, reads, reset, QA).
 
-These are outcome cases on gobby-tasks-ops (K19 a): each records the tool answer, the run and
+These are outcome cases on gobby-tasks-ops: each records the tool answer, the run and
 task rows it changes and its error codes, never the prompt text a model would receive. Cases
 that need the fake model, a session lineage or the completion registry effects are in-process
 cases (test_catalog_inproc_plans.py). Each test first requires the cases, pins or policy rows it
@@ -40,6 +40,12 @@ EXPANSION_TOOLS = (
 OUTCOMES: dict[str, tuple[str, ...]] = {
     "start_expansion_run": (
         "task_not_found",
+        "no_session_context",
+        "unresolved_checkout",
+        "exact_registered_plan_path",
+        "two_plans_on_one_ancestor",
+        "organizational_child_rebinds_root",
+        "explicit_plan_file_selects_ancestor",
         "contract_plan_completes",
         "contract_plan_compiled_only",
         "contract_plan_invalid",
@@ -50,7 +56,7 @@ OUTCOMES: dict[str, tuple[str, ...]] = {
         "stale_run_failed_first",
         "stub_manifest_written",
         "untrusted_text_in_task",
-        # K6: Python's expansion path has no symlink refusal and no pending-recovery reader,
+        # Python's expansion path has no symlink refusal and no pending-recovery reader,
         # so these record Python accepting the plan and compiling through.
         "symlinked_plan_file_accepted",
         "pending_recovery_compiles",
@@ -60,10 +66,23 @@ OUTCOMES: dict[str, tuple[str, ...]] = {
         "completed_run",
         "failed_run",
         "cancelled_run",
-        "compiled_run",
+        "compiled_auto_apply_on",
+        "compiled_auto_apply_off",
     ),
-    "cancel_expansion_run": ("not_found", "not_active", "active_run"),
-    "get_expansion_run": ("completed", "failed", "cancelled", "compiled", "not_found"),
+    "cancel_expansion_run": (
+        "not_found",
+        "not_active",
+        "active_scheduled_run",
+        "active_unscheduled_run",
+    ),
+    "get_expansion_run": (
+        "completed",
+        "failed",
+        "cancelled",
+        "compiled_auto_apply_on",
+        "compiled_auto_apply_off",
+        "not_found",
+    ),
     "get_latest_expansion_run": ("none", "several"),
     "reset_expansion_output": ("applied_run", "task_not_found"),
     "validate_expansion_run": ("applied", "not_found"),
@@ -83,7 +102,8 @@ RUN_ROW_CASES = tuple(
         "start_expansion_run_contract_plan_compiled_only",
         "start_expansion_run_force_new_second_run",
         "start_expansion_run_stale_run_failed_first",
-        "cancel_expansion_run_active_run",
+        "cancel_expansion_run_active_scheduled_run",
+        "cancel_expansion_run_active_unscheduled_run",
     )
 )
 

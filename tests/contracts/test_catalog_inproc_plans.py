@@ -1,12 +1,13 @@
 """The catalog_plans in-process cases: expansion runs with their completion registry effects.
 
-The cases live in ``tests/contracts/catalog/catalog_plans/*.json`` (K2 b). Each one runs an
-expansion tool body against a spy completion registry and a fake model with a pinned output
-(K19 a), and its ``expect.result`` is ``{"outcome": <tool answer>, "completion": [<op>, ...],
+The cases live in ``tests/contracts/catalog/catalog_plans/*.json``. Each one runs an
+expansion tool body against a spy completion registry and a fake model with a pinned output,
+and its ``expect.result`` is ``{"outcome": <tool answer>, "completion": [<op>, ...],
 "model_calls": <count>}``. Each completion entry is ``{"op": "register" | "subscribe" |
 "notify" | "wake", ...}`` in call order. No case records or matches the model's received
 arguments, only their count. The spy defines no ``emit``, so the corpus shows that Python's
-terminal events reach no registry (K6).
+terminal events reach no registry. A start-driven stale cleanup case may notify only the run the start answers
+with, never the stale run it failed.
 """
 
 from __future__ import annotations
@@ -46,7 +47,11 @@ RESUME_CASES = (
     "resume_completed_run_no_subscribe",
     "resume_failed_run_recompiles",
 )
-CANCEL_CASES = ("cancel_active_run_notifies", "cancel_inactive_run_no_effect")
+CANCEL_CASES = (
+    "cancel_scheduled_run_notifies",
+    "cancel_unscheduled_run_notifies",
+    "cancel_inactive_run_no_effect",
+)
 STALE_CASES = (
     "stale_cleanup_start_scoped_no_notify",
     "stale_cleanup_startup_no_notify",
@@ -66,19 +71,33 @@ REQUIRED_OPS: dict[str, tuple[str, ...]] = {
     "start_model_raises": ("notify",),
     "start_model_invalid_json": ("notify",),
     "start_model_returns_list": ("notify",),
+    "start_subscribe_failure_keeps_run": ("register|subscribe",),
     "resume_scheduled_run_subscribes": ("register|subscribe",),
-    "cancel_active_run_notifies": ("notify", "wake"),
+    "resume_failed_run_recompiles": ("register|subscribe",),
+    "cancel_scheduled_run_notifies": ("notify", "wake"),
+    "cancel_unscheduled_run_notifies": ("notify",),
+    # The start runs stale cleanup first and then subscribes the run it answers with.
+    "stale_cleanup_start_scoped_no_notify": ("register|subscribe",),
+    "stale_cleanup_fresh_run_kept": ("register|subscribe",),
 }
 FORBIDDEN_OPS: dict[str, tuple[str, ...]] = {
     "start_without_caller_subscription": ("subscribe",),
     "start_reuse_subscribes_active_run": ("notify",),
-    # K6: the run fails and notifies before start returns and subscribes, so nobody wakes.
+    # The subscribe raises, so no subscriber is registered when the run notifies.
+    "start_subscribe_failure_keeps_run": ("wake",),
+    # The run fails and notifies before start returns and subscribes, so nobody wakes.
     "start_model_unavailable_loses_wake": ("wake",),
     "resume_completed_run_no_subscribe": ("register", "subscribe"),
     "cancel_inactive_run_no_effect": COMPLETION_OPS,
-    # K6: stale cleanup notifies nobody.
-    **dict.fromkeys(STALE_CASES, COMPLETION_OPS),
+    # Cleanup called directly notifies nobody and registers nothing.
+    "stale_cleanup_startup_no_notify": COMPLETION_OPS,
+    # The fresh run is reused, so no new run is scheduled to notify.
+    "stale_cleanup_fresh_run_kept": ("notify",),
 }
+# Cases whose start makes exactly one register or subscribe attempt, which raises.
+SINGLE_ATTEMPT_CASES = ("start_subscribe_failure_keeps_run",)
+# Start-driven cleanup cases: any notify names the run the start answers with.
+START_DRIVEN_STALE_CASES = ("stale_cleanup_start_scoped_no_notify", "stale_cleanup_fresh_run_kept")
 MODEL_FREE_CASES = ("start_contract_plan_skips_model", "start_model_unavailable_loses_wake")
 
 
@@ -131,6 +150,28 @@ def test_case_shows_no_forbidden_completion_op(name: str) -> None:
     ops = _ops(name)
     shown = [op for op in FORBIDDEN_OPS[name] if op in ops]
     assert not shown, f"{name} shows {shown} in its completion ops {ops}"
+
+
+@pytest.mark.parametrize("name", SINGLE_ATTEMPT_CASES)
+def test_case_makes_one_subscription_attempt(name: str) -> None:
+    attempts = [op for op in _ops(name) if op in ("register", "subscribe")]
+    assert len(attempts) == 1, f"{name} records {len(attempts)} subscription attempts, not 1"
+
+
+@pytest.mark.parametrize("name", START_DRIVEN_STALE_CASES)
+def test_stale_cleanup_notifies_only_the_answered_run(name: str) -> None:
+    result = _result(name)
+    outcome = result.get("outcome")
+    assert isinstance(outcome, dict), f"{name} records no outcome object"
+    run_id = outcome.get("run_id")
+    completion = result.get("completion")
+    assert isinstance(completion, list), f"{name} records no completion list"
+    stray = [
+        entry
+        for entry in completion
+        if entry.get("op") == "notify" and entry.get("completion_id") != run_id
+    ]
+    assert not stray, f"{name} notifies a run other than {run_id!r}: {stray}"
 
 
 @pytest.mark.parametrize("name", MODEL_FREE_CASES)
