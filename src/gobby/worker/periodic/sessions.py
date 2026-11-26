@@ -31,6 +31,7 @@ import psycopg
 
 from gobby.config.app import DaemonConfig
 from gobby.config.bootstrap import BootstrapConfig
+from gobby.config.persistence import MemoryDreamConfig
 from gobby.sessions.handoff_shutdown import HANDOFF_IN_FLIGHT_MINUTES
 from gobby.sessions.lifecycle import SessionLifecycleManager
 from gobby.storage.codex_thread_hosts import prune_thread_hosts
@@ -165,16 +166,24 @@ async def _purge_soft_deleted_definitions(
     await manager._purge_soft_deleted_definitions()
 
 
+def _dream_purge_windows(config: MemoryDreamConfig) -> list[tuple[str, int]]:
+    """Each dream-hidden action with its grace days, in the loop's order.
+
+    The action is the name between ``purge_`` and ``_after_days`` of its config window.
+    """
+    windows = ("purge_delete_after_days", "purge_review_after_days")
+    return [
+        (window.removeprefix("purge_").removesuffix("_after_days"), getattr(config, window))
+        for window in windows
+    ]
+
+
 async def _purge_dream_hidden(manager: SessionLifecycleManager, active: DaemonConfig) -> None:
     """Purge aged dream-hidden memories once per action, each action under its own ``try``."""
-    config = active.memory.dream
     purge_hidden = getattr(manager.memory_manager, "purge_dream_hidden", None)
     if not callable(purge_hidden):
         return
-    for action, grace_days in (
-        ("delete", config.purge_delete_after_days),
-        ("review", config.purge_review_after_days),
-    ):
+    for action, grace_days in _dream_purge_windows(active.memory.dream):
         try:
             result = purge_hidden(action, grace_days)
             if inspect.isawaitable(result):
