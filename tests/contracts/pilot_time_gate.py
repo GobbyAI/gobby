@@ -21,8 +21,9 @@ from pathlib import Path
 TARGET_LIMIT_SECONDS = 600.0
 TOTAL_LIMIT_SECONDS = 1800.0
 TARGETS = ("tasks_http", "tasks_mcp", "hooks_closure", "gateway", "callers", "a1")
-# The sessions, agents and worktree corpora's replay targets: a second set, gated apart from the
-# pilot's six with the same per-target limit and its own sum within the total limit.
+# The sessions, agents and worktree corpora's replay targets: a second set with the same limits,
+# checked apart from the pilot's six by passing it to junit_files and check_times. main() still
+# gates only the pilot's six; no script entry point reads this set yet.
 SESSIONS_AGENTS_TARGETS = ("sessions_http",)
 
 
