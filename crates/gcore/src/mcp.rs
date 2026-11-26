@@ -193,8 +193,9 @@ impl ToolRegistry {
     /// Several families may contribute tools to one server. Construction fails
     /// on an empty server or tool name or one containing whitespace, a control
     /// character or `/`; on a duplicate server:tool; on contributors that
-    /// disagree about the server's description; on an input schema that exposes
-    /// `ToolContext`; and on an input schema that does not compile as Draft 7.
+    /// disagree about the server's description; on an input or output schema
+    /// that exposes `ToolContext`; and on an input schema that does not compile
+    /// as Draft 7.
     pub fn new(families: Vec<Box<dyn ToolFamily>>) -> Result<Self, RegistryError> {
         let mut servers: BTreeMap<&'static str, RegisteredServer> = BTreeMap::new();
         for family in families {

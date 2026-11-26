@@ -4,8 +4,13 @@
 //! `_read_node_info` checks (464 onward) and the `_run_json` command read
 //! (534 onward). The command path is injected, so no test runs the real
 //! `tailscale`. The child inherits this process's environment, as Python's
-//! call passes no `env=`. On Unix it inherits no descriptor beyond stdio, as
-//! Python's default `close_fds=True` gives it. Every failure answers none and
+//! call passes no `env=`. On Unix every descriptor beyond stdio is marked
+//! close-on-exec in the child, as Python's default `close_fds=True` closes
+//! them. Where `close_range` serves, that covers every descriptor. Elsewhere
+//! the descriptors are listed from /dev/fd before fork, so one another thread
+//! opens without close-on-exec between that listing and the fork can still
+//! reach the child; std opens every descriptor close-on-exec, so only a raw
+//! open can. Every failure answers none and
 //! logs one warning, as `_admitted_mcp_hosts` in src/gobby/servers/app_factory.py
 //! does; no failure panics.
 
@@ -172,14 +177,84 @@ mod stdio_only {
     use std::process::Command;
 
     pub(super) fn apply(command: &mut Command) -> io::Result<()> {
-        let open = open_descriptors()?;
-        // SAFETY: the closure runs only in the fork child before exec. It reads a
-        // captured slice, allocates nothing, and calls only async-signal-safe
+        let seal = Seal::choose()?;
+        // SAFETY: the closure runs only in the fork child before exec. It reads
+        // captured state, allocates nothing, and calls only async-signal-safe
         // descriptor operations.
         unsafe {
-            command.pre_exec(move || seal(&open));
+            command.pre_exec(move || seal.run());
         }
         Ok(())
+    }
+
+    /// How the fork child marks its descriptors, chosen before fork.
+    enum Seal {
+        /// One `close_range` call over 3 and up, which this process has just
+        /// made successfully on a descriptor of its own. Should the child's call
+        /// still fail, the spawn fails, so no descriptor is left unmarked.
+        #[cfg(target_os = "linux")]
+        Range,
+        /// The descriptors listed from /dev/fd, each marked in turn.
+        Listed(Vec<i32>),
+    }
+
+    impl Seal {
+        /// `close_range` when this process can make the call, which needs no
+        /// listing. On any error of that call, or where it does not exist, the
+        /// listing.
+        fn choose() -> io::Result<Self> {
+            #[cfg(target_os = "linux")]
+            {
+                if close_range_serves() {
+                    return Ok(Self::Range);
+                }
+            }
+            Ok(Self::Listed(open_descriptors()?))
+        }
+
+        fn run(&self) -> io::Result<()> {
+            match self {
+                #[cfg(target_os = "linux")]
+                Self::Range => close_range_cloexec(3, u32::MAX),
+                Self::Listed(open) => mark_listed(open),
+            }
+        }
+    }
+
+    /// Marks `first..=last` close-on-exec with one `close_range` call.
+    #[cfg(target_os = "linux")]
+    fn close_range_cloexec(first: u32, last: u32) -> io::Result<()> {
+        // SAFETY: this syscall changes only descriptor flags in the range given.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first,
+                last,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Whether `close_range` with close-on-exec succeeds here. The probe runs on
+    /// a descriptor std opened close-on-exec, so success changes nothing; a
+    /// kernel without the call or the flag, or a filter that refuses it, answers
+    /// false.
+    #[cfg(target_os = "linux")]
+    fn close_range_serves() -> bool {
+        use std::os::fd::AsRawFd;
+
+        let Ok(probe) = std::fs::File::open("/dev/null") else {
+            return false;
+        };
+        let Ok(fd) = u32::try_from(probe.as_raw_fd()) else {
+            return false;
+        };
+        close_range_cloexec(fd, fd).is_ok()
     }
 
     /// This process's open descriptors from 3 up, listed before fork because a
@@ -202,28 +277,9 @@ mod stdio_only {
         Ok(open)
     }
 
-    /// Marks every descriptor from 3 up close-on-exec. Marking, not closing,
-    /// keeps std's exec-status pipe open until exec reports its outcome.
-    fn seal(open: &[i32]) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: this syscall changes only this fork child's descriptor flags.
-            if unsafe {
-                libc::syscall(
-                    libc::SYS_close_range,
-                    3_u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                )
-            } == 0
-            {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
-                return Err(error);
-            }
-        }
+    /// Marks each listed descriptor close-on-exec. Marking, not closing, keeps
+    /// std's exec-status pipe open until exec reports its outcome.
+    fn mark_listed(open: &[i32]) -> io::Result<()> {
         for &fd in open {
             // SAFETY: fcntl is async-signal-safe and checks each integer descriptor.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -301,18 +357,20 @@ fn text_detail(stream: &[u8]) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{READ_TIMEOUT, node_name, read_node_name, spawn_reader_thread};
-    use crate::test_log::Captured;
+    use crate::test_log::{Captured, Rendezvous};
     use std::cell::Cell;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Barrier;
     use std::time::{Duration, Instant};
 
     const TARGET: &str = "gobby_core::tailscale";
     const WARN_PREFIX: &str =
         "WARN: /mcp exposure host not admitted; Tailscale node name unavailable: ";
     const FIXTURE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Longer than a read's own deadline, so only a partner that never arrives
+    /// runs a meeting out.
+    const MEETING_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Runs `f` and returns what this module logged on this thread while it
     /// ran, as `LEVEL: message`.
@@ -497,36 +555,92 @@ mod tests {
         );
     }
 
+    /// A fake that records its pid in `pid` and then sleeps as that same process.
+    fn sleeper_reporting_its_pid() -> (FakeTailscale, PathBuf) {
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let pid = dir.path().join("pid");
+        write_script(
+            dir.path(),
+            &format!(
+                "echo $$ > \"{pid}.partial\" && mv \"{pid}.partial\" \"{pid}\"\nexec sleep 30\n",
+                pid = pid.display(),
+            ),
+        );
+        (FakeTailscale { dir }, pid)
+    }
+
+    /// The pid the fake recorded, waiting for it up to the fixture timeout.
+    fn reported_pid(path: &Path) -> libc::pid_t {
+        let deadline = Instant::now() + FIXTURE_TIMEOUT;
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the fake never reported its pid");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Whether `pid` names a process, a zombie included; a live one is killed.
+    fn still_running(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the pid exists.
+        let exists = unsafe { libc::kill(pid, 0) } == 0;
+        if exists {
+            // SAFETY: the pid is the fixture's own sleeper, left by a failed read.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        exists
+    }
+
     #[test]
     fn node_name_read_fails_and_ends_the_child_when_an_output_reader_cannot_start() {
-        let fake = FakeTailscale::script("exec sleep 30\n");
-        let refuse = |_: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+        let (first_fake, first_pid) = sleeper_reporting_its_pid();
+        let (second_fake, second_pid) = sleeper_reporting_its_pid();
+        // A refusal waits for the child's pid, so the child has started when the
+        // read ends it.
+        let refuse = |pid: &Path| {
+            reported_pid(pid);
             Err(std::io::Error::other("fixture reader refused"))
         };
+        let refuse_first =
+            |_: Box<dyn FnOnce() + Send>| -> std::io::Result<()> { refuse(&first_pid) };
         let calls = Cell::new(0);
         let refuse_second = |job: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
             calls.set(calls.get() + 1);
             if calls.get() == 1 {
                 spawn_reader_thread(job)
             } else {
-                refuse(job)
+                refuse(&second_pid)
             }
         };
         let started = Instant::now();
 
         let observed = [
-            read_node_name(&fake.command(), FIXTURE_TIMEOUT, &refuse),
-            read_node_name(&fake.command(), FIXTURE_TIMEOUT, &refuse_second),
+            read_node_name(&first_fake.command(), FIXTURE_TIMEOUT, &refuse_first),
+            read_node_name(&second_fake.command(), FIXTURE_TIMEOUT, &refuse_second),
         ];
         let elapsed = started.elapsed();
+        let running = [
+            still_running(reported_pid(&first_pid)),
+            still_running(reported_pid(&second_pid)),
+        ];
 
         let expected =
             "tailscale command failed: cannot start an output reader: fixture reader refused";
         assert_eq!(
-            (observed, calls.get(), elapsed < Duration::from_secs(5)),
+            (
+                observed,
+                calls.get(),
+                running,
+                elapsed < Duration::from_secs(5)
+            ),
             (
                 [Err(expected.to_string()), Err(expected.to_string())],
                 2,
+                [false, false],
                 true
             ),
             "elapsed: {elapsed:?}"
@@ -687,8 +801,9 @@ mod tests {
             "Self": {"DNSName": "n."},
         }));
         // Both reads start inside their captures together and both finish
-        // logging before either capture ends.
-        let inside = Barrier::new(2);
+        // logging before either capture ends. A read that panics leaves its
+        // partner's wait to time out and fail, not hang.
+        let inside = Rendezvous::new(2, MEETING_TIMEOUT);
         let overlapped = |fake: &FakeTailscale| {
             capture_logs(|| {
                 inside.wait();

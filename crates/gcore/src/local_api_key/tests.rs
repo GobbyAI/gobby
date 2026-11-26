@@ -32,10 +32,11 @@ const CREDENTIAL_STATE_CHANGED: &str = "credential state changed; reread bootstr
      run `gobby datastores rotate-password postgres` to resume pending rotation";
 const INVALID_BOOTSTRAP: &str = "bootstrap.yaml is not a valid Gobby bootstrap; run gobby install";
 
-/// Runs `f` and returns what this thread logged while it ran, at any level,
-/// as `LEVEL: message`.
+/// Runs `f` and returns what any thread of this process logged while it ran,
+/// at any level, as `LEVEL: message`. Every check on these lines is that a
+/// line is absent, so a record from a thread the adoption starts still counts.
 fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
-    let (result, records) = crate::test_log::capture(f);
+    let (result, records) = crate::test_log::capture_process(f);
     (result, records.iter().map(Captured::line).collect())
 }
 

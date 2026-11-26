@@ -1,14 +1,19 @@
-//! The unit tests' one process logger.
+//! The unit tests' one process logger, and a bounded meeting point for the
+//! tests that overlap threads.
 //!
 //! The `log` crate admits one logger per process, and `cargo test` runs a
 //! crate's unit tests as threads of one process. This logger is installed once
-//! for every module, and it hands each record to the capture running on the
-//! thread that logged it, so a test sees only its own records whether its
-//! runner gives it a process or a thread. A record logged outside any capture,
-//! or on a thread the captured code spawned, is dropped.
+//! for every module. It hands each record to the capture running on the thread
+//! that logged it, so a test sees only its own records whether its runner gives
+//! it a process or a thread. It also hands every record to each process-wide
+//! capture that is open, whichever thread logged it. A record logged outside any
+//! capture is dropped, as is one logged on a thread the captured code spawned
+//! while only a per-thread capture is open.
 
 use std::cell::RefCell;
-use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::time::Duration;
 
 /// One record logged inside a capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,29 +35,51 @@ thread_local! {
     static ACTIVE: RefCell<Option<Vec<Captured>>> = const { RefCell::new(None) };
 }
 
+/// The open process-wide captures, each with its records so far.
+static PROCESS: Mutex<Vec<(u64, Vec<Captured>)>> = Mutex::new(Vec::new());
+static NEXT_PROCESS: AtomicU64 = AtomicU64::new(0);
+
+fn process_captures() -> MutexGuard<'static, Vec<(u64, Vec<Captured>)>> {
+    PROCESS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct ThreadLogger;
 
 static LOGGER: ThreadLogger = ThreadLogger;
 static INSTALL: Once = Once::new();
 
+fn install() {
+    INSTALL.call_once(|| {
+        log::set_logger(&LOGGER).expect("the test logger is the only logger this process installs");
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+}
+
+fn thread_capturing() -> bool {
+    ACTIVE
+        .try_with(|active| active.borrow().is_some())
+        .unwrap_or(false)
+}
+
 impl log::Log for ThreadLogger {
     fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-        ACTIVE
-            .try_with(|active| active.borrow().is_some())
-            .unwrap_or(false)
+        thread_capturing() || !process_captures().is_empty()
     }
 
     fn log(&self, record: &log::Record<'_>) {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // Formatted before the buffer is borrowed, so an argument that logs
-        // while it is formatted cannot borrow it twice.
+        // Formatted before any buffer is borrowed or locked, so an argument that
+        // logs while it is formatted cannot borrow or lock one twice.
         let captured = Captured {
             level: record.level(),
             target: record.target().to_string(),
             message: record.args().to_string(),
         };
+        for (_, records) in process_captures().iter_mut() {
+            records.push(captured.clone());
+        }
         let _ = ACTIVE.try_with(|active| {
             if let Some(records) = active.borrow_mut().as_mut() {
                 records.push(captured);
@@ -95,18 +122,109 @@ impl Drop for Scope {
 /// level and target. A capture nested inside another keeps its records from
 /// the outer one.
 pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Vec<Captured>) {
-    INSTALL.call_once(|| {
-        log::set_logger(&LOGGER).expect("the test logger is the only logger this process installs");
-        log::set_max_level(log::LevelFilter::Trace);
-    });
+    install();
     let scope = Scope::open();
     let result = f();
     (result, scope.close())
 }
 
+/// Ends a process-wide capture, also when `f` panics.
+struct ProcessScope {
+    id: Option<u64>,
+}
+
+impl ProcessScope {
+    fn open() -> Self {
+        let id = NEXT_PROCESS.fetch_add(1, Ordering::Relaxed);
+        process_captures().push((id, Vec::new()));
+        Self { id: Some(id) }
+    }
+
+    fn close(mut self) -> Vec<Captured> {
+        self.remove().unwrap_or_default()
+    }
+
+    fn remove(&mut self) -> Option<Vec<Captured>> {
+        let id = self.id.take()?;
+        let mut open = process_captures();
+        let position = open.iter().position(|(open_id, _)| *open_id == id)?;
+        Some(open.remove(position).1)
+    }
+}
+
+impl Drop for ProcessScope {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// Runs `f` and returns every record any thread of this process logged while
+/// it ran, at any level and target. Under a runner that runs tests as threads
+/// it also takes the records of tests running beside it, so it suits checks
+/// that a record is absent, not checks that one is present.
+pub(crate) fn capture_process<R>(f: impl FnOnce() -> R) -> (R, Vec<Captured>) {
+    install();
+    let scope = ProcessScope::open();
+    let result = f();
+    (result, scope.close())
+}
+
+/// A meeting point for `parties` threads. A thread whose partners do not all
+/// arrive within `timeout` panics instead of waiting on, so a partner that
+/// panicked fails the test rather than hanging it.
+pub(crate) struct Rendezvous {
+    parties: usize,
+    timeout: Duration,
+    arrivals: Mutex<Arrivals>,
+    met: Condvar,
+}
+
+#[derive(Default)]
+struct Arrivals {
+    waiting: usize,
+    round: u64,
+}
+
+impl Rendezvous {
+    pub(crate) fn new(parties: usize, timeout: Duration) -> Self {
+        Self {
+            parties,
+            timeout,
+            arrivals: Mutex::new(Arrivals::default()),
+            met: Condvar::new(),
+        }
+    }
+
+    /// Returns once every party has arrived at this meeting, or panics when
+    /// `timeout` passes first.
+    pub(crate) fn wait(&self) {
+        let mut arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        let round = arrivals.round;
+        arrivals.waiting += 1;
+        if arrivals.waiting == self.parties {
+            arrivals.waiting = 0;
+            arrivals.round += 1;
+            self.met.notify_all();
+            return;
+        }
+        let (arrivals, wait) = self
+            .met
+            .wait_timeout_while(arrivals, self.timeout, |arrivals| arrivals.round == round)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(arrivals);
+        assert!(
+            !wait.timed_out(),
+            "a partner did not arrive within {:?}",
+            self.timeout
+        );
+    }
+}
+
 mod tests {
-    use super::{Captured, capture};
-    use std::sync::Barrier;
+    use super::{Captured, Rendezvous, capture, capture_process};
+    use std::time::Duration;
+
+    const MEETING_TIMEOUT: Duration = Duration::from_secs(10);
 
     fn warn(message: &str) -> Captured {
         Captured {
@@ -118,7 +236,7 @@ mod tests {
 
     #[test]
     fn capture_keeps_each_threads_records_while_captures_overlap() {
-        let inside = Barrier::new(2);
+        let inside = Rendezvous::new(2, MEETING_TIMEOUT);
         let overlapped = |message: &'static str| {
             capture(|| {
                 inside.wait();
@@ -182,5 +300,44 @@ mod tests {
         });
 
         assert_eq!(outer, [warn("outer after the panic")]);
+    }
+
+    #[test]
+    fn capture_process_takes_records_from_threads_the_captured_code_spawns() {
+        let ((), records) = capture_process(|| {
+            log::warn!("process capture on the calling thread");
+            std::thread::spawn(|| log::warn!("process capture on a spawned thread"))
+                .join()
+                .expect("spawned thread");
+        });
+
+        let ours: Vec<_> = records
+            .into_iter()
+            .filter(|record| record.message.starts_with("process capture on "))
+            .collect();
+        assert_eq!(
+            ours,
+            [
+                warn("process capture on the calling thread"),
+                warn("process capture on a spawned thread"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rendezvous_waiter_panics_when_its_partner_never_arrives() {
+        let timeout = Duration::from_millis(50);
+        let lone = Rendezvous::new(2, timeout);
+
+        let waited = std::panic::catch_unwind(|| lone.wait());
+
+        let message = waited
+            .expect_err("a lone waiter panics")
+            .downcast::<String>()
+            .map(|message| *message);
+        assert_eq!(
+            message.ok(),
+            Some(format!("a partner did not arrive within {timeout:?}"))
+        );
     }
 }
