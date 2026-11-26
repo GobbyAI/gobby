@@ -30,10 +30,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from gobby.config.bootstrap import BootstrapConfig
+from gobby.runner import GobbyRunner, run_gobby
 from gobby.shutdown_intent import ShutdownIntent, write_shutdown_intent
 from gobby.worker import channel as channel_module
 from gobby.worker.channel import (
@@ -72,7 +74,7 @@ CHILD_EXIT_SECONDS = 15.0
 SEQUENCE_CHILD_SECONDS = 180.0
 IN_PROCESS_SECONDS = 5.0
 SHUTDOWN_ENTRY = "worker stop: shutdown entry"
-# L3: the stop task waits at most 1.0 s for the frame lock; the test allows 0.2 s on top.
+# The stop task waits at most 1.0 s for the frame lock; the test allows 0.2 s on top.
 FRAME_LOCK_BOUND_SECONDS = 1.2
 SLOW_OP_SECONDS = 0.3
 STALLED_OP_SECONDS = 5.0
@@ -81,6 +83,15 @@ SLOW_OP = "test.slow"
 STALLED_OP = "test.stalled"
 START_OP = "test.start"
 BIND_OP = "test.bind"
+HTTP_SERVE_OP = "services.start.http_serve"
+# The child serves the real http_serve op on an ephemeral loopback port, with a recording
+# terminal host, and its shutdown runs Python's real sequence.
+SERVING_MODE = "serve_http"
+# The child runs Python's real sequence directly on a serving runner with the same recorders.
+SEQUENCE_SERVING_MODE = "sequence_serving"
+# Modes whose shutdown runs Python's real sequence, with its side effects recorded.
+REAL_SEQUENCE_MODES = ("real_shutdown", SERVING_MODE)
+SERVER_EXITED_UNEXPECTEDLY = "HTTP server exited unexpectedly"
 # Python's own uvicorn drain budget, which the worker's http_serve stores (gobby.worker.services).
 UVICORN_DRAIN_SECONDS = 15
 
@@ -109,8 +120,8 @@ def _initialize(phase: str) -> bytes:
     return _envelope("initialize", {"phase": phase}, f"{GENERATION}:init:{phase}")
 
 
-def _invoke(op: str, operation_id: str) -> bytes:
-    return _envelope("invoke", {"op": op, "params": {}}, operation_id)
+def _invoke(op: str, operation_id: str, params: Mapping[str, object] | None = None) -> bytes:
+    return _envelope("invoke", {"op": op, "params": dict(params or {})}, operation_id)
 
 
 def _frame(payload: bytes) -> bytes:
@@ -169,10 +180,30 @@ class _EmptyAsgiApp:
         return None
 
 
-class _ChildRunner:
-    """A runner double complete enough for Python's shutdown sequence to run against it."""
+class _RecordingHost:
+    """A terminal host that records the calls Python's shutdown sequence makes on it."""
 
     def __init__(self, record: _Recorder) -> None:
+        self._record = record
+
+    def begin_shutdown(self) -> None:
+        self._record("host_begin_shutdown")
+
+    async def stop(self, *, drain_host: bool) -> None:
+        self._record("host_stop", drain_host=drain_host)
+
+    def preserved_host_pid(self) -> int | None:
+        return None
+
+
+class _ChildRunner:
+    """A runner double complete enough for Python's shutdown sequence to run against it.
+
+    ``serving`` adds what the real http_serve op and the terminal host steps read: the HTTP
+    server's services and a recording terminal host.
+    """
+
+    def __init__(self, record: _Recorder, *, serving: bool = False) -> None:
         self._record = record
         self.worker_form = True
         self._shutdown_requested = False
@@ -194,9 +225,15 @@ class _ChildRunner:
         self.lifecycle_manager = SimpleNamespace(stop=_no_op_async)
         self.mcp_proxy = SimpleNamespace(disconnect_all=_no_op_async)
         self.database = SimpleNamespace(close=lambda: None)
-        self.terminal_host_manager = None
+        self.terminal_host_manager: _RecordingHost | None = None
         self.websocket_server = None
         self.agent_lifecycle_monitor = None
+        self.cron_scheduler = None
+        self.message_processor = None
+        self.startup_config = SimpleNamespace(ui=SimpleNamespace(enabled=False))
+        if serving:
+            self.http_server.services = SimpleNamespace()
+            self.terminal_host_manager = _RecordingHost(record)
 
     def request_shutdown(
         self, intent: ShutdownIntent | None = None, *, drain_terminals: bool = False
@@ -223,7 +260,7 @@ def _handler_label(signum: signal.Signals) -> str:
 
 def _child_create(record: _Recorder, mode: str) -> Callable[[], Coroutine[Any, Any, object]]:
     async def create() -> object:
-        runner = _ChildRunner(record)
+        runner = _ChildRunner(record, serving=mode == SERVING_MODE)
         for phase in InitPhase:
             async with phase_scope(phase, runner):
                 record("phase_body", phase=phase.value, sigterm=_handler_label(signal.SIGTERM))
@@ -313,11 +350,45 @@ def _shutdown_call_fields(
     }
 
 
+def _install_sequence_recorders(record: _Recorder) -> None:
+    """Record the daemon notices and the text-generation cancel Python's sequence makes.
+
+    A notice is recorded instead of persisted; the text-generation cancel still runs.
+    """
+    from gobby import runner_lifecycle_shutdown
+    from gobby.ai._text_generation_adapters import shutdown_cli_text_generation_calls
+    from gobby.sessions import daemon_notices
+
+    async def recording_notice(_runner: object, content: str, **_kwargs: object) -> None:
+        record("daemon_notice", content=content)
+
+    real_cancel = shutdown_cli_text_generation_calls
+
+    async def recording_cancel(**kwargs: Any) -> None:
+        record("text_generation_cancel")
+        await real_cancel(**kwargs)
+
+    vars(daemon_notices)["send_daemon_notice"] = recording_notice
+    vars(runner_lifecycle_shutdown)["shutdown_cli_text_generation_calls"] = recording_cancel
+
+
+def _recording_reap(record: _Recorder, reap: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap the reap callback the shutdown received so its call is recorded, then run it."""
+
+    async def recording(**kwargs: Any) -> None:
+        record("child_reap")
+        await reap(**kwargs)
+
+    return recording
+
+
 def _install_shutdown_double(record: _Recorder, mode: str, home: Path) -> None:
     """Replace or wrap shutdown_daemon_services in the child, recording each call."""
     from gobby import runner_lifecycle_shutdown
 
     real = runner_lifecycle_shutdown.shutdown_daemon_services
+    if mode in REAL_SEQUENCE_MODES:
+        _install_sequence_recorders(record)
 
     async def recording(
         runner: Any, server: Any, server_task: Any, drain: int, **callbacks: Any
@@ -326,7 +397,9 @@ def _install_shutdown_double(record: _Recorder, mode: str, home: Path) -> None:
             "shutdown_entered",
             **_shutdown_call_fields(runner, server, server_task, drain, callbacks),
         )
-        if mode == "real_shutdown":
+        if mode in REAL_SEQUENCE_MODES:
+            reap = _recording_reap(record, callbacks["reap_remaining_child_processes"])
+            callbacks["reap_remaining_child_processes"] = reap
             await real(runner, server, server_task, drain, **callbacks)
             record("shutdown_returned")
             return
@@ -366,11 +439,32 @@ def _install_reply_recorder(record: _Recorder) -> None:
     vars(channel_module)["encode_frame"] = recording
 
 
-async def _direct_shutdown(record: _Recorder, with_server: bool) -> None:
+@dataclass(frozen=True)
+class _ServingCase:
+    """The intent and terminal opt-in a serving runner shuts down with."""
+
+    intent: ShutdownIntent
+    drain_terminals: bool
+
+    @property
+    def mode(self) -> str:
+        return f"{SEQUENCE_SERVING_MODE}:{self.intent.value}:{int(self.drain_terminals)}"
+
+    @classmethod
+    def from_mode(cls, mode: str) -> _ServingCase:
+        _, intent, drain = mode.split(":")
+        return cls(ShutdownIntent(intent), drain == "1")
+
+
+async def _direct_shutdown(
+    record: _Recorder, with_server: bool, serving: _ServingCase | None = None
+) -> None:
     """Run Python's shutdown sequence directly on an unstarted server and a completed task.
 
     ``with_server`` False takes the runner's ``http_server`` away after the server is built,
     which is the state a stop armed before READY would see: no app server on the runner.
+    ``serving`` runs it on a serving runner with the sequence recorders the marked worker's
+    serving mode installs, under that case's intent and terminal opt-in.
     """
     from gobby.runner_lifecycle_processes import _reap_remaining_child_processes
     from gobby.runner_lifecycle_shutdown import (
@@ -382,13 +476,20 @@ async def _direct_shutdown(record: _Recorder, with_server: bool) -> None:
     from gobby.telemetry import shutdown_telemetry
     from gobby.worker.services import build_worker_server
 
-    runner: Any = _ChildRunner(record)
+    runner: Any = _ChildRunner(record, serving=serving is not None)
     runner._shutdown_requested = True
+    reap: Callable[..., Any] = _reap_remaining_child_processes
+    if serving is not None:
+        _install_sequence_recorders(record)
+        reap = _recording_reap(record, reap)
+        runner._shutdown_intent = serving.intent
+        runner._drain_terminals_on_shutdown = serving.drain_terminals
     server = build_worker_server(runner)
     task = asyncio.create_task(_no_op_async())
     await task
     if not with_server:
         runner.http_server = None
+    record("shutdown_entered")
     await shutdown_daemon_services(
         runner,
         server,
@@ -396,7 +497,7 @@ async def _direct_shutdown(record: _Recorder, with_server: bool) -> None:
         UVICORN_DRAIN_SECONDS,
         await_critical_stop_hook_grace_window=_await_critical_stop_hook_grace_window,
         shutdown_websocket_server=_shutdown_websocket_server,
-        reap_remaining_child_processes=_reap_remaining_child_processes,
+        reap_remaining_child_processes=reap,
         shutdown_telemetry=shutdown_telemetry,
         cleanup_pid_file=lambda: None,
         ownership_resolution=SupervisedPidOwnership(),
@@ -415,6 +516,9 @@ def child_main(argv: Sequence[str]) -> None:
     home = Path(os.environ["GOBBY_HOME"])
     if mode in ("sequence_with_server", "sequence_without_server"):
         asyncio.run(_direct_shutdown(record, mode == "sequence_with_server"))
+        return
+    if mode.startswith(SEQUENCE_SERVING_MODE):
+        asyncio.run(_direct_shutdown(record, True, _ServingCase.from_mode(mode)))
         return
     (home / "gobby.pid").write_text(str(os.getpid()), encoding="utf-8")
     _install_shutdown_double(record, mode, home)
@@ -683,7 +787,7 @@ async def _close_in_process(serve: asyncio.Task[None], writer: asyncio.StreamWri
 
 
 # ---------------------------------------------------------------------------
-# T1: before READY, SIGTERM and SIGINT keep Python's default actions
+# Before READY, SIGTERM and SIGINT keep Python's default actions
 # ---------------------------------------------------------------------------
 
 
@@ -716,7 +820,7 @@ async def test_sigterm_and_sigint_keep_default_actions_through_every_phase_befor
 
 
 # ---------------------------------------------------------------------------
-# T2: a SIGTERM before READY kills the worker with -15 and unwinds nothing
+# A SIGTERM before READY kills the worker with -15 and unwinds nothing
 # ---------------------------------------------------------------------------
 
 
@@ -764,7 +868,7 @@ def test_relaunch_after_a_pre_ready_kill_reaches_ready_and_stops_cleanly(
 
 
 # ---------------------------------------------------------------------------
-# T3: the stop is armed at READY, before the final reply is written
+# The stop is armed at READY, before the final reply is written
 # ---------------------------------------------------------------------------
 
 
@@ -841,7 +945,7 @@ async def test_serve_worker_arms_the_handler_before_writing_the_final_reply(
 
 
 # ---------------------------------------------------------------------------
-# T4: the handler reads the intent and requests shutdown before the sequence runs
+# The handler reads the intent and requests shutdown before the sequence runs
 # ---------------------------------------------------------------------------
 
 
@@ -872,7 +976,7 @@ def test_sigterm_at_ready_requests_the_recorded_intent_before_shutdown(
 
 
 # ---------------------------------------------------------------------------
-# T5, T5b and L2: the frame lock, its 1.0 s bound and the shutdown entry line
+# The frame lock, its 1.0 s bound and the shutdown entry line
 # ---------------------------------------------------------------------------
 
 
@@ -938,7 +1042,7 @@ def test_sigterm_during_a_stalled_op_enters_shutdown_within_the_lock_bound(
 
 
 # ---------------------------------------------------------------------------
-# T6 and T7: the unstarted server and completed task that arming stores
+# The unstarted server and completed task that arming stores
 # ---------------------------------------------------------------------------
 
 
@@ -981,7 +1085,7 @@ def test_python_sequence_fails_without_an_http_server_and_passes_with_an_unstart
 
 
 # ---------------------------------------------------------------------------
-# T8: the PID file and the intent marker survive the worker's shutdown
+# The PID file and the intent marker survive the worker's shutdown
 # ---------------------------------------------------------------------------
 
 
@@ -1008,7 +1112,7 @@ def test_worker_shutdown_keeps_the_pid_file_and_the_intent_marker(
 
 
 # ---------------------------------------------------------------------------
-# T9: a frame after stopping is set is refused as worker_unusable
+# A frame after stopping is set is refused as worker_unusable
 # ---------------------------------------------------------------------------
 
 
@@ -1067,8 +1171,89 @@ def test_sigterm_after_http_serve_passes_the_stored_server_and_run_daemon_callba
     assert callbacks["shutdown_telemetry"] == _qualified(shutdown_telemetry), callbacks
 
 
+@pytest.mark.parametrize("drain_terminals", [False, True], ids=["no_opt_in", "opt_in"])
+@pytest.mark.parametrize("intent", [ShutdownIntent.STOP, ShutdownIntent.RESTART])
+def test_sigterm_after_the_real_http_serve_runs_python_sequence_in_the_marked_worker(
+    spawn_child: Callable[[str], _Child],
+    gobby_home: Path,
+    intent: ShutdownIntent,
+    drain_terminals: bool,
+) -> None:
+    child = spawn_child(SERVING_MODE)
+    child.reach_ready()
+    bound = child.request(_invoke(HTTP_SERVE_OP, f"{GENERATION}:http", {"lifespan": []}))
+    assert bound is not None and bound.get("result", {}).get("ran") is True, bound
+    write_shutdown_intent(
+        "shutdown-test",
+        intent,
+        sender_pid=os.getpid(),
+        home=gobby_home,
+        details={"drain_terminals": True} if drain_terminals else None,
+    )
+
+    child.sigterm()
+
+    assert child.wait() == 0, f"the worker did not exit 0: {child.stderr()}"
+    records = child.records()
+    entered = child.records("shutdown_entered")
+    assert len(entered) == 1, f"shutdown_daemon_services ran {len(entered)} times"
+    call = entered[0]
+    assert call["server_type"] == "uvicorn.server:Server", call
+    assert call["server_started"] is True, call
+    assert call["server_is_stored"] is True and call["task_is_stored"] is True, call
+    assert call["drain"] == UVICORN_DRAIN_SECONDS, call
+    _assert_python_sequence(records, _ServingCase(intent, drain_terminals))
+    messages = _log_messages(records)
+    assert not [text for text in messages if SERVER_EXITED_UNEXPECTEDLY in text], messages
+
+
+@pytest.mark.parametrize("drain_terminals", [False, True], ids=["no_opt_in", "opt_in"])
+@pytest.mark.parametrize("intent", [ShutdownIntent.STOP, ShutdownIntent.RESTART])
+def test_python_sequence_on_a_serving_runner_records_its_notice_host_opt_in_and_reap_order(
+    tmp_path: Path, gobby_home: Path, intent: ShutdownIntent, drain_terminals: bool
+) -> None:
+    """The recorders the marked worker's serving mode uses, against Python's own sequence."""
+    case = _ServingCase(intent, drain_terminals)
+
+    records = _run_sequence_child(tmp_path, gobby_home, case.mode)
+
+    _assert_python_sequence(records, case)
+
+
+def _count(records: Sequence[Mapping[str, Any]], event: str) -> int:
+    return sum(1 for item in records if item["event"] == event)
+
+
+def _assert_python_sequence(records: Sequence[Mapping[str, Any]], case: _ServingCase) -> None:
+    """Python's sequence ran once: the hold notice only on a restart, inside the shutdown and
+    before the host stopped taking work; the host drained only through the operator opt-in,
+    for either intent; the text-generation cancel before the child reap; and nothing failed
+    or timed out."""
+    from gobby.sessions.daemon_notices import HOLD_NOTICE
+
+    def index(event: str) -> int:
+        return _event_index(records, lambda item: item["event"] == event)
+
+    restarting = case.intent is ShutdownIntent.RESTART
+    assert _count(records, "shutdown_returned") == 1, "the shutdown sequence did not return once"
+    notices = [item["content"] for item in records if item["event"] == "daemon_notice"]
+    assert notices == ([HOLD_NOTICE] if restarting else []), f"{case}: notices {notices}"
+    if restarting:
+        assert -1 < index("shutdown_entered") < index("daemon_notice"), records
+        assert index("daemon_notice") < index("host_begin_shutdown"), records
+    host_stops = [item["drain_host"] for item in records if item["event"] == "host_stop"]
+    assert host_stops == [case.drain_terminals], f"{case}: host stop calls {host_stops}"
+    assert _count(records, "host_begin_shutdown") == 1, "the host shutdown did not begin once"
+    assert _count(records, "text_generation_cancel") == 1, "text generation cancel count"
+    assert _count(records, "child_reap") == 1, "the child reap did not run once"
+    assert -1 < index("text_generation_cancel") < index("child_reap"), records
+    messages = _log_messages(records)
+    assert not [text for text in messages if " failed" in text], messages
+    assert not [text for text in messages if "timed out" in text], messages
+
+
 # ---------------------------------------------------------------------------
-# T10: a facade with no on_ready, as every non-worker path builds it, arms nothing
+# A facade with no on_ready arms nothing, and Python mode's run_gobby never arms the stop
 # ---------------------------------------------------------------------------
 
 
@@ -1089,3 +1274,78 @@ async def test_a_facade_without_on_ready_reaches_ready_and_arms_nothing(
 
     assert arm.call_count == 0, "arm_stop ran for a facade with no on_ready"
     assert _labels(seen.sigint_baseline) == ("SIG_DFL", "unchanged"), "a handler was armed"
+
+
+class _ReachedPythonModeStart(BaseException):
+    """Ends Python mode's run_daemon at the first step after its signal setup."""
+
+
+class _PythonModeRunner:
+    """A runner whose run is GobbyRunner.run, ending just after run_daemon's signal setup."""
+
+    run = GobbyRunner.run
+
+    def __init__(self, bootstrap: BootstrapConfig) -> None:
+        self.bootstrap_config = bootstrap
+        self.http_server = SimpleNamespace(services=None)
+        self._shutdown_requested = False
+        self.request_shutdown = MagicMock(name="request_shutdown")
+
+    @property
+    def database(self) -> object:
+        raise _ReachedPythonModeStart
+
+
+class _LeaseView:
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        pass
+
+    def bind(self) -> None:
+        return None
+
+    def release(self) -> None:
+        return None
+
+
+async def test_python_mode_run_gobby_sets_up_its_own_handlers_and_never_arms_the_worker_stop(
+    monkeypatch: pytest.MonkeyPatch, gobby_home: Path
+) -> None:
+    monkeypatch.setenv("GOBBY_HOME", str(gobby_home))
+    bootstrap = BootstrapConfig(database_url="postgresql://unused/test")
+    runner = _PythonModeRunner(bootstrap)
+    arm = MagicMock(name="arm_stop")
+    setup = MagicMock(name="setup_signal_handlers")
+    serve = AsyncMock(name="serve_worker")
+
+    async def no_supervisor(_on_gone: object) -> None:
+        return None
+
+    monkeypatch.setattr("gobby.worker.stop.arm_stop", arm)
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", serve)
+    monkeypatch.setattr("gobby.runner_maintenance.setup_signal_handlers", setup)
+    monkeypatch.setattr("gobby.config.bootstrap.load_bootstrap", lambda *_a, **_kw: bootstrap)
+    monkeypatch.setattr("gobby.utils.local_token.bind_daemon_bootstrap", lambda _path: None)
+    monkeypatch.setattr(
+        "gobby.utils.local_token.daemon_bootstrap_path", lambda: gobby_home / "bootstrap.yaml"
+    )
+    monkeypatch.setattr("gobby.runner_backend._supervisor_fd", None)
+    monkeypatch.setattr("gobby.runner_backend.watch_supervisor", no_supervisor)
+    monkeypatch.setattr("gobby.storage.schema_contract.verify_schema", lambda _dsn: None)
+    monkeypatch.setattr("gobby.utils.break_glass.ensure_break_glass_credential", lambda _home: None)
+    monkeypatch.setattr("gobby.runtime_grants.lease_view.RuntimeLeaseView", _LeaseView)
+    monkeypatch.setattr("gobby.utils.machine_id.require_machine_id", lambda: "shutdown-test")
+    monkeypatch.setattr("gobby.deployment.deployment_token", lambda: "shutdown-test")
+    monkeypatch.setattr("gobby.providers.version_gate.probe_and_publish_agy_support", AsyncMock())
+    monkeypatch.setattr("gobby.runner_init.servers._bind_runtime_grants", lambda *_args: None)
+    monkeypatch.setattr(GobbyRunner, "create", AsyncMock(return_value=runner))
+    # run_daemon replaces the module's startup tracker; monkeypatch puts the old one back.
+    monkeypatch.setattr("gobby.runner_lifecycle._startup_tracker", None)
+
+    with pytest.raises(_ReachedPythonModeStart):
+        await run_gobby()
+
+    setup.assert_called_once_with(
+        runner.request_shutdown, shutdown_intent_callback=runner.request_shutdown
+    )
+    assert arm.call_count == 0, "Python mode's run_gobby armed the worker stop"
+    serve.assert_not_awaited()
