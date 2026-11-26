@@ -104,6 +104,21 @@ class KnowledgeGraphRebuildService:
         else:
             all_memories = await self._run_db(self._list_memories, None, None, limit)
 
+        # The hold spans marking pending through the last extraction, so the
+        # background queue never selects these memories while the rebuild runs.
+        with self.storage.hold_graph_memories(memory.id for memory in all_memories):
+            return await self._rebuild_held_memories(
+                kg_service, all_memories, project_id, progress_callback
+            )
+
+    async def _rebuild_held_memories(
+        self,
+        kg_service: KnowledgeGraphService,
+        all_memories: list[Memory],
+        project_id: str | None,
+        progress_callback: Callable[[dict[str, Any]], Awaitable[None] | None] | None,
+    ) -> dict[str, Any]:
+        """Mark held memories pending, extract each one, and report the outcome."""
         memories_marked_pending = 0
         for memory in all_memories:
             await self._run_db(self.storage.mark_pending_graph, memory.id)

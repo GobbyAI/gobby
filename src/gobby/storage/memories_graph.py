@@ -1,3 +1,6 @@
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+
 from gobby.storage.memories_base import MemoryStoreBase
 from gobby.storage.memories_models import Memory
 from gobby.storage.memories_scope import ALL_MEMORIES, MemoryScope, memory_scope_predicate
@@ -114,17 +117,40 @@ class MemoryGraphMixin(MemoryStoreBase):
             rows = self.db.fetchall("SELECT id FROM memories WHERE deleted_at IS NULL ORDER BY id")
         return [row["id"] for row in rows]
 
+    @contextmanager
+    def hold_graph_memories(self, memory_ids: Iterable[str]) -> Iterator[None]:
+        """Keep these memories out of the background queue's pending selection.
+
+        A rebuild extracts its memories itself, so the queue must not extract them
+        a second time while it runs. The hold lives in this process: a restart
+        drops it and leaves the rows pending for the queue, as before.
+        """
+        held = [str(memory_id) for memory_id in memory_ids]
+        with self._graph_holds_lock:
+            self._graph_holds.update(held)
+        try:
+            yield
+        finally:
+            with self._graph_holds_lock:
+                self._graph_holds.subtract(held)
+                for memory_id in set(held):
+                    if self._graph_holds[memory_id] <= 0:
+                        del self._graph_holds[memory_id]
+
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
-        """Get memories pending KG graph processing."""
+        """Get memories pending KG graph processing that no rebuild holds."""
+        with self._graph_holds_lock:
+            held = list(self._graph_holds)
         rows = self.db.fetchall(
             """
             SELECT * FROM memories
             WHERE graph_processed IS FALSE
               AND graph_status = 'pending'
               AND deleted_at IS NULL
+              AND NOT (id = ANY(%s::uuid[]))
             ORDER BY created_at ASC
             LIMIT %s
             """,
-            (limit,),
+            (held, limit),
         )
         return [Memory.from_row(row) for row in rows]
