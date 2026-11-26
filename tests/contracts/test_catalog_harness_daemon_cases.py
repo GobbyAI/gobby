@@ -4,18 +4,25 @@ A synthetic shared family is recorded through the recorder against an isolated d
 replayed through ``pilot_replay`` on a fresh one, as a committed replay target does. Its cases
 cover a ``git_delta`` capture over a seeded git checkout, ``provider_loopback`` requests to a
 loopback fake the daemon's config points at, a run-local stub executable on the daemon's PATH,
-and file and symlink seeds. Each daemon group records in one daemon and replays in another,
-and each case's outcome is kept apart, so one case's failure names that case alone.
+and file and symlink seeds. They also cover a ``git_delta`` that hashes the tracked files a case
+names, a group whose daemon writes to a disposable docker Qdrant, and an http seed step that
+uploads a multipart body. Each daemon group records in one daemon and replays in another, and
+each case's outcome is kept apart, so one case's failure names that case alone.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import re
+import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 
 from gobby.config.embedding_keys import MCP_SCOPED_PAYLOAD_VERSION_KEY
@@ -28,6 +35,7 @@ from tests.contracts import (
     recorder_v3,
     recorder_v3_isolation,
 )
+from tests.contracts.catalog.fakes.qdrant import DOCKER, docker_precondition
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_seeds import case_project_id
@@ -54,11 +62,46 @@ LOOPBACK_CASES = (f"{FAMILY}_loopback_first", f"{FAMILY}_loopback_second")
 # would be answered from the cache and never reach the fake.
 LOOPBACK_INPUTS = dict(zip(LOOPBACK_CASES, ("synthetic probe", "synthetic probe two"), strict=True))
 MAIN_CASES = (GIT_CASE, FILE_CASE, STUB_CASE)
+# A write to a tracked file that is already modified: the refs and the status lines stay as they
+# were, so only the hash of the file's bytes tells the content changed.
+GIT_PATHS_CASE = f"{FAMILY}_git_tracked_content"
+# The same case under its own name (per-case seeds are keyed by name), writing other bytes.
+GIT_PATHS_VARIANT = f"{FAMILY}_git_tracked_other_content"
+TRACKED = "README.md"
+# One length for the three texts, so the write route answers the same size for each.
+SEEDED_TEXT = "Synthetic edit one.\n"
+WRITTEN_TEXT = "Synthetic edit two.\n"
+OTHER_TEXT = "Synthetic edit 2nd.\n"
+# An http seed step uploads a multipart file before the case's own request.
+UPLOAD_CASE = f"{FAMILY}_multipart_seed"
+UPLOAD_DRAFT = "synthetic-draft"
+UPLOAD_FILENAME = "probe-upload.txt"
+UPLOAD_TEXT = b"synthetic upload\n"
+UPLOAD_PARTS = [
+    {
+        "name": "file",
+        "filename": UPLOAD_FILENAME,
+        "content_type": "text/plain",
+        "content_base64": base64.b64encode(UPLOAD_TEXT).decode(),
+    },
+    {"name": "draft_id", "value": UPLOAD_DRAFT},
+]
+NEW_MAIN_CASES = (GIT_PATHS_CASE, UPLOAD_CASE)
+MAIN_GROUP_CASES = (*MAIN_CASES, *NEW_MAIN_CASES)
+QDRANT_GROUP = "qdrant"
+QDRANT_CASE = f"{FAMILY}_qdrant_memory"
+QDRANT_CASES = (QDRANT_CASE,)
+# A point write as the Qdrant client sends it: PUT on a collection's points.
+POINTS_WRITE = re.compile(r"/collections/[^/]+/points")
 # Routes the pilot inventory does not hold: the probe family's own routes block adds them.
 PROBE_ROUTES = (
     "POST /api/source-control/branches/checkout",
     "GET /api/files/read",
     "GET /api/providers",
+    "POST /api/files/write",
+    "POST /api/chat/attachments",
+    "GET /api/chat/attachments/limits",
+    "POST /api/memories",
 )
 # A route the pilot holds as refusal-only: the probe family admits its success.
 PROBE_ADMITS = ("POST /api/embeddings",)
@@ -126,6 +169,19 @@ LOOPBACK_STARTUP: dict[str, Any] = {
         VECTORS: {"replies": []},
         FAKE: {"replies": [_embedding_reply(FIRST_VECTOR), _embedding_reply(SECOND_VECTOR)]},
     },
+}
+# The daemon embeds through the fake and writes the vector to a disposable docker Qdrant. The
+# harness points the daemon's Qdrant URL at the proxy in front of that container, so the config
+# names no vector store of its own.
+QDRANT_STARTUP: dict[str, Any] = {
+    "qdrant": {},
+    "config": {
+        MCP_SCOPED_PAYLOAD_VERSION_KEY: SCOPED_PAYLOAD_VERSION,
+        "ai.embeddings.api_base": f"@loopback:{FAKE}@/v1",
+        "ai.embeddings.model": "probe-embed",
+        "ai.embeddings.dim": 2,
+    },
+    "loopback_fakes": {FAKE: {"replies": [_embedding_reply(FIRST_VECTOR)]}},
 }
 
 
@@ -205,7 +261,59 @@ def _templates() -> list[dict[str, Any]]:
         )
         for name in LOOPBACK_CASES
     ]
-    return [git, files, stub, *loopback]
+    git_paths = _http(
+        GIT_PATHS_CASE,
+        "POST",
+        "/api/files/write",
+        body={
+            "project_id": case_project_id(GIT_PATHS_CASE),
+            "path": TRACKED,
+            "content": WRITTEN_TEXT,
+        },
+        seed=[
+            {"project": {}},
+            {"git": "candidate"},
+            {"file": {"path": TRACKED, "text": SEEDED_TEXT, "mtime": MTIME}},
+        ],
+        side_effects=[
+            {"channel": "git_delta", "match": {"repos": ["checkout"], "paths": [TRACKED]}}
+        ],
+        mask=[],
+    )
+    upload = _http(
+        UPLOAD_CASE,
+        "GET",
+        "/api/chat/attachments/limits",
+        seed=[
+            {
+                "http": {
+                    "method": "POST",
+                    "path": "/api/chat/attachments",
+                    "credential": "operator",
+                    "query": {},
+                    "multipart": UPLOAD_PARTS,
+                }
+            }
+        ],
+        mask=[],
+    )
+    vector = _http(
+        QDRANT_CASE,
+        "POST",
+        "/api/memories",
+        body={
+            "content": "synthetic vector memory",
+            "rationale": "synthetic probe rationale",
+            "project_id": case_project_id(QDRANT_CASE),
+        },
+        group=QDRANT_GROUP,
+        seed=[{"project": {}}],
+        mask=["/response/body/id", "/response/body/created_at", "/response/body/updated_at"],
+    )
+    return [git, files, stub, *loopback, git_paths, upload, vector]
+
+
+ALL_CASES = (*MAIN_GROUP_CASES, *LOOPBACK_CASES, *QDRANT_CASES)
 
 
 def _manifest(names: Sequence[str]) -> dict[str, Any]:
@@ -215,7 +323,7 @@ def _manifest(names: Sequence[str]) -> dict[str, Any]:
         "families": {FAMILY: {"parity": "proxy", "origin": "python"}},
         "shared_families": [FAMILY],
         "startup": {FAMILY: STARTUP},
-        "groups": {FAMILY: {LOOPBACK_GROUP: LOOPBACK_STARTUP}},
+        "groups": {FAMILY: {LOOPBACK_GROUP: LOOPBACK_STARTUP, QDRANT_GROUP: QDRANT_STARTUP}},
     }
 
 
@@ -225,16 +333,45 @@ class Outcome:
 
     case: dict[str, Any] | None = None
     error: str | None = None
+    # What the case's watch saw in the run once the case was recorded, for a case that has one.
+    observed: Any = None
 
 
 def _described(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _uploaded_rows(run: Any, daemon: Any) -> list[list[Any]]:
+    """The attachment rows the multipart seed left in the run database, by draft."""
+    with psycopg.connect(run.url) as connection:
+        rows = connection.execute(
+            "SELECT filename, size_bytes FROM chat_attachments WHERE draft_id = %s",
+            (UPLOAD_DRAFT,),
+        ).fetchall()
+    return [list(row) for row in rows]
+
+
+def _qdrant_traffic(run: Any, daemon: Any) -> dict[str, Any]:
+    """The disposable container's name and every request its proxy forwarded so far."""
+    container = getattr(daemon, "qdrant_container", None)
+    proxy = getattr(daemon, "qdrant_proxy", None)
+    return {
+        "container": None if container is None else container.name,
+        "forwarded": [] if proxy is None else proxy.forwarded(),
+    }
+
+
+# Each watched case's watch runs in the open run right after the case is recorded.
+WATCHES: dict[str, Callable[[Any, Any], Any]] = {
+    UPLOAD_CASE: _uploaded_rows,
+    QDRANT_CASE: _qdrant_traffic,
+}
+
+
 def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Outcome]:
     """Record one group's cases in one daemon and write each through the one writer."""
     templates = {str(template["name"]): template for template in _templates()}
-    manifest = _manifest([*MAIN_CASES, *LOOPBACK_CASES])
+    manifest = _manifest(ALL_CASES)
     out = root / "committed"
     out.mkdir(parents=True)
     outcomes: dict[str, Outcome] = {}
@@ -261,7 +398,9 @@ def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Out
                         pilot_writer.write_committed(
                             out / f"{name}.json", case, registry=registry, scratch_root=out
                         )
-                        outcomes[name] = Outcome(case=case)
+                        watch = WATCHES.get(name)
+                        observed = None if watch is None else watch(run, daemon)
+                        outcomes[name] = Outcome(case=case, observed=observed)
                     except Exception as error:  # one case's failure is that case's outcome
                         outcomes[name] = Outcome(error=_described(error))
     except Exception as error:  # the group daemon never served a case
@@ -272,31 +411,65 @@ def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Out
     return outcomes
 
 
-def _replay_group(group: str, names: Sequence[str], root: Path) -> dict[str, Outcome]:
-    """Load the group's committed cases through the loader and replay each on a fresh daemon."""
+@dataclass(frozen=True)
+class Variant:
+    """A committed case replayed again under its own name, changed after it was loaded."""
+
+    name: str
+    source: str
+    change: Callable[[dict[str, Any]], dict[str, Any]]
+
+
+def _replay_group(
+    group: str, names: Sequence[str], root: Path, variants: Sequence[Variant] = ()
+) -> dict[str, Outcome]:
+    """Load the group's committed cases through the loader and replay each on a fresh daemon.
+
+    Each variant replays after them on the same daemon, from its loaded source case.
+    """
     out = root / "committed"
+    every = [*names, *(variant.name for variant in variants)]
     try:
         manifest = corpus_v3.load_manifest(out)
         loaded = {str(case["name"]): case for case in corpus_v3.load_cases(out)}
     except CorpusError as error:
-        return {name: Outcome(error=f"loader: {_described(error)}") for name in names}
+        return {name: Outcome(error=f"loader: {_described(error)}") for name in every}
     outcomes = {name: Outcome(error="not recorded") for name in names if name not in loaded}
+    outcomes |= {
+        variant.name: Outcome(error=f"{variant.source} not recorded")
+        for variant in variants
+        if variant.source not in loaded
+    }
+    runs = [(name, loaded[name]) for name in names if name in loaded]
+    runs += [
+        (variant.name, variant.change(json.loads(json.dumps(loaded[variant.source]))))
+        for variant in variants
+        if variant.source in loaded
+    ]
     try:
         daemon = pilot_replay.GroupDaemon(group, FAMILY, manifest, root / "replay")
     except Exception as error:  # the replay daemon never served a case
-        return {name: Outcome(error=f"group daemon: {_described(error)}") for name in names}
+        return {name: Outcome(error=f"group daemon: {_described(error)}") for name in every}
     try:
-        for name in names:
-            if name not in loaded:
-                continue
+        for name, case in runs:
             try:
-                pilot_replay.replay_case(loaded[name], daemon=daemon)
-                outcomes[name] = Outcome(case=loaded[name])
+                pilot_replay.replay_case(case, daemon=daemon)
+                outcomes[name] = Outcome(case=case)
             except Exception as error:  # a mismatch or a harness failure fails this case alone
                 outcomes[name] = Outcome(error=_described(error))
     finally:
         daemon.close()
     return outcomes
+
+
+def _other_content(case: dict[str, Any]) -> dict[str, Any]:
+    """The tracked-content case under the variant's name, writing other bytes of one length."""
+    body = dict(case["request"]["body"])
+    body.update(project_id=case_project_id(GIT_PATHS_VARIANT), content=OTHER_TEXT)
+    return {**case, "name": GIT_PATHS_VARIANT, "request": {**case["request"], "body": body}}
+
+
+MAIN_VARIANTS = (Variant(GIT_PATHS_VARIANT, GIT_PATHS_CASE, _other_content),)
 
 
 @dataclass(frozen=True)
@@ -336,7 +509,7 @@ def probe_policy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
 @pytest.fixture(scope="module")
 def recorded_main(tmp_path_factory: pytest.TempPathFactory, probe_policy: Path) -> GroupRun:
     root = tmp_path_factory.mktemp("main")
-    return GroupRun(FAMILY, MAIN_CASES, root, _record_group(FAMILY, MAIN_CASES, root))
+    return GroupRun(FAMILY, MAIN_GROUP_CASES, root, _record_group(FAMILY, MAIN_GROUP_CASES, root))
 
 
 @pytest.fixture(scope="module")
@@ -348,12 +521,29 @@ def recorded_loopback(tmp_path_factory: pytest.TempPathFactory, probe_policy: Pa
 
 @pytest.fixture(scope="module")
 def replayed_main(recorded_main: GroupRun, probe_policy: Path) -> Mapping[str, Outcome]:
-    return _replay_group(recorded_main.group, recorded_main.names, recorded_main.root)
+    return _replay_group(
+        recorded_main.group, recorded_main.names, recorded_main.root, MAIN_VARIANTS
+    )
 
 
 @pytest.fixture(scope="module")
 def replayed_loopback(recorded_loopback: GroupRun, probe_policy: Path) -> Mapping[str, Outcome]:
     return _replay_group(recorded_loopback.group, recorded_loopback.names, recorded_loopback.root)
+
+
+@pytest.fixture(scope="module")
+def recorded_qdrant(tmp_path_factory: pytest.TempPathFactory, probe_policy: Path) -> GroupRun:
+    precondition = docker_precondition()
+    if not precondition.available:
+        pytest.skip(precondition.reason)
+    root = tmp_path_factory.mktemp("qdrant")
+    group = f"{FAMILY}/{QDRANT_GROUP}"
+    return GroupRun(group, QDRANT_CASES, root, _record_group(group, QDRANT_CASES, root))
+
+
+@pytest.fixture(scope="module")
+def replayed_qdrant(recorded_qdrant: GroupRun, probe_policy: Path) -> Mapping[str, Outcome]:
+    return _replay_group(recorded_qdrant.group, recorded_qdrant.names, recorded_qdrant.root)
 
 
 def _effect(case: Mapping[str, Any], channel: str) -> Any:
@@ -493,3 +683,96 @@ def test_loopback_case_replays_on_a_fresh_daemon(
     )
     outcome = replayed_loopback[name]
     assert outcome.error is None, f"{name} does not replay: {outcome.error}"
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+# Refs and status lines are the same before and after the write; the file's hash is not.
+GIT_PATHS_EXPECTED = [
+    {
+        "repo": "checkout",
+        "delta": {
+            "files": {
+                "before": {TRACKED: _sha256(SEEDED_TEXT)},
+                "after": {TRACKED: _sha256(WRITTEN_TEXT)},
+            }
+        },
+    }
+]
+
+
+def test_a_git_delta_records_the_content_hash_of_each_named_path(recorded_main: GroupRun) -> None:
+    outcome = recorded_main.outcomes[GIT_PATHS_CASE]
+    assert outcome.error is None, f"{GIT_PATHS_CASE} was not recorded: {outcome.error}"
+    assert outcome.case is not None
+    recorded = _effect(outcome.case, "git_delta")
+    assert recorded == GIT_PATHS_EXPECTED, f"the git_delta is {recorded}, without the file hashes"
+
+
+def test_a_git_delta_replay_fails_when_the_replayed_content_differs(
+    recorded_main: GroupRun, replayed_main: Mapping[str, Outcome]
+) -> None:
+    refusal = replayed_main[GIT_PATHS_VARIANT].error
+    assert refusal is not None and "side_effects differs" in refusal, (
+        f"other bytes in the tracked file replay as the recorded case: {refusal}"
+    )
+    assert "/delta/files" in refusal, f"the replay names no file hash: {refusal}"
+    replayed = replayed_main[GIT_PATHS_CASE]
+    assert replayed.error is None, f"{GIT_PATHS_CASE} does not replay: {replayed.error}"
+
+
+def test_a_multipart_seed_step_uploads_its_file_before_the_case(recorded_main: GroupRun) -> None:
+    outcome = recorded_main.outcomes[UPLOAD_CASE]
+    assert outcome.error is None, f"{UPLOAD_CASE} was not recorded: {outcome.error}"
+    assert outcome.observed == [[UPLOAD_FILENAME, len(UPLOAD_TEXT)]], (
+        f"the seeded upload left {outcome.observed}"
+    )
+
+
+def test_a_multipart_seed_case_replays_on_a_fresh_daemon(
+    recorded_main: GroupRun, replayed_main: Mapping[str, Outcome]
+) -> None:
+    outcome = replayed_main[UPLOAD_CASE]
+    assert outcome.error is None, f"{UPLOAD_CASE} does not replay: {outcome.error}"
+
+
+def _points_writes(observed: Any) -> list[dict[str, Any]]:
+    """The point writes the proxy forwarded to the container and the container accepted."""
+    forwarded = observed.get("forwarded", []) if isinstance(observed, Mapping) else []
+    return [
+        entry
+        for entry in forwarded
+        if entry.get("method") == "PUT"
+        and POINTS_WRITE.fullmatch(str(entry.get("path")))
+        and entry.get("status") == 200
+    ]
+
+
+def _container_left(name: str) -> bool:
+    listed = subprocess.run(
+        [str(DOCKER), "ps", "-aq", "--filter", f"name=^{name}$"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return bool(listed.stdout.strip())
+
+
+def test_a_qdrant_group_case_writes_its_vector_to_the_disposable_container(
+    recorded_qdrant: GroupRun,
+) -> None:
+    outcome = recorded_qdrant.outcomes[QDRANT_CASE]
+    assert outcome.error is None, f"{QDRANT_CASE} was not recorded: {outcome.error}"
+    assert _points_writes(outcome.observed), f"no point write reached Qdrant: {outcome.observed}"
+    name = outcome.observed["container"]
+    assert not _container_left(name), f"the Qdrant container {name} outlived its group"
+
+
+def test_a_qdrant_group_case_replays_on_a_fresh_daemon(
+    recorded_qdrant: GroupRun, replayed_qdrant: Mapping[str, Outcome]
+) -> None:
+    outcome = replayed_qdrant[QDRANT_CASE]
+    assert outcome.error is None, f"{QDRANT_CASE} does not replay: {outcome.error}"

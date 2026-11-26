@@ -27,10 +27,12 @@ from tests.contracts.catalog.fakes.provider_http import (
     ProviderLoopbackCapture,
     ScriptedReply,
 )
+from tests.contracts.catalog.fakes.qdrant import HoldableProxy, QdrantContainer
 from tests.contracts.catalog.fakes.stubs import StubExecutable, StubReply
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     LOOPBACK_PLACEHOLDER,
+    QDRANT_KEY,
     harness_startup_problem,
     loopback_placeholders,
 )
@@ -45,9 +47,12 @@ CHECKOUT_REPO = "checkout"
 
 @dataclass(frozen=True)
 class CatalogRecorderDaemon(RecorderDaemon):
-    """A recorder daemon that also holds the loopback fakes its startup started."""
+    """A recorder daemon that also holds the loopback fakes, and the disposable Qdrant with its
+    proxy, that its startup started."""
 
     loopback_fakes: Mapping[str, LoopbackProvider] = field(default_factory=dict)
+    qdrant_container: QdrantContainer | None = None
+    qdrant_proxy: HoldableProxy | None = None
 
 
 def _stubs(entries: Sequence[Mapping[str, Any]]) -> tuple[StubExecutable, ...]:
@@ -116,6 +121,9 @@ def harness_startup(
     problem = harness_startup_problem(startup)
     if problem is not None:
         raise StartupError(problem)
+    if QDRANT_KEY in startup:
+        # Refused before any daemon starts: a daemon with no Qdrant URL opens the host's own.
+        raise StartupError(f"the {QDRANT_KEY} startup key is not applied yet")
     install_stub_executables(run_root, _stubs(startup.get("stubs") or []))
     with ExitStack() as stack:
         fakes = {

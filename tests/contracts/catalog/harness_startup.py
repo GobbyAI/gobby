@@ -1,6 +1,6 @@
 """The catalog harness startup keys of a schema 3 manifest, and the shape each must have.
 
-Two keys join a family's (or a group's) startup entry. The recorder daemon applies them itself,
+Three keys join a family's (or a group's) startup entry. The recorder daemon applies them itself,
 before the daemon starts; neither reaches the startup applier.
 
 - ``stubs``: ``[{name, replies: [{argv, stdout, stderr, exit_code}]}]``. Each stub is written into
@@ -10,6 +10,9 @@ before the daemon starts; neither reaches the startup applier.
   Each fake is started on loopback, and ``@loopback:<name>@`` in a startup ``config`` value is
   replaced by that fake's base URL. A ``port`` binds that fixed port; omitted, the port is
   ephemeral.
+- ``qdrant``: ``{}``. A disposable docker Qdrant is started behind a holdable proxy for the
+  daemon, and the daemon's Qdrant URL points at the proxy. The container is removed when the
+  daemon's scope ends.
 """
 
 from __future__ import annotations
@@ -18,7 +21,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-HARNESS_STARTUP_KEYS = frozenset({"stubs", "loopback_fakes"})
+QDRANT_KEY = "qdrant"
+HARNESS_STARTUP_KEYS = frozenset({"stubs", "loopback_fakes", QDRANT_KEY})
 LOOPBACK_PLACEHOLDER = re.compile(r"@loopback:([A-Za-z0-9_-]+)@")
 _FAKE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code"})
