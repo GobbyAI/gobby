@@ -17,9 +17,10 @@
 //!   escapes classify as Python does, a bare non-finite token in a wrapper's error field
 //!   is a present error, look-alikes inside string literals stay intact, bracket-leading
 //!   text `serde_json` refuses for its nesting depth fails a raw result closed, and an
-//!   event's output field holding such text takes Python's answer where Python gives one
-//!   and fails closed where Python raises; the depths around `serde_json`'s limit are
-//!   pinned on both paths;
+//!   event's output field holding such text takes Python's answer up to 10,000 levels and
+//!   fails closed past them, where Python may still answer; the depths around
+//!   `serde_json`'s limit are pinned on both paths, and the event edge at 10,000 and
+//!   10,001 levels;
 //! - the beyond-`f64` integer tests: integer text beyond `f64` in JSON text reads as
 //!   Python's big int on both paths, in any value position;
 //! - [`SPELLING_CASES`]: Python's answers where its reading of a number or its `str()`
@@ -525,12 +526,188 @@ fn big_integer(sign: &str, digits: usize) -> String {
     format!("{sign}1{}", "0".repeat(digits - 1))
 }
 
-/// An event's output field holding container text Python parses, deep past `serde_json`'s
-/// limit or holding integer text beyond `f64`, is read as Python reads it: the event's
-/// own signals and an explicit provider flag decide as in Python, and the explicit flag
-/// writes its `provider_contract` trust. Python raises `RecursionError` on 100,000-deep
-/// text whatever the flag says, so that text still fails closed as
-/// `event.unparsed_container` with no trust written. Integer text of more than 4,300
+/// One event case: its name, the event, the explicit provider flag, the outcome wanted in
+/// replay form, and whether the `provider_contract` trust is written.
+type EventCase = (&'static str, Value, Option<bool>, Value, bool);
+
+/// The event cases whose outcome or trust differs from the one wanted, one line each.
+fn event_mismatches(cases: &[EventCase]) -> Vec<String> {
+    cases
+        .iter()
+        .filter_map(|(name, data, explicit_success, want, trust)| {
+            let normalized = normalize_tool_outcome(object(data), *explicit_success, None);
+            let got = (
+                replay_form(&normalized.outcome),
+                normalized.writes.provider_contract_trust,
+            );
+            (got != (want.clone(), *trust)).then(|| {
+                format!(
+                    "{name}: got {} trust {} want {} trust {trust}",
+                    short(&got.0),
+                    got.1,
+                    short(want)
+                )
+            })
+        })
+        .collect()
+}
+
+/// Event output text is read past `serde_json`'s depth limit up to 10,000 levels,
+/// counting the outer container: an object holding 9,999 arrays is read as Python reads
+/// it, so the flag beside the arrays decides, and an explicit provider flag decides and
+/// writes its `provider_contract` trust. From 10,001 levels the event fails closed as
+/// `event.unparsed_container`, with no trust written, whatever the flag beside the arrays
+/// or the explicit flag says and whether or not the text is terminated. Python parses
+/// such text up to its stack limit, which moves with the calling thread, so from 10,001
+/// levels to that limit the port fails closed where Python answers.
+#[test]
+fn event_output_text_past_ten_thousand_levels_fails_closed_whatever_its_flag() {
+    let event = |text: String| json!({"tool_name": "Bash", "tool_output": text});
+    let outcome = |status: &str, provenance: Option<&str>| json!({"status": status, "exit_code": null, "provenance": provenance});
+    let explicit = Some("adapter.explicit_tool_outcome");
+    let json_success = Some("tool_output.json.success");
+    let unparsed = outcome("failed", Some("event.unparsed_container"));
+    let cases: [EventCase; 18] = [
+        (
+            "10,000 levels beside success false",
+            event(nested_beside_success(false, 9_999)),
+            None,
+            outcome("failed", json_success),
+            false,
+        ),
+        (
+            "10,000 levels beside success false, explicit success",
+            event(nested_beside_success(false, 9_999)),
+            Some(true),
+            outcome("succeeded", explicit),
+            true,
+        ),
+        (
+            "10,000 levels beside success true",
+            event(nested_beside_success(true, 9_999)),
+            None,
+            outcome("succeeded", json_success),
+            false,
+        ),
+        (
+            "10,000 levels beside success true, explicit failure",
+            event(nested_beside_success(true, 9_999)),
+            Some(false),
+            outcome("failed", explicit),
+            true,
+        ),
+        (
+            "10,000 levels unterminated",
+            event("[".repeat(10_000)),
+            None,
+            outcome("unknown", None),
+            false,
+        ),
+        (
+            "10,001 levels beside success false",
+            event(nested_beside_success(false, 10_000)),
+            None,
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "10,001 levels beside success false, explicit success",
+            event(nested_beside_success(false, 10_000)),
+            Some(true),
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "10,001 levels beside success true",
+            event(nested_beside_success(true, 10_000)),
+            None,
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "10,001 levels beside success true, explicit failure",
+            event(nested_beside_success(true, 10_000)),
+            Some(false),
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "10,001 levels unterminated",
+            event("[".repeat(10_001)),
+            None,
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "60,000 arrays beside success false",
+            event(nested_beside_success(false, 60_000)),
+            None,
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "60,000 arrays beside success false, explicit success",
+            event(nested_beside_success(false, 60_000)),
+            Some(true),
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "60,000 arrays beside success true",
+            event(nested_beside_success(true, 60_000)),
+            None,
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "60,000 arrays beside success true, explicit failure",
+            event(nested_beside_success(true, 60_000)),
+            Some(false),
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "60,000 arrays unterminated",
+            event("[".repeat(60_000)),
+            None,
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "100,000 arrays beside success false, explicit success",
+            event(nested_beside_success(false, 100_000)),
+            Some(true),
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "100,000 arrays beside success true, explicit failure",
+            event(nested_beside_success(true, 100_000)),
+            Some(false),
+            unparsed.clone(),
+            false,
+        ),
+        (
+            "100,000 arrays unterminated",
+            event("[".repeat(100_000)),
+            None,
+            unparsed,
+            false,
+        ),
+    ];
+    let mismatches = event_mismatches(&cases);
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} event ceiling cases differ:\n{}",
+        mismatches.len(),
+        cases.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// An event's output field holding integer text beyond `f64` is read as Python reads it:
+/// the event's own signals and an explicit provider flag decide as in Python, and the
+/// explicit flag writes its `provider_contract` trust. Integer text of more than 4,300
 /// digits is refused by Python's `int()`, so the text is not JSON and the event has no
 /// signal; a float literal that long is read as a float. An integer exit code beyond
 /// `f64` fails without its exit code, as an integer exit code beyond `i64` does.
@@ -540,67 +717,10 @@ fn event_output_text_python_parses_is_read_as_python_reads_it() {
     let outcome = |status: &str, provenance: Option<&str>| json!({"status": status, "exit_code": null, "provenance": provenance});
     let explicit = Some("adapter.explicit_tool_outcome");
     let json_success = Some("tool_output.json.success");
-    let unparsed = outcome("failed", Some("event.unparsed_container"));
     let beside_false = |digits: String| format!(r#"{{"success": false, "n": {digits}}}"#);
     let lone = |digits: String| format!(r#"{{"n": {digits}}}"#);
     let digits_4300 = big_integer("", 4_300);
     let cases = [
-        (
-            "9,999 deep beside success false",
-            event(nested_beside_success(false, 9_999)),
-            None,
-            outcome("failed", json_success),
-            false,
-        ),
-        (
-            "9,999 deep beside success false, explicit success",
-            event(nested_beside_success(false, 9_999)),
-            Some(true),
-            outcome("succeeded", explicit),
-            true,
-        ),
-        (
-            "60,000 deep beside success false",
-            event(nested_beside_success(false, 60_000)),
-            None,
-            outcome("failed", json_success),
-            false,
-        ),
-        (
-            "60,000 deep beside success false, explicit success",
-            event(nested_beside_success(false, 60_000)),
-            Some(true),
-            outcome("succeeded", explicit),
-            true,
-        ),
-        (
-            "60,000 deep beside success true",
-            event(nested_beside_success(true, 60_000)),
-            None,
-            outcome("succeeded", json_success),
-            false,
-        ),
-        (
-            "60,000 deep and unterminated",
-            event("[".repeat(60_000)),
-            None,
-            outcome("unknown", None),
-            false,
-        ),
-        (
-            "100,000 deep beside success false, explicit success",
-            event(nested_beside_success(false, 100_000)),
-            Some(true),
-            unparsed.clone(),
-            false,
-        ),
-        (
-            "100,000 deep beside success true, explicit failure",
-            event(nested_beside_success(true, 100_000)),
-            Some(false),
-            unparsed,
-            false,
-        ),
         (
             "401-digit integer",
             event(lone(big_integer("", 401))),
@@ -698,24 +818,7 @@ fn event_output_text_python_parses_is_read_as_python_reads_it() {
             false,
         ),
     ];
-    let mismatches: Vec<String> = cases
-        .iter()
-        .filter_map(|(name, data, explicit_success, want, trust)| {
-            let normalized = normalize_tool_outcome(object(data), *explicit_success, None);
-            let got = (
-                replay_form(&normalized.outcome),
-                normalized.writes.provider_contract_trust,
-            );
-            (got != (want.clone(), *trust)).then(|| {
-                format!(
-                    "{name}: got {} trust {} want {} trust {trust}",
-                    short(&got.0),
-                    got.1,
-                    short(want)
-                )
-            })
-        })
-        .collect();
+    let mismatches = event_mismatches(&cases);
     assert!(
         mismatches.is_empty(),
         "{} of {} event cases differ:\n{}",
