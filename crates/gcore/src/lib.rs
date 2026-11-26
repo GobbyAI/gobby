@@ -22,6 +22,8 @@ pub mod ai_types;
 pub mod config;
 pub mod degradation;
 pub mod deployment;
+#[cfg(unix)]
+pub mod descriptor_seal;
 pub mod durable_file;
 pub mod grant;
 #[cfg(feature = "postgres")]
