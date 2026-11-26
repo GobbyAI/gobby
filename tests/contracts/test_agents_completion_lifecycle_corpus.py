@@ -214,6 +214,21 @@ def _statuses(case_id: str, table: str, column: str = "status") -> list[object]:
     return [row.get(column) for row in rows_of(expect_of(case_id), table)]
 
 
+def _child_session_statuses(case_id: str) -> list[object]:
+    """The statuses of the sessions a recorded run owns, leaving out each run's parent session.
+
+    Every seeded run references a parent session row, so the recorded ``sessions`` rows hold
+    that parent too; a child session is the row whose ``agent_run_id`` names a recorded run.
+    """
+    expect = expect_of(case_id)
+    run_ids = {row.get("id") for row in rows_of(expect, "agent_runs")}
+    return [
+        row.get("status")
+        for row in rows_of(expect, "sessions")
+        if row.get("agent_run_id") is not None and row.get("agent_run_id") in run_ids
+    ]
+
+
 def test_manifest_declares_every_family_kind_and_the_lifecycle_cases() -> None:
     manifest, _cases = _committed()
 
@@ -277,7 +292,7 @@ def test_terminal_transition_writes_the_run_and_moves_its_child_session(case_id:
     run_status, session_status = TERMINAL_TRANSITIONS[case_id]
 
     assert _statuses(case_id, "agent_runs") == [run_status], "the run reaches its status"
-    assert _statuses(case_id, "sessions") == [session_status], "the child session moves"
+    assert _child_session_statuses(case_id) == [session_status], "the child session moves"
 
 
 def test_complete_exits_the_run_terminal() -> None:
@@ -369,14 +384,14 @@ def test_session_expiry_sweep_expires_the_terminal_run_session() -> None:
     case_id = "sweep-expires-sessions-of-terminal-runs"
 
     assert result_of(expect_of(case_id)) == 1, "one session is expired"
-    assert _statuses(case_id, "sessions") == ["expired"], "the session is expired"
+    assert _child_session_statuses(case_id) == ["expired"], "the run's session is expired"
 
 
 def test_session_expiry_sweep_leaves_a_daemon_stop_parked_session() -> None:
     case_id = "sweep-leaves-a-daemon-stop-parked-session"
 
     assert result_of(expect_of(case_id)) == 0, "no session is expired"
-    assert _statuses(case_id, "sessions") == ["paused"], "the parked session is kept"
+    assert _child_session_statuses(case_id) == ["paused"], "the parked session is kept"
 
 
 def test_startup_redelivery_removes_the_acknowledged_rows() -> None:
