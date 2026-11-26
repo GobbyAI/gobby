@@ -246,6 +246,9 @@ def test_op_table_at_this_head() -> None:
         "recovery.hook_inbox_drain",
         "recovery.hook_barrier_classification",
         "recovery.restart_recovery_ready",
+        "recovery.restart_session_reconciliation",
+        "recovery.dead_handoff_resume",
+        "recovery.wake_replay_open",
         # One start op per entry of the compiled worker start list.
         "services.start.message_processor",
         "services.start.owner_loop_bindings",

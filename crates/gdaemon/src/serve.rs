@@ -6,6 +6,8 @@ use std::path::Path;
 #[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{
@@ -16,6 +18,8 @@ use gobby_core::bootstrap::{
 use gobby_core::bootstrap::{RunMode, backend_ports, bootstrap_path};
 #[cfg(unix)]
 use gobby_core::family::Extensions;
+#[cfg(unix)]
+use gobby_core::recovery_step::{RecoveryProgress, RecoveryRegistry};
 #[cfg(unix)]
 use gobby_core::route_family::RouteFamily;
 use tokio::net::{TcpListener, TcpStream};
@@ -38,6 +42,8 @@ use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendConfig;
+#[cfg(unix)]
+use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
 #[cfg(unix)]
@@ -321,7 +327,7 @@ where
             drop(claim);
             return result;
         };
-        let Some((state, supervisor)) = crate::state::RuntimeState::prepare_with_runner(
+        let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_with_runner(
             &bootstrap,
             home,
             &secret,
@@ -337,6 +343,9 @@ where
             );
             return Ok(());
         };
+        // The recovery order runs only for a worker served by the Rust runner.
+        let recovery = (form == StartForm::Worker && supervisor.runner_mode() == RunnerMode::Rust)
+            .then(|| (RecoveryRegistry::default(), RecoveryProgress::new()));
         let pool = pool.context("backend requires database_url")?;
         let database_url = bootstrap
             .database_url
@@ -352,6 +361,11 @@ where
         let secrets = SecretStore::new(Arc::clone(&pool), home.to_owned());
         let reader = StoredConfigReader::new(Arc::clone(&pool), secrets);
         let probes = probes(Arc::clone(&pool));
+        let mut extensions = Extensions::new();
+        if let Some((registry, progress)) = &recovery {
+            extensions.insert(registry.clone());
+            extensions.insert(progress.clone());
+        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -374,7 +388,7 @@ where
                     cpu_count: std::thread::available_parallelism()
                         .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
                     families: families.to_vec(),
-                    extensions: Extensions::new(),
+                    extensions,
                     startup: None,
                 },
                 progress: crate::startup::progress::shared(),
@@ -384,6 +398,11 @@ where
         .await?;
         // A decided refusal is published before any listener serves.
         let started = publish_start_outcome(&supervisor, outcome);
+        // An admitted start freezes the native recovery registrations; a refused one runs none.
+        let recovery = match (recovery, &started) {
+            (Some((registry, progress)), Ok(_)) => Some((registry.freeze(), progress)),
+            _ => None,
+        };
         let (applier, mut first_read) = match &started {
             Ok(started) => {
                 let routed = RoutedActivation {
@@ -427,6 +446,18 @@ where
             )
             .await?,
         );
+        // A whole start's restart horizon is the instant the listeners that live hooks reach
+        // were bound.
+        let recovery = recovery.map(|(native, progress)| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            (
+                native,
+                progress,
+                i64::try_from(now.as_millis()).unwrap_or(i64::MAX),
+            )
+        });
         // The configuration poller runs once the doors are bound.
         let poller = started.as_ref().ok().map(|started| {
             crate::family_start::spawn_config_poller(
@@ -450,6 +481,19 @@ where
             let backend = state.backend.clone();
             async move { native_ws.retire_on_backend_change(backend).await }
         });
+        if let (Some((native, progress, start_horizon_ms)), Ok(started)) =
+            (recovery, started.as_ref())
+        {
+            supervisor = supervisor.with_recovery(Arc::new(RecoveryDriver::new(
+                RECOVERY_ORDER,
+                native,
+                started.activation.clone(),
+                started.ctx.clone(),
+                progress,
+                bootstrap.mode,
+                start_horizon_ms,
+            )));
+        }
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let (context, mut lifecycle) = match started {
             Ok(started) => (

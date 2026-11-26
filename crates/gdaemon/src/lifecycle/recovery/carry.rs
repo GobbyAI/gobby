@@ -42,6 +42,27 @@ pub fn classification_params(drain: &DrainFields) -> Value {
     serde_json::to_value(drain).unwrap_or(Value::Null)
 }
 
+/// The session step's params: the restart horizon, the outcome's exclusions, and
+/// `recovery_safe`, which is true only when the outcome is safe and the barrier is complete.
+pub fn session_params(
+    _outcome: &BarrierOutcome,
+    _complete: Option<bool>,
+    _horizon_ms: i64,
+) -> Value {
+    Value::Null
+}
+
+/// The handoff step's params: the barrier's completeness and, after a complete barrier, the
+/// queued children to hold.
+pub fn hold_params(_complete: Option<bool>, _queued_session_ids: &[String]) -> Value {
+    Value::Null
+}
+
+/// The wake step's params: the queued children to hold.
+pub fn queued_hold_params(_queued_session_ids: &[String]) -> Value {
+    Value::Null
+}
+
 /// What a failed recovery call does to the order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallClass {

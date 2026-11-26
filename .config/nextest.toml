@@ -141,7 +141,14 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 [[profile.default.overrides]]
 # Full-daemon and loopback tests each start gdaemon and a Python worker on their
 # own database. One at a time keeps the shared test hub's tmpfs and ports bounded.
-filter = 'binary(suite) & (test(/^full_daemon::/) | test(/^loopback_network::/))'
+filter = 'binary(suite) & (test(/^full_daemon::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/))'
+test-group = 'harness-full-daemon'
+
+[[profile.default.overrides]]
+# The recovery spawn tests each run real Python fixture workers under the production 60 s
+# handshake bound, which covers the worker's imports. Run together they starve each other's
+# imports past that bound, so they share the full-daemon group's one slot.
+filter = 'package(gobby-daemon) & test(/^lifecycle::recovery::spawn_tests::/)'
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
