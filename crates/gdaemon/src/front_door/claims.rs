@@ -22,7 +22,7 @@ use super::browser_testing::{self, Step};
 use super::health::{self, BackendState};
 use super::routes::RouteTable;
 use super::ws;
-use super::{FrontDoorState, admission, auth, proxy};
+use super::{FrontDoorState, admission, auth, proxy, request_path};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendStatus;
 use crate::nodes::internal_api;
@@ -129,7 +129,7 @@ async fn serve_phase(
     let Some((family, claim)) = table.claimant(
         state,
         request.method(),
-        request.uri().path(),
+        &request_path::of(&request),
         upgrade,
         gate,
         credential,
@@ -158,7 +158,11 @@ async fn serve_phase(
     } else {
         request
     };
-    family.serve_claim(state, peer, request).await
+    // The handler reads the decoded path; a request it passes on gets its raw target back.
+    let request = request_path::for_native(request);
+    let (mut parts, body) = family.serve_claim(state, peer, request).await?.into_parts();
+    request_path::restore(&mut parts.uri, &mut parts.extensions);
+    Ok(Request::from_parts(parts, body))
 }
 
 /// Whether a claim's peer rule admits the peer. The loopback test is the canonical one,

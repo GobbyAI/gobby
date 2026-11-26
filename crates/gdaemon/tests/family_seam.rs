@@ -861,34 +861,43 @@ async fn terminal_relay_stays_splice_for_unclaimed_upgrades() {
 }
 
 #[tokio::test]
-async fn encoded_spelling_of_a_claimed_path_is_proxied() {
+async fn encoded_spelling_of_a_claimed_path_is_served_as_its_plain_spelling() {
     let state = FrontDoorState::new(stub_backend().await, BackendState::Down, auth(None));
     let door = door(state, FAMILIES, &BTreeMap::new());
 
-    let encoded = send(
-        &door,
-        Request::post("/api/runtime/handshake/%63hallenge")
-            .body(Body::empty())
-            .expect("encoded request"),
-        loopback_peer(),
-    )
-    .await;
-    assert_eq!(encoded.status(), StatusCode::OK);
-    assert_eq!(body_text(encoded).await, "backend");
-
-    let plain = send(
-        &door,
-        Request::post("/api/runtime/handshake/challenge")
-            .body(Body::empty())
-            .expect("plain request"),
-        loopback_peer(),
-    )
-    .await;
-    // The challenge handler refuses an empty body itself; the spelling is never proxied.
-    assert_eq!(plain.status(), StatusCode::BAD_REQUEST);
+    let mut actual = Vec::new();
+    for target in [
+        "/api/runtime/handshake/challenge",
+        "/api/runtime/handshake/%63hallenge",
+    ] {
+        let response = send(
+            &door,
+            Request::post(target)
+                .body(Body::empty())
+                .expect("challenge request"),
+            loopback_peer(),
+        )
+        .await;
+        let status = response.status();
+        actual.push((target, status, body_text(response).await));
+    }
+    // The challenge handler refuses an empty body itself, under either spelling; neither is
+    // proxied, as Python routes the decoded path to the same handler.
+    let refused = r#"{"detail":"invalid challenge request"}"#.to_owned();
     assert_eq!(
-        body_text(plain).await,
-        r#"{"detail":"invalid challenge request"}"#
+        actual,
+        [
+            (
+                "/api/runtime/handshake/challenge",
+                StatusCode::BAD_REQUEST,
+                refused.clone()
+            ),
+            (
+                "/api/runtime/handshake/%63hallenge",
+                StatusCode::BAD_REQUEST,
+                refused
+            ),
+        ]
     );
 }
 

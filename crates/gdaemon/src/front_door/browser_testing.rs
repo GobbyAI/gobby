@@ -18,7 +18,7 @@ use super::admission::browser::{
     unauthenticated_status,
 };
 use super::admission::cookie::session_cookie;
-use super::ws;
+use super::{request_path, ws};
 
 /// The body a confined request may carry: axum's default body limit, the one a native
 /// route's extractors apply. A larger body is refused as an unreadable one.
@@ -60,8 +60,11 @@ pub enum Step {
 
 /// The class B step for one request at a native serving point.
 pub async fn step(state: &FrontDoorState, request: Request<Body>) -> Step {
+    // Python decides on the decoded path, so the candidacy, the route gate and the
+    // confinement project segment read it too.
+    let path = request_path::of(&request).into_owned();
     if request.extensions().get::<Decided>().is_some()
-        || !class_b_candidate(request.headers(), request.uri().path())
+        || !class_b_candidate(request.headers(), &path)
     {
         return Step::Proceed(request);
     }
@@ -76,7 +79,7 @@ pub async fn step(state: &FrontDoorState, request: Request<Body>) -> Step {
         &ClassBRequest {
             token: &token,
             method: request.method(),
-            path: request.uri().path(),
+            path: &path,
             websocket,
             peer: request
                 .extensions()
@@ -90,7 +93,7 @@ pub async fn step(state: &FrontDoorState, request: Request<Body>) -> Step {
         },
     )
     .await;
-    let session = match gate(request.method(), request.uri().path(), &decision) {
+    let session = match gate(request.method(), &path, &decision) {
         ClassBGate::Refuse(refusal) => return Step::Answer(refusal.into_response()),
         ClassBGate::StatusUnauthenticated => return Step::Answer(unauthenticated_status()),
         ClassBGate::PassThrough => return Step::Proceed(decided(request, None)),
@@ -109,13 +112,7 @@ pub async fn step(state: &FrontDoorState, request: Request<Body>) -> Step {
             Err(_) => return Step::Answer(body_refused().into_response()),
         }
     };
-    if let Err(refusal) = confine(
-        &session,
-        parts.uri.path(),
-        parts.uri.query(),
-        &parts.headers,
-        &bytes,
-    ) {
+    if let Err(refusal) = confine(&session, &path, parts.uri.query(), &parts.headers, &bytes) {
         return Step::Answer(refusal.into_response());
     }
     let confinement = Confinement {

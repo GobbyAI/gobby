@@ -90,7 +90,8 @@ pub struct RouteClaim {
 }
 
 impl RouteClaim {
-    /// Whether this row claims a request with the given method, raw path and upgrade flag.
+    /// Whether this row claims a request with the given method, path and upgrade flag. The
+    /// front door passes the path percent-decoded, as Python's router reads it.
     pub fn matches(&self, method: &Method, path: &str, upgrade: bool) -> bool {
         let method_matches = self.method.as_ref().is_none_or(|claimed| claimed == method);
         let path_matches = match self.path {

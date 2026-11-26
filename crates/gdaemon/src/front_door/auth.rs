@@ -135,7 +135,7 @@ impl AuthState {
         &self,
         request: &mut Request<B>,
     ) -> Result<(), Box<Response<Body>>> {
-        let candidate = class_b_candidate(request.headers(), request.uri().path());
+        let candidate = class_b_candidate(request.headers(), &super::request_path::of(request));
         let headers = request.headers_mut();
         strip_authenticated(headers);
         if candidate {

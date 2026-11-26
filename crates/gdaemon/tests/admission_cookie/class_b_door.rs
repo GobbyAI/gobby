@@ -966,7 +966,8 @@ async fn a_failing_class_b_candidate_on_a_proxied_path_is_refused_only_under_the
 /// Bearer resolution itself skips a class B candidate, so every caller of
 /// `AuthState::authenticate` gets Python's cookie-first order: only the identity and proof
 /// headers are stripped, and a malformed Authorization is left for the class B decision.
-/// A request that is not a candidate, including one under `/api/internal/`, is refused.
+/// A request that is not a candidate, including one under `/api/internal/` in any spelling
+/// Python decodes to it, is refused.
 #[tokio::test]
 async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_decision() {
     let auth = AuthState::new(
@@ -982,6 +983,7 @@ async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_d
     for (path, cookie) in [
         ("/api/class-b-table/item", CLASS_B_COOKIE),
         ("/api/internal/class-b", CLASS_B_COOKIE),
+        ("/api/%69nternal/class-b", CLASS_B_COOKIE),
         ("/api/class-b-table/item", "theme=dark"),
     ] {
         let mut pairs = vec![("authorization", MALFORMED), ("cookie", cookie)];
@@ -1018,6 +1020,12 @@ async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_d
             ),
             (
                 format!("/api/internal/class-b [{CLASS_B_COOKIE}]"),
+                "401".to_owned(),
+                Vec::new(),
+                malformed.clone(),
+            ),
+            (
+                format!("/api/%69nternal/class-b [{CLASS_B_COOKIE}]"),
                 "401".to_owned(),
                 Vec::new(),
                 malformed.clone(),

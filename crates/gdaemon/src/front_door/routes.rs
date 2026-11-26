@@ -36,7 +36,7 @@ use super::browser_testing::{self, Step};
 use super::compare::{Outcome, Record};
 use super::proxy::{self, ForwardError};
 use super::registry::surfaces;
-use super::{admission, claims, cors};
+use super::{admission, claims, cors, request_path};
 
 pub use gobby_core::route_family::RouteFamily;
 
@@ -146,7 +146,7 @@ impl RouteTable {
 
     /// Serve one non-upgrade request.
     pub async fn dispatch(&self, state: &FrontDoorState, request: Request) -> Response<Body> {
-        let entry = self.lookup(request.uri().path());
+        let entry = self.lookup(&request_path::of(&request));
         // A preflight the front door did not answer itself is Python's to answer, never
         // the native router's or the class B decision's. The door forwards those before
         // dispatch, and this keeps the rule for any other caller of `dispatch`.
@@ -168,8 +168,9 @@ impl RouteTable {
         };
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
-        // unchanged, since the proxy forwards no extension.
-        let mut request = request;
+        // unchanged, since the proxy forwards no extension. The family and its router see
+        // the decoded path; a forward from either sends the raw target.
+        let mut request = request_path::for_native(request);
         let refusal = admission::attach(state, &mut request).await;
         let (parts, body) = request.into_parts();
         let claimed = entry.family.claims(&parts);
@@ -241,6 +242,27 @@ impl RouteTable {
         }) || self.lookup(path).is_some_and(|entry| {
             entry.backend != RouteBackend::Proxy && entry.family.preflight_owned(method, path)
         })
+    }
+
+    /// Whether a native serving point would take this request: a claim row of any phase
+    /// that names a path, or a Native route-table entry. A path that does not decode
+    /// unambiguously is refused there rather than served on a guess.
+    pub fn native_path(
+        &self,
+        state: &FrontDoorState,
+        method: &Method,
+        path: &str,
+        upgrade: bool,
+    ) -> bool {
+        self.best_claim(|family, claim| {
+            !matches!(claim.path, PathMatch::Any)
+                && claim.matches(method, path, upgrade)
+                && family.claim_enabled(state)
+        })
+        .is_some()
+            || self
+                .lookup(path)
+                .is_some_and(|entry| entry.backend == RouteBackend::Native)
     }
 
     /// The most specific row that `accepts`, among Native entries. At equal specificity
@@ -345,7 +367,10 @@ async fn compare(
             return response;
         }
     };
-    let proxied_request = copy_request(&parts, body.clone());
+    let mut proxied_request = copy_request(&parts, body.clone());
+    if let Some(raw) = request_path::raw_target(&parts.extensions) {
+        *proxied_request.uri_mut() = raw.clone();
+    }
 
     if parts.method == Method::GET || parts.method == Method::HEAD {
         let mut native_request = copy_request(&parts, body);

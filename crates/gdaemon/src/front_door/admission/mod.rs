@@ -24,10 +24,11 @@ use gobby_core::admission::{Admission, Caller, Refusal};
 use super::FrontDoorState;
 use super::auth::ResolvedKey;
 use super::browser_testing::decided_confinement;
+use super::request_path;
 use browser::class_b_candidate;
 use cookie::{bearer_scheme, class_a_candidate, verify_cookie};
 
-/// Python's `_PROTECTED_PREFIXES`, matched with a raw `startswith`.
+/// Python's `_PROTECTED_PREFIXES`, matched with a `startswith` on the decoded path.
 const PROTECTED_PREFIXES: [&str; 3] = ["/api/", "/mcp", "/memory"];
 
 /// Python's `_PUBLIC_PATHS`, matched exactly.
@@ -68,13 +69,10 @@ fn is_public(path: &str) -> bool {
 /// refusal when the admission is `Rejected`, for the serving point to answer if the
 /// request is claimed.
 pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Option<Refusal> {
-    let admission = admission(
-        state,
-        request.uri().path(),
-        request.headers(),
-        request.extensions(),
-    )
-    .await;
+    let admission = {
+        let path = request_path::of(request);
+        admission(state, &path, request.headers(), request.extensions()).await
+    };
     let refusal = match &admission {
         Admission::Rejected(refusal) => Some(refusal.clone()),
         Admission::Admitted(_) | Admission::Unauthenticated => None,

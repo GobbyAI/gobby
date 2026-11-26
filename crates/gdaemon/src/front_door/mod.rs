@@ -12,6 +12,7 @@ pub mod health;
 pub mod proxy;
 pub mod registry;
 pub mod relay;
+pub mod request_path;
 pub mod routes;
 pub mod surfaces;
 #[cfg(unix)]
@@ -192,22 +193,30 @@ impl FrontDoor {
             Door::Backend { state, table } => (state, table),
             #[cfg(unix)]
             Door::Node { node, ws_listener } => {
-                if crate::nodes::internal_api::is_route(request.uri().path()) {
+                // The node's own arms read the decoded path; the relay keeps the raw one.
+                let decoded = request_path::DecodedPath::decode(request.uri().path());
+                let path = decoded.as_str();
+                let post = request.method() == axum::http::Method::POST;
+                let internal = crate::nodes::internal_api::is_route(path);
+                let hook = post && path == "/api/hooks/execute";
+                let challenge = post && path == "/api/runtime/handshake/challenge";
+                if !decoded.round_trips() && (internal || hook || challenge) {
+                    return request_path::refused();
+                }
+                if internal {
                     return crate::nodes::internal_api::not_found();
                 }
-                if request.method() == axum::http::Method::POST
-                    && request.uri().path() == "/api/hooks/execute"
-                {
+                if hook {
+                    // The ingress forwards to the hub's own hook route, so it sends the
+                    // decoded path.
                     return crate::nodes::hooks::ingress::execute(
                         node.clone(),
                         node.hook_ledger.clone(),
-                        request,
+                        request_path::for_native(request),
                     )
                     .await;
                 }
-                if request.method() == axum::http::Method::POST
-                    && request.uri().path() == "/api/runtime/handshake/challenge"
-                {
+                if challenge {
                     request = match challenge::answer(&node.bootstrap_path, request).await {
                         Ok(request) => request,
                         Err(response) => return *response,
@@ -224,22 +233,34 @@ impl FrontDoor {
             .extensions_mut()
             .insert(browser_testing::ObservedPeer(peer));
         let upgrade = ws::is_upgrade(request.headers());
+        let origin = request.headers().get(ORIGIN).cloned();
+        // Every match below reads the path as Python decodes it. One that does not decode
+        // unambiguously is refused where a native claim or route would take it.
+        let mut refused = false;
+        if request.uri().path().contains('%') {
+            let decoded = request_path::DecodedPath::decode(request.uri().path());
+            refused = !decoded.round_trips()
+                && table.native_path(backend_state, request.method(), decoded.as_str(), upgrade);
+            request.extensions_mut().insert(decoded);
+        }
         // A preflight is decided before the claim phases and authentication, as Python's
         // outermost CORS layer decides it. One a native family owns is answered here, also
         // before the refusal gate; any other is forwarded to Python unauthenticated.
         let preflight = cors::is_preflight(request.method(), request.headers());
-        if preflight
+        if !refused
+            && preflight
             && table.preflight_owned(
                 backend_state,
                 cors::requested_method(request.headers()).as_ref(),
-                request.uri().path(),
+                &request_path::of(&request),
                 upgrade,
             )
         {
             return backend_state.cors.preflight(request.headers());
         }
-        let origin = request.headers().get(ORIGIN).cloned();
-        let mut response = if preflight && !upgrade {
+        let mut response = if refused {
+            request_path::refused()
+        } else if preflight && !upgrade {
             claims::forward_preflight(backend_state, request).await
         } else {
             serve_backend(backend_state, table, peer, request).await

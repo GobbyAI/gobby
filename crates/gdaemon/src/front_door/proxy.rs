@@ -112,6 +112,7 @@ pub async fn try_forward(
     }
     let target = state.target;
     let (mut parts, body) = request.into_parts();
+    super::request_path::restore(&mut parts.uri, &mut parts.extensions);
     let removed = strip_hop_by_hop(&mut parts.headers);
     let body = strip_trailers(body, removed);
     let path_and_query = parts
