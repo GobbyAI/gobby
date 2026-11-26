@@ -9,8 +9,8 @@ holds, with the loop's own callees, catch sets and log lines:
   in the loop, but where its exception ends the loop's task for good, here it ends the attempt
   ``ok: false`` with the cache kept, and the next attempt fetches again a day later.
 - provider capability refresh (``CapabilityRefreshCoordinator.run``): one ``refresh_all``.
-- MCP OAuth keepalive (``oauth_keepalive_loop``): one pass over the current MCP manager, its
-  failure caught. In a worker the create-time keepalive task is not scheduled, so this step is
+- MCP OAuth keepalive (``oauth_keepalive_loop``): one pass over the runner's MCP manager
+  and its server registry, its failure caught. In a worker the create-time keepalive task is not scheduled, so this step is
   the only keepalive.
 - code-index maintenance (``code_index_maintenance_loop``): one pass with the attempt's
   code-index config, its failure caught; the missing-root observations carry across attempts.
@@ -197,7 +197,10 @@ def _capability_group(owner: object, config: Any) -> GroupDef | None:
 
 def _keepalive_group(owner: object) -> GroupDef:
     async def keepalive(context: StepContext) -> None:
-        # The runner's current manager, read each pass: a configuration rebuild replaces it.
+        # The manager the runner set at construction; a configuration rebuild builds a new
+        # manager but never reassigns this attribute. The pass reads only the manager's
+        # ``mcp_db_manager``, which is the runner's own and shared by every rebuilt manager,
+        # so this manager lists the same servers the current one would.
         try:
             await oauth_keepalive.refresh_due_oauth_servers(getattr(owner, "mcp_proxy", None))
         except Exception:

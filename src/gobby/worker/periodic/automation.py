@@ -13,7 +13,9 @@ native, still holds the lock for its own callee and cannot leave it held.
 A failing step records the loop's failed tick and re-raises, so the attempt runner reports it
 and skips the rest. A disabled loop runs neither step and records no tick, as ``_run_loop``
 skips ``run_once``. The 120 s tick timeout is the driver's iteration deadline for this group
-(``loop_list.json``); a step cancelled at that deadline records the loop's timeout tick.
+(``loop_list.json``); a step cancelled at that deadline records the loop's timeout tick. A
+step cancelled by a worker stop records nothing and logs no timeout, as the loop's ``stop``
+cancels its task without a tick.
 """
 
 from __future__ import annotations
@@ -79,7 +81,7 @@ class _Automation:
             try:
                 tick.stale_claims_released = await self._loop._run_claim_maintenance()
             except BaseException as exc:
-                self._record_failure(tick, exc)
+                self._record_failure(context, tick, exc)
                 raise
 
     async def pipeline_maintenance(self, context: StepContext) -> None:
@@ -90,12 +92,12 @@ class _Automation:
             try:
                 pipeline = await self._loop._run_pipeline_maintenance()
             except BaseException as exc:
-                self._record_failure(tick, exc)
+                self._record_failure(context, tick, exc)
                 raise
         self._record_success(tick, pipeline)
 
     def _record_success(self, tick: _Tick, pipeline: AutomationMaintenanceSummary) -> None:
-        """The loop's success branch (``system_automation.py:159-172``)."""
+        """The loop's success branch (``system_automation.py:159-170``)."""
         maintenance = AutomationMaintenanceSummary(
             stale_claims_released=tick.stale_claims_released,
             pipeline_stalled_handled=pipeline.pipeline_stalled_handled,
@@ -110,15 +112,17 @@ class _Automation:
         loop._last_success_at = loop._last_tick_at
         loop._last_error = None
 
-    def _record_failure(self, tick: _Tick, exc: BaseException) -> None:
-        """The loop's failure branch, or its timeout branch for a cancelled step.
+    def _record_failure(self, context: StepContext, tick: _Tick, exc: BaseException) -> None:
+        """The loop's failure branch, or its timeout branch for a step cut at the deadline.
 
-        Inside a step the iteration deadline and a worker stop are the same cancellation; a
-        stop ends the worker, so the timeout tick it records is never read.
+        A step cancelled while the runner is stopping records nothing and logs nothing, as the
+        loop's ``stop`` records no tick for the iteration it cancels.
         """
         if tick.recorded:
             return
         if isinstance(exc, asyncio.CancelledError):
+            if context.stopping():
+                return
             error = f"automation_tick_timeout:{AUTOMATION_TICK_TIMEOUT_SECONDS:g}s"
             logger.error(
                 "System automation tick timed out after %ss", AUTOMATION_TICK_TIMEOUT_SECONDS

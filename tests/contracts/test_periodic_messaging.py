@@ -13,8 +13,9 @@ The owner is a stand-in for the runner with the attribute names ``start_periodic
 Every directory the loops touch, the hook inbox and the communication attachment store, lives
 under the test's temporary home, and the bootstrap carries no API key, so no hook is replayed.
 
-Each group also has a dependency case: a file root it reads is absent, or the owner holds a
-database executor that every other case lacks. The hook inbox drain's API key gate has a case
+Each group also has a dependency case: a file root it reads is absent, or a pair of labelled
+cases in which the owner holds a database executor and holds none. The hook inbox drain's API
+key gate has a case
 with a key, in which the drain consumes only delivery receipts and posts no hook. When the comms
 cleanup's stores fail to build, only that group fails.
 """
@@ -88,6 +89,12 @@ ABSENT_ROOT_GROUPS = [
     g for g in GROUPS if CASES["groups"][g]["dependency"]["kind"] == "absent_root"
 ]
 EXECUTOR_GROUPS = [g for g in GROUPS if CASES["groups"][g]["dependency"]["kind"] == "db_executor"]
+EXECUTOR_LABELS = ["executor-absent", "executor-present"]
+EXECUTOR_CASES = [
+    pytest.param(g, labelled, id=f"{g}-{labelled['name']}")
+    for g in EXECUTOR_GROUPS
+    for labelled in CASES["groups"][g]["dependency"]["cases"]
+]
 
 Files = dict[str, str]
 
@@ -399,6 +406,10 @@ def test_cases_cover_every_messaging_group_of_the_loop_list(temp_db: HubDatabase
     for name, row in LISTED.items():
         case = CASES["groups"][name]
         assert case["dependency"]["kind"] in DEPENDENCY_KINDS, f"{name}: a dependency case"
+        if case["dependency"]["kind"] == "db_executor":
+            assert sorted(c["name"] for c in case["dependency"]["cases"]) == EXECUTOR_LABELS, (
+                f"{name}: an executor-present and an executor-absent case"
+            )
         assert case["failure_outcome"]["attempt"]["ok"] is False, f"{name}: failure outcome"
         assert row["gates"]["config"] == [], f"{name}: the loop reads no config gate"
         definition = built[name]
@@ -608,32 +619,42 @@ async def test_a_missing_file_root_gives_the_pass_nothing_to_change(
         _assert_next_delay(reply, case, "next_delay_ms", group)
 
 
-@pytest.mark.parametrize("group", EXECUTOR_GROUPS)
-async def test_a_database_executor_gets_the_calls_the_loop_hands_it(
-    group: str, temp_db: HubDatabase, messaging_run: RunDatabase, home: _Home
+@pytest.mark.parametrize(("group", "labelled"), EXECUTOR_CASES)
+async def test_the_group_hands_a_database_executor_what_the_loop_hands_it(
+    group: str,
+    labelled: dict[str, Any],
+    temp_db: HubDatabase,
+    messaging_run: RunDatabase,
+    home: _Home,
 ) -> None:
     case = CASES["groups"][group]
-    calls = case["dependency"]["executor_calls_per_pass"] * ITERATIONS
+    held: bool = labelled["executor"]
+    calls = case["dependency"]["executor_calls_per_pass"] * ITERATIONS if held else 0
+    where = f"{group} {labelled['name']}"
+
+    def owner_and_executor() -> tuple[SimpleNamespace, _Executor]:
+        """The owner, holding the counting executor only when the case gives it one."""
+        executor = _Executor()
+        return _owner(temp_db, executor=executor if held else None), executor
 
     _seed(temp_db, case, home)
-    recording_executor = _Executor()
-    recording_owner = _owner(temp_db, executor=recording_executor)
+    recording_owner, recording_executor = owner_and_executor()
     files_before = _files(home)
     recorded = await _record(messaging_run, group, recording_owner, case)
     recorded_files = files_delta(files_before, _files(home))
+    assert (recording_owner.db_executor is not None) is held, f"{where}: the owner's executor"
     assert _changed(recorded[0]) or not _no_files_change(recorded_files), (
-        f"{group}: with an executor the seed still gives the loop work to do"
+        f"{where}: the seed still gives the loop work to do"
     )
-    assert recording_executor.calls == calls, f"{group}: the loop's executor calls"
+    assert recording_executor.calls == calls, f"{where}: the loop's executor calls"
 
     _seed(temp_db, case, home)
-    replay_executor = _Executor()
-    replay_owner = _owner(temp_db, executor=replay_executor)
+    replay_owner, replay_executor = owner_and_executor()
     files_before = _files(home)
     observed = await _replay(messaging_run, group, replay_owner, case)
-    assert periodic_corpus.diff_iterations(recorded, observed) == [], f"{group}: table deltas"
-    assert files_delta(files_before, _files(home)) == recorded_files, f"{group}: files"
-    assert replay_executor.calls == calls, f"{group}: the group's executor calls"
+    assert periodic_corpus.diff_iterations(recorded, observed) == [], f"{where}: table deltas"
+    assert files_delta(files_before, _files(home)) == recorded_files, f"{where}: files"
+    assert replay_executor.calls == calls, f"{where}: the group's executor calls"
 
 
 async def test_the_hook_inbox_drain_consumes_receipts_only_with_an_api_key(

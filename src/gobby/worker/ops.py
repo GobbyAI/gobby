@@ -1,8 +1,7 @@
 """Allow-listed domain-invocation op table.
 
-The table starts empty. Each op the worker serves is one ``DomainOp(...)`` entry in
-``_REGISTRATIONS``, such as the recovery ops of ``gobby.worker.recovery`` and the
-periodic ops.
+``_REGISTRATIONS`` holds one ``DomainOp(...)`` entry per op the worker serves, such as the
+recovery ops of ``gobby.worker.recovery`` and the periodic ops.
 
 Caller ownership. A worker op binds no caller and no daemon-owned
 execution. ``require_machine_owned`` returns at once because no caller scope is bound

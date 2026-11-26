@@ -54,7 +54,7 @@ MODEL_METADATA = "model-metadata-refresh"
 CAPABILITY_REFRESH = "provider-capability-refresh"
 OAUTH_KEEPALIVE = "mcp-oauth-keepalive"
 CODE_INDEX = "code-index-maintenance"
-HUB_ONLY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH)
+HUB_ONLY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, CODE_INDEX)
 FAMILY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, OAUTH_KEEPALIVE, CODE_INDEX)
 
 GENERATION = 1
@@ -773,5 +773,30 @@ async def test_code_index_maintenance_runs_only_after_one_healthy_bm25_check(
     assert owner.code_index_bm25_verification["healthy"] is healthy
     assert [first_calls, list(context.calls)] == (expected if healthy else [[], []])
     assert ("code_index_bm25" in owner.degraded_services) is not healthy
+    assert [reply["ok"] for reply in (*first, *second)] == [True, True]
+    assert second[-1]["next_delay_ms"] == CODE_INDEX_INTERVAL_SECONDS * 1000
+
+
+@pytest.mark.parametrize("healthy", [True, False], ids=["record-healthy", "record-unhealthy"])
+async def test_an_existing_bm25_record_gates_maintenance_without_a_repair(
+    healthy: bool,
+) -> None:
+    expected = await original_code_index_calls(2)
+    context = CodeIndexContext()
+    record = {**HEALTHY_BM25_VERIFICATION, "healthy": healthy}
+    owner = owner_of(config=code_index_config(), code_indexer=context, bm25_verification=record)
+    repair = Bm25Repair(healthy=True)
+
+    with mock.patch.object(bm25_health, "repair_bm25_indexes", repair):
+        async with scheduled(owner) as plan:
+            first = await plan.run_attempt(CODE_INDEX, 1)
+            first_calls = list(context.calls)
+            context.calls.clear()
+            second = await plan.run_attempt(CODE_INDEX, 2)
+
+    assert repair.checks == []
+    assert owner.code_index_bm25_verification == record
+    assert [first_calls, list(context.calls)] == (expected if healthy else [[], []])
+    assert "code_index_bm25" not in owner.degraded_services
     assert [reply["ok"] for reply in (*first, *second)] == [True, True]
     assert second[-1]["next_delay_ms"] == CODE_INDEX_INTERVAL_SECONDS * 1000

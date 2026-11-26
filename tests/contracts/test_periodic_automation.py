@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +57,7 @@ STALLED_EXECUTION = SEED["pipeline_executions"][0]["id"]
 
 CLAIM_SWEEP = "sweep_stale_claims"
 CLAIM_FAILURE = "synthetic claim sweep failure"
+TIMEOUT_ERROR = f"automation_tick_timeout:{system_automation.AUTOMATION_TICK_TIMEOUT_SECONDS:g}s"
 GENERATION = 1
 TICK_BUDGET_MS = 120_000
 SHORT_BUDGET_MS = 200
@@ -388,6 +390,7 @@ async def test_tick_timeout_skips_the_rest_and_releases_the_tick_lock(
         timed_out = await plan.run_attempt(1, SHORT_BUDGET_MS)
         hung_calls = list(seams.calls)
         lock_held_after_timeout = seams.tick_lock_held()
+        status_after_timeout = loop.status_snapshot()
         seams.fault = None
         seams.release.set()
         seams.calls.clear()
@@ -399,8 +402,39 @@ async def test_tick_timeout_skips_the_rest_and_releases_the_tick_lock(
     assert timed_out[0]["ok"] is False
     assert timed_out[0]["skip_rest"] is True
     assert lock_held_after_timeout is False
+    assert status_after_timeout["tick_count"] == 1
+    assert status_after_timeout["last_error"] == TIMEOUT_ERROR
     assert [reply["ok"] for reply in after] == [True]
     assert seams.calls[0] == (CLAIM_SWEEP, True)
     assert row(db, "tasks", STALE_TASK)["claimed_by_session_id"] is None
     assert row(db, "pipeline_executions", STALLED_EXECUTION)["status"] == "failed"
     assert group["iteration_timeout_ms"] == system_automation.AUTOMATION_TICK_TIMEOUT_SECONDS * 1000
+
+
+async def test_a_worker_stop_records_no_tick_and_logs_no_timeout(
+    fresh_hub: Callable[[], Hub], caplog: pytest.LogCaptureFixture
+) -> None:
+    _, db = fresh_hub()
+    seams = Seams(fault="claim_sweep_hangs")
+    loop = build_loop(db, seams)
+
+    with caplog.at_level(logging.ERROR, logger=automation.__name__):
+        async with scheduled(loop) as plan:
+            started = await runtime.periodic_start(
+                group=GROUP,
+                attempt=f"{GENERATION}:{GROUP}:1",
+                segment=plan.segments[0],
+                deadline_ms=TICK_BUDGET_MS,
+            )
+            hung_calls = list(seams.calls)
+            async with asyncio.timeout(FINISH_BOUND_SECONDS):
+                await runtime.close_current()
+
+    status = loop.status_snapshot()
+    assert started["status"] == "started"
+    assert hung_calls == [(CLAIM_SWEEP, True)]
+    assert status["tick_count"] == 0
+    assert status["last_error"] is None
+    assert [r.getMessage() for r in caplog.records if r.name == automation.__name__] == []
+    assert not seams.tick_lock_held()
+    assert row(db, "tasks", STALE_TASK)["claimed_by_session_id"] is not None

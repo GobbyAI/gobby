@@ -38,11 +38,16 @@ MAX_DECIMAL_DIGITS = 20
 
 @dataclass(frozen=True, slots=True)
 class StepContext:
-    """What one step body sees: its group, its attempt and the attempt's config capture."""
+    """What one step body sees: its group, its attempt and the attempt's config capture.
+
+    ``stopping`` reads True once the runner is closing. A step that catches a cancellation
+    reads it to tell a worker stop, which records nothing, from the iteration deadline.
+    """
 
     group: str
     attempt: str
     capture: object
+    stopping: Callable[[], bool]
 
 
 StepBody = Callable[[StepContext], Awaitable[None]]
@@ -161,6 +166,7 @@ class AttemptRunner:
         self._groups = tuple(groups)
         self._clock = clock
         self._states: dict[str, _Group] | None = None
+        self._closing = False
 
     def schedule(self, bound_natives: Sequence[str]) -> Reply:
         """Each group's first run and segment plan for this generation."""
@@ -243,7 +249,12 @@ class AttemptRunner:
         return refused("stale_segment")
 
     async def close(self) -> None:
-        """Cancel every running segment task and wait for it to end."""
+        """Cancel every running segment task and wait for it to end.
+
+        The cancellation is a stop, not a timeout: a cancelled segment retains no result, and
+        its steps read ``stopping`` as True, as the loop's own stop records no tick.
+        """
+        self._closing = True
         if self._states is None:
             return
         tasks = [state.task for state in self._states.values() if state.task is not None]
@@ -296,7 +307,10 @@ class AttemptRunner:
                 return [_message(exc)], True
             state.captured = True
         context = StepContext(
-            group=definition.name, attempt=state.attempt or "", capture=state.capture
+            group=definition.name,
+            attempt=state.attempt or "",
+            capture=state.capture,
+            stopping=self._is_closing,
         )
         errors: list[str] = []
         for name in state.plan[segment].steps:
@@ -308,6 +322,9 @@ class AttemptRunner:
                 if step.skip_rest_on_error:
                     return errors, True
         return errors, False
+
+    def _is_closing(self) -> bool:
+        return self._closing
 
     def _finished(
         self,
