@@ -64,7 +64,8 @@ This contract is private to the daemon and its worker. It is not a public API.
 - A stream that ends before a whole prefix or body arrives is end of stream. The Python worker
   closes the channel. The Rust client reports a channel error.
 - The Rust client waits at most 60 seconds for a `handshake` reply and at most 300 seconds for an
-  `initialize` or `invoke` reply. A reply that misses its deadline is a channel error.
+  `initialize` or `invoke` reply. A reply that misses its deadline is a channel error. A
+  recovery invoke has no reply deadline (see Recovery ops).
 - Each call makes one exchange. A channel error, an end of stream, a framing error, a reply over
   its limit or a missed deadline is an unknown outcome for that call (see Unknown outcome). The
   client never resends.
@@ -291,11 +292,15 @@ and it fails only the call that hit it.
 - `invoke` takes the body `{"op": <str>, "params": {...}}`. `params` defaults to `{}` and must
   have exactly the keys the op declares; any other key set is `invalid_request`.
 - The op table `OPS` is built from one `DomainOp(...)` line per op. Names are unique. R0
-  registers no op.
+  registered no op. R3 registers the recovery ops of `gobby.worker.recovery` (see Recovery
+  ops below).
 - Resolution is lazy: the `"module:qualname"` path is resolved on first invoke, so importing
   `ops.py` loads no module an op names.
 - Each parameter has a decoder: `Str`, `Int`, `Bool`, `Optional`, `IsoDatetime`,
-  `Literal`, `JsonObject`, `Anything`, `DataclassFields`. A value the decoder refuses is
+  `Literal`, `JsonObject`, `Anything`, `DataclassFields`, `StrArray`. `StrArray` takes a JSON
+  array whose every item is a string and decodes it to `tuple[str, ...]`; any other value,
+  an array holding a non-string included, is refused. It is written by hand in a
+  registration's `params` (`spec_for` never derives it). A value the decoder refuses is
   `invalid_request`. An `Int` outside the wire range is refused. A dataclass whose
   constructor or `__post_init__` raises any `Exception` is `invalid_request` too.
 - Sync and async functions are both allowed. A sync op runs inline on the worker loop and
@@ -316,6 +321,78 @@ slashes on POSIX; a set or
   recursion limit. The facade probes the canonical writer before it answers.
 - A worker op binds no caller and no daemon-owned execution. The caller-ownership facts
   below apply to every op.
+- Op signatures. An op is a function whose parameters are keyword-only and named exactly as
+  its registration's `params` keys; an op with no params takes none. The facade calls
+  `function(**decoded)`. A positional-only parameter, or a declared key the function does not
+  take (so a `**params` function cannot serve a declared key), is a registration fault, and
+  the call is `op_failed`.
+- Owner context. The facade binds the worker's runner as the owner with
+  `owner_scope(owner)` (`src/gobby/worker/gate.py`) around both the op call and the await of
+  its value, so an `async` op body runs inside the scope. An op reads the runner with
+  `current_owner()`, which raises `RuntimeError("no worker owner")` outside a scope; that
+  raise is an ordinary op exception, so the call is `op_failed`.
+
+### Recovery ops
+
+The recovery ops live in `src/gobby/worker/recovery.py` and are registered under the
+`recovery.` prefix. The Rust recovery driver (`crates/gdaemon/src/lifecycle/recovery/`)
+invokes them in order after every phase of a Rust-mode spawn has reported `ready`. Each op
+reads the runner from the owner context and calls the Python step it stands for. The op module
+imports every domain module at call time, so importing it loads no other gobby module.
+
+The hook barrier and readiness ops:
+
+| Op | Params | Result |
+|---|---|---|
+| `recovery.hook_inbox_drain` | `{restart_horizon_ms: Int}` | the drain's `HookInboxBarrierResult`: `replayed`, `timed_out`, `unresolved_run_ids`, `unresolved_session_ids`, `residue_hook_count`, `live_hook_count`, `receipt_count`, plus the `_type` tag of a dataclass result |
+| `recovery.hook_barrier_classification` | the drain's seven fields: `{replayed: Int, timed_out: Bool, unresolved_run_ids: StrArray, unresolved_session_ids: StrArray, residue_hook_count: Int, live_hook_count: Int, receipt_count: Int}` | `{settled, session_recovery_safe, excluded_session_ids, queued_run_ids, queued_session_ids}` |
+| `recovery.restart_recovery_ready` | `{failed_steps: StrArray}` | bool |
+
+- Drain. The op runs `runner_hook_replay.drain_restart_hook_inbox(runner,
+  restart_horizon_ms=...)`. The driver sends the restart horizon: the HTTP bind instant on a
+  whole start, and on a respawn the instant at which that spawn's phases finished. The driver
+  drops `_type` from the reply and requires the seven fields. With no HTTP app the result is
+  zero counts, `timed_out` false and empty id lists.
+- Classification. The driver sends the drain's seven fields unchanged, and sends the
+  classification only when the drain returned them. The op rebuilds the
+  `HookInboxBarrierResult` and runs `runner_hook_replay.classify_hook_replay_barrier` on it
+  unchanged. The reply always has all five keys; a reply that lacks a queued key is malformed.
+  Every id list is sorted.
+  - `settled`, `session_recovery_safe` and `excluded_session_ids` are the classification's
+    outcome.
+  - `queued_run_ids` and `queued_session_ids` are the queued set: the runs the classification
+    left active and unfenced, and the child session of each. The worker derives it by a
+    read-only re-read of the candidates the classification read: each unresolved run id, plus
+    the `agent_run_id` of each unresolved session it finds. A candidate that is missing,
+    terminal (`TERMINAL_AGENT_RUN_STATUSES`) or reconciliation-pending (fenced) is left out;
+    every other loaded run joins `queued_run_ids`, and its `child_session_id`, when it is a
+    non-empty string, joins `queued_session_ids`. Both lists are empty, with no re-read, when
+    the outcome is settled or is not session-recovery-safe. The re-read writes nothing; a read
+    that raises fails the op, and the fences the classification wrote are kept.
+  - A returned reply with `session_recovery_safe: false` fails the classification slot. The
+    barrier is complete only when the classification returned and `session_recovery_safe` is
+    true. A queued run does not make it incomplete, and `settled` is not read for it. A failed
+    drain or classification leaves the fail-closed outcome: unsettled, unsafe, nothing excluded
+    and nothing queued.
+- Readiness. `failed_steps` names the slots of this attempt that failed, in order, each by its
+  slot name. With an empty list the op sets `restart_recovery_ready` on the HTTP services
+  container, unless no container exists or shutdown is in progress, and logs `Restart
+  recovery complete`. It returns `true` only when this call set the flag. With a failed step
+  it leaves the flag unset, logs `Restart recovery failed; lifecycle admission remains closed
+  (failed steps: <names>)` at error level and returns `false`. The driver marks the
+  startup-progress row ready only when the reply is `true` and no slot of the attempt failed.
+  A reply that is not a JSON boolean is malformed.
+- Failed calls. An `op_failed` reply, or another error reply from the invoke set, fails that
+  slot, and the order goes on. A lost reply, a protocol violation (an undecodable reply
+  included), an oversized request or a missing credential ends the worker's start, and the
+  supervisor replaces the worker. An incomplete barrier also replaces the worker, once every
+  slot and the readiness op have run.
+- No deadline. A recovery invoke (`perform_recovery_invoke`,
+  `crates/gdaemon/src/lifecycle/worker_handshake.rs`) is awaited with no reply deadline,
+  because a recovery step may run longer than any command deadline. The 300-second deadline
+  of Transport and framing applies to every other `invoke`. The wait ends when the reply
+  arrives, when the channel is lost (an unknown outcome, so the worker is replaced), on
+  shutdown or on lease loss. Each reply stays under the 16 MiB invoke reply limit.
 
 ## Caller-ownership facts
 

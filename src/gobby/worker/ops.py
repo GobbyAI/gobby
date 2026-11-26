@@ -74,6 +74,25 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"failed_steps": StrArray()},
     ),
     DomainOp(
+        name="recovery.restart_session_reconciliation",
+        func="gobby.worker.recovery:restart_session_reconciliation",
+        params={
+            "restart_horizon_ms": Int(),
+            "excluded_session_ids": StrArray(),
+            "recovery_safe": Bool(),
+        },
+    ),
+    DomainOp(
+        name="recovery.dead_handoff_resume",
+        func="gobby.worker.recovery:dead_handoff_resume",
+        params={"barrier_complete": Bool(), "held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.wake_replay_open",
+        func="gobby.worker.recovery:wake_replay_open",
+        params={"held_session_ids": StrArray()},
+    ),
+    DomainOp(
         name="periodic.schedule",
         func="gobby.worker.periodic.runtime:periodic_schedule",
         params={"generation": Int(), "bound_natives": StrArray()},

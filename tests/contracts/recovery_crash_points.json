@@ -1,0 +1,494 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "barrier-empty-kill-before-drain",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "hook_inbox_drain"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "envelopes": []
+      },
+      "tables": [],
+      "expected": {
+        "tables": {},
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-empty-kill-before-ready",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "recovery_ready"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "envelopes": []
+      },
+      "tables": [],
+      "expected": {
+        "tables": {},
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-timed-out-active-run-fenced",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "none",
+        "step": null
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "active",
+            "status": "running",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "active",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs"
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "active",
+              "present": true,
+              "status": "running",
+              "terminal_reason": null,
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": false,
+              "reconciliation_pending": true
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [
+            "marker"
+          ],
+          "processed": {
+            "marker": "processing"
+          },
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-timed-out-kill-before-classification",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "hook_barrier_classification"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "active",
+            "status": "running",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "active",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs"
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "active",
+              "present": true,
+              "status": "running",
+              "terminal_reason": null,
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": false,
+              "reconciliation_pending": true
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [
+            "marker"
+          ],
+          "processed": {
+            "marker": "processing"
+          },
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-timed-out-kill-before-ready",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "recovery_ready"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "active",
+            "status": "running",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "active",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs"
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "active",
+              "present": true,
+              "status": "running",
+              "terminal_reason": null,
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": false,
+              "reconciliation_pending": true
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [
+            "marker"
+          ],
+          "processed": {
+            "marker": "processing"
+          },
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-timed-out-terminal-run-settled",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "none",
+        "step": null
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "finished",
+            "status": "success",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "finished",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs"
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "finished",
+              "present": true,
+              "status": "success",
+              "terminal_reason": null,
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": false,
+              "reconciliation_pending": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [
+            "marker"
+          ],
+          "processed": {
+            "marker": "processing"
+          },
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-residue-replayed",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "hook_route"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "hook_inbox_drain"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "envelopes": [
+          {
+            "label": "residue",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": null,
+            "marker": null
+          }
+        ]
+      },
+      "tables": [],
+      "expected": {
+        "tables": {},
+        "inbox": {
+          "pending": [],
+          "processed": {
+            "residue": "processed"
+          },
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-live-envelope-left-to-periodic-drain",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "hook_route",
+        "periodic"
+      ],
+      "point": {
+        "kind": "none",
+        "step": null
+      },
+      "settle_seconds": 7,
+      "seed": {
+        "runs": [],
+        "envelopes": [
+          {
+            "label": "live",
+            "kind": "live",
+            "offset_ms": 86400000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": null,
+            "marker": null
+          }
+        ]
+      },
+      "tables": [],
+      "expected": {
+        "tables": {},
+        "inbox": {
+          "pending": [],
+          "processed": {
+            "live": "processed"
+          },
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-drain-raises-later-slots-run",
+      "cp": 1,
+      "legs": [
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "raise",
+        "step": "hook_inbox_drain"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "stale-pending",
+            "status": "pending",
+            "age_minutes": 120,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "envelopes": []
+      },
+      "tables": [
+        "agent_runs"
+      ],
+      "expect": {
+        "row_pending": true,
+        "replaced": true,
+        "unchanged": [
+          "agent_runs"
+        ]
+      }
+    },
+    {
+      "name": "barrier-classification-raises-later-slots-run",
+      "cp": 1,
+      "legs": [
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "raise",
+        "step": "hook_barrier_classification"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "stale-pending",
+            "status": "pending",
+            "age_minutes": 120,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "envelopes": []
+      },
+      "tables": [
+        "agent_runs"
+      ],
+      "expect": {
+        "row_pending": true,
+        "replaced": true,
+        "unchanged": [
+          "agent_runs"
+        ]
+      }
+    }
+  ]
+}
