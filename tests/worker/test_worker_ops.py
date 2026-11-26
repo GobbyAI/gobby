@@ -267,6 +267,8 @@ def test_op_table_at_this_head() -> None:
         # The communications slot of the recovery order and its inbound open.
         "services.communications_start",
         "services.communications_inbound_open",
+        # The lifecycle op that sends DAEMON BACK.
+        "restart_notice",
     }
 
 
