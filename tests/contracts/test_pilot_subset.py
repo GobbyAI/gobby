@@ -440,6 +440,113 @@ def test_discovery_scan_blanks_only_the_product_tool_text() -> None:
     assert _scan(case) == [], "the product's own tool description was scanned"
 
 
+KEPT_NAME = "pilot-synthetic-kept-seat"
+REST_DISCOVERY_ROUTES = {
+    ("GET", "/api/mcp/tools"),
+    ("GET", "/api/mcp/pilot-server/tools"),
+    ("POST", "/api/mcp/tools/schema"),
+}
+REST_OTHER_ROUTES = {
+    ("POST", "/api/mcp/tools/call"),
+    ("POST", "/api/mcp/pilot-server/tools/pilot_tool"),
+    ("POST", "/api/mcp/pilot-server/tools/schema"),
+    ("GET", "/api/mcp/servers"),
+    ("POST", "/api/mcp/tools"),
+    ("GET", "/api/mcp/tools/schema"),
+}
+
+
+def _rest_case(method: str, path: str, request_body: Any, response_body: Any) -> dict[str, Any]:
+    return {
+        "schema_version": 3,
+        "name": "pilot_rest_discovery",
+        "kind": "http",
+        "request": {
+            "method": method,
+            "path": path,
+            "query": {},
+            "headers": {},
+            "body": request_body,
+        },
+        "response": {"status": 200, "headers": {}, "body": response_body},
+    }
+
+
+def _scan_names(case: Mapping[str, Any]) -> list[str]:
+    text = pilot_family.name_scan_text(case)
+    return rules_corpus.find_bundled_name_mentions_in_texts(
+        [("case", text)], [SYNTHETIC_NAME, KEPT_NAME]
+    )
+
+
+def _listing_body() -> dict[str, Any]:
+    tool = {
+        "name": f"x {KEPT_NAME}",
+        "brief": f"see {SYNTHETIC_NAME}",
+        "description": f"see {SYNTHETIC_NAME}",
+        "inputSchema": {"properties": {SYNTHETIC_NAME: {"type": "string"}}},
+    }
+    return {"success": True, "tools": [tool]}
+
+
+def test_discovery_routes_are_the_rest_listing_and_schema_routes() -> None:
+    covered = {
+        (method, path)
+        for method, path in REST_DISCOVERY_ROUTES | REST_OTHER_ROUTES
+        if pilot_family.is_discovery_case(_rest_case(method, path, None, {}))
+    }
+    assert covered == REST_DISCOVERY_ROUTES, (
+        f"discovery routes {sorted(covered)} differ from {sorted(REST_DISCOVERY_ROUTES)}"
+    )
+
+
+def test_rest_listing_scan_blanks_only_the_product_tool_text() -> None:
+    case = _rest_case("GET", "/api/mcp/pilot-server/tools", None, _listing_body())
+    assert _scan_names(case) == [f"case names {KEPT_NAME!r}"], (
+        "a REST listing scan did not blank exactly the tool brief, description and inputSchema"
+    )
+
+
+def test_rest_schema_scan_keeps_the_request_and_blanks_the_tool_text() -> None:
+    request = {"server_name": "pilot-server", "tool_name": KEPT_NAME}
+    answer = {
+        "success": True,
+        "name": "pilot_tool",
+        "description": f"see {SYNTHETIC_NAME}",
+        "inputSchema": {"properties": {"note": {"description": f"see {SYNTHETIC_NAME}"}}},
+    }
+    case = _rest_case("POST", "/api/mcp/tools/schema", request, answer)
+    assert _scan_names(case) == [f"case names {KEPT_NAME!r}"], (
+        "a REST schema scan did not keep the request and blank the tool text"
+    )
+
+
+def test_rest_tool_text_is_blanked_on_the_listing_route_only() -> None:
+    listing = _rest_case("GET", "/api/mcp/tools", None, {"success": True, "note": "plain"})
+    listing["response"]["body"]["tools"] = {"pilot-server": _listing_body()["tools"]}
+    called = _rest_case("POST", "/api/mcp/tools/call", {"server_name": "pilot-server"}, {})
+    called["response"]["body"] = listing["response"]["body"]
+    found = {"listing": _scan_names(listing), "call": _scan_names(called)}
+    assert found == {
+        "listing": [f"case names {KEPT_NAME!r}"],
+        "call": [f"case names {SYNTHETIC_NAME!r}", f"case names {KEPT_NAME!r}"],
+    }, f"the tool text exemption reached past the discovery routes: {found}"
+
+
+def test_rest_listing_case_file_passes_the_corpus_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = _listing_body()
+    body["tools"][0]["name"] = "pilot_tool"
+    case = _rest_case(
+        "GET", "/api/mcp/tools", None, {"success": True, "tools": {"s": body["tools"]}}
+    )
+    case["name"] = "pilot_rest_listing"
+    assert _corpus_scan(tmp_path, monkeypatch, case) == [], (
+        "a REST listing case file was refused for the product's own tool text"
+    )
+
+
 CONTROL_CHARACTERS = pytest.mark.parametrize(
     "control", ["\n", "\t", "\r"], ids=["newline", "tab", "carriage_return"]
 )
