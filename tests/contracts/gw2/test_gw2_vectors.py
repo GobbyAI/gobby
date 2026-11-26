@@ -1,7 +1,8 @@
 """Golden vectors for gcore's ports, regenerated from the Python functions they port.
 
 `crates/gcore/tests/tool_error_text_vectors.rs` replays `error_text.json` natively,
-`crates/gcore/tests/tool_results_offload.rs` replays `offload.json`, and
+`crates/gcore/tests/tool_results_offload.rs` replays `offload.json`,
+`crates/gcore/tests/tool_results_config.rs` replays `config_coercion.json`, and
 `crates/gcore/tests/tool_results_store.rs` replays `tool_results_rows.json`. After a
 deliberate change to the Python side, rewrite the fixtures with
 `DATABASE_URL=<the isolated test hub> uv run python -m tests.contracts.gw2.test_gw2_vectors`
@@ -23,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from mcp.types import CallToolResult, ImageContent, TextContent
+from pydantic import ValidationError
 
 from gobby.config.features import ToolResultOffloadConfig
 from gobby.hooks import tool_error_tracker as tracker
@@ -316,6 +318,21 @@ def _text_result(*texts: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text) for text in texts])
 
 
+def _dump_shaped_mapping(text: str) -> dict[str, object]:
+    """A plain mapping with a `CallToolResult` dump's keys and an image item.
+
+    Python decides with `isinstance`, so this mapping is a plain result: its image item does
+    not keep it inline, and it serializes whole as JSON.
+    """
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text=text),
+            ImageContent(type="image", data="AAAA", mimeType="image/png"),
+        ]
+    )
+    return result.model_dump(mode="json", by_alias=True)
+
+
 def _padded(**fields: object) -> dict[str, object]:
     return {**fields, "padding": "p" * OVER}
 
@@ -436,6 +453,11 @@ def _decision_cases() -> list[OffloadCase]:
             ),
         ),
         OffloadCase("non_text", "text_only_control_stores", _text_result("i" * OVER)),
+        OffloadCase(
+            "non_text",
+            "plain_mapping_shaped_like_a_dump_stores",
+            _dump_shaped_mapping("i" * OVER),
+        ),
         OffloadCase(
             "handoff",
             "handoff_at_cap_stays_inline",
@@ -589,6 +611,11 @@ def _input_json(result: object) -> str:
     return json.dumps(result, ensure_ascii=True)
 
 
+def _input_form(result: object) -> Literal["call_tool_result", "plain"]:
+    """The `ResultForm` the native caller states: Python's `isinstance` answer."""
+    return "call_tool_result" if isinstance(result, CallToolResult) else "plain"
+
+
 def _python_input(result: object) -> object:
     # A plain value goes through the same JSON text the native replay parses.
     if isinstance(result, CallToolResult):
@@ -653,6 +680,7 @@ def _offload_record(case: OffloadCase) -> dict[str, object]:
         "server": case.server,
         "tool": case.tool,
         "input_json": _input_json(case.result),
+        "form": _input_form(case.result),
         "failed": classify_raw_tool_result(python_input).status is ToolOutcomeStatus.FAILED,
     }
     actual = _run_offloader(case, python_input)
@@ -703,6 +731,7 @@ SERIALIZE_INPUTS: tuple[tuple[str, object], ...] = (
     ("float", 1.5),
     ("boolean", True),
     ("null", None),
+    ("plain_mapping_shaped_like_a_dump", _dump_shaped_mapping("not a text item")),
 )
 
 
@@ -711,6 +740,7 @@ def _serialize_record(name: str, result: object) -> dict[str, object]:
     return {
         "name": name,
         "input_json": _input_json(result),
+        "form": _input_form(result),
         "text": serialized.text,
         "content_kind": serialized.content_kind,
     }
@@ -799,6 +829,223 @@ def test_offload_envelopes_cover_every_builder_path() -> None:
     assert by_name["save_raises"]["retrieval_available"] is False
     assert ELLIPSIS in by_name["more_than_twenty_keys"]["structure"]["keys"]
     assert 0 < len(by_name["structure_truncated"]["structure"]["keys"]) < 20
+
+
+def test_a_plain_mapping_shaped_like_a_dump_is_a_plain_result() -> None:
+    fixture = _committed_offload()
+    serialized = {case["name"]: case for case in fixture["serialize"]}
+    shaped = serialized["plain_mapping_shaped_like_a_dump"]
+    assert shaped["form"] == "plain"
+    assert shaped["content_kind"] == "json"
+    assert json.loads(shaped["text"]) == json.loads(shaped["input_json"])
+    decided = {case["name"]: case for case in fixture["cases"]}
+    stored = decided["plain_mapping_shaped_like_a_dump_stores"]
+    assert (stored["form"], stored["decision"]) == ("plain", "store")
+    assert decided["image_content_stays_inline"]["form"] == "call_tool_result"
+
+
+# Config coercion vectors: Python reads a stored row with `json.loads` and validates the
+# decoded value with `DaemonConfig.model_validate`, pydantic's lax Python mode, so a string,
+# a float or a boolean may stand in for an integer or a boolean. Each vector is one stored
+# `tool_result_offload.*` row with every other key at its default.
+
+CONFIG_FIXTURE = FIXTURE_DIR / "config_coercion.json"
+# Leading zeros do not count toward pydantic's 4,300-digit string limit.
+LONG_ZEROS = "0" * 5_000
+ARABIC_INDIC_1000 = "\u0661\u0660\u0660\u0660"
+FULLWIDTH_1000 = "\uff11\uff10\uff10\uff10"
+INFO_SEPARATOR = "\x1c"
+MONGOLIAN_VOWEL_SEPARATOR = "\u180e"
+BYTE_ORDER_MARK = "\ufeff"
+
+_INT_TEXTS = (
+    "1000",
+    " 1000 ",
+    NBSP + "1000" + IDEOGRAPHIC_SPACE,
+    "\t1000\n",
+    "\x0b1000",
+    NEL + "1000" + LINE_SEPARATOR,
+    "1000.0\t",
+    INFO_SEPARATOR + "1000",
+    INFO_SEPARATOR + "1000.0",
+    "1000.0" + INFO_SEPARATOR,
+    ZERO_WIDTH_SPACE + "1000",
+    MONGOLIAN_VOWEL_SEPARATOR + "1000",
+    BYTE_ORDER_MARK + "1000",
+    "1_000",
+    "1_0_0_0",
+    "01_000",
+    "0_1000",
+    "_1000",
+    "1000_",
+    "1__000",
+    "-_1",
+    "+_1",
+    "1_000.0",
+    "1000.",
+    "1_000.",
+    "1000.00",
+    "1000.0_0",
+    "1._0",
+    "1000.0.0",
+    "1000 .0",
+    "1000.5",
+    ".0",
+    "0.0",
+    "00.00",
+    "-0",
+    "-0.0",
+    "+0",
+    "+1000",
+    "-1",
+    "+-1",
+    "--1",
+    "+ 1",
+    "- 1",
+    "0001000",
+    "1e3",
+    "0x10",
+    "1 000",
+    "",
+    " ",
+    ARABIC_INDIC_1000,
+    FULLWIDTH_1000,
+    "\u0661_\u0660",
+    "\xb2",
+    LONG_ZEROS + "1000",
+    "1" + "0" * 4_300,
+    "9223372036854775807",
+    "-9223372036854775808",
+    "99999999999999999999999",
+)
+_BOOL_TEXTS = (
+    "true",
+    "TRUE",
+    "True",
+    "tRuE",
+    "on",
+    "On",
+    "OFF",
+    "yes",
+    "YES",
+    "no",
+    "y",
+    "Y",
+    "n",
+    "t",
+    "f",
+    "F",
+    "1",
+    "0",
+    "2",
+    "1.0",
+    "",
+    " true",
+    "true ",
+    "\uff54rue",
+    "enabled",
+)
+
+CONFIG_INPUTS: tuple[tuple[str, object], ...] = (
+    *(("preview_chars", text) for text in _INT_TEXTS),
+    ("preview_chars", 1000),
+    ("preview_chars", 1000.0),
+    ("preview_chars", 1000.5),
+    ("preview_chars", -0.0),
+    ("preview_chars", True),
+    ("preview_chars", False),
+    ("preview_chars", None),
+    ("preview_chars", []),
+    ("preview_chars", {}),
+    ("preview_chars", 1e20),
+    ("threshold_chars", "20_000"),
+    ("threshold_chars", 20000.0),
+    ("threshold_chars", True),
+    ("max_envelope_chars", "8000.000"),
+    ("chunk_chars", "200"),
+    ("chunk_chars", 199.0),
+    ("max_stored_chars", "2e6"),
+    ("max_stored_chars", 2e6),
+    ("intent_match_limit", False),
+    ("intent_match_limit", "50"),
+    ("intent_match_limit", "51"),
+    ("retention_days", True),
+    ("retention_days", False),
+    ("retention_days", "7"),
+    ("retention_days", 7.0),
+    *(("enabled", text) for text in _BOOL_TEXTS),
+    ("enabled", True),
+    ("enabled", False),
+    ("enabled", 1),
+    ("enabled", 0),
+    ("enabled", 2),
+    ("enabled", -1),
+    ("enabled", 1.0),
+    ("enabled", 0.0),
+    ("enabled", -0.0),
+    ("enabled", 1.5),
+    ("enabled", None),
+    ("enabled", []),
+    ("enabled", {}),
+    ("exempt_tools", ["synthetic-server/*"]),
+    ("exempt_tools", []),
+    ("exempt_tools", ["a", "b"]),
+    ("exempt_tools", [1]),
+    ("exempt_tools", [True]),
+    ("exempt_tools", [None]),
+    ("exempt_tools", [["a"]]),
+    ("exempt_tools", "a"),
+    ("exempt_tools", None),
+    ("exempt_tools", {"a": 1}),
+)
+
+
+def _config_record(field: str, value: object) -> dict[str, object]:
+    stored = json.dumps(value, ensure_ascii=True)
+    record: dict[str, object] = {"key": f"tool_result_offload.{field}", "stored": stored}
+    try:
+        config = ToolResultOffloadConfig.model_validate({field: json.loads(stored)})
+    except ValidationError:
+        record["accepted"] = False
+        record["value"] = None
+        return record
+    record["accepted"] = True
+    record["value"] = getattr(config, field)
+    return record
+
+
+def build_config_vectors() -> dict[str, object]:
+    """Validate every stored row the way Python's config read does."""
+    return {
+        "generator": GENERATOR,
+        "cases": [_config_record(field, value) for field, value in CONFIG_INPUTS],
+    }
+
+
+def _committed_config() -> dict[str, Any]:
+    loaded = json.loads(CONFIG_FIXTURE.read_text(encoding="utf-8"))
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+def test_config_fixture_equals_python_regeneration() -> None:
+    assert _committed_config() == build_config_vectors()
+
+
+def test_config_fixture_text_is_the_canonical_rendering() -> None:
+    assert CONFIG_FIXTURE.read_text(encoding="utf-8") == _render_fixture(build_config_vectors())
+
+
+def test_python_config_read_is_lax() -> None:
+    outcomes = {
+        (case["key"], case["stored"]): (case["accepted"], case["value"])
+        for case in _committed_config()["cases"]
+    }
+    assert outcomes[("tool_result_offload.preview_chars", '"1_000"')] == (True, 1000)
+    assert outcomes[("tool_result_offload.preview_chars", "true")] == (True, 1)
+    assert outcomes[("tool_result_offload.enabled", '"OFF"')] == (True, False)
+    assert outcomes[("tool_result_offload.preview_chars", "1000.5")] == (False, None)
+    assert outcomes[("tool_result_offload.exempt_tools", "[1]")] == (False, None)
 
 
 # Store vectors: each save runs through Python's real `ToolResultStore.save` on the test hub,
@@ -1077,6 +1324,7 @@ def main() -> None:
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
     ERROR_TEXT_FIXTURE.write_text(_render_fixture(build_error_text_vectors()), encoding="utf-8")
     OFFLOAD_FIXTURE.write_text(_render_fixture(build_offload_vectors()), encoding="utf-8")
+    CONFIG_FIXTURE.write_text(_render_fixture(build_config_vectors()), encoding="utf-8")
     _write_store_fixture()
 
 

@@ -2,9 +2,12 @@
 //! (`gobby.config.features`).
 //!
 //! An absent key takes its default from the embedded runtime configuration contract. A
-//! present key is held to Python's `Field(ge, le)` bounds, and the resolved values to the
-//! three cross-field checks of `validate_size_relationships`. A refusal is an
-//! `OffloadConfigError`; the caller then keeps the result inline.
+//! present key is coerced as pydantic's lax mode coerces it ([`lax`]), then held to Python's
+//! `Field(ge, le)` bounds, and the resolved values to the three cross-field checks of
+//! `validate_size_relationships`. A refusal is an `OffloadConfigError`; the caller then keeps
+//! the result inline.
+
+mod lax;
 
 use std::collections::BTreeMap;
 
@@ -106,9 +109,10 @@ struct RawValues {
 /// Every one of the nine keys is read exactly once and decoded as JSON (an undecodable
 /// stored value is refused first), then the field types and bounds are checked in
 /// declaration order (Python validates fields before its model validator), then the three
-/// cross-field relationships in Python's order. Types are strict JSON: an integer field takes
-/// a JSON integer, `enabled` a JSON boolean, `exempt_tools` an array of strings. A refusal is
-/// logged at warn level.
+/// cross-field relationships in Python's order. Types follow pydantic's lax Python mode: an
+/// integer field also takes a boolean, a whole float or an integer string, and `enabled` the
+/// numbers 0 and 1 or one of pydantic's words; `exempt_tools` takes only an array of strings,
+/// as in Python. A refusal is logged at warn level.
 pub fn resolve(source: &mut impl ConfigSource) -> Result<OffloadConfig, OffloadConfigError> {
     let resolved = read_raw(source).and_then(|raw| validate(&raw));
     if let Err(error) = &resolved {
@@ -220,17 +224,17 @@ fn invalid(field: &str, value: &Value) -> OffloadConfigError {
 }
 
 fn boolean(field: &str, value: &Value) -> Result<bool, OffloadConfigError> {
-    value.as_bool().ok_or_else(|| invalid(field, value))
+    lax::boolean(value).ok_or_else(|| invalid(field, value))
 }
 
-/// A JSON integer held to `min..=max` (both non-negative), converted to the field's type.
+/// A lax integer held to `min..=max` (both non-negative), converted to the field's type.
 fn bounded<T: TryFrom<i64>>(
     field: &str,
     value: &Value,
     min: i64,
     max: i64,
 ) -> Result<T, OffloadConfigError> {
-    let number = value.as_i64().ok_or_else(|| invalid(field, value))?;
+    let number = lax::int(value).ok_or_else(|| invalid(field, value))?;
     if !(min..=max).contains(&number) {
         return Err(OffloadConfigError::OutOfBounds {
             key: format!("{KEY_PREFIX}{field}"),

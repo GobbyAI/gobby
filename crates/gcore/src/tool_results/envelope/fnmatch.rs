@@ -1,6 +1,12 @@
-//! Python's `fnmatch.fnmatch` on POSIX, for the offload exemption patterns: case-sensitive,
-//! `*` and `?` cross `/` and newlines, and sets follow `fnmatch._translate`'s rules (a
-//! leading `!` negates, an unclosed `[` is literal, empty ranges are removed).
+//! Python's `fnmatch.fnmatch`, for the offload exemption patterns: `*` and `?` cross `/` and
+//! newlines, and sets follow `fnmatch._translate`'s rules (a leading `!` negates, an unclosed
+//! `[` is literal, empty ranges are removed).
+//!
+//! `fnmatch.fnmatch` first passes the name and the pattern through `os.path.normcase`. On
+//! POSIX that is the identity, so matching is case-sensitive. On Windows it turns `/` into
+//! `\` and lowercases, so matching is case-insensitive there.
+
+use std::borrow::Cow;
 
 /// One element of a compiled pattern.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,10 +33,25 @@ enum SetChar {
     RangeHyphen,
 }
 
-/// Whether `name` matches `pattern` as `fnmatch.fnmatch(name, pattern)` answers on POSIX.
+/// Whether `name` matches `pattern` as `fnmatch.fnmatch(name, pattern)` answers on this
+/// platform.
 pub(super) fn fnmatch(name: &str, pattern: &str) -> bool {
-    let globs = compile(pattern);
-    let text: Vec<char> = name.chars().collect();
+    fnmatch_on(name, pattern, cfg!(windows))
+}
+
+/// `os.path.normcase`: `ntpath.normcase` when `windows`, else `posixpath.normcase`.
+fn normcase(text: &str, windows: bool) -> Cow<'_, str> {
+    if windows {
+        Cow::Owned(text.replace('/', "\\").to_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// `fnmatch.fnmatch` with `os.path.normcase` for Windows (`windows`) or POSIX.
+fn fnmatch_on(name: &str, pattern: &str, windows: bool) -> bool {
+    let globs = compile(&normcase(pattern, windows));
+    let text: Vec<char> = normcase(name, windows).chars().collect();
     let (mut ti, mut gi) = (0, 0);
     let mut resume: Option<(usize, usize)> = None;
     while ti < text.len() {
@@ -194,4 +215,55 @@ fn set_ranges(stuff: &[SetChar]) -> Vec<(char, char)> {
         }
     }
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fnmatch, fnmatch_on};
+
+    #[test]
+    fn posix_matching_is_case_sensitive() {
+        assert!(fnmatch_on(
+            "synthetic-server/get_item",
+            "synthetic-server/get_*",
+            false
+        ));
+        assert!(!fnmatch_on(
+            "Synthetic-Server/Get_Item",
+            "synthetic-server/get_*",
+            false
+        ));
+        assert!(!fnmatch_on(
+            "synthetic-server/get_item",
+            "SYNTHETIC-SERVER/*",
+            false
+        ));
+    }
+
+    #[test]
+    fn windows_matching_folds_case_and_slashes() {
+        assert!(fnmatch_on(
+            "Synthetic-Server/Get_Item",
+            "synthetic-server/get_*",
+            true
+        ));
+        assert!(fnmatch_on(
+            "synthetic-server/get_item",
+            "SYNTHETIC-SERVER\\*",
+            true
+        ));
+        assert!(!fnmatch_on(
+            "synthetic-server/list_items",
+            "synthetic-server/get_*",
+            true
+        ));
+    }
+
+    #[test]
+    fn the_platform_entry_follows_the_build_target() {
+        assert_eq!(
+            fnmatch("Synthetic-safe/small_tool", "synthetic-safe/small_*"),
+            cfg!(windows)
+        );
+    }
 }

@@ -2,8 +2,8 @@
 //! `gobby.storage.tool_results.ToolResultStore.save`, `_chunk_content`, the offloader's
 //! `_bounded_intent`, and the `tool_result_chunks` BM25 query of `gobby.search.keyword`.
 //!
-//! Every statement binds its inputs as `$n` parameters. The rows stay shared with Python
-//! (D19): Python's reader pages and Python's cleaner removes the rows written here.
+//! Every statement binds its inputs as `$n` parameters. The rows stay shared with Python:
+//! Python's reader pages and Python's cleaner removes the rows written here.
 
 use std::collections::BTreeMap;
 
@@ -12,14 +12,11 @@ use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
 use crate::search::{BM25_SCORE_FUNCTION, sanitize_pg_search_query};
-use crate::tool_results::config::MapConfigSource;
+use crate::tool_results::config::{KEY_PREFIX, MapConfigSource};
 use crate::tool_results::envelope::IntentMatch;
 
 /// The longest intent searched: Python's `MAX_PG_SEARCH_QUERY_CHARS` (`keyword.py`).
 pub const MAX_INTENT_CHARS: usize = 1_000;
-
-/// The `config_store` keys `read_config` reads: `tool_result_offload.*`.
-const CONFIG_KEY_PATTERN: &str = "tool_result_offload.%";
 
 /// One stored chunk: Python's `(start_offset, end_offset, text)`, in character offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,11 +329,14 @@ pub async fn intent_matches(
 }
 
 /// The stored `tool_result_offload.*` rows of `config_store`, as a config source.
+///
+/// The prefix is compared literally with `starts_with`, because a `LIKE` pattern reads the
+/// prefix's `_` as any one character and would admit a key such as `tool_resultXoffload.x`.
 pub async fn read_config(client: &impl GenericClient) -> Result<MapConfigSource, StoreError> {
     let rows = client
         .query(
-            "SELECT key, value FROM config_store WHERE key LIKE $1",
-            &[&CONFIG_KEY_PATTERN],
+            "SELECT key, value FROM config_store WHERE starts_with(key, $1)",
+            &[&KEY_PREFIX],
         )
         .await?;
     let values: BTreeMap<String, String> =

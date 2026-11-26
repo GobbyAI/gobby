@@ -1,7 +1,7 @@
 //! `json.dumps(value, indent=2)`: two-space indent, `","` between items and `": "`
 //! between key and value, insertion order, every non-ASCII character escaped.
 
-use super::{Json, python_float_repr, write_quoted};
+use super::{Json, float_token, write_quoted};
 
 /// The indent unit Python writes per nesting level for `indent=2`.
 const INDENT: &str = "  ";
@@ -22,7 +22,8 @@ fn write_value(value: &Json, level: usize, output: &mut String) {
         Json::Bool(true) => output.push_str("true"),
         Json::Bool(false) => output.push_str("false"),
         Json::Int(digits) => output.push_str(digits),
-        Json::Float(number) => write_float(*number, output),
+        // With `allow_nan` the parent's token never refuses, so the fallback is unreachable.
+        Json::Float(number) => output.push_str(&float_token(*number, true).unwrap_or_default()),
         Json::Str(text) => write_quoted(text, true, output),
         // Python writes an empty container flat, with no newline inside it.
         Json::Array(items) if items.is_empty() => output.push_str("[]"),
@@ -63,18 +64,5 @@ fn push_line(level: usize, output: &mut String) {
     output.push('\n');
     for _ in 0..level {
         output.push_str(INDENT);
-    }
-}
-
-/// A float's repr, or Python's names for the non-finite values (`allow_nan=True`).
-fn write_float(number: f64, output: &mut String) {
-    if number.is_finite() {
-        output.push_str(&python_float_repr(number));
-    } else if number.is_nan() {
-        output.push_str("NaN");
-    } else if number > 0.0 {
-        output.push_str("Infinity");
-    } else {
-        output.push_str("-Infinity");
     }
 }

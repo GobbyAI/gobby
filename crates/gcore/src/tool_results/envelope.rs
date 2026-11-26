@@ -3,8 +3,10 @@
 //!
 //! A `CallToolResult` reaches these functions as its
 //! `model_dump(mode="json", by_alias=True)` form; any other result is the JSON value the
-//! tool returned. Whether the result failed is the caller's classification (`failed`), so
-//! this module classifies nothing itself.
+//! tool returned. Python tells the two apart with `isinstance`, and a plain result may carry
+//! the same keys as a dump, so the caller states which one it holds ([`ResultForm`]). Whether
+//! the result failed is the caller's classification (`failed`), so this module classifies
+//! nothing itself.
 //!
 //! Envelopes are built as [`Json::Object`] entry lists with Python's dict semantics: setting
 //! a key that is present replaces its value in place, and a new key is appended.
@@ -103,6 +105,18 @@ pub struct IntentMatch {
     pub text: String,
 }
 
+/// Which kind of value a tool result is: Python's `isinstance(result, CallToolResult)`.
+///
+/// The caller knows it from where the result came from (the compatibility endpoint's
+/// `result_type`, or the dispatch that produced it), never from the result's keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultForm {
+    /// A `CallToolResult`, given as its `model_dump(mode="json", by_alias=True)` form.
+    CallToolResult,
+    /// Any other value the tool returned, given as that JSON value.
+    Plain,
+}
+
 type Entries = Vec<(String, Json)>;
 
 /// The `content` items and the structured content of a `CallToolResult` dump.
@@ -111,24 +125,25 @@ struct CallToolView<'a> {
     structured: Option<&'a Json>,
 }
 
-/// Reads `result` as a `CallToolResult` dump: an object carrying the dump's `content`,
-/// `structuredContent` and `isError` fields, whose `content` is a list of typed items.
-/// Any other value is a plain tool result.
-fn call_tool_result(result: &Json) -> Option<CallToolView<'_>> {
-    let Json::Object(entries) = result else {
-        return None;
-    };
-    let Some(Json::Array(content)) = get(entries, "content") else {
-        return None;
-    };
-    get(entries, "isError")?;
-    let structured = get(entries, "structuredContent")?;
-    if !content.iter().all(|item| item_type(item).is_some()) {
+/// Reads `result` as a `CallToolResult` dump when `form` says it is one. A dump always
+/// carries `content` and `structuredContent`; a missing `content` list reads as no items and
+/// a missing or null `structuredContent` as none.
+fn call_tool_result(result: &Json, form: ResultForm) -> Option<CallToolView<'_>> {
+    if form == ResultForm::Plain {
         return None;
     }
+    let entries: &[(String, Json)] = match result {
+        Json::Object(entries) => entries,
+        _ => &[],
+    };
+    let content = match get(entries, "content") {
+        Some(Json::Array(content)) => content.as_slice(),
+        _ => &[],
+    };
+    let structured = get(entries, "structuredContent").filter(|value| **value != Json::Null);
     Some(CallToolView {
         content,
-        structured: (!matches!(structured, Json::Null)).then_some(structured),
+        structured,
     })
 }
 
@@ -176,8 +191,8 @@ fn text_value(value: &str) -> Json {
 }
 
 /// `_has_non_text_content`: a `CallToolResult` with any item that is not text.
-fn has_non_text_content(result: &Json) -> bool {
-    call_tool_result(result).is_some_and(|view| {
+fn has_non_text_content(result: &Json, form: ResultForm) -> bool {
+    call_tool_result(result, form).is_some_and(|view| {
         view.content
             .iter()
             .any(|item| item_type(item) != Some("text"))
@@ -185,8 +200,11 @@ fn has_non_text_content(result: &Json) -> bool {
 }
 
 /// Serializes a successful result: `_serialize_success_result`.
-pub fn serialize_success_result(result: &Json) -> Result<Serialized, SerializeError> {
-    let payload = match call_tool_result(result) {
+pub fn serialize_success_result(
+    result: &Json,
+    form: ResultForm,
+) -> Result<Serialized, SerializeError> {
+    let payload = match call_tool_result(result, form) {
         Some(CallToolView {
             structured: Some(structured),
             ..
@@ -222,6 +240,7 @@ pub fn decide(
     server: &str,
     tool: &str,
     result: &Json,
+    form: ResultForm,
     failed: bool,
 ) -> OffloadDecision {
     if !cfg.enabled {
@@ -233,10 +252,10 @@ pub fn decide(
         .copied()
         .chain(cfg.exempt_tools.iter().map(String::as_str))
         .any(|pattern| fnmatch(&identity, pattern));
-    if exempt || failed || has_non_text_content(result) {
+    if exempt || failed || has_non_text_content(result, form) {
         return OffloadDecision::Inline;
     }
-    let serialized = match serialize_success_result(result) {
+    let serialized = match serialize_success_result(result, form) {
         Ok(serialized) => serialized,
         Err(error) => {
             log::warn!(

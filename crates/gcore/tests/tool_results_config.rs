@@ -519,3 +519,56 @@ fn resolve_reads_exactly_the_nine_prefixed_keys() {
         })
     );
 }
+
+/// `tests/contracts/gw2/test_gw2_vectors.py` writes this file from Python's own validation of
+/// each stored row (`json.loads`, then pydantic's lax `model_validate`), every other key at
+/// its default.
+const COERCION_FIXTURE: &str = include_str!("fixtures/gw2/config_coercion.json");
+
+/// The resolved value of the field `key` names, as JSON.
+fn resolved_field(config: &OffloadConfig, key: &str) -> Value {
+    match key.strip_prefix(KEY_PREFIX) {
+        Some("enabled") => Value::from(config.enabled),
+        Some("threshold_chars") => Value::from(config.threshold_chars),
+        Some("max_envelope_chars") => Value::from(config.max_envelope_chars),
+        Some("preview_chars") => Value::from(config.preview_chars),
+        Some("chunk_chars") => Value::from(config.chunk_chars),
+        Some("max_stored_chars") => Value::from(config.max_stored_chars),
+        Some("intent_match_limit") => Value::from(config.intent_match_limit),
+        Some("retention_days") => Value::from(config.retention_days),
+        Some("exempt_tools") => Value::from(config.exempt_tools.clone()),
+        _ => panic!("fixture key is not an offload field: {key}"),
+    }
+}
+
+#[test]
+fn stored_values_coerce_as_python_lax_validation_does() {
+    let fixture: Value = serde_json::from_str(COERCION_FIXTURE).expect("fixture parses");
+    let cases = fixture["cases"]
+        .as_array()
+        .expect("fixture has a cases list");
+    let accepted = cases.iter().filter(|case| case["accepted"] == true).count();
+    assert!(
+        accepted > 0 && accepted < cases.len(),
+        "the fixture must hold accepted and refused rows"
+    );
+    let mismatches: Vec<String> = cases
+        .iter()
+        .filter_map(|case| {
+            let key = case["key"].as_str().expect("key is a string");
+            let stored = case["stored"].as_str().expect("stored is a string");
+            let expected = (case["accepted"] == true, case["value"].clone());
+            let mut source =
+                MapConfigSource::new(BTreeMap::from([(key.to_string(), stored.to_string())]));
+            let actual = match resolve(&mut source) {
+                Ok(config) => (true, resolved_field(&config, key)),
+                Err(_) => (false, Value::Null),
+            };
+            (actual != expected).then(|| {
+                let shown: String = stored.chars().take(60).collect();
+                format!("{key}={shown}: expected {expected:?}, resolved {actual:?}")
+            })
+        })
+        .collect();
+    assert_eq!(mismatches, Vec::<String>::new());
+}

@@ -14,7 +14,8 @@
 //!
 //! A `CallToolResult` is given as its `model_dump(mode="json", by_alias=True)` form, and any
 //! other result as the JSON value itself, each parsed with `Json::parse` so key order and
-//! integer digits survive.
+//! integer digits survive. Each case's `form` is Python's `isinstance` answer, the
+//! `ResultForm` the native caller states.
 
 use std::fmt::Debug;
 use std::sync::LazyLock;
@@ -22,7 +23,7 @@ use std::sync::LazyLock;
 use gobby_core::json::{Json, PYTHON, dumps};
 use gobby_core::tool_results::config::OffloadConfig;
 use gobby_core::tool_results::envelope::{
-    IntentMatch, OffloadDecision, build_envelope, decide, serialize_success_result,
+    IntentMatch, OffloadDecision, ResultForm, build_envelope, decide, serialize_success_result,
     too_large_envelope,
 };
 use serde_json::Value;
@@ -67,6 +68,15 @@ fn size(value: &Value, key: &str) -> usize {
 fn input(case: &Value) -> Json {
     let raw = text(case, "input_json");
     Json::parse(raw).unwrap_or_else(|error| panic!("input_json does not parse: {error}"))
+}
+
+/// The case's `form`: Python's `isinstance(result, CallToolResult)` answer for its input.
+fn form(case: &Value) -> ResultForm {
+    match text(case, "form") {
+        "call_tool_result" => ResultForm::CallToolResult,
+        "plain" => ResultForm::Plain,
+        other => panic!("fixture form is neither call_tool_result nor plain: {other}"),
+    }
 }
 
 fn config(name: &str) -> OffloadConfig {
@@ -185,6 +195,7 @@ fn decide_failures(cases: &[Value]) -> Failures {
                     text(case, "server"),
                     text(case, "tool"),
                     &input(case),
+                    form(case),
                     failed,
                 ));
                 let expected = expected_view(case);
@@ -278,7 +289,7 @@ fn serialize_failures(names: &[&str]) -> Failures {
                     text(case, "text").to_string(),
                     text(case, "content_kind").to_string(),
                 ));
-                let actual = serialize_success_result(&input(case))
+                let actual = serialize_success_result(&input(case), form(case))
                     .map(|s| (s.text, s.content_kind.to_string()))
                     .map_err(|error| format!("{error:?}"));
                 (actual != expected).then(|| Mismatch {
@@ -330,6 +341,14 @@ fn serializer_dumps_every_other_value_with_indent_two() {
     assert_eq!(failures.names, Vec::<String>::new(), "{}", failures.first);
 }
 
+/// A plain mapping with a `CallToolResult` dump's keys is still a plain result: Python
+/// decides with `isinstance`, so the stated form, not the keys, picks the serializer path.
+#[test]
+fn serializer_dumps_a_plain_mapping_shaped_like_a_call_tool_result_whole() {
+    let failures = serialize_failures(&["plain_mapping_shaped_like_a_dump"]);
+    assert_eq!(failures.names, Vec::<String>::new(), "{}", failures.first);
+}
+
 fn intent_matches(envelope: &Value) -> Option<Vec<IntentMatch>> {
     let matches = envelope["matches"].as_array()?;
     Some(
@@ -352,7 +371,8 @@ fn native_envelope(case: &Value) -> Result<String, String> {
     let server = text(case, "server");
     let tool = text(case, "tool");
     let total_chars = size(case, "total_chars");
-    let serialized = serialize_success_result(&input(case)).map_err(|e| format!("{e:?}"))?;
+    let serialized =
+        serialize_success_result(&input(case), form(case)).map_err(|e| format!("{e:?}"))?;
     let value = if text(envelope, "builder") == "too_large" {
         too_large_envelope(&cfg, server, tool, &serialized, total_chars)
     } else {

@@ -21,7 +21,9 @@ use gobby_core::config::ConfigSource;
 use gobby_core::json::{Json, PYTHON, dumps};
 use gobby_core::schema::SchemaRunner;
 use gobby_core::tool_results::config::OffloadConfig;
-use gobby_core::tool_results::envelope::{IntentMatch, build_envelope, serialize_success_result};
+use gobby_core::tool_results::envelope::{
+    IntentMatch, ResultForm, build_envelope, serialize_success_result,
+};
 use gobby_core::tool_results::store::{
     Chunk, MAX_INTENT_CHARS, SaveRequest, StoreError, StoredResult, bounded_intent, chunk_content,
     intent_matches, read_config, save,
@@ -503,8 +505,9 @@ fn intent_matches_rank_real_bm25_hits_like_python() {
 }
 
 /// `config_store` rows: four under the prefix, values with quote, semicolon and comment
-/// input among them, and two keys outside it.
-const CONFIG_ROWS: [(&str, &str, bool); 6] = [
+/// input among them, and four keys outside it. Two of those differ from the prefix only
+/// where a `LIKE` pattern would read the prefix's `_` as any one character.
+const CONFIG_ROWS: [(&str, &str, bool); 8] = [
     ("tool_result_offload.threshold_chars", "3000", true),
     ("tool_result_offload.enabled", "false", true),
     (
@@ -519,6 +522,8 @@ const CONFIG_ROWS: [(&str, &str, bool); 6] = [
     ),
     ("tool_result_offload", "true", false),
     ("unrelated.threshold_chars", "1", false),
+    ("tool_resultXoffload.x", "1", false),
+    ("toolXresult_offload.threshold_chars", "1", false),
 ];
 
 #[test]
@@ -587,7 +592,16 @@ fn offload_config(name: &str) -> OffloadConfig {
 /// The envelope the gateway answers after a store failure, for an `offload.json` case.
 fn failure_envelope(case: &Value) -> Result<String, String> {
     let input = Json::parse(text(case, "input_json")).map_err(|error| debug(&error))?;
-    let serialized = serialize_success_result(&input).map_err(|error| debug(&error))?;
+    let form = match text(case, "form") {
+        "call_tool_result" => ResultForm::CallToolResult,
+        "plain" => ResultForm::Plain,
+        other => {
+            return Err(format!(
+                "fixture form is neither call_tool_result nor plain: {other}"
+            ));
+        }
+    };
+    let serialized = serialize_success_result(&input, form).map_err(|error| debug(&error))?;
     let envelope = build_envelope(
         &offload_config(text(case, "config")),
         text(case, "server"),
