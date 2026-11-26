@@ -58,6 +58,9 @@ mod front_door;
 #[path = "full_daemon.rs"]
 mod full_daemon;
 
+#[path = "full_daemon_session_token.rs"]
+mod full_daemon_session_token;
+
 #[path = "heartbeat.rs"]
 mod heartbeat;
 
