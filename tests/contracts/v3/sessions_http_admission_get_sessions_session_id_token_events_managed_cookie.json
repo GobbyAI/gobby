@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_token_events_managed_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:10bbf16da5bd2f4907cee423ef72ed07bb2d05ea"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/token-events",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/d663a1de-6043-546d-819d-61af4fe06826/token-events",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_token_events_managed_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "session_id": "d663a1de-6043-546d-819d-61af4fe06826",
+      "events": [],
+      "count": 0
+    }
+  },
+  "mask": []
+}

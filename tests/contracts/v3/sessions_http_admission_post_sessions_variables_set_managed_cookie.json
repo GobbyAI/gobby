@@ -1,0 +1,110 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_variables_set_managed_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:10bbf16da5bd2f4907cee423ef72ed07bb2d05ea"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/variables/set",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/8cfe0dd0-9b10-589c-a708-d34224d43f2f/variables/set",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic_flag",
+      "value": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

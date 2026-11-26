@@ -1,0 +1,88 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:10bbf16da5bd2f4907cee423ef72ed07bb2d05ea"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/dirty-path-approvals",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/9fc4e6c2-2d79-5385-b07c-ca701297daf8/dirty-path-approvals",
+    "query": {},
+    "headers": {},
+    "body": {
+      "checkout_root": "@checkout@",
+      "paths": [
+        "README.md"
+      ],
+      "reason": "Synthetic approval."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base"
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Operator API key required"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

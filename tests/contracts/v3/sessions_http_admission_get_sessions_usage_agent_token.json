@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_usage_agent_token",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "tags": [
+    "head:10bbf16da5bd2f4907cee423ef72ed07bb2d05ea"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/usage",
+    "query": {
+      "days": "1",
+      "project_id": "e0760ee8-2958-58c1-a80e-a111dfb0c1b8"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-runner",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_usage_agent_token.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,109 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_delete_sessions_session_id_stop_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:10bbf16da5bd2f4907cee423ef72ed07bb2d05ea"
+  ],
+  "ledger_key": "HTTP DELETE /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/sessions/e2c90fc5-e29b-5aba-810e-8fdfa8068ccf/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_delete_sessions_session_id_stop_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "cleared",
+      "session_id": "e2c90fc5-e29b-5aba-810e-8fdfa8068ccf",
+      "was_present": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_stop_signals",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "source",
+        "reason",
+        "acknowledged_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "session_id": "e2c90fc5-e29b-5aba-810e-8fdfa8068ccf",
+            "source": "synthetic",
+            "reason": "Synthetic stop.",
+            "acknowledged_at": null
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}
