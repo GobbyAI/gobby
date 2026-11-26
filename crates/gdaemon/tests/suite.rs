@@ -14,6 +14,10 @@ mod host_process_fixture;
 #[path = "node_support/mod.rs"]
 mod node_support;
 
+#[path = "admission_agent.rs"]
+#[cfg(unix)]
+mod admission_agent;
+
 #[path = "admission_cookie.rs"]
 mod admission_cookie;
 

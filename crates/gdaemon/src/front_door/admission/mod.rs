@@ -14,9 +14,11 @@
 //! protected prefix is refused with 401 `missing_auth`; anywhere else a missing or refused
 //! credential reads as `Unauthenticated`, as the middleware passes it through.
 
+pub mod agent;
 pub mod browser;
 pub mod confine;
 pub mod cookie;
+pub mod matrix;
 
 use axum::http::{Extensions, HeaderMap, Request, StatusCode};
 use gobby_core::admission::{Admission, Caller, Refusal};
