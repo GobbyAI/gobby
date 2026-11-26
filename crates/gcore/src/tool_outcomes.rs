@@ -26,10 +26,9 @@
 //!   parses (or, very deep, raises `RecursionError` on), fails a raw result closed as
 //!   `raw_result.unparsed_container` unless an explicit top-level success flag decides it;
 //! - an event's own output field holding such text is read as Python reads it, past
-//!   `serde_json`'s depth limit up to the depth at which Python's parser was measured to
-//!   run out of an 8 MB stack; from there the event fails as `event.unparsed_container`,
-//!   whatever else it holds, as Python raises whatever else it holds, though Python on a
-//!   thread with a larger stack parses deeper;
+//!   `serde_json`'s depth limit up to 10,000 levels counting the outer container; deeper
+//!   text fails the event as `event.unparsed_container`, whatever else it holds, where
+//!   Python parses on until it runs out of the calling thread's stack and raises;
 //! - a non-finite number other than an `error` value reads as null, so a `NaN` `isError`
 //!   falls through to `is_error` and a `NaN` provenance takes the path;
 //! - a lone surrogate Python keeps in a `str` surfaces as U+FFFD;
@@ -504,11 +503,10 @@ fn resolve_outcome(signals: &Signals) -> ToolOutcome {
 /// Derive a canonical outcome from an event's structured result fields.
 ///
 /// An empty `provenance` counts as none, as Python's `provenance or ...` does. An output
-/// field holding container text nested as deep as Python's parser runs out of stack on
-/// (Python raises on it before resolving anything) fails the event as
+/// field holding container text nested past 10,000 levels fails the event as
 /// `event.unparsed_container`, whatever the explicit flag or the event's other fields
-/// say. Container text Python parses, however deep below that or however large its
-/// integers, is read as Python reads it.
+/// say. Container text Python parses within that depth, however large its integers, is
+/// read as Python reads it.
 pub fn normalize_tool_outcome(
     data: &Map<String, Value>,
     explicit_success: Option<bool>,

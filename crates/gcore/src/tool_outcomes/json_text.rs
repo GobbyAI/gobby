@@ -52,12 +52,11 @@ const DEPTH_REFUSAL: &str = "recursion limit exceeded";
 /// `serde_json`'s refusal of a number beyond `f64`. The rewrite leaves none in value
 /// position, so the refusal is kept only as a fail-closed answer.
 const RANGE_REFUSAL: &str = "number out of range";
-/// The nesting depth, outer container included, from which event output text is refused
-/// as text Python's parser runs out of stack on: the shallowest depth at which Python
-/// 3.14 was measured to raise `RecursionError` on an 8 MB stack. Python's limit follows
-/// the calling thread's stack, so a thread with a larger stack parses deeper text, which
-/// the port refuses.
-pub(super) const EVENT_DEPTH_CEILING: usize = 74_377;
+/// The deepest nesting, outer container included, at which event output text is read;
+/// deeper text is refused. Python's parser reads deeper text until it runs out of the
+/// calling thread's stack, a depth that varies with the thread and the host, so the port
+/// fails closed from a fixed depth instead.
+pub(super) const EVENT_DEPTH_CEILING: usize = 10_000;
 /// The most digits Python's `int()` reads from text; `json.loads` refuses longer integer
 /// text with a `ValueError`.
 const PYTHON_INT_DIGITS: usize = 4_300;
@@ -103,11 +102,11 @@ fn container(parsed: Value) -> ContainerText {
     }
 }
 
-/// Text `serde_json` refused for its depth: refused from [`EVENT_DEPTH_CEILING`] levels,
+/// Text `serde_json` refused for its depth: refused past [`EVENT_DEPTH_CEILING`] levels,
 /// plain when it is not JSON, otherwise its value with every container below
 /// [`KEPT_DEPTH`] read as `null`.
 fn read_past_depth(spelled: &Spelled<'_>) -> ContainerText {
-    if spelled.max_depth >= EVENT_DEPTH_CEILING {
+    if spelled.max_depth > EVENT_DEPTH_CEILING {
         return ContainerText::Refused;
     }
     // A raw value is checked for its syntax without a depth limit.
@@ -297,8 +296,8 @@ fn key_name(text: &str, span: Option<(usize, usize)>) -> Option<String> {
 struct Spelled<'a> {
     text: Cow<'a, str>,
     max_depth: usize,
-    /// Integer text Python's `int()` refuses comes before nesting Python's parser runs
-    /// out of stack on, so Python's `json.loads` refuses the text.
+    /// Integer text Python's `int()` refuses comes before nesting past
+    /// [`EVENT_DEPTH_CEILING`], so Python's `json.loads` refuses the text.
     python_refuses: bool,
 }
 
@@ -382,7 +381,7 @@ fn python_json_spellings(text: &str) -> Spelled<'_> {
                     })
                     .map_or(bytes.len(), |length| at + length);
                 let token = &text[at..end];
-                if max_depth < EVENT_DEPTH_CEILING && python_refuses_integer(token) {
+                if max_depth <= EVENT_DEPTH_CEILING && python_refuses_integer(token) {
                     python_refuses = true;
                 }
                 if !expect_key
