@@ -1,4 +1,7 @@
 use std::collections::HashSet;
+use std::future::{Ready, ready};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::to_bytes;
 use axum::http::Request;
@@ -349,4 +352,181 @@ fn daemon_owned_work_inherits_the_launching_callers_scope() {
             .iter()
             .all(|(_, caller)| caller.class() == CallerClass::DaemonOwned)
     );
+}
+
+/// The answer an object route gives when the guard does not serve the object: FastAPI's
+/// 404 body, the same whether the object is missing or belongs to another project.
+const NOT_FOUND: (u16, &str) = (404, r#"{"detail":"Not Found"}"#);
+
+type Wire<T> = Result<T, (u16, String)>;
+
+fn not_found<T>() -> Wire<T> {
+    Err((NOT_FOUND.0, NOT_FOUND.1.to_owned()))
+}
+
+/// A guard answer as the wire sees it: the served value, or the refusal's status and body.
+async fn wire<T>(result: Result<T, Refusal>) -> Wire<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(refusal) => {
+            let (status, _, body) = rendered(refusal).await;
+            Err((status.as_u16(), String::from_utf8_lossy(&body).into_owned()))
+        }
+    }
+}
+
+async fn get_answer(
+    parts: &Parts,
+    calls: &AtomicUsize,
+    resolved: Result<Option<(&'static str, &'static str)>, &'static str>,
+) -> Wire<&'static str> {
+    let lookup = || -> Ready<Result<Option<(&'static str, String)>, &'static str>> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        ready(resolved.map(|found| found.map(|(object, project)| (object, project.to_owned()))))
+    };
+    wire(scoped_get(parts, lookup).await.map(Scoped::into_inner)).await
+}
+
+/// The three rows a list lookup returns, from two projects.
+const MIXED_ROWS: [(&str, &str); 3] = [
+    ("a-1", "project-a"),
+    ("b-1", "project-b"),
+    ("a-2", "project-a"),
+];
+
+async fn list_answer(
+    parts: &Parts,
+    calls: &AtomicUsize,
+    asked: &Mutex<Vec<ListScope>>,
+) -> Wire<Vec<&'static str>> {
+    let lookup = |scope: ListScope| -> Ready<Result<Vec<(&'static str, String)>, &'static str>> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        asked.lock().expect("asked scopes").push(scope);
+        ready(Ok(MIXED_ROWS
+            .iter()
+            .map(|(object, project)| (*object, (*project).to_owned()))
+            .collect()))
+    };
+    let rows = scoped_list(parts, lookup).await;
+    wire(rows.map(|rows| rows.into_iter().map(Scoped::into_inner).collect())).await
+}
+
+#[tokio::test]
+async fn the_guard_refuses_a_caller_that_was_not_admitted_before_any_lookup() {
+    let rejected = Refusal::new(StatusCode::FORBIDDEN, Some("browser_authority_refused"));
+    let login = format!(r#"{{"error":"{PYTHON_LOGIN_GUIDANCE}","code":"missing_auth"}}"#);
+    let rows = [
+        (
+            "absent admission",
+            bare_parts(),
+            (
+                503,
+                r#"{"error":"Request rejected","code":"admission_unavailable"}"#.to_owned(),
+            ),
+        ),
+        (
+            "rejected",
+            parts_with(Admission::Rejected(rejected)),
+            (
+                403,
+                r#"{"error":"Request rejected","code":"browser_authority_refused"}"#.to_owned(),
+            ),
+        ),
+        (
+            "unauthenticated",
+            parts_with(Admission::Unauthenticated),
+            (401, login),
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (label, parts, refusal) in rows {
+        let calls = AtomicUsize::new(0);
+        let asked = Mutex::new(Vec::new());
+        let get = get_answer(&parts, &calls, Ok(Some(("a-1", "project-a")))).await;
+        let list = list_answer(&parts, &calls, &asked).await;
+        let asked = asked.into_inner().expect("asked scopes");
+        actual.push((label, get, list, calls.load(Ordering::SeqCst), asked));
+        expected.push((label, Err(refusal.clone()), Err(refusal), 0, Vec::new()));
+    }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn a_confined_caller_is_served_only_an_object_of_its_own_project() {
+    let parts = parts_with(Admission::Admitted(Caller::BrowserConfined(confinement())));
+    let calls = AtomicUsize::new(0);
+    let actual = vec![
+        (
+            "own project",
+            get_answer(&parts, &calls, Ok(Some(("a-1", "project-a")))).await,
+        ),
+        (
+            "another project",
+            get_answer(&parts, &calls, Ok(Some(("b-1", "project-b")))).await,
+        ),
+        ("unresolved", get_answer(&parts, &calls, Ok(None)).await),
+        (
+            "lookup error",
+            get_answer(&parts, &calls, Err("database unavailable")).await,
+        ),
+    ];
+    assert_eq!(
+        actual,
+        vec![
+            ("own project", Ok("a-1")),
+            ("another project", not_found()),
+            ("unresolved", not_found()),
+            ("lookup error", not_found()),
+        ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn every_other_admitted_caller_is_served_the_object_as_the_lookup_resolved_it() {
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (caller, class) in every_caller() {
+        if class == CallerClass::BrowserConfined {
+            continue;
+        }
+        let parts = parts_with(Admission::Admitted(caller));
+        let calls = AtomicUsize::new(0);
+        let other_project = get_answer(&parts, &calls, Ok(Some(("b-1", "project-b")))).await;
+        let unresolved = get_answer(&parts, &calls, Ok(None)).await;
+        actual.push((
+            class,
+            other_project,
+            unresolved,
+            calls.load(Ordering::SeqCst),
+        ));
+        expected.push((class, Ok("b-1"), not_found(), 2));
+    }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn a_list_asks_for_the_confined_callers_project_and_drops_every_other_row() {
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (caller, class) in every_caller() {
+        let parts = parts_with(Admission::Admitted(caller));
+        let calls = AtomicUsize::new(0);
+        let asked = Mutex::new(Vec::new());
+        let rows = list_answer(&parts, &calls, &asked).await;
+        let asked = asked.into_inner().expect("asked scopes");
+        actual.push((class, rows, asked));
+        let row = if class == CallerClass::BrowserConfined {
+            (
+                class,
+                Ok(vec!["a-1", "a-2"]),
+                vec![ListScope::Project("project-a".to_owned())],
+            )
+        } else {
+            (class, Ok(vec!["a-1", "b-1", "a-2"]), vec![ListScope::All])
+        };
+        expected.push(row);
+    }
+    assert_eq!(actual, expected);
 }

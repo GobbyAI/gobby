@@ -6,6 +6,7 @@
 //! reads as a refusal, never as an API key, so an unclassified caller fails closed.
 
 use std::borrow::Cow;
+use std::future::Future;
 
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
@@ -198,6 +199,88 @@ pub trait InternalCall: Send + Sync {
         inbound: &'a Parts,
         outbound: OutboundRequest,
     ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>>;
+}
+
+/// How a family's routes treat a caller confined to one project by a class B cookie. A
+/// family declares it through `RouteFamily::browser_scope`; a family that declares none,
+/// and a route its scope does not name, refuse that caller.
+pub trait BrowserScope: Send + Sync {
+    /// The scope of the route `method` and `path` (the decoded path), or `None` when the
+    /// family does not serve it to a confined caller.
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope>;
+}
+
+/// What a route serves to a confined browser caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectScope {
+    /// The route is scoped by the project and session selectors the request carries.
+    ProjectSelector,
+    /// The route addresses an object of this kind, whose project the family resolves
+    /// through [`scoped_get`] or [`scoped_list`] before it serves it.
+    Object {
+        /// The kind of object the route addresses.
+        kind: &'static str,
+    },
+    /// The route is refused to a confined caller.
+    Refuse,
+}
+
+/// An object the guard admitted for the request's caller. Only [`scoped_get`] and
+/// [`scoped_list`] build one, so a handler that serves `Scoped` values serves only what
+/// the guard looked up and admitted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scoped<T>(T);
+
+impl<T> Scoped<T> {
+    /// The admitted object.
+    pub fn get(&self) -> &T {
+        &self.0
+    }
+
+    /// The admitted object, by value.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+/// The rows a [`scoped_list`] lookup is asked for: a hint the lookup may push down. The
+/// guard still filters every row it returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListScope {
+    /// Every project's rows.
+    All,
+    /// Only this project's rows.
+    Project(String),
+}
+
+/// The object `lookup` resolves, with the project it belongs to, admitted for the caller
+/// of `parts`. A caller that was not admitted is refused before `lookup` runs.
+pub async fn scoped_get<T, F, Fut, E>(_parts: &Parts, _lookup: F) -> Result<Scoped<T>, Refusal>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Option<(T, String)>, E>>,
+{
+    Err(Refusal::new(
+        StatusCode::NOT_IMPLEMENTED,
+        Some("scoped_guard_pending"),
+    ))
+}
+
+/// The rows `lookup` returns for a [`ListScope`], each with the project it belongs to,
+/// filtered for the caller of `parts`. A caller that was not admitted is refused before
+/// `lookup` runs.
+pub async fn scoped_list<T, F, Fut, E>(
+    _parts: &Parts,
+    _lookup: F,
+) -> Result<Vec<Scoped<T>>, Refusal>
+where
+    F: FnOnce(ListScope) -> Fut,
+    Fut: Future<Output = Result<Vec<(T, String)>, E>>,
+{
+    Err(Refusal::new(
+        StatusCode::NOT_IMPLEMENTED,
+        Some("scoped_guard_pending"),
+    ))
 }
 
 /// What an absent admission reads as: a wiring bug, refused rather than served.

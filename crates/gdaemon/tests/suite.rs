@@ -27,6 +27,9 @@ mod admission_cors;
 #[path = "admission_internal.rs"]
 mod admission_internal;
 
+#[path = "admission_isolation.rs"]
+mod admission_isolation;
+
 #[path = "admission_local.rs"]
 #[cfg(unix)]
 mod admission_local;
