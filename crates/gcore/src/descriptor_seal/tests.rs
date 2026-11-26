@@ -64,7 +64,7 @@ fn the_forced_fallback_seals_a_leaked_descriptor() {
 }
 
 /// A refused fast path really runs the full-range scan: at a soft limit of a million, that scan
-/// costs the child a few hundred milliseconds of CPU (about 0.3 s on a developer Mac), where the
+/// costs the child a few hundred milliseconds of CPU (about 0.3 s on a typical Mac), where the
 /// fast path costs a few. The measure is the child's own CPU time, which host load does not
 /// stretch. Nextest runs each test in its own process, so the raised limit stays here.
 #[test]
