@@ -32,7 +32,10 @@ fn children_cpu_time() -> Duration {
     // SAFETY: an all-zero rusage is a valid value for getrusage to overwrite.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `usage` is valid and writable.
-    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) }, 0);
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) },
+        0
+    );
     let time = |t: libc::timeval| {
         Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
     };
@@ -62,9 +65,15 @@ fn a_refused_fast_path_runs_the_full_scan() {
         rlim_max: 0,
     };
     // SAFETY: `limit` is a valid, writable rlimit for getrlimit to fill.
-    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+        0
+    );
     if limit.rlim_max < 1 << 20 {
-        eprintln!("hard descriptor limit {} is below 2^20; nothing to measure", limit.rlim_max);
+        eprintln!(
+            "hard descriptor limit {} is below 2^20; nothing to measure",
+            limit.rlim_max
+        );
         return;
     }
     limit.rlim_cur = 1 << 20;
@@ -84,7 +93,10 @@ fn a_refused_fast_path_runs_the_full_scan() {
 /// bound alone, so the fallback scan still reaches every number below it.
 #[test]
 fn an_unreadable_descriptor_directory_still_makes_a_plan() {
-    let missing = tempfile::tempdir().expect("temporary root").path().join("no-fd-dir");
+    let missing = tempfile::tempdir()
+        .expect("temporary root")
+        .path()
+        .join("no-fd-dir");
     let plan = seal_plan_in(&missing);
     assert!(
         plan.is_ok(),
@@ -94,5 +106,5 @@ fn an_unreadable_descriptor_directory_still_makes_a_plan() {
     );
     // SAFETY: sysconf reads the current process limit and takes no pointers.
     let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    assert_eq!(i64::from(plan.expect("plan").bound), i64::from(limit));
+    assert_eq!(i64::from(plan.expect("plan").bound), limit);
 }

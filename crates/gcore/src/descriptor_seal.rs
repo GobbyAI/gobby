@@ -49,10 +49,63 @@ pub enum FastPath {
 #[doc(hidden)]
 pub unsafe fn seal_inherited_descriptors_with(
     plan: &mut SealPlan,
-    _fast: FastPath,
+    fast: FastPath,
 ) -> io::Result<()> {
-    // SAFETY: the caller upholds this function's contract, which is the callee's.
-    unsafe { seal_inherited_descriptors(plan) }
+    #[cfg(target_os = "macos")]
+    if fast == FastPath::Use {
+        // The kernel lists this child's own descriptor table into the buffer the parent
+        // allocated: one system call, no allocation. A listing that fills the buffer may be cut
+        // short, and a failed one says nothing, so either falls back to the full-range scan.
+        let room = plan.listing.len() * std::mem::size_of::<libc::proc_fdinfo>();
+        if let Ok(room) = libc::c_int::try_from(room) {
+            // SAFETY: getpid takes no arguments; proc_pidinfo writes at most `room` bytes into
+            // the listing, which holds exactly that many.
+            let filled = unsafe {
+                libc::proc_pidinfo(
+                    libc::getpid(),
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    plan.listing.as_mut_ptr().cast(),
+                    room,
+                )
+            };
+            if filled > 0 && filled < room {
+                let count =
+                    filled.unsigned_abs() as usize / std::mem::size_of::<libc::proc_fdinfo>();
+                for entry in &plan.listing[..count] {
+                    if entry.proc_fd >= 3 {
+                        // SAFETY: the descriptor was listed open in this fork child.
+                        unsafe { seal_descriptor(entry.proc_fd) }?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    // A close_range that fails for any reason (ENOSYS on an old kernel, EINVAL, EPERM under a
+    // seccomp filter) falls back to the scan, which needs nothing beyond fcntl.
+    // SAFETY: this syscall changes only this fork child's descriptor flags.
+    #[cfg(target_os = "linux")]
+    if fast == FastPath::Use
+        && unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        } == 0
+    {
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = fast;
+    // The soft-limit scan runs only when the fast path fails.
+    for fd in 3..plan.bound {
+        // SAFETY: called in the fork child, as this function's contract requires.
+        unsafe { seal_descriptor(fd) }?;
+    }
+    Ok(())
 }
 
 /// [`seal_plan`] reading the open descriptors from `fd_dir` in place of `/dev/fd`. A test seam.
@@ -65,10 +118,13 @@ pub fn seal_plan_in(fd_dir: &std::path::Path) -> io::Result<SealPlan> {
     let mut bound = i32::try_from(limit)
         .ok()
         .filter(|limit| *limit > 0)
-        .ok_or_else(|| io::Error::other("cannot determine backend descriptor bound"))?;
+        .ok_or_else(|| io::Error::other("cannot determine the descriptor bound"))?;
     let mut open = 0usize;
-    for entry in std::fs::read_dir(fd_dir)? {
-        if let Some(fd) = entry?
+    // A host without a readable descriptor directory keeps the soft-limit bound alone: the
+    // fallback scan still reaches every number below it, and the fast path needs no listing.
+    let entries = std::fs::read_dir(fd_dir).into_iter().flatten().flatten();
+    for entry in entries {
+        if let Some(fd) = entry
             .file_name()
             .to_str()
             .and_then(|name| name.parse::<i32>().ok())
@@ -105,61 +161,8 @@ pub fn seal_plan() -> io::Result<SealPlan> {
 /// # Safety
 /// Call only in the fork child before exec, with a plan made in its parent.
 pub unsafe fn seal_inherited_descriptors(plan: &mut SealPlan) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        // The kernel lists this child's own descriptor table into the buffer the parent
-        // allocated: one system call, no allocation. A listing that fills the buffer may be cut
-        // short, and a failed one says nothing, so either falls back to the full-range scan.
-        let room = plan.listing.len() * std::mem::size_of::<libc::proc_fdinfo>();
-        if let Ok(room) = libc::c_int::try_from(room) {
-            // SAFETY: getpid takes no arguments; proc_pidinfo writes at most `room` bytes into
-            // the listing, which holds exactly that many.
-            let filled = unsafe {
-                libc::proc_pidinfo(
-                    libc::getpid(),
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    plan.listing.as_mut_ptr().cast(),
-                    room,
-                )
-            };
-            if filled > 0 && filled < room {
-                let count =
-                    filled.unsigned_abs() as usize / std::mem::size_of::<libc::proc_fdinfo>();
-                for entry in &plan.listing[..count] {
-                    if entry.proc_fd >= 3 {
-                        // SAFETY: the descriptor was listed open in this fork child.
-                        unsafe { seal_descriptor(entry.proc_fd) }?;
-                    }
-                }
-                return Ok(());
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: this syscall changes only this fork child's descriptor flags.
-        if unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                3_u32,
-                u32::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
-            )
-        } == 0
-        {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
-            return Err(error);
-        }
-    }
-    for fd in 3..plan.bound {
-        // SAFETY: called in the fork child, as this function's contract requires.
-        unsafe { seal_descriptor(fd) }?;
-    }
-    Ok(())
+    // SAFETY: the caller upholds this function's contract, which is the callee's.
+    unsafe { seal_inherited_descriptors_with(plan, FastPath::Use) }
 }
 
 /// Marks `fd` close-on-exec, preserving its other flags; a number that is not open is skipped.
