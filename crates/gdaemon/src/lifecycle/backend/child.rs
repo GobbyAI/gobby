@@ -28,13 +28,15 @@ use tokio::{
     process::{Child, Command},
     sync::watch,
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 use crate::lifecycle::stop::budget::KILL_REAP;
 
 /// How often the Rust-mode drain checks whether the group leader has exited.
 const LEADER_POLL: Duration = Duration::from_millis(50);
+/// How long `finish_stderr` waits for the output pipe to close after the reap.
+const STDERR_SETTLE: Duration = Duration::from_millis(250);
 
 pub(crate) struct BackendChild {
     pub(super) child: Child,
@@ -207,7 +209,7 @@ impl BackendChild {
     }
 
     pub(super) async fn finish_stderr(&mut self) {
-        match timeout(Duration::from_millis(250), &mut self.stderr).await {
+        match timeout(STDERR_SETTLE, &mut self.stderr).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(error))) => {
                 tracing::warn!(target: "gobby.lifecycle", "backend stderr read: {error}");
@@ -237,8 +239,8 @@ impl BackendChild {
     }
 
     /// The Rust-mode drain: SIGTERM to the owned group, a wait for the leader until
-    /// `worker_deadline(sigterm_at)`, then always a sweep of the group and a reap bounded by
-    /// `KILL_REAP`.
+    /// `worker_deadline(sigterm_at)`, then always a sweep of the group, with the reap and the
+    /// stderr settle inside `KILL_REAP` of it (W3).
     pub(super) async fn drain_until(
         &mut self,
         worker_deadline: impl FnOnce(Instant) -> Instant,
@@ -248,15 +250,13 @@ impl BackendChild {
         let Some(leader) = self.group.filter(|_| signalled) else {
             // No owned group: wait for the leader alone up to the deadline, then kill it.
             self.group = None;
-            let status = match timeout_at(deadline, self.child.wait()).await {
-                Ok(status) => status?,
-                Err(_) => {
-                    self.child.start_kill()?;
-                    timeout(KILL_REAP, self.child.wait()).await??
-                }
-            };
-            self.finish_stderr().await;
-            return Ok(status);
+            if let Ok(status) = timeout_at(deadline, self.child.wait()).await {
+                let status = status?;
+                self.finish_stderr().await;
+                return Ok(status);
+            }
+            self.child.start_kill()?;
+            return self.reap_by(Instant::now() + KILL_REAP).await;
         };
         // Poll the leader without reaping it, so its PID still names the group at the sweep: a
         // descendant it leaves behind dies with the group even when the leader exits first.
@@ -268,9 +268,7 @@ impl BackendChild {
             sleep_until(deadline.min(now + LEADER_POLL)).await;
         }
         self.kill_group()?;
-        let status = timeout(KILL_REAP, self.child.wait()).await??;
-        self.finish_stderr().await;
-        Ok(status)
+        self.reap_by(Instant::now() + KILL_REAP).await
     }
 
     pub(super) fn signal_owned_group(&mut self, signal: i32) -> io::Result<bool> {
@@ -293,10 +291,24 @@ impl BackendChild {
         }
     }
 
-    /// Waits for the leader's own exit, then sweeps its group and reaps it.
+    /// Waits for the leader's own exit, then sweeps its group and reaps it. The leader stays
+    /// unreaped until the sweep, so its PID still names the group the sweep kills (E5).
     pub(super) async fn wait_and_sweep(&mut self) -> Result<ExitStatus> {
-        let status = self.child.wait().await?;
+        let Some(leader) = self.group else {
+            return Ok(self.child.wait().await?);
+        };
+        while !leader_has_exited(leader) {
+            sleep(LEADER_POLL).await;
+        }
         self.kill_group()?;
+        Ok(timeout(KILL_REAP, self.child.wait()).await??)
+    }
+
+    /// Reaps the swept leader and settles stderr inside one window that ends at `reap_end`: the
+    /// reap gets all but `finish_stderr`'s bound, and the settle gets that bound.
+    async fn reap_by(&mut self, reap_end: Instant) -> Result<ExitStatus> {
+        let status = timeout_at(reap_end - STDERR_SETTLE, self.child.wait()).await??;
+        self.finish_stderr().await;
         Ok(status)
     }
 
@@ -334,10 +346,45 @@ pub(super) fn leader_has_exited(pid: i32) -> bool {
     read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Whether process group `group` still has a member that is not a zombie.
+/// Whether process group `group` still has a member that is not a zombie. Darwin's group kill
+/// reports EPERM both for an all-zombie group and for a live member that refuses the signal, so
+/// only this listing tells them apart. An unreadable or full listing counts as a live member.
 #[cfg(target_os = "macos")]
-pub(super) fn group_has_live_member(_group: i32) -> bool {
-    false
+pub(super) fn group_has_live_member(group: i32) -> bool {
+    const SLOTS: usize = 256;
+    let mut members = [0 as libc::pid_t; SLOTS];
+    let Ok(size) = libc::c_int::try_from(std::mem::size_of_val(&members)) else {
+        return true;
+    };
+    // SAFETY: the buffer is writable for `size` bytes and lives through the call.
+    let read = unsafe { libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), size) };
+    let Ok(read) = usize::try_from(read) else {
+        return true;
+    };
+    // libproc returns the member count; unfilled slots stay zero and are skipped below.
+    let listed = read;
+    if listed >= SLOTS {
+        return true;
+    }
+    members[..listed]
+        .iter()
+        .any(|&member| member > 0 && member_is_live(member))
+}
+
+/// Whether `pid` is a process other than a zombie. A zombie reads ESRCH or reports SZOMB; any
+/// other failure to read the process counts as live.
+#[cfg(target_os = "macos")]
+fn member_is_live(pid: i32) -> bool {
+    // SAFETY: proc_bsdinfo is a C POD struct; proc_pidinfo receives its exact size
+    // and a writable pointer that lives through the call.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if read == size {
+        return info.pbi_status != libc::SZOMB;
+    }
+    !(read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
 }
 
 /// Only Darwin's EPERM branch asks; elsewhere a group is never taken for complete.

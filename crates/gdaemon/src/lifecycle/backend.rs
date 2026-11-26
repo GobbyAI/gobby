@@ -543,8 +543,7 @@ impl BackendSupervisor {
             }
             if !reaped {
                 // The leader may exit while descendants retain sockets or stderr.
-                // Retain process-group ownership through reaping, including exit 78.
-                backend.kill_group()?;
+                // `wait_and_sweep` killed its group before the reap, including exit 78.
                 pulse.through(None, backend.finish_stderr()).await;
             }
             if started_at.elapsed() >= Duration::from_secs(30) {
