@@ -1,0 +1,82 @@
+# Sessions lifecycle corpus
+
+This directory holds the committed contract for the Python sessions lifecycle, replayed in
+process: the expiry steps and the expiry cycle, its background loop and shared-row sweep, the
+transcript-processing page, cycle and loop, session lineage, the Python answers of dropped
+surfaces and the CLI's remote-owner refusal. Nothing here reaches a daemon, a terminal, a
+provider CLI or a real process: a recorded process identity never matches a running one.
+
+- `manifest.json` names the schema version, the layer, every case kind of the family and the
+  operations each kind this corpus records may use. The set_handoff, compact delivery,
+  web-chat, expire and fresh-session kinds are declared for the cases that follow; they have
+  no operations yet.
+- `cases/*.json` each hold `{"cases": [...]}`. A case carries `id`, `kind`, `operation`, the
+  inputs its operation reads and the recorded `expect` block. A `drop` case also names the
+  exact ledger `surface` it drops and the `decision` that drops it, and carries no `native`
+  expectation.
+- `waivers_fixture.json` is the fixture copy of the sessions waiver entries: per entry the
+  hyphenated waiver `id`, its exact ledger `surface`, the sessions plan's entry
+  (`plan_entry`, with the plan's own waiver spelling), Python's answer, the corrected native
+  answer and the family whose case records Python's answer (`recorded_in`, tagged
+  `debt:<id>`). The real waiver manifest is never changed by this corpus.
+
+The loader (`tests/contracts/sessions_lifecycle_corpus.py`) refuses a stale `schema_version`,
+another layer, operations for an undeclared kind, an unknown case kind or operation, a
+duplicate case id, and a drop case that names no surface or carries a native expectation.
+Cases come back sorted by file name, then in list order.
+
+The recorder (`tests/contracts/sessions_lifecycle_recorder.py`) runs each case after the
+vector harness resets process globals, under a temporary `HOME` and `GOBBY_HOME` that is also
+the working directory, with this machine's id fixed to a synthetic UUID and one frozen clock
+(`utc_now` in the lifecycle storage modules, `asyncio.sleep` in the lifecycle manager).
+Database cases run on a migrated, empty schema of the isolated test hub; their row ages are
+minutes before the database clock, with margins on every threshold. Seeded sessions, the
+project and both machines are written as `@<name>@`, other UUIDs as `@uuid:<n>@`, and paths
+under the case home as `<home>`. Seeding and read-back live in `sessions_lifecycle_seed.py`,
+shared helpers in `sessions_lifecycle_support.py`, and the replays in
+`sessions_lifecycle_replay_expiry.py`, `sessions_lifecycle_replay_processing.py` and
+`sessions_lifecycle_replay_surfaces.py`.
+
+`expect` is written by the recorder, never by hand: `GOBBY_CORPUS_RECORD=1` fills every case's
+`expect` block from a fresh replay; a default run leaves the case files unchanged. To
+re-record:
+
+```bash
+DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test \
+GOBBY_CORPUS_RECORD=1 GOBBY_TEST_PROTECT=1 uv run python -c \
+  "from tests.contracts import sessions_lifecycle_corpus as c; c.record_corpus(c.CORPUS_DIR)"
+```
+
+Review the diff before committing; a re-record that changes an `expect` block is a behavior
+change and needs its own rationale.
+
+Operations the recorder replays:
+
+- `expiry` store steps (`idle`, `orphaned_handoff`, `prune_workflows`, `cleanup_state`,
+  `stale`, `empty_expire`, `empty_prune`): one session manager step with the case
+  `arguments` over seeded `sessions`, `terminals`, `session_variables` (an `operator_hold`
+  is placed a number of minutes before the frozen clock), `pending_interactions` and
+  `step_instances`. `expect` holds the step's return, the status transitions it announced
+  (sorted) and the state it left: each seeded session's status or `absent`, and the remaining
+  rows of the other seeded tables.
+- `expiry`/`cycle`: the lifecycle manager's expiry cycle over seeded rows, the foreign steps'
+  `startup_marks` and `thread_hosts` included, with the case `config`.
+- `expiry`/`cycle_order`: the same cycle over a session manager double and doubled foreign
+  steps; `step_results` scripts each return and `expect.calls` records every step in order
+  with its thresholds.
+- `expiry`/`loop`: the expire loop for `iterations` passes with the sweep and the prompt-file
+  cleanup doubled, optionally `machine_local_only`; `expect` holds the calls and the sleeps.
+- `expiry`/`sweep`: the shared-row sweep with its steps doubled and `failing_steps` raising.
+- `processing`/`pending`: pending-transcript pages over seeded rows per `queries` entry.
+- `processing`/`cycle`: one processing cycle over a session manager double; `pages` and each
+  `sessions` entry script the collaborators, and `expect` holds the processed count, the calls
+  and the cursor the cycle leaves.
+- `processing`/`loop`: the processing loop for `iterations` passes, `failing_iterations`
+  raising.
+- `lineage`/`is_ancestor`: each `queries` entry over a seeded parent chain, cycles included.
+- `drop`/`cli`: the dropped verb through the `gobby sessions` click group on a seeded database
+  (`@project@` stands for the seeded project's id), with its exit codes, output and the
+  `observe` columns afterwards. `drop`/`http` and `drop`/`mcp` record the sessions router's and
+  the sessions registry's answer for the dropped route and tool.
+- `remote_owner`/`cli_summarize`: `gobby sessions summarize` for a session another machine
+  owns (`@session:<name>@` stands for the seeded session's id).

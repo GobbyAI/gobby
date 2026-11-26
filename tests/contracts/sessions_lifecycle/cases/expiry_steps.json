@@ -1,0 +1,681 @@
+{
+  "cases": [
+    {
+      "id": "expiry_idle_inactive_active",
+      "kind": "expiry",
+      "operation": "idle",
+      "arguments": {
+        "timeout_minutes": 30
+      },
+      "sessions": [
+        {
+          "name": "synthetic-idle-stale",
+          "status": "active",
+          "last_activity_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-idle-recent",
+          "status": "active",
+          "last_activity_minutes_ago": 10
+        },
+        {
+          "name": "synthetic-idle-paused",
+          "status": "paused",
+          "last_activity_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-idle-system",
+          "status": "active",
+          "source": "system",
+          "last_activity_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-idle-remote",
+          "status": "active",
+          "machine": "remote",
+          "last_activity_minutes_ago": 45
+        }
+      ],
+      "expect": {
+        "returned": 2,
+        "transitions": [
+          [
+            "synthetic-idle-remote",
+            "idle"
+          ],
+          [
+            "synthetic-idle-stale",
+            "idle"
+          ]
+        ],
+        "state": {
+          "sessions": {
+            "synthetic-idle-paused": "paused",
+            "synthetic-idle-recent": "active",
+            "synthetic-idle-remote": "idle",
+            "synthetic-idle-stale": "idle",
+            "synthetic-idle-system": "active"
+          }
+        }
+      }
+    },
+    {
+      "id": "expiry_orphaned_handoff_released_terminals",
+      "kind": "expiry",
+      "operation": "orphaned_handoff",
+      "arguments": {
+        "timeout_minutes": 30
+      },
+      "terminals": [
+        {
+          "name": "synthetic-exited-terminal",
+          "state": "exited"
+        },
+        {
+          "name": "synthetic-held-terminal",
+          "state": "exited"
+        },
+        {
+          "name": "synthetic-pending-terminal",
+          "state": "pending",
+          "session": "synthetic-handoff-held"
+        },
+        {
+          "name": "synthetic-remote-terminal",
+          "state": "exited",
+          "machine": "remote"
+        }
+      ],
+      "sessions": [
+        {
+          "name": "synthetic-handoff-untracked",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-handoff-exited",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 45,
+          "terminal_context": {
+            "gobby_terminal": "synthetic-exited-terminal"
+          }
+        },
+        {
+          "name": "synthetic-handoff-held",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 45,
+          "terminal_context": {
+            "gobby_terminal": "synthetic-held-terminal"
+          }
+        },
+        {
+          "name": "synthetic-handoff-foreign-terminal",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 45,
+          "terminal_context": {
+            "gobby_terminal": "synthetic-remote-terminal"
+          }
+        },
+        {
+          "name": "synthetic-handoff-recent",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 10
+        },
+        {
+          "name": "synthetic-handoff-system",
+          "status": "awaiting_handoff",
+          "source": "system",
+          "updated_minutes_ago": 45
+        }
+      ],
+      "expect": {
+        "returned": 2,
+        "transitions": [
+          [
+            "synthetic-handoff-exited",
+            "expired"
+          ],
+          [
+            "synthetic-handoff-untracked",
+            "expired"
+          ]
+        ],
+        "state": {
+          "sessions": {
+            "synthetic-handoff-exited": "expired",
+            "synthetic-handoff-foreign-terminal": "awaiting_handoff",
+            "synthetic-handoff-held": "awaiting_handoff",
+            "synthetic-handoff-recent": "awaiting_handoff",
+            "synthetic-handoff-system": "awaiting_handoff",
+            "synthetic-handoff-untracked": "expired"
+          }
+        }
+      }
+    },
+    {
+      "id": "expiry_prune_compact_workflow_instances",
+      "kind": "expiry",
+      "operation": "prune_workflows",
+      "arguments": {
+        "retention_hours": 24
+      },
+      "sessions": [
+        {
+          "name": "synthetic-compact-unresumed",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-compact-recent",
+          "status": "expired",
+          "updated_minutes_ago": 600
+        },
+        {
+          "name": "synthetic-expired-ordinary",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-compact-live",
+          "status": "active",
+          "updated_minutes_ago": 1560
+        }
+      ],
+      "session_variables": [
+        {
+          "session": "synthetic-compact-unresumed",
+          "variables": {
+            "handoff_source": "compact"
+          }
+        },
+        {
+          "session": "synthetic-compact-recent",
+          "variables": {
+            "handoff_source": "compact"
+          }
+        },
+        {
+          "session": "synthetic-expired-ordinary",
+          "variables": {
+            "synthetic_flag": true
+          }
+        },
+        {
+          "session": "synthetic-compact-live",
+          "variables": {
+            "handoff_source": "compact"
+          }
+        }
+      ],
+      "step_instances": [
+        {
+          "name": "synthetic-unresumed-step",
+          "session": "synthetic-compact-unresumed"
+        },
+        {
+          "name": "synthetic-recent-step",
+          "session": "synthetic-compact-recent"
+        },
+        {
+          "name": "synthetic-ordinary-step",
+          "session": "synthetic-expired-ordinary"
+        },
+        {
+          "name": "synthetic-live-step",
+          "session": "synthetic-compact-live"
+        }
+      ],
+      "expect": {
+        "returned": 1,
+        "transitions": [],
+        "state": {
+          "sessions": {
+            "synthetic-compact-live": "active",
+            "synthetic-compact-recent": "expired",
+            "synthetic-compact-unresumed": "expired",
+            "synthetic-expired-ordinary": "expired"
+          },
+          "session_variables": [
+            "synthetic-compact-live",
+            "synthetic-compact-recent",
+            "synthetic-compact-unresumed",
+            "synthetic-expired-ordinary"
+          ],
+          "step_instances": [
+            "synthetic-live-step",
+            "synthetic-ordinary-step",
+            "synthetic-recent-step"
+          ]
+        }
+      }
+    },
+    {
+      "id": "expiry_cleanup_expired_session_state",
+      "kind": "expiry",
+      "operation": "cleanup_state",
+      "sessions": [
+        {
+          "name": "synthetic-expired-old",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-deleted-old",
+          "status": "deleted",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-expired-recent",
+          "status": "expired",
+          "updated_minutes_ago": 600
+        },
+        {
+          "name": "synthetic-active-old",
+          "status": "active",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-system-old",
+          "status": "expired",
+          "source": "system",
+          "updated_minutes_ago": 1560
+        }
+      ],
+      "session_variables": [
+        {
+          "session": "synthetic-expired-old",
+          "variables": {
+            "synthetic_flag": true
+          }
+        },
+        {
+          "session": "synthetic-deleted-old",
+          "variables": {
+            "synthetic_flag": true
+          }
+        },
+        {
+          "session": "synthetic-expired-recent",
+          "variables": {
+            "synthetic_flag": true
+          }
+        },
+        {
+          "session": "synthetic-active-old",
+          "variables": {
+            "synthetic_flag": true
+          }
+        },
+        {
+          "session": "synthetic-system-old",
+          "variables": {
+            "synthetic_flag": true
+          }
+        }
+      ],
+      "pending_interactions": [
+        {
+          "name": "synthetic-expired-old-prompt",
+          "session": "synthetic-expired-old"
+        },
+        {
+          "name": "synthetic-deleted-old-prompt",
+          "session": "synthetic-deleted-old"
+        },
+        {
+          "name": "synthetic-expired-recent-prompt",
+          "session": "synthetic-expired-recent"
+        },
+        {
+          "name": "synthetic-active-old-prompt",
+          "session": "synthetic-active-old"
+        }
+      ],
+      "expect": {
+        "returned": {
+          "session_variables": 2,
+          "pending_interactions": 2
+        },
+        "transitions": [],
+        "state": {
+          "sessions": {
+            "synthetic-active-old": "active",
+            "synthetic-deleted-old": "deleted",
+            "synthetic-expired-old": "expired",
+            "synthetic-expired-recent": "expired",
+            "synthetic-system-old": "expired"
+          },
+          "pending_interactions": {
+            "synthetic-active-old-prompt": "pending",
+            "synthetic-deleted-old-prompt": "expired",
+            "synthetic-expired-old-prompt": "expired",
+            "synthetic-expired-recent-prompt": "pending"
+          },
+          "session_variables": [
+            "synthetic-active-old",
+            "synthetic-expired-recent",
+            "synthetic-system-old"
+          ]
+        }
+      }
+    },
+    {
+      "id": "expiry_cleanup_keeps_live_operator_hold",
+      "kind": "expiry",
+      "operation": "cleanup_state",
+      "sessions": [
+        {
+          "name": "synthetic-operator",
+          "status": "active"
+        },
+        {
+          "name": "synthetic-held-seat",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-lapsed-seat",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-unheld-seat",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        }
+      ],
+      "session_variables": [
+        {
+          "session": "synthetic-held-seat",
+          "operator_hold": {
+            "actor": "synthetic-operator",
+            "reason": "synthetic parked seat",
+            "placed_minutes_before_clock": 60
+          }
+        },
+        {
+          "session": "synthetic-lapsed-seat",
+          "operator_hold": {
+            "actor": "synthetic-operator",
+            "reason": "synthetic parked seat",
+            "placed_minutes_before_clock": 1560
+          }
+        },
+        {
+          "session": "synthetic-unheld-seat",
+          "variables": {
+            "synthetic_flag": true
+          }
+        }
+      ],
+      "expect": {
+        "returned": {
+          "session_variables": 2,
+          "pending_interactions": 0
+        },
+        "transitions": [],
+        "state": {
+          "sessions": {
+            "synthetic-held-seat": "expired",
+            "synthetic-lapsed-seat": "expired",
+            "synthetic-operator": "active",
+            "synthetic-unheld-seat": "expired"
+          },
+          "session_variables": [
+            "synthetic-held-seat"
+          ]
+        }
+      }
+    },
+    {
+      "id": "expiry_stale_sessions_thresholds",
+      "kind": "expiry",
+      "operation": "stale",
+      "arguments": {
+        "timeout_hours": 24
+      },
+      "sessions": [
+        {
+          "name": "synthetic-stale-paused",
+          "status": "paused",
+          "last_activity_minutes_ago": 1500,
+          "message_count": 3
+        },
+        {
+          "name": "synthetic-stale-recent",
+          "status": "active",
+          "last_activity_minutes_ago": 1380,
+          "message_count": 3
+        },
+        {
+          "name": "synthetic-stale-old-row-fresh-activity",
+          "status": "active",
+          "created_minutes_ago": 1800,
+          "updated_minutes_ago": 1800,
+          "last_activity_minutes_ago": 60,
+          "message_count": 3
+        },
+        {
+          "name": "synthetic-stale-system",
+          "status": "active",
+          "source": "system",
+          "last_activity_minutes_ago": 1500
+        },
+        {
+          "name": "synthetic-stale-remote",
+          "status": "waiting",
+          "machine": "remote",
+          "last_activity_minutes_ago": 1500,
+          "message_count": 3
+        },
+        {
+          "name": "synthetic-stale-already-expired",
+          "status": "expired",
+          "last_activity_minutes_ago": 1500
+        }
+      ],
+      "expect": {
+        "returned": 2,
+        "transitions": [
+          [
+            "synthetic-stale-paused",
+            "expired"
+          ],
+          [
+            "synthetic-stale-remote",
+            "expired"
+          ]
+        ],
+        "state": {
+          "sessions": {
+            "synthetic-stale-already-expired": "expired",
+            "synthetic-stale-old-row-fresh-activity": "active",
+            "synthetic-stale-paused": "expired",
+            "synthetic-stale-recent": "active",
+            "synthetic-stale-remote": "expired",
+            "synthetic-stale-system": "active"
+          }
+        }
+      }
+    },
+    {
+      "id": "expiry_stale_unvouched_synthetic_pid",
+      "kind": "expiry",
+      "operation": "stale",
+      "arguments": {
+        "timeout_hours": 24
+      },
+      "sessions": [
+        {
+          "name": "synthetic-unvouched-pid",
+          "status": "active",
+          "last_activity_minutes_ago": 1500,
+          "terminal_context": {
+            "parent_pid": "self",
+            "parent_create_time": 1.0
+          }
+        },
+        {
+          "name": "synthetic-pid-without-start-time",
+          "status": "idle",
+          "last_activity_minutes_ago": 1500,
+          "terminal_context": {
+            "parent_pid": "self"
+          }
+        },
+        {
+          "name": "synthetic-remote-pid",
+          "status": "active",
+          "machine": "remote",
+          "last_activity_minutes_ago": 1500,
+          "terminal_context": {
+            "parent_pid": "self",
+            "parent_create_time": 1.0
+          }
+        }
+      ],
+      "expect": {
+        "returned": 3,
+        "transitions": [
+          [
+            "synthetic-pid-without-start-time",
+            "expired"
+          ],
+          [
+            "synthetic-remote-pid",
+            "expired"
+          ],
+          [
+            "synthetic-unvouched-pid",
+            "expired"
+          ]
+        ],
+        "state": {
+          "sessions": {
+            "synthetic-pid-without-start-time": "expired",
+            "synthetic-remote-pid": "expired",
+            "synthetic-unvouched-pid": "expired"
+          }
+        }
+      }
+    },
+    {
+      "id": "expiry_empty_sessions",
+      "kind": "expiry",
+      "operation": "empty_expire",
+      "arguments": {
+        "timeout_hours": 2
+      },
+      "sessions": [
+        {
+          "name": "synthetic-empty-old",
+          "status": "active",
+          "message_count": 0,
+          "last_activity_minutes_ago": 180
+        },
+        {
+          "name": "synthetic-empty-recent",
+          "status": "active",
+          "message_count": 0,
+          "last_activity_minutes_ago": 60
+        },
+        {
+          "name": "synthetic-busy-old",
+          "status": "idle",
+          "message_count": 5,
+          "last_activity_minutes_ago": 180
+        },
+        {
+          "name": "synthetic-empty-system",
+          "status": "active",
+          "source": "system",
+          "message_count": 0,
+          "last_activity_minutes_ago": 180
+        }
+      ],
+      "expect": {
+        "returned": 1,
+        "transitions": [
+          [
+            "synthetic-empty-old",
+            "expired"
+          ]
+        ],
+        "state": {
+          "sessions": {
+            "synthetic-busy-old": "idle",
+            "synthetic-empty-old": "expired",
+            "synthetic-empty-recent": "active",
+            "synthetic-empty-system": "active"
+          }
+        }
+      }
+    },
+    {
+      "id": "expiry_prune_empty_keeps_retained",
+      "kind": "expiry",
+      "operation": "empty_prune",
+      "arguments": {
+        "min_age_hours": 1
+      },
+      "sessions": [
+        {
+          "name": "synthetic-ghost",
+          "status": "expired",
+          "message_count": 0,
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-ghost-parent",
+          "status": "expired",
+          "message_count": 0,
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-ghost-child",
+          "status": "active",
+          "message_count": 3,
+          "parent": "synthetic-ghost-parent"
+        },
+        {
+          "name": "synthetic-ghost-with-transcript",
+          "status": "expired",
+          "message_count": 0,
+          "updated_minutes_ago": 120,
+          "transcript_path": "transcripts/synthetic-ghost.jsonl"
+        },
+        {
+          "name": "synthetic-ghost-recent",
+          "status": "expired",
+          "message_count": 0,
+          "updated_minutes_ago": 30
+        },
+        {
+          "name": "synthetic-ghost-with-messages",
+          "status": "expired",
+          "message_count": 2,
+          "updated_minutes_ago": 120
+        }
+      ],
+      "expect": {
+        "returned": 1,
+        "transitions": [
+          [
+            "synthetic-ghost",
+            "deleted"
+          ]
+        ],
+        "state": {
+          "sessions": {
+            "synthetic-ghost": "absent",
+            "synthetic-ghost-child": "active",
+            "synthetic-ghost-parent": "expired",
+            "synthetic-ghost-recent": "expired",
+            "synthetic-ghost-with-messages": "expired",
+            "synthetic-ghost-with-transcript": "expired"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "layer": "sessions_lifecycle",
+  "case_kinds": [
+    "expiry",
+    "processing",
+    "lineage",
+    "drop",
+    "remote_owner",
+    "set_handoff",
+    "compact_delivery",
+    "web_chat",
+    "expire",
+    "fresh_session"
+  ],
+  "operations": {
+    "expiry": [
+      "cycle_order",
+      "cycle",
+      "idle",
+      "orphaned_handoff",
+      "prune_workflows",
+      "cleanup_state",
+      "stale",
+      "empty_expire",
+      "empty_prune",
+      "loop",
+      "sweep"
+    ],
+    "processing": [
+      "pending",
+      "cycle",
+      "loop"
+    ],
+    "lineage": [
+      "is_ancestor"
+    ],
+    "drop": [
+      "cli",
+      "http",
+      "mcp"
+    ],
+    "remote_owner": [
+      "cli_summarize"
+    ]
+  }
+}
