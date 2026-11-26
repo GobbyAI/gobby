@@ -26,6 +26,7 @@ use sha2::Sha256;
 pub use super::confine::confine;
 pub use super::cookie::BROWSER_COOKIE_PREFIX;
 use super::cookie::session_cookie;
+use super::is_protected;
 
 /// How long a minted session stays valid, in seconds.
 pub const SESSION_SECONDS: f64 = 3600.0;
@@ -38,9 +39,6 @@ pub const TOKEN_LIMIT: usize = 8192;
 
 /// Native-only loopback surfaces that Python never served; class B never applies there.
 const INTERNAL_PREFIX: &str = "/api/internal/";
-
-/// Python's `_PROTECTED_PREFIXES`, matched with a raw `startswith`.
-const PROTECTED_PREFIXES: [&str; 3] = ["/api/", "/mcp", "/memory"];
 
 /// Which side owns class B cookies. While Python owns them, the front door declines the
 /// native claim for a request that carries one.
@@ -512,10 +510,7 @@ pub fn gate(method: &Method, path: &str, decision: &Result<BrowserSession, Refus
     if path == "/api/auth/status" {
         return ClassBGate::StatusUnauthenticated;
     }
-    if PROTECTED_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
-    {
+    if is_protected(path) {
         return ClassBGate::Refuse(refusal.clone());
     }
     ClassBGate::PassThrough

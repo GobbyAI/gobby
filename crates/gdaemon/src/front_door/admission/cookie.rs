@@ -56,17 +56,34 @@ pub fn token_hash(token: &str) -> String {
 /// The class A token when Python's legacy order reaches the cookie: the cookie is present,
 /// is not a class B value, and no `Authorization: Bearer` credential decides first.
 pub fn class_a_candidate(headers: &HeaderMap) -> Option<String> {
-    if let Some(authorization) = headers.get(AUTHORIZATION) {
+    if bearer_scheme(headers) {
+        return None;
+    }
+    session_cookie(headers).filter(|token| !token.starts_with(BROWSER_COOKIE_PREFIX))
+}
+
+/// Whether `Authorization` names the bearer scheme, which Python's legacy order decides
+/// before it reads the cookie.
+pub fn bearer_scheme(headers: &HeaderMap) -> bool {
+    headers.get(AUTHORIZATION).is_some_and(|authorization| {
         // `authorization.split(maxsplit=1)`, then `parts[0].casefold() == "bearer"`. No
         // latin-1 character other than ASCII casefolds into "bearer", so an ASCII
         // case-insensitive comparison is exact.
         let text = latin1(authorization);
         let scheme = text.split(is_py_space).find(|part| !part.is_empty());
-        if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer")) {
-            return None;
-        }
+        scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+    })
+}
+
+/// The admission for a class A token through `verifier`. An empty token is refused
+/// without a lookup; a non-empty one with no verifier configured is refused as a lookup
+/// that cannot be made.
+pub async fn verify_cookie(verifier: Option<&SessionCookieVerifier>, token: &str) -> Admission {
+    match verifier {
+        Some(verifier) => verifier.verify(token).await,
+        None if token.is_empty() => session_invalid(),
+        None => lookup_unavailable(),
     }
-    session_cookie(headers).filter(|token| !token.starts_with(BROWSER_COOKIE_PREFIX))
 }
 
 /// Verifies class A tokens against `auth_sessions` through the hub pool.
@@ -91,11 +108,7 @@ impl SessionCookieVerifier {
             Ok(admission) => admission,
             Err(error) => {
                 tracing::warn!(error = %error, "session cookie lookup failed");
-                Admission::Rejected(Refusal {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    code: Some(LOOKUP_UNAVAILABLE_CODE),
-                    message: Cow::Borrowed(LOOKUP_UNAVAILABLE_MESSAGE),
-                })
+                lookup_unavailable()
             }
         }
     }
@@ -137,6 +150,14 @@ fn session_invalid() -> Admission {
         StatusCode::UNAUTHORIZED,
         Some("session_invalid"),
     ))
+}
+
+fn lookup_unavailable() -> Admission {
+    Admission::Rejected(Refusal {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: Some(LOOKUP_UNAVAILABLE_CODE),
+        message: Cow::Borrowed(LOOKUP_UNAVAILABLE_MESSAGE),
+    })
 }
 
 /// The header value decoded as latin-1, as Starlette's `Headers` decodes it.

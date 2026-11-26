@@ -1074,6 +1074,48 @@ async fn admission_follows_pythons_order_of_credentials() {
 }
 
 #[tokio::test]
+async fn an_upgrade_the_native_websocket_claim_passes_on_reaches_python_unrefused() {
+    let (backend, seen) = recording_backend().await;
+    let door = door(backend, &[], &BTreeMap::new(), |state| state);
+    let path = "/api/wiring-upgrade";
+    let upgrade = [("connection", "upgrade"), ("upgrade", "websocket")];
+    let rows: [(&str, Vec<(&'static str, &str)>); 3] = [
+        ("no credential", upgrade.to_vec()),
+        (
+            "agent bearer",
+            [upgrade.as_slice(), &[("authorization", AGENT_BEARER)]].concat(),
+        ),
+        (
+            "refused cookie",
+            [upgrade.as_slice(), &[("cookie", EMPTY_COOKIE)]].concat(),
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (label, pairs) in rows {
+        let answer = send(&door, request(Method::GET, path, &pairs)).await;
+        observed.push((label, answer, take_forwarded(&seen)));
+    }
+    let expected = vec![
+        (
+            "no credential",
+            Answer::backend(),
+            vec![Forwarded::unstamped(path, None, None)],
+        ),
+        (
+            "agent bearer",
+            Answer::backend(),
+            vec![Forwarded::unstamped(path, None, Some(AGENT_BEARER))],
+        ),
+        (
+            "refused cookie",
+            Answer::backend(),
+            vec![Forwarded::unstamped(path, Some(EMPTY_COOKIE), None)],
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+#[tokio::test]
 async fn forged_identity_headers_never_admit_and_never_reach_python() {
     let (backend, seen) = recording_backend().await;
     let every = TableFamily::leak(

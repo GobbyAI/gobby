@@ -23,6 +23,7 @@ use axum::http::response::Parts as ResponseParts;
 use axum::http::{HeaderMap, Method, Response, StatusCode};
 use bytes::Bytes;
 use futures_util::FutureExt;
+use gobby_core::admission::{Admission, Refusal};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{Credential, Gate, PathMatch, ProxiedCheck, RouteClaim};
 use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
@@ -35,7 +36,7 @@ use super::browser_testing::{self, Step};
 use super::compare::{Outcome, Record};
 use super::proxy::{self, ForwardError};
 use super::registry::surfaces;
-use super::{claims, cors};
+use super::{admission, claims, cors};
 
 pub use gobby_core::route_family::RouteFamily;
 
@@ -165,13 +166,18 @@ impl RouteTable {
         let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
             return proxy::forward(state, request).await;
         };
-        // A request the family does not claim reaches the proxy unchanged.
+        // The family reads the admission in `claims()`. A claimed refusal is answered and
+        // the handler never runs; a request the family does not claim reaches the proxy
+        // unchanged, since the proxy forwards no extension.
+        let mut request = request;
+        let refusal = admission::attach(state, &mut request).await;
         let (parts, body) = request.into_parts();
         let claimed = entry.family.claims(&parts);
         let request = Request::from_parts(parts, body);
-        match (entry.backend, claimed) {
-            (RouteBackend::Native, true) => call(&entry.router, request).await,
-            (RouteBackend::Compare, true) => compare(entry, state, request).await,
+        match (entry.backend, claimed, refusal) {
+            (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
+            (RouteBackend::Native, true, None) => call(&entry.router, request).await,
+            (RouteBackend::Compare, true, refusal) => compare(entry, state, request, refusal).await,
             _ => proxy::forward(state, request).await,
         }
     }
@@ -320,7 +326,16 @@ async fn call(router: &Router, request: Request) -> Response<Body> {
 /// response and every outcome is recorded. GET and HEAD run both legs and compare
 /// them. Any other method proxies once and runs the family's `check_proxied`, so a
 /// write never runs twice. Only this mode buffers bodies.
-async fn compare(entry: &Entry, state: &FrontDoorState, request: Request) -> Response<Body> {
+///
+/// The admission reaches the native leg only. A GET or HEAD whose admission was refused
+/// runs no native leg: its observed native answer is the rendered `refusal`. A write is
+/// proxied once whatever its admission.
+async fn compare(
+    entry: &Entry,
+    state: &FrontDoorState,
+    request: Request,
+    refusal: Option<Refusal>,
+) -> Response<Body> {
     let (parts, body) = request.into_parts();
     let body = match body.collect().await {
         Ok(collected) => collected.to_bytes(),
@@ -333,9 +348,12 @@ async fn compare(entry: &Entry, state: &FrontDoorState, request: Request) -> Res
     let proxied_request = copy_request(&parts, body.clone());
 
     if parts.method == Method::GET || parts.method == Method::HEAD {
-        let native_request = copy_request(&parts, body);
+        let mut native_request = copy_request(&parts, body);
+        if let Some(admission) = parts.extensions.get::<Admission>() {
+            native_request.extensions_mut().insert(admission.clone());
+        }
         let (native, proxied) = tokio::join!(
-            native_leg(&entry.router, native_request),
+            native_leg(&entry.router, native_request, refusal),
             proxied_leg(state, proxied_request)
         );
         let (proxied_parts, proxied_body) = match proxied {
@@ -408,14 +426,19 @@ enum NativeFailure {
     Panic,
 }
 
-/// Runs the native leg to a collected body. A panic stays inside this leg, so the
-/// caller still receives the proxied response.
+/// Runs the native leg to a collected body, or renders `refusal` in its place. A panic
+/// stays inside this leg, so the caller still receives the proxied response.
 async fn native_leg(
     router: &Router,
     request: Request,
+    refusal: Option<Refusal>,
 ) -> Result<(ResponseParts, Bytes), NativeFailure> {
     let leg = async {
-        let (parts, body) = call(router, request).await.into_parts();
+        let response = match refusal {
+            Some(refusal) => refusal.into_response(),
+            None => call(router, request).await,
+        };
+        let (parts, body) = response.into_parts();
         match body.collect().await {
             Ok(collected) => Ok((parts, collected.to_bytes())),
             Err(_) => Err(NativeFailure::Body(parts.status)),
@@ -727,7 +750,9 @@ mod tests {
         )
     }
 
-    /// Serves `/api/claimed` natively, but claims only requests that carry `x-claim`.
+    /// Serves `/claimed` natively, but claims only requests that carry `x-claim`. The
+    /// fixture paths are outside the protected prefixes, so a request with no credential
+    /// is admitted as unauthenticated and the native handler answers it.
     struct HeaderClaimFamily;
 
     static HEADER_CLAIM_NATIVE_HITS: AtomicUsize = AtomicUsize::new(0);
@@ -737,11 +762,11 @@ mod tests {
             "header_claim"
         }
         fn prefixes(&self) -> &'static [&'static str] {
-            &["/api/claimed"]
+            &["/claimed"]
         }
         fn router(&self) -> Router<FrontDoorState> {
             Router::new().route(
-                "/api/claimed",
+                "/claimed",
                 axum::routing::get(|| async {
                     HEADER_CLAIM_NATIVE_HITS.fetch_add(1, Ordering::SeqCst);
                     ([(SERVED_BY_HEADER, "gdaemon")], "native")
@@ -761,11 +786,11 @@ mod tests {
             "native_by_default"
         }
         fn prefixes(&self) -> &'static [&'static str] {
-            &["/api/defaulted"]
+            &["/defaulted"]
         }
         fn router(&self) -> Router<FrontDoorState> {
             Router::new().route(
-                "/api/defaulted",
+                "/defaulted",
                 axum::routing::get(|| async { ([(SERVED_BY_HEADER, "gdaemon")], "native") }),
             )
         }
@@ -789,7 +814,7 @@ mod tests {
             let table = RouteTable::new(families, &routes, &state);
             let before = hits.load(Ordering::SeqCst);
 
-            let unclaimed = get(&table, &state, "/api/claimed").await;
+            let unclaimed = get(&table, &state, "/claimed").await;
 
             assert_eq!(
                 unclaimed.headers().get(SERVED_BY_HEADER),
@@ -804,7 +829,7 @@ mod tests {
         // The same family serves the requests it does claim.
         let routes = BTreeMap::from([("header_claim".to_owned(), RouteBackend::Native)]);
         let table = RouteTable::new(families, &routes, &state);
-        let request = Request::get("/api/claimed")
+        let request = Request::get("/claimed")
             .header("x-claim", "1")
             .body(Body::empty())
             .expect("request");
@@ -823,7 +848,7 @@ mod tests {
         let families: &[&'static dyn RouteFamily<FrontDoorState>] = &[&NativeByDefaultFamily];
 
         let absent = RouteTable::new(families, &BTreeMap::new(), &state);
-        let defaulted = get(&absent, &state, "/api/defaulted").await;
+        let defaulted = get(&absent, &state, "/defaulted").await;
         assert_eq!(
             defaulted.headers().get(SERVED_BY_HEADER),
             Some(&HeaderValue::from_static("gdaemon"))
@@ -832,7 +857,7 @@ mod tests {
 
         let routes = BTreeMap::from([("native_by_default".to_owned(), RouteBackend::Proxy)]);
         let overridden = RouteTable::new(families, &routes, &state);
-        let proxied = get(&overridden, &state, "/api/defaulted").await;
+        let proxied = get(&overridden, &state, "/defaulted").await;
         assert_eq!(proxied.headers().get(SERVED_BY_HEADER), None);
         assert_eq!(body_text(proxied).await, PYTHON_HEALTH);
         assert_eq!(hits.load(Ordering::SeqCst), 1);

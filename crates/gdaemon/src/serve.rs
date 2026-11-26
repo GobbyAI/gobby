@@ -31,6 +31,7 @@ use tokio_rustls::rustls::ServerConfig;
 
 #[cfg(unix)]
 use crate::family_start::ActiveConfigSource;
+use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::front_door::auth::AuthState;
 #[cfg(unix)]
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
@@ -457,6 +458,7 @@ where
                 native_ws: Some(native_ws),
                 context,
                 start_form: Some(form),
+                session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
             },
             async {
                 tokio::select! {
@@ -743,6 +745,8 @@ struct ListenerShared {
     context: Option<Arc<FamilyContext>>,
     /// The start form each listener's proxy client is built for; `None` keeps the worker's.
     start_form: Option<StartForm>,
+    /// The class A cookie verifier over the serve pool; `None` refuses class A cookies.
+    session_cookies: Option<Arc<SessionCookieVerifier>>,
 }
 
 async fn serve_with_runtime(
@@ -766,6 +770,7 @@ async fn serve_with_runtime(
             native: shared.native.clone(),
             compare_log: shared.compare_log.clone(),
             ws_listener,
+            session_cookies: shared.session_cookies.clone(),
             ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
         };
         if let Some(native_ws) = &shared.native_ws {

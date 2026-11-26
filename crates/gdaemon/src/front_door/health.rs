@@ -6,6 +6,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, Response, StatusCode};
 use axum::routing::get;
 use gobby_core::route_family::RouteFamily;
@@ -102,6 +103,12 @@ impl RouteFamily<FrontDoorState> for HealthFamily {
 
     fn router(&self) -> Router<FrontDoorState> {
         Router::new().route("/api/health", get(native_health))
+    }
+
+    /// Only `/api/health` itself; every deeper path under the prefix is Python's, so a
+    /// refused admission there is Python's to answer too.
+    fn claims(&self, parts: &Parts) -> bool {
+        parts.uri.path() == "/api/health"
     }
 }
 

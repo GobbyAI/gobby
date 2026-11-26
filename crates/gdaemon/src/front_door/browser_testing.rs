@@ -9,8 +9,8 @@
 use std::net::SocketAddr;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, Response};
-use gobby_core::admission::Refusal;
+use axum::http::{Extensions, HeaderMap, Request, Response};
+use gobby_core::admission::{Confinement, Refusal};
 
 use super::FrontDoorState;
 use super::admission::browser::{
@@ -34,9 +34,19 @@ pub struct ObservedPeer(pub SocketAddr);
 pub struct LocalAddress(pub SocketAddr);
 
 /// Marks a request the native class B decision already let through, so a later serving
-/// point does not decide it again.
-#[derive(Clone, Copy, Debug)]
-struct Decided;
+/// point does not decide it again. It carries the admitted session's confinement, or
+/// `None` when the request passes through unauthenticated.
+#[derive(Clone, Debug)]
+struct Decided(Option<Confinement>);
+
+/// What the native class B decision let this request through as: `Some(Some(_))` for an
+/// admitted session, `Some(None)` for a request that passes through unauthenticated, and
+/// `None` when no native decision was made.
+pub(crate) fn decided_confinement(extensions: &Extensions) -> Option<Option<&Confinement>> {
+    extensions
+        .get::<Decided>()
+        .map(|decided| decided.0.as_ref())
+}
 
 /// What a native serving point does with a request after the class B step.
 pub enum Step {
@@ -83,7 +93,7 @@ pub async fn step(state: &FrontDoorState, request: Request<Body>) -> Step {
     let session = match gate(request.method(), request.uri().path(), &decision) {
         ClassBGate::Refuse(refusal) => return Step::Answer(refusal.into_response()),
         ClassBGate::StatusUnauthenticated => return Step::Answer(unauthenticated_status()),
-        ClassBGate::PassThrough => return Step::Proceed(decided(request)),
+        ClassBGate::PassThrough => return Step::Proceed(decided(request, None)),
         ClassBGate::Admit => match decision {
             Ok(session) => session,
             Err(refusal) => return Step::Answer(refusal.into_response()),
@@ -108,11 +118,20 @@ pub async fn step(state: &FrontDoorState, request: Request<Body>) -> Step {
     ) {
         return Step::Answer(refusal.into_response());
     }
-    Step::Proceed(decided(Request::from_parts(parts, Body::from(bytes))))
+    let confinement = Confinement {
+        user_id: session.user_id,
+        project_id: session.claims.project_id,
+        session_id: Some(session.claims.session_id),
+        run_id: session.claims.agent_run_id,
+        // Python keeps the expiry as float Unix seconds; whole seconds are kept here.
+        expires_at: session.expires_at as i64,
+    };
+    let request = Request::from_parts(parts, Body::from(bytes));
+    Step::Proceed(decided(request, Some(confinement)))
 }
 
-fn decided(mut request: Request<Body>) -> Request<Body> {
-    request.extensions_mut().insert(Decided);
+fn decided(mut request: Request<Body>, confinement: Option<Confinement>) -> Request<Body> {
+    request.extensions_mut().insert(Decided(confinement));
     request
 }
 

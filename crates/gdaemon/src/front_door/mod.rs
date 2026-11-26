@@ -57,6 +57,9 @@ pub struct FrontDoorState {
     pub browser_testing: admission::browser::BrowserTesting,
     /// The CORS policy for preflights the front door owns and the responses it makes.
     pub cors: Arc<cors::CorsPolicy>,
+    /// The class A `gobby_session` verifier; without one a class A cookie is refused as a
+    /// lookup that cannot be made.
+    pub session_cookies: Option<Arc<admission::cookie::SessionCookieVerifier>>,
 }
 
 impl FrontDoorState {
@@ -79,6 +82,7 @@ impl FrontDoorState {
             context: Arc::new(FamilyContext::unconfigured()),
             browser_testing: admission::browser::BrowserTesting::Python,
             cors: Arc::new(cors::CorsPolicy::default()),
+            session_cookies: None,
         }
     }
 
@@ -117,8 +121,10 @@ impl FrontDoorState {
         self,
         verifier: Arc<admission::cookie::SessionCookieVerifier>,
     ) -> Self {
-        drop(verifier);
-        self
+        Self {
+            session_cookies: Some(verifier),
+            ..self
+        }
     }
 
     /// The supervisor's current wait reason for the backend, reported beside its state when

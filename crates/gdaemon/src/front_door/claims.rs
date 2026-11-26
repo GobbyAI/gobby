@@ -15,14 +15,14 @@ use axum::body::Body;
 #[cfg(unix)]
 use axum::http::StatusCode;
 use axum::http::{Request, Response};
-use gobby_core::route_family::{Credential, Gate, PeerRule};
+use gobby_core::route_family::{Credential, Gate, Kind, PeerRule};
 
 use super::browser_testing::{self, Step};
 #[cfg(unix)]
 use super::health::{self, BackendState};
 use super::routes::RouteTable;
 use super::ws;
-use super::{FrontDoorState, auth, proxy};
+use super::{FrontDoorState, admission, auth, proxy};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendStatus;
 use crate::nodes::internal_api;
@@ -145,7 +145,16 @@ async fn serve_phase(
         Step::Answer(response) => return Err(response),
     };
     let request = if credential == Credential::AfterAuthenticate {
-        authenticate_once(state, request, authenticated).await?
+        let mut request = authenticate_once(state, request, authenticated).await?;
+        // A refused admission answers a claimed request before its handler runs. An
+        // upgrade-only claim just carries it: its handler owns WebSocket admission and may
+        // hand the upgrade on to Python, whose HTTP middleware never sees a WebSocket.
+        if let Some(refusal) = admission::attach(state, &mut request).await
+            && claim.kind != Kind::UpgradeOnly
+        {
+            return Err(refusal.into_response());
+        }
+        request
     } else {
         request
     };

@@ -259,13 +259,14 @@ impl RouteFamily<FrontDoorState> for TableFamily {
     }
 }
 
-/// The route-table family with the default `preflight_owned`.
+/// The route-table family with the default `preflight_owned`. Its prefix is outside the
+/// protected prefixes, so a simple request with no credential reaches its handler.
 fn table_family() -> &'static TableFamily {
     TableFamily::leak(
         "cors_table",
-        &["/api/cors-table"],
-        "/api/cors-table/item",
-        "/api/cors-table/vary",
+        &["/cors-table"],
+        "/cors-table/item",
+        "/cors-table/vary",
         false,
     )
 }
@@ -680,12 +681,7 @@ async fn preflight_ownership_is_the_decision_dispatch_makes() {
             proxied(),
         ),
         ("disabled claim", "/cors/disabled", "POST", proxied()),
-        (
-            "route-table default",
-            "/api/cors-table/item",
-            "GET",
-            proxied(),
-        ),
+        ("route-table default", "/cors-table/item", "GET", proxied()),
         (
             "route-table owned",
             "/api/cors-owned/item",
@@ -869,9 +865,10 @@ async fn front_door_refusals_carry_cors_headers() {
         (
             "admission refusal",
             &native_owner,
+            // A refused class B cookie is refused only under a protected prefix.
             request(
                 "GET",
-                "/api/cors-table/item",
+                "/api/tasks",
                 &[
                     ("origin", ORIGIN),
                     ("host", "127.0.0.1:60887"),
@@ -1020,19 +1017,19 @@ async fn native_responses_carry_starlettes_simple_headers() {
         (
             "route-table handler",
             &door,
-            request("GET", "/api/cors-table/item", &[("origin", ORIGIN)]),
+            request("GET", "/cors-table/item", &[("origin", ORIGIN)]),
             (200, "native", simple_cors(Some(ORIGIN), "Origin")),
         ),
         (
             "foreign origin",
             &door,
-            request("GET", "/api/cors-table/item", &[("origin", FOREIGN)]),
+            request("GET", "/cors-table/item", &[("origin", FOREIGN)]),
             (200, "native", simple_cors(None, "Origin")),
         ),
         (
             "handler vary",
             &door,
-            request("GET", "/api/cors-table/vary", &[("origin", ORIGIN)]),
+            request("GET", "/cors-table/vary", &[("origin", ORIGIN)]),
             (
                 200,
                 "native",
@@ -1050,7 +1047,7 @@ async fn native_responses_carry_starlettes_simple_headers() {
             &exact,
             request(
                 "GET",
-                "/api/cors-table/item",
+                "/cors-table/item",
                 &[("origin", "https://app.example.test")],
             ),
             (
@@ -1062,7 +1059,7 @@ async fn native_responses_carry_starlettes_simple_headers() {
         (
             "default origin outside the configured list",
             &exact,
-            request("GET", "/api/cors-table/item", &[("origin", ORIGIN)]),
+            request("GET", "/cors-table/item", &[("origin", ORIGIN)]),
             (200, "native", simple_cors(None, "Origin")),
         ),
         // Python produced this response, so it passes through as the backend sent it.
@@ -1106,7 +1103,7 @@ async fn test_mode_echoes_every_origin_with_credentials() {
         &door,
         request(
             "GET",
-            "/api/cors-table/item",
+            "/cors-table/item",
             &[("origin", "https://anything.example")],
         ),
     )
@@ -1168,7 +1165,7 @@ async fn a_preflight_the_front_door_does_not_own_reaches_python_unauthenticated(
         (
             "malformed bearer, route-table default",
             preflight(
-                "/api/cors-table/item",
+                "/cors-table/item",
                 "GET",
                 ORIGIN,
                 &[("authorization", MALFORMED)],
@@ -1247,19 +1244,19 @@ async fn front_door_responses_vary_on_origin_as_starlettes_do() {
         (
             "native handler, no origin",
             &door,
-            request("GET", "/api/cors-table/item", &[]),
+            request("GET", "/cors-table/item", &[]),
             (200, vary_only("Origin")),
         ),
         (
             "handler vary, no origin",
             &door,
-            request("GET", "/api/cors-table/vary", &[]),
+            request("GET", "/cors-table/vary", &[]),
             (200, vary_only("Accept-Encoding, Origin")),
         ),
         (
             "native handler, foreign origin",
             &door,
-            request("GET", "/api/cors-table/item", &[("origin", FOREIGN)]),
+            request("GET", "/cors-table/item", &[("origin", FOREIGN)]),
             (200, simple_cors(None, "Origin")),
         ),
         // Python produced this response, so it passes through as the backend sent it.

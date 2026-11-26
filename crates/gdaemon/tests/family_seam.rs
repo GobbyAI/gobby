@@ -903,12 +903,17 @@ async fn lease_admin_wrong_method_keeps_the_handler_answer() {
     );
     let keyed = format!("Bearer {}", common::channel::KEY);
 
+    // A request with no credential on a protected path is refused by admission before the
+    // handler runs, with Python's login guidance.
     let headerless = send(&door, get("/api/admin/lease/promote"), loopback_peer()).await;
     assert_eq!(headerless.status(), StatusCode::UNAUTHORIZED);
-    assert!(
-        body_text(headerless)
-            .await
-            .contains("authentication_required")
+    assert_eq!(
+        body_text(headerless).await,
+        serde_json::json!({
+            "error": gobby_core::admission::LOGIN_GUIDANCE,
+            "code": "missing_auth",
+        })
+        .to_string()
     );
 
     for method in [Method::POST, Method::GET] {

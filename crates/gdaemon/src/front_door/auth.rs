@@ -174,9 +174,15 @@ impl AuthState {
             let value = HeaderValue::from_str(value).map_err(|_| resolver_unavailable())?;
             headers.insert(name, value);
         }
+        request.extensions_mut().insert(ResolvedKey(identity));
         Ok(())
     }
 }
+
+/// The identity of the API key `authenticate` resolved for this request. Only
+/// authentication inserts it, so admission reads it instead of the stamped headers.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedKey(pub(crate) KeyIdentity);
 
 /// The header carrying the front-door secret, which proves to the backend that a request
 /// passed the front door. Checks that run before authentication read it; authentication
