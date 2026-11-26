@@ -1,4 +1,4 @@
-"""Periodic groups of the runner maintenance loops (R4-4, R4-21).
+"""Periodic groups of the runner maintenance loops.
 
 Each group is one iteration of its Python loop, run as one segment of one step. A step calls
 the loop body's callees in the loop's order with the instances ``start_periodic_tasks`` gives

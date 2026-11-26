@@ -1,4 +1,4 @@
-"""The periodic group of the isolation expiry loop (R4-4, R4-21).
+"""The periodic group of the isolation expiry loop.
 
 The group is one iteration of ``cleanup_expired_isolation_loop``, run as one segment of five
 steps in the loop's order, with the instances and arguments ``start_periodic_tasks`` gives the

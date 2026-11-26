@@ -1,4 +1,4 @@
-"""Corpus cases for the maintenance module's periodic groups (R4-21, R4-26, R4-27).
+"""Corpus cases for the maintenance module's periodic groups.
 
 Each group is recorded by running its original Python loop for two iterations on one retained
 instance, with the arguments ``start_periodic_tasks`` passes it. The same seed is then replayed

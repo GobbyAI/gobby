@@ -1,4 +1,4 @@
-"""Corpus cases for the isolation module's periodic group (R4-21, R4-26, R4-27).
+"""Corpus cases for the isolation module's periodic group.
 
 The expiry loop is recorded by running it for two iterations on one retained instance, with the
 arguments ``start_periodic_tasks`` passes it. The same seed is then replayed through the worker's

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "Corpus cases for the maintenance module's periodic groups (R4-27). Each group is recorded by running its original Python loop for two iterations on one retained instance, and replayed through the worker's periodic ops on the same seed. Seeds use fixed timestamps: aged rows in 2020, fresh rows in 2100, so no value depends on when a case runs. A seed statement takes the named parameters project_id, machine_id and session_id. tables lists every table the seed writes, cleared in that order before each seeding. failure names the callee the failure case makes raise: a dotted import path, or owner:<attribute>.<method> for an object the case's owner holds.",
+  "about": "Corpus cases for the maintenance module's periodic groups. Each group is recorded by running its original Python loop for two iterations on one retained instance, and replayed through the worker's periodic ops on the same seed. Seeds use fixed timestamps: aged rows in 2020, fresh rows in 2100, so no value depends on when a case runs. A seed statement takes the named parameters project_id, machine_id and session_id. tables lists every table the seed writes, cleared in that order before each seeding. failure names the callee the failure case makes raise: a dotted import path, or owner:<attribute>.<method> for an object the case's owner holds.",
   "aged": "2020-01-01T00:00:00+00:00",
   "fresh": "2100-01-01T00:00:00+00:00",
   "groups": {

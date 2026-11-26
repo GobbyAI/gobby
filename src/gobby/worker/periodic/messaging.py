@@ -1,4 +1,4 @@
-"""Periodic groups of the hook inbox and message cleanup loops (R4-4, R4-21).
+"""Periodic groups of the hook inbox and message cleanup loops.
 
 Each group is one iteration of its Python loop, run as one segment. Its steps call the loop
 body's callees in the loop's order with the instances ``start_periodic_tasks`` gives the loop,
@@ -19,7 +19,6 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from functools import cached_property
 from typing import Any, cast
 
 from gobby.communications.attachments import AttachmentManager
@@ -110,11 +109,7 @@ def _cutoff(pass_: _Pass) -> datetime:
 
 
 class _Messaging:
-    """The messaging loops' instances for one generation, bound to the runner ``owner``.
-
-    The comms instances are built on the comms group's first pass, as its loop builds them
-    when it starts: the attachment store creates its directory.
-    """
+    """The messaging loops' instances for one generation, bound to the runner ``owner``."""
 
     def __init__(self, owner: Any) -> None:
         self.owner = owner
@@ -125,28 +120,11 @@ class _Messaging:
         self.inbox_passes = 0
         self.next_prune_at = 0.0
 
-    @cached_property
-    def comms(self) -> LocalCommunicationsStore:
-        return LocalCommunicationsStore(self.db)
-
-    @cached_property
-    def mailbox(self) -> InterSessionMessageManager:
-        return InterSessionMessageManager(self.db)
-
-    @cached_property
-    def attachments(self) -> AttachmentManager:
-        return AttachmentManager()
-
     def inbox_capture(self) -> _Pass:
         seconds = inbox_maintenance._compute_sleep_seconds(
             INBOX_INTERVAL_SECONDS, INBOX_JITTER_SECONDS
         )
         return _Pass(delay_ms=round(seconds * 1000))
-
-    def comms_capture(self) -> _Pass:
-        # The loop computes one cutoff per pass for both of its retention deletes.
-        cutoff = datetime.now(UTC) - timedelta(days=COMMS_RETENTION_DAYS)
-        return _Pass(delay_ms=COMMS_INTERVAL_MS, cutoff=cutoff)
 
     async def hook_inbox_drain(self, pass_: _Pass) -> None:
         initial = self.inbox_passes == 0
@@ -201,6 +179,23 @@ class _Messaging:
         if expired.rowcount:
             logger.info("Expired %s zombie messages", expired.rowcount)
 
+
+class _Comms:
+    """The comms cleanup loop's instances for one generation, built as its loop builds them
+    when it starts, before its startup wait: the attachment store creates its directory.
+    """
+
+    def __init__(self, messaging: _Messaging) -> None:
+        self.run_db = messaging.run_db
+        self.comms = LocalCommunicationsStore(messaging.db)
+        self.mailbox = InterSessionMessageManager(messaging.db)
+        self.attachments = AttachmentManager()
+
+    def capture(self) -> _Pass:
+        # The loop computes one cutoff per pass for both of its retention deletes.
+        cutoff = datetime.now(UTC) - timedelta(days=COMMS_RETENTION_DAYS)
+        return _Pass(delay_ms=COMMS_INTERVAL_MS, cutoff=cutoff)
+
     async def comms_messages(self, pass_: _Pass) -> None:
         deleted, pass_.attachment_paths = await _run_db(
             self.run_db,
@@ -239,50 +234,68 @@ class _Messaging:
 def groups(owner: object) -> tuple[GroupDef, ...]:
     """This module's groups, bound to ``owner``'s long-lived instances.
 
-    A node-mode owner builds no hub-only group, as ``start_periodic_tasks`` starts them.
+    A node-mode owner builds no hub-only group, as ``start_periodic_tasks`` starts no such
+    loop, so it builds none of that group's instances either.
     """
     runner = cast(Any, owner)
     m = _Messaging(runner)
-    built = [
-        _group(
+    node = runner.bootstrap_config.run_mode() == "node"
+    factories: tuple[tuple[str, Callable[[], GroupDef]], ...] = (
+        (
             "zombie-message-cleanup",
-            (("zombie-message-cleanup", m.zombie_message_cleanup, False),),
-            first_run=Immediate(),
-            capture=_fixed(ZOMBIE_INTERVAL_MS),
-        ),
-        _group(
-            "comms-message-cleanup",
-            (
-                ("comms-messages", m.comms_messages, True),
-                ("comms-message-attachment-files", m.comms_message_attachment_files, True),
-                ("delivered-mailbox-retention", m.delivered_mailbox_retention, True),
-                ("comms-old-attachments", m.comms_old_attachments, True),
+            lambda: _group(
+                "zombie-message-cleanup",
+                (("zombie-message-cleanup", m.zombie_message_cleanup, False),),
+                first_run=Immediate(),
+                capture=_fixed(ZOMBIE_INTERVAL_MS),
             ),
-            first_run=StartupOffset("comms-message-cleanup"),
-            capture=m.comms_capture,
         ),
-        _group(
+        ("comms-message-cleanup", lambda: _comms_group(_Comms(m))),
+        (
             "hook-inbox-drain",
-            (
-                ("hook-inbox-drain", m.hook_inbox_drain, True),
-                ("hook-inbox-prune", m.hook_inbox_prune, True),
+            lambda: _group(
+                "hook-inbox-drain",
+                (
+                    ("hook-inbox-drain", m.hook_inbox_drain, True),
+                    ("hook-inbox-prune", m.hook_inbox_prune, True),
+                ),
+                first_run=Immediate(),
+                capture=m.inbox_capture,
             ),
-            first_run=Immediate(),
-            capture=m.inbox_capture,
         ),
-        _group(
+        (
             "hook-quarantine-retention",
-            (("hook-quarantine-retention", m.hook_quarantine_retention, False),),
-            first_run=Immediate(),
-            capture=_fixed(HOUR_MS),
+            lambda: _group(
+                "hook-quarantine-retention",
+                (("hook-quarantine-retention", m.hook_quarantine_retention, False),),
+                first_run=Immediate(),
+                capture=_fixed(HOUR_MS),
+            ),
         ),
-        _group(
+        (
             "hook-receipt-retention",
-            (("hook-receipt-retention", m.hook_receipt_retention, False),),
-            first_run=Immediate(),
-            capture=_fixed(HOUR_MS),
+            lambda: _group(
+                "hook-receipt-retention",
+                (("hook-receipt-retention", m.hook_receipt_retention, False),),
+                first_run=Immediate(),
+                capture=_fixed(HOUR_MS),
+            ),
         ),
-    ]
-    if runner.bootstrap_config.run_mode() == "node":
-        built = [group for group in built if group.name not in HUB_ONLY_PERIODIC_TASKS]
-    return tuple(built)
+    )
+    return tuple(
+        factory() for name, factory in factories if not (node and name in HUB_ONLY_PERIODIC_TASKS)
+    )
+
+
+def _comms_group(c: _Comms) -> GroupDef:
+    return _group(
+        "comms-message-cleanup",
+        (
+            ("comms-messages", c.comms_messages, True),
+            ("comms-message-attachment-files", c.comms_message_attachment_files, True),
+            ("delivered-mailbox-retention", c.delivered_mailbox_retention, True),
+            ("comms-old-attachments", c.comms_old_attachments, True),
+        ),
+        first_run=StartupOffset("comms-message-cleanup"),
+        capture=c.capture,
+    )
