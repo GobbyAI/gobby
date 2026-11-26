@@ -8,9 +8,10 @@ use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_daemon::front_door::compare;
 use gobby_daemon::front_door::waivers::WaiverManifest;
 use gobby_daemon::logging;
-use gobby_daemon::periodic::sweep::{resolve_database_url, run_sweep_cli};
+use gobby_daemon::periodic::sweep::run_sweep_cli;
 use gobby_daemon::startup::hub::{
-    DriverFailure, SchemaConnectUnavailable, transient_schema_failure, verify_database_identity,
+    DriverFailure, SchemaConnectUnavailable, resolve_database_url, transient_schema_failure,
+    verify_database_identity,
 };
 
 #[derive(Debug, Parser)]

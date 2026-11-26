@@ -12,7 +12,6 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gobby_core::bootstrap::{bootstrap_path, postgres_database_url_from_bootstrap_file};
 use gobby_core::degradation::redact_database_url;
 use gobby_core::postgres::connect_readwrite;
 use gobby_core::schema::{SchemaRunner, sweep_test_schemas as sweep_orphaned_test_schemas};
@@ -22,7 +21,9 @@ use tokio::process::Child;
 use crate::periodic::registry::{
     Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop, SegmentSpec,
 };
-use crate::startup::hub::{DriverFailure, verify_database_identity};
+use crate::startup::hub::{
+    DATABASE_URL_ENV, DriverFailure, resolve_database_url, verify_database_identity,
+};
 
 /// The loop-list group.
 pub const SWEEP_GROUP: &str = "test-schema-sweep";
@@ -35,8 +36,6 @@ pub const SWEEP_RUN_LIMIT: Duration = Duration::from_secs(300);
 /// The next run starts this long after a run finishes.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// The environment variable the schema CLI reads its database URL from first.
-pub const DATABASE_URL_ENV: &str = "GOBBY_DATABASE_URL";
 /// The cutover's expected-identity override, which a sweep child never inherits.
 const EXPECTED_SCHEMA_IDENTITY_ENV: &str = "GOBBY_EXPECTED_SCHEMA_IDENTITY";
 
@@ -59,33 +58,36 @@ pub fn sweep_args() -> Vec<OsString> {
     .collect()
 }
 
-/// How the sweep child is launched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How the sweep child is launched. It has no `Debug`, so the database URL is never printed.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SweepLauncher {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// The daemon's own database URL, which the child is pinned to.
+    pub database_url: String,
 }
 
 impl SweepLauncher {
-    /// The production launcher: [`sweep_program`] with [`sweep_args`].
-    pub fn production() -> io::Result<Self> {
+    /// The production launcher: [`sweep_program`] with [`sweep_args`], pinned to the
+    /// daemon's own `database_url`.
+    pub fn production(database_url: &str) -> io::Result<Self> {
         Ok(Self {
             program: sweep_program()?,
             args: sweep_args(),
+            database_url: database_url.to_owned(),
         })
     }
 
     /// The child command, killed when dropped.
     ///
-    /// The child reads its database URL from the same `bootstrap.yaml` the daemon serves
-    /// from: [`DATABASE_URL_ENV`] is removed, because the daemon itself never reads it and an
-    /// inherited value could name another database. The expected-identity override is removed
-    /// as Python's `_run_gdaemon` removes it.
+    /// The environment is the one Python's `_run_gdaemon` passes: [`DATABASE_URL_ENV`] is set
+    /// to the daemon's own database URL, so the child sweeps the database the daemon serves
+    /// and never an inherited one, and the expected-identity override is removed.
     pub fn command(&self) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.program);
         command
             .args(&self.args)
-            .env_remove(DATABASE_URL_ENV)
+            .env(DATABASE_URL_ENV, &self.database_url)
             .env_remove(EXPECTED_SCHEMA_IDENTITY_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -197,21 +199,6 @@ impl NativeStep for SweepStep {
             }
         })
     }
-}
-
-/// Resolves the schema CLI's database URL: [`DATABASE_URL_ENV`], else `bootstrap.yaml`.
-pub fn resolve_database_url() -> Result<String> {
-    if let Some(database_url) = env::var_os(DATABASE_URL_ENV) {
-        let database_url = database_url
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("{DATABASE_URL_ENV} must be valid UTF-8"))?;
-        if !database_url.trim().is_empty() {
-            return Ok(database_url);
-        }
-    }
-    let path = bootstrap_path().context("cannot resolve Gobby bootstrap path")?;
-    postgres_database_url_from_bootstrap_file(&path)?
-        .context("database_url is missing from bootstrap.yaml")
 }
 
 /// `gdaemon schema sweep-test-schemas --age-hours <age_hours>`: drops the aged, unlocked

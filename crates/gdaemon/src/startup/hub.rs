@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
-use gobby_core::bootstrap::read_files_home_view_at;
+use gobby_core::bootstrap::{
+    bootstrap_path, postgres_database_url_from_bootstrap_file, read_files_home_view_at,
+};
 use gobby_core::hub_identity::{
     IdentityError, IdentityNotice, NoticeLevel, ensure_personal_project, ensure_system_session,
     require_sole_user, upsert_machine_seen,
@@ -647,6 +649,24 @@ pub fn verify_database_identity(
             "binary-embedded schema identity v{embedded_version} does not match database schema v{database_version}: {error}"
         ))),
     })
+}
+
+/// The environment variable the schema CLI reads its database URL from first.
+pub const DATABASE_URL_ENV: &str = "GOBBY_DATABASE_URL";
+
+/// Resolves the schema CLI's database URL: [`DATABASE_URL_ENV`], else `bootstrap.yaml`.
+pub fn resolve_database_url() -> Result<String> {
+    if let Some(database_url) = std::env::var_os(DATABASE_URL_ENV) {
+        let database_url = database_url
+            .into_string()
+            .map_err(|_| anyhow!("{DATABASE_URL_ENV} must be valid UTF-8"))?;
+        if !database_url.trim().is_empty() {
+            return Ok(database_url);
+        }
+    }
+    let path = bootstrap_path().context("cannot resolve Gobby bootstrap path")?;
+    postgres_database_url_from_bootstrap_file(&path)?
+        .context("database_url is missing from bootstrap.yaml")
 }
 
 /// Logs a refusal's detail, the only place its versions and drift appear.

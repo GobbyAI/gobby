@@ -154,8 +154,10 @@ impl DriverHandle {
         let _ = self.commands.send(Command::Detach(generation));
     }
 
-    /// Closes admission, lets the in-flight exchange finish within its bound, then stops the
-    /// native tasks. Bounded by 35 s.
+    /// Aborts the generation's admission task, then tells every op group to drain and every
+    /// native step to stop at the same moment: an exchange already in flight may finish within
+    /// 30 s and a running native step gets 5 s. It joins the native tasks, then the op groups,
+    /// under one 35 s bound, and aborts whatever is left at that bound.
     pub async fn drain(self) {
         self.finish(Command::Drain).await;
     }
@@ -350,7 +352,9 @@ impl Lease {
         }
     }
 
-    /// Stops the lease: admission closes, every task is told, and the join is bounded.
+    /// Stops the lease: the admission task is aborted, every group and native task is told at
+    /// once, the natives and then the groups are joined under one bound, and what is left at
+    /// the bound is aborted.
     async fn stop(mut self, mode: Mode) {
         let bound = match mode {
             Mode::Drain => DRAIN_BOUND,

@@ -414,12 +414,16 @@ async def test_stale_attempt_is_refused(runners: list[AttemptRunner]) -> None:
         f"{GENERATION}:{ALPHA}:01",
         f"{GENERATION}:{ALPHA}:+1",
         f"{GENERATION}:{ALPHA}:",
+        f"{'9' * 5000}:{ALPHA}:1",
+        f"{GENERATION}:{ALPHA}:{'9' * 5000}",
+        f"{GENERATION}:{ALPHA}:{'1' * 21}",
     ],
 )
 async def test_a_malformed_attempt_id_is_refused(
     runners: list[AttemptRunner], malformed: str
 ) -> None:
-    """Only ``<ASCII decimal>:<group>:<ASCII decimal>`` with no leading zero is an attempt."""
+    """Only ``<ASCII decimal>:<group>:<ASCII decimal>`` with no leading zero and at most 20
+    digits in each number is an attempt."""
     effects, clock = Effects(), FakeClock()
     runner = build(runners, [group(effects, ALPHA, [step(effects, "a1")])], clock)
     runner.schedule([])
