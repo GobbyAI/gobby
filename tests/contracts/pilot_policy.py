@@ -112,7 +112,7 @@ class FamilyPolicyError(ValueError):
 
 
 FAMILY_REQUIRED_KEYS = frozenset({"family", "cannot_record", "admits"})
-FAMILY_OPTIONAL_KEYS = frozenset({"routes", "tools"})
+FAMILY_OPTIONAL_KEYS = frozenset({"routes", "tools", "role_issuers"})
 _ADMITS_ENTRY = re.compile(r"([A-Z]+) (/\S*)")
 
 
@@ -181,6 +181,52 @@ def _check_rows(rows: Any, name: str) -> None:
         raise FamilyPolicyError(f"{name}: cannot_record must be a list of rows with item and owner")
 
 
+def _check_role_issuers(listed: dict[str, str], document: Mapping[str, Any], name: str) -> None:
+    """Refuse a role issuers block that is not the pilot block's shape, that lists a case
+    outside the file's family, or that lists a case under a second class.
+
+    ``listed`` maps every case name already listed, by the pilot or an earlier family file, to
+    its class; the block's names are added to it.
+    """
+    block = document.get("role_issuers", {})
+    if not isinstance(block, Mapping) or not all(
+        isinstance(prefix, str)
+        and prefix
+        and isinstance(names, list)
+        and all(isinstance(case, str) and case for case in names)
+        for prefix, names in block.items()
+    ):
+        raise FamilyPolicyError(
+            f"{name}: role_issuers must map each role class prefix to a list of case names"
+        )
+    own = f"{document['family']}_"
+    for prefix, names in block.items():
+        for case in names:
+            if not case.startswith(own) or case == own:
+                raise FamilyPolicyError(
+                    f"{name}: role issuer {case} is outside the family {document['family']}"
+                )
+            if listed.setdefault(case, prefix) != prefix:
+                raise FamilyPolicyError(
+                    f"{name}: role issuer {case} is already listed under {listed[case]}"
+                )
+
+
+def role_issuers(
+    policy: Mapping[str, Any], families: Mapping[str, Mapping[str, Any]]
+) -> dict[str, list[str]]:
+    """The pilot's role issuer block united with every family's block: each class prefix and
+    the cases that issue it, each case once; the pilot block itself is left as it is."""
+    merged = {prefix: list(names) for prefix, names in policy.get("role_issuers", {}).items()}
+    for document in families.values():
+        for prefix, names in document.get("role_issuers", {}).items():
+            cases = merged.setdefault(prefix, [])
+            for case in names:
+                if case not in cases:
+                    cases.append(case)
+    return merged
+
+
 def _family_blocks(document: Mapping[str, Any], section: str) -> dict[str, list[Any]]:
     """The family's ``section`` blocks under their effective names, ``<family>.<block>``."""
     family = str(document["family"])
@@ -231,6 +277,11 @@ def load_family_policies(
         "routes.blocks": set(),
         "tools.blocks": set(),
     }
+    listed = {
+        str(case): str(prefix)
+        for prefix, names in policy.get("role_issuers", {}).items()
+        for case in names
+    }
     families: dict[str, dict[str, Any]] = {}
     paths = sorted(directory.glob("*.json")) if directory.is_dir() else []
     for path in paths:
@@ -253,6 +304,7 @@ def load_family_policies(
         _check_rows(document["cannot_record"], name)
         _check_admits(policy, document["admits"], name)
         _check_inventory(seen, document, name, policy)
+        _check_role_issuers(listed, document, name)
         families[family] = document
     return families
 

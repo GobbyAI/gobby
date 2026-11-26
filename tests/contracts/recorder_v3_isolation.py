@@ -540,11 +540,12 @@ class RoleIssuerError(RuntimeError):
 
 
 def role_issuer_block() -> dict[str, list[str]]:
-    """The send policy's role issuer block: each role class prefix and the cases that issue it."""
-    from tests.contracts.pilot_policy import load_policy
+    """The role issuer block: each role class prefix and the cases that issue it, the union of
+    the send policy's block and every family policy file's block."""
+    from tests.contracts.pilot_policy import load_family_policies, load_policy, role_issuers
 
-    block: dict[str, list[str]] = load_policy()["role_issuers"]
-    return block
+    policy = load_policy()
+    return role_issuers(policy, load_family_policies(policy=policy))
 
 
 def check_role_issuers(
