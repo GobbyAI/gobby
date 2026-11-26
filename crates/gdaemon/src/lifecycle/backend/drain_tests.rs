@@ -408,3 +408,26 @@ fn live_member_or_unreadable_listing_is_not_complete() {
         "the confirming listing must be readable too"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn empty_later_listing_is_not_complete() {
+    let list = listings(vec![Some(vec![LEADER]), Some(vec![])]);
+    assert!(
+        !child::group_is_complete_from(LEADER, list, |_| false),
+        "libproc's zero on a later call is a failed listing too"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn non_leader_member_is_not_complete_even_when_probed_non_live() {
+    let list = listings(vec![
+        Some(vec![LEADER, LEADER + 1]),
+        Some(vec![LEADER, LEADER + 1]),
+    ]);
+    assert!(
+        !child::group_is_complete_from(LEADER, list, |_| false),
+        "only the unreaped leader's PID is pinned, so no probe of another PID proves its process"
+    );
+}
