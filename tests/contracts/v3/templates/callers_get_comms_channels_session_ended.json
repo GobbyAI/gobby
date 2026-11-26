@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_comms_channels_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP GET /api/comms/channels",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/channels",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

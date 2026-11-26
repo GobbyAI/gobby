@@ -10,6 +10,9 @@ MCP server rows are stored as global servers through the server manager, with ``
 resolved to the running interpreter and ``@fixtures@`` to the contracts directory on a copy, so
 the declared entry keeps its placeholders. Startup ``sql`` files run in listed order, each in
 its own transaction, after the rows above are written and before the daemon starts.
+
+``break_glass: true`` ensures the run home's break-glass credential before the daemon starts,
+so the registry seeded from the run home holds its value before the first case.
 """
 
 from __future__ import annotations
@@ -235,8 +238,9 @@ def apply_pilot_startup(
     )
     if problems:
         raise StartupError(problems[0])
-    if "break_glass" in entry:
-        raise StartupError("the break_glass startup key is applied by the family that declares it")
+    break_glass = entry.get("break_glass", False)
+    if not isinstance(break_glass, bool):
+        raise StartupError("the break_glass startup key is true or false")
     servers = [mcp_server_upsert_arguments(row) for row in entry.get("mcp_servers", []) or []]
     if seed_dir is None:
         from tests.contracts.corpus_v3 import V3_DIR
@@ -253,6 +257,11 @@ def apply_pilot_startup(
     for kind in DEFINITION_KINDS:
         for item in definitions.get(kind, []) or []:
             validate_definition(kind, item["definition"])
+    if break_glass:
+        from gobby.utils.break_glass import ensure_break_glass_credential
+
+        # The daemon keeps an existing credential at start, so this value is the run's.
+        ensure_break_glass_credential(home)
     rules = RuleDefinitionManager(database)
     for rule in definitions.get("rules", []) or []:
         rules.create(**rule_create_arguments(rule))

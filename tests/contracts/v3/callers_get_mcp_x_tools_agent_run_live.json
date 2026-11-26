@@ -1,0 +1,192 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_mcp_x_tools_agent_run_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:live",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/{server_name}/tools",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/gobby-tasks/tools",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "tools": [
+        {
+          "name": "create_task",
+          "brief": "Create a new task. Requires: title, category; lifecycle requirements come from selected policy."
+        },
+        {
+          "name": "get_task",
+          "brief": "Get task details including dependencies. Requires: task_id"
+        },
+        {
+          "name": "update_task",
+          "brief": "Update task fields. Requires: task_id"
+        },
+        {
+          "name": "list_tasks",
+          "brief": "List tasks with optional filters."
+        },
+        {
+          "name": "close_task",
+          "brief": "Close a task when its active definition's selected task_close rules allow it. Requires: task_id"
+        },
+        {
+          "name": "repair_closed_candidate",
+          "brief": "Correct a CLOSED/VALID task's commit marker to the exact full candidate from its original completed "
+        },
+        {
+          "name": "reopen_task",
+          "brief": "Reopen a closed or escalated task. Requires: task_id"
+        },
+        {
+          "name": "delete_task",
+          "brief": "Delete a task. Requires: task_id"
+        },
+        {
+          "name": "add_label",
+          "brief": "Add a label to a task. Requires: task_id, label"
+        },
+        {
+          "name": "remove_label",
+          "brief": "Remove a label from a task. Requires: task_id, label"
+        },
+        {
+          "name": "claim_task",
+          "brief": "Claim a task for your session. Requires: task_id"
+        },
+        {
+          "name": "escalate_task",
+          "brief": "Escalate a task for human intervention. Requires: task_id, reason"
+        },
+        {
+          "name": "de_escalate_task",
+          "brief": "Clear explicit escalation after its owner or coordinator records the resolution. Requires: task_i..."
+        },
+        {
+          "name": "release_task_claim",
+          "brief": "Authorized coordinator or holder: release a named seat's claim on an open task. Requires: task_id..."
+        },
+        {
+          "name": "hand_off_task_claim",
+          "brief": "With manage_task_claims and declared task scope, move the claim to a session on the same project and"
+        },
+        {
+          "name": "delegate_task",
+          "brief": "Delegate a task you filed to another live session. Requires: task_id, delegated_to_session_ref, r..."
+        },
+        {
+          "name": "link_task_to_session",
+          "brief": "Link a task to a session. Requires: task_id"
+        },
+        {
+          "name": "get_session_tasks",
+          "brief": "Get all tasks associated with a session."
+        },
+        {
+          "name": "get_task_sessions",
+          "brief": "Get all sessions that touched a task. Requires: task_id"
+        },
+        {
+          "name": "team_progress",
+          "brief": "Report a team's task progress: each stage's span in seconds, claim-to-close time, and flags (handoff"
+        },
+        {
+          "name": "get_team",
+          "brief": "Read a team's admitted binding: its task, branch, worktree, mode, parent team and reviewer seats."
+        },
+        {
+          "name": "search_tasks",
+          "brief": "Search tasks using keyword search. Requires: query"
+        },
+        {
+          "name": "add_dependency",
+          "brief": "Add a dependency between tasks. Requires: task_id, depends_on"
+        },
+        {
+          "name": "remove_dependency",
+          "brief": "Remove a dependency between tasks. Requires: task_id, depends_on"
+        },
+        {
+          "name": "get_dependency_tree",
+          "brief": "Get dependency tree showing upstream blockers and downstream dependents. Requires: task_id"
+        },
+        {
+          "name": "check_dependency_cycles",
+          "brief": "Detect circular dependencies in the project."
+        },
+        {
+          "name": "list_ready_tasks",
+          "brief": "List tasks that are open and have no unresolved blocking dependencies."
+        },
+        {
+          "name": "list_blocked_tasks",
+          "brief": "List tasks that are currently blocked by external dependencies (excludes parent tasks blocked by the"
+        },
+        {
+          "name": "suggest_next_task",
+          "brief": "Suggest the best next task(s) to work on based on priority, readiness, and complexity."
+        },
+        {
+          "name": "update_observed_files",
+          "brief": "Annotate a task's affected files from its linked commits. Requires: task_id"
+        },
+        {
+          "name": "backup_tasks",
+          "brief": "Write current live project tasks to the deterministic JSONL backup at ~/."
+        },
+        {
+          "name": "link_commit",
+          "brief": "Link a git commit to a task. Requires: task_id, commit_sha"
+        },
+        {
+          "name": "unlink_commit",
+          "brief": "Unlink a git commit from a task. Requires: task_id, commit_sha, reason"
+        },
+        {
+          "name": "auto_link_commits",
+          "brief": "Auto-detect and link commits that mention task IDs in their messages."
+        },
+        {
+          "name": "get_task_diff",
+          "brief": "Get one byte-oriented page of linked task changes. Requires: task_id"
+        },
+        {
+          "name": "record_attestation",
+          "brief": "Append authenticated task evidence. Requires: kind, result, summary, task_id"
+        },
+        {
+          "name": "list_attestations",
+          "brief": "List immutable task evidence history. Requires: task_id"
+        }
+      ],
+      "tool_count": 37
+    }
+  },
+  "mask": []
+}

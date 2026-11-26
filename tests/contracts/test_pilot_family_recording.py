@@ -108,6 +108,7 @@ def test_family_flags_drive_the_shared_family_recorder(
         scratch: Path,
         reverse: bool,
         cases: Sequence[str] | None,
+        edge: object = None,
     ) -> Any:
         assert cases is None, "a run without --cases named cases"
         calls.append((family, out, corpus_dir, reverse))
@@ -215,7 +216,9 @@ def _fake_family_run(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
 
     @contextmanager
-    def fake_daemon(run: object, *, run_root: Path, startup: object = None) -> Iterator[Any]:
+    def fake_daemon(
+        run: object, *, run_root: Path, startup: object = None, edge: object = None
+    ) -> Iterator[Any]:
         yield _NoDaemon()
 
     @contextmanager

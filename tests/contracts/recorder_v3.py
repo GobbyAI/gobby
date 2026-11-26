@@ -60,7 +60,11 @@ from tests.contracts.normalizers_v3 import (
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
 from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
-from tests.contracts.recorder_v3_captures import check_home_captures, home_files_root
+from tests.contracts.recorder_v3_captures import (
+    check_home_captures,
+    home_captures,
+    home_files_root,
+)
 from tests.contracts.recorder_v3_captures import pg_notify_capture as pg_notify_capture
 from tests.contracts.recorder_v3_captures import ws_publish_capture as ws_publish_capture
 from tests.contracts.recorder_v3_delta import files_captures as files_captures
@@ -75,6 +79,7 @@ from tests.contracts.recorder_v3_support import (
     CAPTURE_QUIET_SECONDS,
     ProviderEdgeCapture,
     ProviderEdgeLog,
+    check_after_activation,
     fill_captured,
     recorded_db_delta,
     recorder_credential_headers,
@@ -619,6 +624,10 @@ def _run_case(
         assert collected.window is not None
         window = Window(start=collected.window.start, end=finished)
         after = [snapshot_table(run, entry) for entry in entries]
+        # Outside the case's window and snapshots, so the probe is never part of its answer.
+        if kind == "http":
+            request = case["request"]
+            check_after_activation(request["method"], request["path"], client, daemon)
     observed_db = [
         table_delta(b, a, e, window=window) for b, a, e in zip(before, after, entries, strict=True)
     ]
@@ -627,7 +636,7 @@ def _run_case(
         if effect["channel"] == "files_home_write":
             root = home_files_root(daemon.home, effect["match"])
             delta = files_delta(files_before[index], snapshot_files(root, effect["match"]["glob"]))
-            items: list[Any] = files_captures(delta)
+            items: list[Any] = home_captures(delta, effect["match"])
             check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
         else:
             items = drained[index]
@@ -679,6 +688,7 @@ def _send(
             str(case.get("credential", "none")),
             context=context,
             landed=lambda: recorder_credential_headers(client, case["credential"], operator),
+            request=case.get("request"),
         )
 
     if kind == "http":
@@ -947,23 +957,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         recorder_v3_pins.write_pins(args.family)
         return 0
     scratch = Path(tempfile.mkdtemp(prefix="recorder-v3-"))
-    if args.family is not None:
-        pilot_replay.record_family_to(
-            args.family,
-            out=args.out,
-            corpus_dir=V3_DIR,
-            scratch=scratch,
-            reverse=args.reverse,
-            cases=names,
-        )
-        return 0
-    manifest = corpus_v3.load_manifest(V3_DIR)
-    shared = set(manifest.get("shared_families", []))
-    documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
     edge = FakeEdge(scratch / "edge")
     (scratch / "edge").mkdir(parents=True, exist_ok=True)
     edge.start()
     try:
+        if args.family is not None:
+            pilot_replay.record_family_to(
+                args.family,
+                out=args.out,
+                corpus_dir=V3_DIR,
+                scratch=scratch,
+                reverse=args.reverse,
+                cases=names,
+                edge=edge,
+            )
+            return 0
+        manifest = corpus_v3.load_manifest(V3_DIR)
+        shared = set(manifest.get("shared_families", []))
+        documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
         for document in (doc for doc in documents if doc.get("family") not in shared):
             startup = startup_for(str(document.get("family", "")), manifest)
             registry = SecretRegistry()

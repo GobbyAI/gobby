@@ -8,6 +8,7 @@ built here in the header shape its recipe sends.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
 import secrets
@@ -20,8 +21,9 @@ from typing import Any
 import httpx
 import pytest
 
+from gobby.files_home_http import FILES_PROXY_HOP_HEADER
 from gobby.servers.auth_service import _AGENT_CAPABILITY_MATRIX
-from tests.contracts import pilot_policy, pilot_scan, pilot_send
+from tests.contracts import pilot_policy, pilot_scan, pilot_send, recorder_v3_credentials
 from tests.contracts.pilot_policy import LivenessError, SendRefusedError
 from tests.contracts.pilot_send import ClientPool, PolicyTransport
 from tests.contracts.recorder_v3_seeds import case_project_id
@@ -358,7 +360,7 @@ def test_inventory_pair_counts_pinned_and_every_pair_known() -> None:
     assert {server: len(tools.get(server, [])) for server in TOOL_COUNTS} == TOOL_COUNTS
     assert policy["pipelines"] == ["synthetic-big-step"], "the pipeline list differs from its pin"
     assert len(policy["daemon_side"]) == 4, "the daemon-side list differs from its pin"
-    assert len(policy["header_overrides"]) == 15, "the header override list differs from its pin"
+    assert len(policy["header_overrides"]) == 16, "the header override list differs from its pin"
     assert policy["mcp_credentials"] == MCP_CREDENTIALS, "the /mcp credential block differs"
     assert len(policy["CONFINED_FIELDS"]) == 1, "the confined-value list differs from its pin"
     entries = pilot_scan.load_proof_shape_allowed(policy)
@@ -573,6 +575,119 @@ def test_refusal_only_grant_status_row_refuses_admitting_credential(tmp_path: Pa
         assert error is None and len(counting.requests) == 1, f"the {credential} form is refused"
 
 
+# Kinds the daemon refuses on a grant route when no grant header comes with them.
+GRANTLESS_CALLERS = ("session:live", "session:ended", "agent_run:live", "agent_run:done")
+
+
+def _refusal_only_rows(policy: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """The refusal-only POST rows and the grant status rows marked refusal_only."""
+    rows = [
+        (pair["method"], pair["route"]) for pair in policy["routes"]["matrix_post_refusal_only"]
+    ]
+    rows += [
+        (row["method"], row["route"])
+        for row in policy["grant_status"]
+        if row["status"] == "refusal_only"
+    ]
+    return rows
+
+
+def _post_body(method: str) -> dict[str, Any] | None:
+    return {} if method == "POST" else None
+
+
+def _sent_or_refused(tmp_path: Path, case: Mapping[str, Any], **parts: Any) -> str:
+    counting, error = _send(tmp_path, case, **parts)
+    if error is None and len(counting.requests) == 1:
+        return "sent"
+    return "refused" if isinstance(error, SendRefusedError) and not counting.requests else "other"
+
+
+def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
+    tmp_path: Path,
+) -> None:
+    policy = pilot_policy.load_policy()
+    rows = _refusal_only_rows(policy)
+    assert len(rows) == 11, f"{len(rows)} refusal-only rows, not 8 POST and 3 grant status rows"
+    sends = itertools.count()
+    admitting: list[str] = []
+    for method, route in rows:
+        body = _post_body(method)
+        for credential in ("grant", "grant_for:holder"):
+            case = _case("synthetic_refusal_row", credential, method, route)
+            if _sent_or_refused(tmp_path / str(next(sends)), case, body=body) != "refused":
+                admitting.append(f"{method} {route}: {credential}")
+        if method == "GET":
+            browser = _case("synthetic_refusal_row", "browser:holder", method, route)
+            headers = {"Cookie": "gobby_session=browser-testing." + secrets.token_urlsafe(32)}
+            if _sent_or_refused(tmp_path / str(next(sends)), browser, headers=headers) != "refused":
+                admitting.append(f"{method} {route}: browser:holder")
+    assert not admitting, f"admitting forms the policy sends on refusal-only rows: {admitting}"
+    refused: list[str] = []
+    for method, route in rows:
+        body = _post_body(method)
+        for credential in GRANTLESS_CALLERS:
+            case = _case("synthetic_refusal_row", credential, method, route)
+            if _sent_or_refused(tmp_path / str(next(sends)), case, body=body) != "sent":
+                refused.append(f"{method} {route}: {credential}")
+    assert not refused, f"grantless session and run cases refused on refusal-only rows: {refused}"
+
+
+def test_files_proxy_hop_header_is_a_listed_template_override(tmp_path: Path) -> None:
+    case = _case(
+        "synthetic_files_hop",
+        "operator",
+        "GET",
+        "/api/files/user-md",
+        headers={FILES_PROXY_HOP_HEADER: "1"},
+    )
+    unlisted = _case(
+        "synthetic_files_hop",
+        "operator",
+        "GET",
+        "/api/files/user-md",
+        headers={"X-Gobby-Files-Proxy-Hops": "1"},
+    )
+    outcome = _sent_or_refused(
+        tmp_path / "unlisted", unlisted, extra_headers={"X-Gobby-Files-Proxy-Hops": "1"}
+    )
+    assert outcome == "refused", "a header one letter off the hop header is sent"
+    outcome = _sent_or_refused(tmp_path / "hop", case, extra_headers={FILES_PROXY_HOP_HEADER: "1"})
+    assert outcome == "sent", "a template carrying the files proxy hop header is refused"
+
+
+@pytest.mark.parametrize("target", ["front_door", "backend"])
+def test_forged_front_door_recipe_sends_the_header_it_builds(tmp_path: Path, target: str) -> None:
+    case = _case("synthetic_forged_door", "invalid:front_door_forged", "GET", "/api/tasks")
+    if target == "backend":
+        case["target"] = "backend"
+    stray = {"X-Gobby-Front-Doors": secrets.token_urlsafe(16)}
+    assert _sent_or_refused(tmp_path / "stray", case, headers=stray) == "refused", (
+        "a header one letter off the front door header is sent"
+    )
+    forged = {recorder_v3_credentials.FRONT_DOOR_HEADER: secrets.token_urlsafe(16)}
+    assert _sent_or_refused(tmp_path / "forged", case, headers=forged) == "sent", (
+        "the forged front door recipe's own header is refused"
+    )
+
+
+# An HTTP field value (RFC 9110): visible characters with inner spaces or tabs, and
+# no leading or trailing whitespace, which HTTP clients refuse to write.
+FIELD_VALUE = re.compile(r"(?:[!-~\x80-\xff](?:[\t !-~\x80-\xff]*[!-~\x80-\xff])?)?")
+
+
+def test_empty_bearer_recipe_builds_a_header_the_http_client_can_send() -> None:
+    assert FIELD_VALUE.fullmatch("Bearer ") is None, "a trailing space passes the field grammar"
+    assert FIELD_VALUE.fullmatch("Bearer") is not None, "the bare scheme fails the field grammar"
+    # The empty bearer carries no value, so its recipe reads nothing from the run context.
+    valueless: Any = None
+    built = recorder_v3_credentials.credential_headers("invalid:bearer_empty", context=valueless)
+    assert set(built) == {"Authorization"}, f"the empty bearer recipe builds {sorted(built)}"
+    assert FIELD_VALUE.fullmatch(built["Authorization"]) is not None, (
+        "the empty bearer recipe's header is not a value an HTTP client sends"
+    )
+
+
 MCP_VARIANTS = (
     *(
         f"credential:{kind}"
@@ -637,7 +752,7 @@ def test_closed_blocks_are_complete_and_agree() -> None:
         assert name in issuers[kind], f"{name} is not a {kind} issuer"
     assert len(policy["backend_twins"]) == 8, "the backend twin shapes differ from their pin"
     cannot = policy["cannot_record"]
-    assert len(cannot) == 36 and all(row["item"] and row["owner"] for row in cannot)
+    assert len(cannot) == 37 and all(row["item"] and row["owner"] for row in cannot)
     seams = [row for row in cannot if "rest_cases" in row]
     assert len(seams) == 3 and {n for row in seams for n in row["rest_cases"]} <= set(gateway)
     grant_rows = next(row["rows"] for row in cannot if "rows" in row)
@@ -672,3 +787,40 @@ def test_global_state_check_requires_isolation_and_tags() -> None:
         "hooks_fence_operator_unpinned",
         "tasks_mcp_list_cross_project_tasks_ok",
     ], problems
+
+
+def _send_bearer(
+    run_root: Path, case: Mapping[str, Any], bearer: str
+) -> tuple[_Counting, BaseException | None]:
+    """Send ``case`` with ``bearer`` as its only credential through a PolicyTransport."""
+    counting = _Counting()
+    transport = PolicyTransport(counting, case=case, run_root=run_root, origin=ORIGIN, families={})
+    request = case["request"]
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        try:
+            client.request(
+                request["method"],
+                f"{ORIGIN}{request['path']}",
+                headers={"Authorization": f"Bearer {bearer}"},
+            )
+        except SendRefusedError as error:
+            return counting, error
+    return counting, None
+
+
+def test_bootstrap_machine_key_is_admitted_on_the_backend_leg_only(tmp_path: Path) -> None:
+    run_root, operator = _run_root(tmp_path)
+    minted = "gobby_" + secrets.token_hex(24)
+    backend = _case("callers_backend_probe_tasks", "machine:bootstrap", "GET", "/api/tasks")
+    backend["target"] = "backend"
+    counting, error = _send_bearer(run_root, backend, operator)
+    admitted = error is None and len(counting.requests) == 1
+    assert admitted, f"the bootstrap bearer on a machine:bootstrap backend case is refused: {error}"
+    front = _case("callers_probe_tasks", "machine:bootstrap", "GET", "/api/tasks")
+    counting, error = _send_bearer(run_root, front, operator)
+    _assert_refused(counting, error, "the bootstrap bearer on a front-door machine:bootstrap case")
+    counting, error = _send_bearer(run_root, backend, minted)
+    _assert_refused(counting, error, "another API key on a machine:bootstrap backend case")
+    other = {**backend, "name": "callers_backend_probe_minted", "credential": "machine:minted"}
+    counting, error = _send_bearer(run_root, other, operator)
+    _assert_refused(counting, error, "the bootstrap bearer on a machine:minted backend case")

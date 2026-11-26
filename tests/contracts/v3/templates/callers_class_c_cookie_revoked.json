@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "callers_class_c_cookie_revoked",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "cookie_revoked:caller",
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "gobby-tasks",
+      "tool_name": "list_tasks",
+      "arguments": {}
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}
