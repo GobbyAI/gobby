@@ -321,16 +321,18 @@ class ServerManagementService:
                 "error": "Specify at least one: from_project, github_url, or query",
             }
 
-        # Get current project context
-        from gobby.utils.project_context import get_project_context
+        # The caller's project receives the import; the ambient project is the fallback.
+        current_project_id = project_id
+        if not current_project_id:
+            from gobby.utils.project_context import get_project_context
 
-        project_ctx = get_project_context()
-        if not project_ctx or not project_ctx.get("id"):
-            return {
-                "success": False,
-                "error": "No current project. Run 'gobby init' first.",
-            }
-        current_project_id = project_ctx["id"]
+            project_ctx = get_project_context()
+            if not project_ctx or not project_ctx.get("id"):
+                return {
+                    "success": False,
+                    "error": "No current project. Run 'gobby init' first.",
+                }
+            current_project_id = project_ctx["id"]
 
         config = self._config_resolver() if self._config_resolver is not None else None
         if config is None:
