@@ -139,6 +139,13 @@ filter = 'binary(suite) & (test(/^full_daemon::/) | test(/^loopback_network::/) 
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
+# The recovery spawn tests each run real Python fixture workers under the production 60 s
+# handshake bound, which covers the worker's imports. Run together they starve each other's
+# imports past that bound, so they share the full-daemon group's one slot.
+filter = 'package(gobby-daemon) & test(/^lifecycle::recovery::spawn_tests::/)'
+test-group = 'harness-full-daemon'
+
+[[profile.default.overrides]]
 # The support crate's database tests create and drop per-run databases on the shared test hub,
 # so they join the serial database group with the other DB-backed suites.
 filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
