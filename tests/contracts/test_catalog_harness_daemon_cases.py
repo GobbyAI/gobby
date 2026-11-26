@@ -48,6 +48,9 @@ GIT_CASE = f"{FAMILY}_git_checkout"
 FILE_CASE = f"{FAMILY}_file_seeds"
 STUB_CASE = f"{FAMILY}_stub_on_path"
 LOOPBACK_CASES = (f"{FAMILY}_loopback_first", f"{FAMILY}_loopback_second")
+# Each case embeds its own text: the daemon caches an embedding by its text, so a repeated text
+# would be answered from the cache and never reach the fake.
+LOOPBACK_INPUTS = dict(zip(LOOPBACK_CASES, ("synthetic probe", "synthetic probe two"), strict=True))
 MAIN_CASES = (GIT_CASE, FILE_CASE, STUB_CASE)
 # Routes the pilot inventory does not hold: the probe family's own routes block adds them.
 PROBE_ROUTES = (
@@ -88,7 +91,14 @@ def _embedding_reply(vector: list[float]) -> dict[str, Any]:
     }
 
 
+# A daemon with no Qdrant URL opens the default client, which is localhost:6333: the host's own
+# Qdrant. Each daemon here points its vector store at an unscripted fake instead, so no case
+# reads or writes a real collection.
+VECTORS = "vectors"
+VECTORS_CONFIG = {"databases.qdrant.url": f"@loopback:{VECTORS}@"}
 STARTUP: dict[str, Any] = {
+    "config": VECTORS_CONFIG,
+    "loopback_fakes": {VECTORS: {"replies": []}},
     "git_histories": {"candidate": HISTORY},
     "stubs": [
         {
@@ -98,14 +108,17 @@ STARTUP: dict[str, Any] = {
     ],
 }
 LOOPBACK_STARTUP: dict[str, Any] = {
+    # A group's config and fakes replace the family's, so the Qdrant sink is named again.
     "config": {
+        **VECTORS_CONFIG,
         "ai.embeddings.api_base": f"@loopback:{FAKE}@/v1",
         "ai.embeddings.model": "probe-embed",
         "ai.embeddings.dim": 2,
     },
     # Two replies in sequence: a reply cursor that restarts per case answers the first twice.
     "loopback_fakes": {
-        FAKE: {"replies": [_embedding_reply(FIRST_VECTOR), _embedding_reply(SECOND_VECTOR)]}
+        VECTORS: {"replies": []},
+        FAKE: {"replies": [_embedding_reply(FIRST_VECTOR), _embedding_reply(SECOND_VECTOR)]},
     },
 }
 
@@ -118,6 +131,7 @@ def _http(
     query: Mapping[str, str] | None = None,
     body: Any = None,
     group: str | None = None,
+    credential: str = "operator",
     **extra: Any,
 ) -> dict[str, Any]:
     return {
@@ -126,7 +140,7 @@ def _http(
         "kind": "http",
         "family": FAMILY,
         "backend": "up",
-        "credential": "operator",
+        "credential": credential,
         **({"group": group} if group is not None else {}),
         "tags": [HEAD_TAG],
         "ledger_key": f"HTTP {method} {path}",
@@ -175,8 +189,11 @@ def _templates() -> list[dict[str, Any]]:
             name,
             "POST",
             "/api/embeddings",
-            body={"input": ["synthetic probe"]},
+            body={"input": [LOOPBACK_INPUTS[name]]},
             group=LOOPBACK_GROUP,
+            # The route takes a runtime grant with the embed capability; the bearer alone is
+            # refused with missing_grant before the daemon reaches the provider.
+            credential="grant",
             side_effects=[{"channel": "provider_loopback", "match": {"fakes": [FAKE]}}],
             mask=[],
         )
@@ -387,16 +404,23 @@ GIT_EXPECTED = {
         }
     ],
 }
-# The read goes through the seeded symlink to the seeded file.
-FILE_EXPECTED = {"name": "link.txt", "content": "synthetic probe\n"}
+# The read goes through the seeded symlink to the seeded file: the daemon resolves the link
+# before it reads, so the answer names the file the link points at.
+FILE_EXPECTED = {"name": "probe.txt", "content": "synthetic probe\n"}
 # The daemon finds the stub on its PATH.
 STUB_EXPECTED = {"name": STUB_PROVIDER, "installed": True}
+
+
 # One request reaches the fake per case, and its reply sequence restarts at each case boundary.
-LOOPBACK_EXPECTED = {
-    "embeddings": [FIRST_VECTOR],
-    "hits": [[FAKE, "POST", "/v1/embeddings"]],
-    "inputs": [["synthetic probe"]],
-}
+# The second case is answered with the first reply again, not the second.
+def _loopback_expected(name: str) -> dict[str, Any]:
+    return {
+        "embeddings": [FIRST_VECTOR],
+        "hits": [[FAKE, "POST", "/v1/embeddings"]],
+        "inputs": [[LOOPBACK_INPUTS[name]]],
+    }
+
+
 MAIN_EXPECTED: dict[str, tuple[Callable[[Mapping[str, Any]], dict[str, Any]], dict[str, Any]]] = {
     GIT_CASE: (_observe_git, GIT_EXPECTED),
     FILE_CASE: (_observe_file, FILE_EXPECTED),
@@ -440,7 +464,7 @@ def test_loopback_case_records_its_requests_to_the_fake(
 ) -> None:
     outcome = recorded_loopback.outcomes[name]
     assert outcome.error is None, f"{name} was not recorded: {outcome.error}"
-    assert outcome.case is not None and _observe_loopback(outcome.case) == LOOPBACK_EXPECTED
+    assert outcome.case is not None and _observe_loopback(outcome.case) == _loopback_expected(name)
 
 
 @pytest.mark.parametrize("name", MAIN_CASES)
@@ -458,7 +482,7 @@ def test_loopback_case_replays_on_a_fresh_daemon(
     name: str, recorded_loopback: GroupRun, replayed_loopback: Mapping[str, Outcome]
 ) -> None:
     recorded = recorded_loopback.outcomes[name].case
-    assert recorded is not None and _observe_loopback(recorded) == LOOPBACK_EXPECTED, (
+    assert recorded is not None and _observe_loopback(recorded) == _loopback_expected(name), (
         f"{name} recorded no request to the fake"
     )
     outcome = replayed_loopback[name]

@@ -520,19 +520,25 @@ def isolated_recorder_daemon(
     ``audit_root`` aims the daemon's write audit; by default it watches the real ``~/.gobby``.
     ``edge`` is the provider edge the daemon's outbound HTTPS goes through; without one the
     daemon is refused before it starts.
+    The startup's catalog harness keys (stubs, loopback fakes) are applied here, before the
+    start, and the started fakes ride on the yielded daemon.
     """
+    from tests.contracts.catalog.daemon_cases import harness_startup, with_fakes
     from tests.contracts.recorder_daemon_v3 import isolated_daemon
 
     require_provider_edge(edge, "a recorder daemon")
-    with isolated_daemon(
-        run.url,
-        run.base_url,
-        startup,
-        edge,
-        run_root=run_root,
-        audit_root=audit_root,
-    ) as daemon:
-        yield daemon
+    with (
+        harness_startup(startup, run_root.resolve()) as (applied, fakes),
+        isolated_daemon(
+            run.url,
+            run.base_url,
+            applied,
+            edge,
+            run_root=run_root,
+            audit_root=audit_root,
+        ) as daemon,
+    ):
+        yield with_fakes(daemon, fakes)
 
 
 @contextmanager
