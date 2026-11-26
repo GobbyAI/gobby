@@ -52,6 +52,16 @@ from tests.contracts.normalizers_v3 import (
     normalize_images,
     unordered_key,
 )
+from tests.contracts.recorder_admin import (
+    ADMIN_FAMILY,
+    ADMIN_REQUEST_TIMEOUT_SECONDS,
+    FIXTURES,
+    AdminContext,
+    admin_daemon_environment,
+    assert_sandbox_flags_off,
+    marker_captures,
+    marker_digest,
+)
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -144,10 +154,23 @@ def apply_seed(
     *,
     seed_dir: Path = SEED_DIR,
     send_http: Callable[[Mapping[str, Any]], None] | None = None,
+    context: AdminContext | None = None,
 ) -> None:
-    """Apply one case's seed steps in order; a failing step fails the run."""
+    """Apply one case's seed steps in order; a failing step fails the run.
+
+    A fixture step names a recorder fixture (``recorder_admin.FIXTURES``), which runs against the
+    case's context: an unknown name is refused before anything runs.
+    """
     for index, step in enumerate(steps):
-        if "sql" in step:
+        if "fixture" in step:
+            name = step["fixture"]
+            fixture = FIXTURES.get(name)
+            if fixture is None:
+                raise RecorderError(f"seed step {index}: unknown recorder fixture {name!r}")
+            if context is None:
+                raise RecorderError(f"seed step {index}: fixture {name!r} needs the case context")
+            fixture(context)
+        elif "sql" in step:
             text = (seed_dir / step["sql"]).read_text()
             try:
                 with psycopg.connect(run.url) as connection:
@@ -774,11 +797,23 @@ def _run_case(
     """Run one case end to end and return its raw-but-normalized observation and its window."""
     kind = corpus_v3.case_kind(case)
     seed = case.get("seed", [])
-    with httpx.Client(base_url=daemon.http_url, timeout=30.0) as client:
+    admin = case.get("family") == ADMIN_FAMILY
+    timeout = ADMIN_REQUEST_TIMEOUT_SECONDS if admin else 30.0
+    with httpx.Client(base_url=daemon.http_url, timeout=timeout) as client:
+        context = AdminContext(
+            client=client,
+            operator=operator,
+            home=daemon.home,
+            database_url=run.url,
+            request=case.get("request", {}),
+        )
+        if admin:
+            assert_sandbox_flags_off(run.url)
         apply_seed(
             run,
             seed,
             send_http=lambda step: send_seed_http(client, step, operator=operator),
+            context=context,
         )
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
@@ -787,6 +822,11 @@ def _run_case(
             index: snapshot_files(daemon.home / "files", effect["match"]["glob"])
             for index, effect in enumerate(effects)
             if effect["channel"] == "files_home_write"
+        }
+        markers_before = {
+            index: marker_digest(daemon.home)
+            for index, effect in enumerate(effects)
+            if effect["channel"] == "shutdown_marker"
         }
         if any(effect["channel"] == "provider_edge" for effect in effects):
             if edge is None:
@@ -816,8 +856,14 @@ def _run_case(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
                     )
             started = datetime.now(UTC)
-            response = _send(kind, case, client, daemon, operator=operator, scratch=scratch)
+            response = _send(
+                kind, case, client, daemon, operator=operator, scratch=scratch, context=context
+            )
             drained = {index: capture.drain() for index, capture in captures.items()}
+            # The marker is written before the route answers; it is read at once, before the
+            # stop that follows the answer can run far.
+            for index, digest in markers_before.items():
+                drained[index] = marker_captures(daemon.home, digest)
         finished = datetime.now(UTC)
         window = Window(start=started, end=finished)
         after = [snapshot_table(run, entry) for entry in entries]
@@ -850,10 +896,11 @@ def _send(
     *,
     operator: Mapping[str, str],
     scratch: Path,
+    context: AdminContext | None = None,
 ) -> Any:
     """Send one case of the given kind and return its raw response, redacted by kind."""
     if kind == "http":
-        headers = recorder_credential_headers(client, case["credential"], operator)
+        headers = recorder_credential_headers(client, case["credential"], operator, context)
         request = case["request"]
         headers.update(request["headers"])
         response = client.request(
@@ -997,6 +1044,7 @@ def record_in_own_run(
     """
     with (
         open_run_database() as run,
+        admin_daemon_environment(str(template.get("family", ""))),
         recorder_daemon(
             base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
         ) as daemon,

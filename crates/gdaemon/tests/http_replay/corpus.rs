@@ -60,13 +60,30 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
     "mask",
 ];
 
-const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 4] = [
+/// Python's `http_corpus.CREDENTIALS`: the three plain recipes and the admin lifecycle recipes
+/// that only the v3 recorder materializes, from the run's home and database, never persisted.
+const CREDENTIALS: [&str; 12] = [
+    "none",
+    "operator",
+    "grant",
+    "api_key",
+    "break_glass",
+    "break_glass_wrong",
+    "cookie_live",
+    "cookie_expired",
+    "browser_testing_live",
+    "agent_bearer",
+    "signed_restart",
+    "holder_bearer",
+];
+const CHANNELS: [&str; 5] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
+    "shutdown_marker",
 ];
+const SEED_STEP_SHAPE: &str = "each seed step is one http, sql or fixture object";
 const FIELD_NORMALIZERS: [&str; 5] = ["uuid_ordinal", "monotonic", "timestamp", "bytes", "none"];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
@@ -300,9 +317,9 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
     if let Some(seed) = value.get("seed") {
         let steps = seed
             .as_array()
-            .ok_or_else(|| shape(case, "each seed step is one http or sql object"))?;
+            .ok_or_else(|| shape(case, SEED_STEP_SHAPE))?;
         if !steps.iter().all(is_seed_step) {
-            return Err(shape(case, "each seed step is one http or sql object"));
+            return Err(shape(case, SEED_STEP_SHAPE));
         }
     }
     if let Some(normalizers) = value.get("normalizers") {
@@ -318,9 +335,17 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
     Ok(())
 }
 
+/// One key of a known kind (Python `_is_seed_step`); a fixture step names its recorder fixture as
+/// a non-empty string.
 fn is_seed_step(step: &Value) -> bool {
-    step.as_object()
-        .is_some_and(|map| map.len() == 1 && map.keys().all(|key| key == "http" || key == "sql"))
+    step.as_object().is_some_and(|map| {
+        map.len() == 1
+            && map.iter().all(|(key, value)| match key.as_str() {
+                "http" | "sql" => true,
+                "fixture" => value.as_str().is_some_and(|name| !name.is_empty()),
+                _ => false,
+            })
+    })
 }
 
 /// The schema 3 order rules of one `db_delta` entry (Python `_check_db_delta`): the table, the
@@ -1847,6 +1872,80 @@ mod loader_rule_tests {
         assert!(
             refusal.is_none(),
             "the loader refused a rest case: {refusal:?}"
+        );
+    }
+
+    /// The admin lifecycle credential recipes (R6). The recorder alone materializes them; a case
+    /// names only the recipe, so the loader must know every name.
+    const ADMIN_LIFECYCLE_RECIPES: [&str; 9] = [
+        "api_key",
+        "break_glass",
+        "break_glass_wrong",
+        "cookie_live",
+        "cookie_expired",
+        "browser_testing_live",
+        "agent_bearer",
+        "signed_restart",
+        "holder_bearer",
+    ];
+
+    #[test]
+    fn each_admin_lifecycle_credential_recipe_is_accepted() {
+        let refused: Vec<String> = ADMIN_LIFECYCLE_RECIPES
+            .iter()
+            .filter_map(|recipe| {
+                let mut value = http_case();
+                value["credential"] = json!(recipe);
+                parse_case(&value)
+                    .err()
+                    .map(|error| format!("{recipe}: {error}"))
+            })
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "the loader refused recipes: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_credential_recipe_is_still_refused() {
+        let mut value = http_case();
+        value["credential"] = json!("bogus_recipe");
+        let error = refused(&value);
+        assert!(error.to_string().contains("bogus_recipe"), "{error}");
+    }
+
+    #[test]
+    fn a_seed_step_may_name_a_recorder_fixture() {
+        let value = json!({
+            "schema_version": 3, "name": "rule_probe", "kind": "http", "family": "health",
+            "backend": "up", "credential": "none", "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "seed": [{"fixture": "probe_fixture"}],
+            "response": {"status": 200, "headers": {}, "body": null},
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused a fixture seed step: {refusal:?}"
+        );
+    }
+
+    #[test]
+    fn a_side_effect_may_name_the_shutdown_marker_channel() {
+        let value = json!({
+            "schema_version": 3, "name": "rule_probe", "kind": "http", "family": "health",
+            "backend": "up", "credential": "none", "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "response": {"status": 200, "headers": {}, "body": null},
+            "side_effects": [{"channel": "shutdown_marker", "match": {"file": "shutdown_source.json"}}],
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused a shutdown_marker side effect: {refusal:?}"
         );
     }
 }

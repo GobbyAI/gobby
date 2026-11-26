@@ -30,7 +30,12 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 # JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them.
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
-CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
+# ``shutdown_marker`` captures the shutdown source marker a request writes under the run home.
+CHANNELS = frozenset(
+    {"pg_notify", "ws_publish", "files_home_write", "provider_edge", "shutdown_marker"}
+)
+# A seed step is one SQL file, one HTTP request or one named recorder fixture.
+SEED_STEP_KINDS = frozenset({"http", "sql", "fixture"})
 FIELD_NORMALIZERS = frozenset({"uuid_ordinal", "monotonic", "timestamp", "bytes", "none"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
@@ -273,13 +278,17 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
         _check_pointer_keys(value, file_name)
     elif name == "seed":
         if not isinstance(value, list) or not all(_is_seed_step(step) for step in value):
-            raise CorpusError(f"{file_name}: each seed step is one http or sql object")
+            raise CorpusError(f"{file_name}: each seed step is one http, sql or fixture object")
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
 
 def _is_seed_step(step: Any) -> bool:
-    return isinstance(step, dict) and len(step) == 1 and next(iter(step)) in {"http", "sql"}
+    """One key of a known kind; a fixture step names its fixture as a non-empty string."""
+    if not (isinstance(step, dict) and len(step) == 1 and next(iter(step)) in SEED_STEP_KINDS):
+        return False
+    fixture = step.get("fixture")
+    return "fixture" not in step or (isinstance(fixture, str) and bool(fixture))
 
 
 def _check_request(case: Mapping[str, Any], file_name: str) -> None:

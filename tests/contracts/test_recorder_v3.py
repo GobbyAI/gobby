@@ -34,10 +34,11 @@ from gobby.runtime_grants.handshake import decode_grant_header, encode_grant_hea
 from gobby.runtime_grants.schema import GrantBundle
 from gobby.utils.daemon_url import resolve_daemon_url
 from scripts.parity_waivers import PASSED
-from tests.contracts import corpus_v3, http_corpus, normalizers_v3, recorder_v3
+from tests.contracts import corpus_v3, http_corpus, normalizers_v3, recorder_admin, recorder_v3
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_support import (
     ProviderEdgeCapture,
+    recorder_credential_headers,
     send_mcp_rest,
 )
 from tests.contracts.recorder_v3_support import (
@@ -1051,3 +1052,108 @@ def test_an_http_answer_is_sorted_before_a_positional_mask_applies(tmp_path: Pat
         assert normalized["body"] == expected, (
             f"the rows {label} are recorded as {normalized['body']}, expected {expected}"
         )
+
+
+# The admin lifecycle credential recipes (R6): the recorder alone materializes them.
+ADMIN_LIFECYCLE_RECIPES = (
+    "api_key",
+    "break_glass",
+    "break_glass_wrong",
+    "cookie_live",
+    "cookie_expired",
+    "browser_testing_live",
+    "agent_bearer",
+    "signed_restart",
+    "holder_bearer",
+)
+
+
+def _unreachable_client() -> httpx.Client:
+    """A client whose every request fails the test: recipe dispatch must not send anything."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"recipe dispatch sent {request.method} {request.url}")
+
+    return httpx.Client(base_url="http://127.0.0.1:9", transport=httpx.MockTransport(refuse))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ADMIN_LIFECYCLE_RECIPES)
+def test_recorder_knows_each_admin_lifecycle_recipe(recipe: str) -> None:
+    """The recorder accepts each admin lifecycle recipe name as one it materializes.
+
+    Without the run's home and database a recipe cannot be built, so the recorder refuses it
+    as a recorder error; it must never refuse it as an unknown recipe.
+    """
+    outcome: Exception | None = None
+    with _unreachable_client() as client:
+        try:
+            recorder_credential_headers(client, recipe, {"Authorization": "Bearer probe"})
+        except (CorpusError, SupportRecorderError) as error:
+            outcome = error
+    assert not isinstance(outcome, CorpusError), f"the recorder refuses {recipe}: {outcome}"
+
+
+@pytest.mark.unit
+def test_recorder_still_refuses_an_unknown_recipe() -> None:
+    with _unreachable_client() as client, pytest.raises(CorpusError, match="bogus_recipe"):
+        recorder_credential_headers(client, "bogus_recipe", {"Authorization": "Bearer probe"})
+
+
+@pytest.mark.unit
+def test_an_unknown_recorder_fixture_seed_step_fails_the_run() -> None:
+    """A fixture seed step names a recorder fixture; an unknown name is refused by name."""
+    run = recorder_v3.RunDatabase(name="unused", url="postgresql://unused", base_url="unused")
+    with pytest.raises(recorder_v3.RecorderError, match="unknown recorder fixture 'bogus'"):
+        recorder_v3.apply_seed(run, [{"fixture": "bogus"}])
+
+
+@pytest.mark.unit
+def test_the_dirty_content_escape_is_set_only_for_an_admin_lifecycle_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bundled-content escape reaches only an admin lifecycle daemon, and is restored after."""
+    monkeypatch.delenv(recorder_admin.DIRTY_BUNDLED_CONTENT_ENV, raising=False)
+    with recorder_admin.admin_daemon_environment("config"):
+        assert recorder_admin.DIRTY_BUNDLED_CONTENT_ENV not in os.environ
+    with recorder_admin.admin_daemon_environment(recorder_admin.ADMIN_FAMILY):
+        assert os.environ[recorder_admin.DIRTY_BUNDLED_CONTENT_ENV] == "1"
+    assert recorder_admin.DIRTY_BUNDLED_CONTENT_ENV not in os.environ
+
+
+@pytest.mark.unit
+def test_the_shutdown_marker_is_captured_only_when_the_request_wrote_it(tmp_path: Path) -> None:
+    """An unchanged marker records no capture; a written one records its document."""
+    before = recorder_admin.marker_digest(tmp_path)
+    assert before is None
+    assert recorder_admin.marker_captures(tmp_path, before) == []
+    marker = {"source": "http_restart", "intent": "restart"}
+    (tmp_path / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text(json.dumps(marker))
+    assert recorder_admin.marker_captures(tmp_path, before) == [marker]
+    written = recorder_admin.marker_digest(tmp_path)
+    assert recorder_admin.marker_captures(tmp_path, written) == []
+
+
+@pytest.mark.unit
+def test_a_recorder_recipe_without_its_run_is_refused_as_a_recorder_error() -> None:
+    with (
+        _unreachable_client() as client,
+        pytest.raises(SupportRecorderError, match="needs the run's home and database"),
+    ):
+        recorder_credential_headers(client, "api_key", {"Authorization": "Bearer probe"})
+
+
+@pytest.mark.unit
+def test_the_wrong_break_glass_recipe_is_well_formed_and_not_the_runs(tmp_path: Path) -> None:
+    """The wrong value has the file's shape, so the refusal is the value's, not its form's."""
+    (tmp_path / "break_glass").write_text("A" * 43)
+    with _unreachable_client() as client:
+        context = recorder_admin.AdminContext(
+            client=client, operator={}, home=tmp_path, database_url="postgresql://unused"
+        )
+        right = context.headers_for("break_glass")
+        wrong = context.headers_for("break_glass_wrong")
+    assert set(right) == set(wrong)
+    (header,) = right
+    assert len(wrong[header]) == len(right[header])
+    assert wrong[header] != right[header]

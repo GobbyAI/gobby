@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "admin_admission_browser_testing_live_shutdown",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "browser_testing_live",
+  "ledger_key": "HTTP POST /api/admin/shutdown",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/shutdown",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

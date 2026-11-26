@@ -16,6 +16,7 @@ from scripts.parity_waivers import DIFF, PASSED, WAIVED, Waiver
 from tests.contracts import corpus_v3, http_corpus, recorder_v3
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError, classify_replay
+from tests.contracts.recorder_admin import admin_daemon_environment
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 
 V2_CASE_COUNT = 17
@@ -63,6 +64,60 @@ V3_CASE_FILES = (
     "voice_mcp_list_vocab.json",
     "voice_mcp_remove_vocab.json",
     "voice_mcp_clear_vocab.json",
+    "admin_admission_agent_bearer_lease.json",
+    "admin_admission_agent_bearer_restart.json",
+    "admin_admission_agent_bearer_shutdown.json",
+    "admin_admission_api_key_lease.json",
+    "admin_admission_api_key_restart.json",
+    "admin_admission_api_key_shutdown.json",
+    "admin_admission_break_glass_lease.json",
+    "admin_admission_break_glass_restart.json",
+    "admin_admission_break_glass_shutdown.json",
+    "admin_admission_browser_testing_live_lease.json",
+    "admin_admission_browser_testing_live_restart.json",
+    "admin_admission_browser_testing_live_shutdown.json",
+    "admin_admission_cookie_expired_lease.json",
+    "admin_admission_cookie_expired_restart.json",
+    "admin_admission_cookie_expired_shutdown.json",
+    "admin_admission_cookie_live_lease.json",
+    "admin_admission_cookie_live_restart.json",
+    "admin_admission_cookie_live_shutdown.json",
+    "admin_admission_no_credential_lease.json",
+    "admin_admission_no_credential_restart.json",
+    "admin_admission_no_credential_shutdown.json",
+    "admin_admission_selector_with_key_lease.json",
+    "admin_admission_selector_with_key_restart.json",
+    "admin_admission_selector_with_key_shutdown.json",
+    "admin_admission_wrong_break_glass_lease.json",
+    "admin_admission_wrong_break_glass_restart.json",
+    "admin_admission_wrong_break_glass_shutdown.json",
+    "admin_lease_handoff_accepted.json",
+    "admin_lease_handoff_agent_blocker.json",
+    "admin_lease_handoff_both_blockers.json",
+    "admin_lease_handoff_cron_blocker.json",
+    "admin_restart_already_restarting.json",
+    "admin_restart_handoff_pending.json",
+    "admin_restart_handoff_pending_forced.json",
+    "admin_restart_holder_bearer.json",
+    "admin_restart_ok.json",
+    "admin_restart_protected.json",
+    "admin_restart_protected_forced.json",
+    "admin_restart_signed_bad_mac.json",
+    "admin_restart_signed_holder.json",
+    "admin_restart_signed_replayed_nonce.json",
+    "admin_restart_start_refused.json",
+    "admin_restart_start_refused_forced.json",
+    "admin_restart_terminals.json",
+    "admin_shutdown_bad_bool.json",
+    "admin_shutdown_handoff_pending.json",
+    "admin_shutdown_handoff_pending_forced.json",
+    "admin_shutdown_holder_bearer_refused.json",
+    "admin_shutdown_ok.json",
+    "admin_shutdown_protected.json",
+    "admin_shutdown_protected_forced.json",
+    "admin_shutdown_restart_supervisor.json",
+    "admin_shutdown_restart_supervisor_holder_bearer.json",
+    "admin_shutdown_terminals.json",
 )
 FAMILIES: dict[str, dict[str, str]] = {"probe": {"parity": "proxy", "origin": "python"}}
 # The frozen v3 key order, pinned here independently of the loader.
@@ -796,6 +851,7 @@ def test_v3_proxy_self_replay(case: dict[str, Any], v3_replay_edge: tuple[FakeEd
     startup = recorder_v3.startup_for(case["family"], corpus_v3.load_manifest(corpus_v3.V3_DIR))
     with (
         recorder_v3.open_run_database() as run,
+        admin_daemon_environment(case["family"]),
         recorder_daemon(
             base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
         ) as daemon,
@@ -1065,3 +1121,57 @@ def test_mcp_jsonrpc_transports_still_require_an_envelope(tmp_path: Path) -> Non
     bare = {**_mcp(), "response": []}
     with pytest.raises(CorpusError, match="wrong shape"):
         corpus_v3.load_cases(_write_corpus(tmp_path / "bare", version=3, cases=[bare]))
+
+
+# The admin lifecycle credential recipes (R6). Each is materialized by the recorder alone, at
+# send time, and never persisted; a case names only the recipe.
+ADMIN_LIFECYCLE_RECIPES = (
+    "api_key",
+    "break_glass",
+    "break_glass_wrong",
+    "cookie_live",
+    "cookie_expired",
+    "browser_testing_live",
+    "agent_bearer",
+    "signed_restart",
+    "holder_bearer",
+)
+
+
+def _load_refusal(root: Path) -> str | None:
+    """The loader's refusal for a corpus, or None when every case loads."""
+    try:
+        corpus_v3.load_cases(root)
+    except CorpusError as error:
+        return str(error)
+    return None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ADMIN_LIFECYCLE_RECIPES)
+def test_loader_accepts_each_admin_lifecycle_credential_recipe(tmp_path: Path, recipe: str) -> None:
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(credential=recipe)])
+    assert _load_refusal(root) is None, f"the loader refuses the {recipe} recipe"
+
+
+@pytest.mark.unit
+def test_loader_still_refuses_an_unknown_credential_recipe(tmp_path: Path) -> None:
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(credential="bogus_recipe")])
+    with pytest.raises(CorpusError, match=r"credential 'bogus_recipe' is unknown"):
+        corpus_v3.load_cases(root)
+
+
+@pytest.mark.unit
+def test_loader_accepts_a_recorder_fixture_seed_step(tmp_path: Path) -> None:
+    """A seed step may name a recorder fixture, which the recorder applies before the snapshot."""
+    case = _v3_http(seed=[{"fixture": "probe_fixture"}])
+    root = _write_corpus(tmp_path, version=3, cases=[case])
+    assert _load_refusal(root) is None, "the loader refuses a fixture seed step"
+
+
+@pytest.mark.unit
+def test_loader_accepts_a_shutdown_marker_side_effect(tmp_path: Path) -> None:
+    """The shutdown marker a request writes is a side effect with its own channel."""
+    effect = {"channel": "shutdown_marker", "match": {"file": "shutdown_source.json"}}
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(side_effects=[effect])])
+    assert _load_refusal(root) is None, "the loader refuses a shutdown_marker side effect"

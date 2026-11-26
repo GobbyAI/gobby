@@ -597,3 +597,29 @@ def test_record_http_contracts(boundary: BoundaryHarness) -> None:
             client, PYTHON_CASES, http_corpus.CORPUS_DIR, **_credentials(boundary)
         )
     assert len(written) == len(PYTHON_CASES)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "api_key",
+        "break_glass",
+        "break_glass_wrong",
+        "cookie_live",
+        "cookie_expired",
+        "browser_testing_live",
+        "agent_bearer",
+        "signed_restart",
+        "holder_bearer",
+    ],
+)
+def test_admin_lifecycle_recipes_are_known_and_left_to_the_recorder(recipe: str) -> None:
+    """The loader knows each admin lifecycle recipe; the plain sender never materializes one.
+
+    The recipes are materialized by the v3 recorder alone, from the run's home and database, so
+    the schema 2 sender keeps refusing them rather than sending a request without its credential.
+    """
+    assert recipe in http_corpus.CREDENTIALS, f"{recipe} is not a known credential recipe"
+    with pytest.raises(http_corpus.CorpusError, match="unknown credential recipe"):
+        http_corpus.credential_headers(recipe, operator={}, grant={})
