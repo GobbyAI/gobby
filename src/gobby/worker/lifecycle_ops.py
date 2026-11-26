@@ -13,7 +13,7 @@ import math
 from collections.abc import Coroutine
 from typing import Any
 
-__all__ = ["restart_notice"]
+__all__ = ["admit_managed_activation", "restart_notice", "restart_start_proof"]
 
 logger = logging.getLogger(__name__)
 
@@ -78,3 +78,17 @@ async def restart_notice(notice: str, timeout_seconds: str) -> dict[str, bool] |
             logger.warning("restart notice failed: %s", exc)
 
     return await _until_shutdown(runner, send())
+
+
+async def restart_start_proof(action: str, proof_id: str) -> dict[str, object]:
+    """Begin Python's restart start proof as a worker task, or poll it. Not yet built."""
+    del action, proof_id
+    return {}
+
+
+async def admit_managed_activation(
+    method: str, raw_path: str, query_string: str, body: str, headers: str, budget_ms: int
+) -> dict[str, object]:
+    """Python's managed-activation admission for one restart-intent request. Not yet built."""
+    del method, raw_path, query_string, body, headers, budget_ms
+    return {"admitted": False}
