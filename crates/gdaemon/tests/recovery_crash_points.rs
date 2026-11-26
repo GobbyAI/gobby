@@ -34,7 +34,13 @@ const BOOTS: &str = "recovery-boots.jsonl";
 const PARK: &str = "recovery-park.json";
 const PARKED: &str = "recovery-parked";
 const RAISED: &str = "recovery-raised";
+const LOOKUP_FAILED: &str = "recovery-lookup-failed";
 const READY: &str = "recovery-ready.json";
+/// Under `transport: record`: the readiness op's per-pid record of the sessions holding a
+/// live-wake variable, the recorded transport sends and the acknowledgements.
+const READY_LOG: &str = "recovery-ready.jsonl";
+const TRANSPORT: &str = "recovery-transport.jsonl";
+const ACKS: &str = "recovery-acks.jsonl";
 const CASE_FILE: &str = "recovery-case.json";
 /// The harness's readiness ceiling. The park bootstrap marks readiness at process entry, so this
 /// covers the whole boot; a red case whose order never runs waits all of it.
@@ -198,6 +204,8 @@ fn run_seed_script(
 struct Seeded {
     database_url: String,
     snapshot: Value,
+    /// Each seeded session's id by its label.
+    session_ids: Value,
 }
 
 fn seed_step(
@@ -213,6 +221,7 @@ fn seed_step(
         let mut slot = seeded.lock().map_err(|_| "the seed slot is poisoned")?;
         slot.database_url = context.database_url.to_owned();
         slot.snapshot = output["seeded"].clone();
+        slot.session_ids = output["session_ids"].clone();
         Ok(key)
     }
 }
@@ -251,12 +260,72 @@ fn wait_until(ceiling: Duration, mut probe: impl FnMut() -> bool) -> bool {
     }
 }
 
-fn boots(home: &Path) -> usize {
-    std::fs::read_to_string(home.join(BOOTS))
+/// The JSON lines the park bootstrap appended to `name` in `home`.
+fn json_lines(home: &Path, name: &str) -> Vec<Value> {
+    std::fs::read_to_string(home.join(name))
         .unwrap_or_default()
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .count()
+        .map(|line| serde_json::from_str(line).unwrap_or(Value::Null))
+        .collect()
+}
+
+fn boots(home: &Path) -> usize {
+    json_lines(home, BOOTS).len()
+}
+
+/// A list in a fixed order, so lists compare as multisets.
+fn sorted(mut values: Vec<Value>) -> Value {
+    values.sort_by_key(Value::to_string);
+    Value::Array(values)
+}
+
+/// The wake seams a `transport: record` case observed, with each session id read back as its
+/// seeded label: the transport sends and the acknowledgements, split between the first worker
+/// (the first line of the boot log) and every later one, and the sessions holding a live-wake
+/// variable when the first worker's readiness op ran (`null` when it never ran).
+fn wake_seams(home: &Path, session_ids: &Value) -> Value {
+    let first_pid = json_lines(home, BOOTS)
+        .first()
+        .map(|boot| boot["pid"].clone());
+    let label = |id: &Value| -> Value {
+        session_ids
+            .as_object()
+            .and_then(|ids| ids.iter().find(|(_, seeded)| *seeded == id))
+            .map_or_else(|| id.clone(), |(label, _)| json!(label))
+    };
+    let split = |lines: Vec<Value>, entry: &dyn Fn(&Value) -> Value| -> Value {
+        let (first, later): (Vec<Value>, Vec<Value>) = lines
+            .into_iter()
+            .partition(|line| Some(&line["pid"]) == first_pid.as_ref());
+        json!({
+            "first_boot": sorted(first.iter().map(entry).collect()),
+            "later_boots": sorted(later.iter().map(entry).collect()),
+        })
+    };
+    let ack = |line: &Value| -> Value {
+        if line["ack"] == json!("live_wake") {
+            json!({"ack": "live_wake", "session": label(&line["session_id"])})
+        } else {
+            let mut entry = line.clone();
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("pid");
+            }
+            entry
+        }
+    };
+    let first_ready = json_lines(home, READY_LOG)
+        .into_iter()
+        .find(|line| Some(&line["pid"]) == first_pid.as_ref())
+        .map_or(Value::Null, |line| {
+            let holders = line["live_wake"].as_array().cloned().unwrap_or_default();
+            sorted(holders.iter().map(label).collect())
+        });
+    json!({
+        "transport": split(json_lines(home, TRANSPORT), &|line| label(&line["session_id"])),
+        "acks": split(json_lines(home, ACKS), &ack),
+        "live_wake_first_boot": first_ready,
+    })
 }
 
 /// One leg's run of a case. `failures` holds the flow's own failed assertions; the snapshot is
@@ -264,6 +333,7 @@ fn boots(home: &Path) -> usize {
 struct Run {
     snapshot: Value,
     seeded: Value,
+    seams: Value,
     stable: bool,
     failures: Vec<String>,
 }
@@ -292,6 +362,7 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     let signal = match kind {
         "kill" | "park" => Some(PARKED),
         "raise" => Some(RAISED),
+        "fail_run_lookup" => Some(LOOKUP_FAILED),
         _ => None,
     };
     if let Some(signal) = signal {
@@ -319,7 +390,7 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         daemon
             .kill_hard()
             .map_err(|error| format!("kill_hard: {error}"))?;
-        for file in [PARK, PARKED, RAISED, READY] {
+        for file in [PARK, PARKED, RAISED, LOOKUP_FAILED, READY] {
             let _ = std::fs::remove_file(home.join(file));
         }
         daemon
@@ -327,11 +398,12 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
             .map_err(|error| format!("relaunch: {error}"))?;
         launches += 1;
     }
-    // Step 4: the end of the order.
-    if kind == "raise" {
+    // Step 4: the end of the order. A raise or a lookup failure that repeats in every attempt
+    // ends at the readiness op; a `once` failure ends when the replacement reaches readiness.
+    if matches!(kind, "raise" | "fail_run_lookup") && !is_once(case) {
         if !wait_until(RECOVERY_WAIT, || home.join(READY).exists()) {
             return Err(format!(
-                "the order ended after the raise at {step}: no {READY} within {RECOVERY_WAIT:?}"
+                "the order ended after the {kind} at {step}: no {READY} within {RECOVERY_WAIT:?}"
             ));
         }
         let ready: Value = std::fs::read_to_string(home.join(READY))
@@ -340,7 +412,7 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
             .unwrap_or(Value::Null);
         if ready["failed_steps"] != json!([step]) {
             failures.push(format!(
-                "the readiness op names exactly the raised slot {step}: {}",
+                "the readiness op names exactly the failed slot {step}: {}",
                 ready["failed_steps"]
             ));
         }
@@ -369,9 +441,13 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         _ => {}
     }
     // Step 6: two snapshots, the stability check's gap apart.
-    let (database_url, seed_snapshot) = {
+    let (database_url, seed_snapshot, session_ids) = {
         let slot = seeded.lock().map_err(|_| "the seed slot is poisoned")?;
-        (slot.database_url.clone(), slot.snapshot.clone())
+        (
+            slot.database_url.clone(),
+            slot.snapshot.clone(),
+            slot.session_ids.clone(),
+        )
     };
     let take = |daemon: &FullDaemon| -> Result<Value, String> {
         let mut snapshot = run_seed_script("snapshot", &database_url, &home, leg)?;
@@ -381,6 +457,7 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     let first = take(&daemon)?;
     std::thread::sleep(STABILITY_GAP);
     let second = take(&daemon)?;
+    let seams = wake_seams(&home, &session_ids);
     match daemon.teardown() {
         Ok(report) if report.processes_alive_at_drop => {
             failures.push("teardown left processes alive".to_owned());
@@ -392,6 +469,7 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         stable: first == second,
         snapshot: first,
         seeded: seed_snapshot,
+        seams,
         failures,
     })
 }
@@ -461,6 +539,62 @@ fn replay_expect(case: &Value) -> Vec<String> {
                 if before != after {
                     failures.push(format!(
                         "{label}: {table} is unchanged\n  seeded:   {before}\n  observed: {after}"
+                    ));
+                }
+            }
+            let corpus = cases();
+            for (table, recorded_case) in expect["as_recorded"].as_object().into_iter().flatten() {
+                let recorded_case = recorded_case.as_str().unwrap_or_default();
+                let recorded = corpus
+                    .iter()
+                    .find(|other| name(other) == recorded_case)
+                    .map_or(&Value::Null, |other| &other["expected"]["tables"][table]);
+                let observed = &run.snapshot["tables"][table];
+                if recorded.is_null() || recorded != observed {
+                    failures.push(format!(
+                        "{label}: {table} is as {recorded_case} recorded it\n  recorded: \
+                         {recorded}\n  observed: {observed}"
+                    ));
+                }
+            }
+            for seam in ["transport", "acks"] {
+                for boots in ["first_boot", "later_boots"] {
+                    let expected = &expect[seam][boots];
+                    if expected.is_null() {
+                        continue;
+                    }
+                    let wanted = sorted(expected.as_array().cloned().unwrap_or_default());
+                    let observed = &run.seams[seam][boots];
+                    if &wanted != observed {
+                        failures.push(format!(
+                            "{label}: {seam} of the {boots} is {wanted}: {observed}"
+                        ));
+                    }
+                }
+            }
+            let live_wake = &expect["live_wake"];
+            if !live_wake["first_boot"].is_null() {
+                let wanted = sorted(
+                    live_wake["first_boot"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                let observed = &run.seams["live_wake_first_boot"];
+                if &wanted != observed {
+                    failures.push(format!(
+                        "{label}: the sessions holding a live-wake variable when the first \
+                         worker's readiness op ran are {wanted}: {observed}"
+                    ));
+                }
+            }
+            if !live_wake["end"].is_null() {
+                let wanted = sorted(live_wake["end"].as_array().cloned().unwrap_or_default());
+                let observed = &run.snapshot["live_wake"];
+                if &wanted != observed {
+                    failures.push(format!(
+                        "{label}: the sessions holding a live-wake variable at the end are \
+                         {wanted}: {observed}"
                     ));
                 }
             }
@@ -682,6 +816,143 @@ fn every_barrier_incomplete_case_expects_a_replacement() {
             "{} expects replaced: {incomplete}",
             name(case)
         );
+    }
+}
+
+/// Every Rust-only case whose sessions read an idle, empty composer names in `control` a two-leg
+/// case with the same session seed whose recorded end state has each run's child session idle,
+/// which proves the seed reaches the turn-end idle the case withholds, and asserts its sessions
+/// unchanged.
+#[test]
+fn every_hold_case_names_an_idling_control() {
+    let cases = cases();
+    let holding: Vec<&Value> = cases
+        .iter()
+        .filter(|case| rust_only(case) && case["probe"] == json!("idle_empty"))
+        .collect();
+    assert!(!holding.is_empty(), "the corpus has turn-end hold cases");
+    for case in holding {
+        let label = name(case);
+        let control_name = case["control"].as_str().unwrap_or_default();
+        let control = cases
+            .iter()
+            .find(|other| name(other) == control_name)
+            .unwrap_or_else(|| panic!("{label} names a control case: {control_name:?}"));
+        assert!(
+            has_leg(control, Leg::Python) && has_leg(control, Leg::Rust),
+            "{label}: the control {control_name} has both legs"
+        );
+        assert_eq!(
+            case["seed"]["sessions"], control["seed"]["sessions"],
+            "{label}: the control {control_name} seeds the same sessions"
+        );
+        let recorded = control["expected"]["tables"]["sessions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let children = case["seed"]["sessions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let children: Vec<&Value> = children
+            .iter()
+            .filter(|session| !session["run"].is_null())
+            .collect();
+        assert!(!children.is_empty(), "{label} seeds a run's child session");
+        for child in children {
+            assert!(
+                recorded
+                    .iter()
+                    .any(|row| row["label"] == child["label"] && row["status"] == json!("idle")),
+                "{label}: the control {control_name} recorded {} idle: {recorded:?}",
+                child["label"]
+            );
+        }
+        assert!(
+            case["expect"]["unchanged"]
+                .as_array()
+                .is_some_and(|tables| tables.contains(&json!("sessions"))),
+            "{label} asserts sessions unchanged"
+        );
+    }
+}
+
+/// Every lookup-failure case that fails only its first attempt records the wake seams and expects
+/// the replacement to reach readiness, with nothing sent, acknowledged or persisted as a live wake
+/// by the failed attempt and a send, its acknowledgement and its live-wake variable from the
+/// replacement for at least one seeded session.
+#[test]
+fn every_once_case_expects_a_replacement_and_a_delivery() {
+    let cases = cases();
+    let once: Vec<&Value> = cases
+        .iter()
+        .filter(|case| fails_run_lookup(case) && is_once(case))
+        .collect();
+    assert!(
+        !once.is_empty(),
+        "the corpus has a once lookup-failure case"
+    );
+    let empty = json!([]);
+    for case in once {
+        let label = name(case);
+        let expect = &case["expect"];
+        assert_eq!(
+            case["transport"],
+            json!("record"),
+            "{label} records the transport"
+        );
+        assert_eq!(
+            expect["replaced"],
+            json!(true),
+            "{label} expects a replacement"
+        );
+        assert_eq!(
+            expect["row_pending"],
+            json!(false),
+            "{label} expects readiness"
+        );
+        assert_eq!(
+            expect["transport"]["first_boot"], empty,
+            "{label}: no send in attempt 1"
+        );
+        assert_eq!(
+            expect["acks"]["first_boot"], empty,
+            "{label}: no ack in attempt 1"
+        );
+        assert_eq!(
+            expect["live_wake"]["first_boot"], empty,
+            "{label}: no live wake in attempt 1"
+        );
+        let seeded: Vec<&Value> = case["seed"]["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|session| &session["label"])
+            .collect();
+        let sent = expect["transport"]["later_boots"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(!sent.is_empty(), "{label}: the replacement sends a wake");
+        for session in &sent {
+            assert!(
+                seeded.contains(&session),
+                "{label}: {session} is a seeded session"
+            );
+            let ack = json!({"ack": "live_wake", "session": session});
+            assert!(
+                expect["acks"]["later_boots"]
+                    .as_array()
+                    .is_some_and(|acks| acks.contains(&ack)),
+                "{label}: the replacement acknowledges the wake to {session}"
+            );
+            assert!(
+                expect["live_wake"]["end"]
+                    .as_array()
+                    .is_some_and(|ends| ends.contains(session)),
+                "{label}: {session} holds a live-wake variable at the end"
+            );
+        }
     }
 }
 

@@ -489,6 +489,822 @@
           "agent_runs"
         ]
       }
+    },
+    {
+      "name": "sessions-stale-no-terminal-kill-before-reconciliation",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "restart_session_reconciliation"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "stale",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions"
+      ],
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "stale",
+              "present": true,
+              "status": "active",
+              "handoff_staged": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "sessions-stale-no-terminal-kill-before-ready",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "recovery_ready"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "stale",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions"
+      ],
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "stale",
+              "present": true,
+              "status": "active",
+              "handoff_staged": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "sessions-excluded-by-barrier",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "none",
+        "step": null
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "excluded",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          },
+          {
+            "label": "other",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": null,
+            "session": "excluded",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "sessions"
+      ],
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "excluded",
+              "present": true,
+              "status": "active",
+              "handoff_staged": false
+            },
+            {
+              "label": "other",
+              "present": true,
+              "status": "active",
+              "handoff_staged": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [
+            "marker"
+          ],
+          "processed": {
+            "marker": "processing"
+          },
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "handoff-nothing-staged-kill-before-resume",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "dead_handoff_resume"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "unstaged",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions"
+      ],
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "unstaged",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "handoff-nothing-staged-kill-before-ready",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "recovery_ready"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "unstaged",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions"
+      ],
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "unstaged",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "wake-no-undelivered-kill-before-open",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "wake_replay_open"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "recipient",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [
+          {
+            "label": "read",
+            "to": "recipient",
+            "wake_requested": true,
+            "delivered": true
+          }
+        ],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "inter_session_messages"
+      ],
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "recipient",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ],
+          "inter_session_messages": [
+            {
+              "label": "read",
+              "present": true,
+              "delivered": true
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "wake-no-undelivered-kill-before-ready",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "recovery_ready"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "recipient",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [
+          {
+            "label": "read",
+            "to": "recipient",
+            "wake_requested": true,
+            "delivered": true
+          }
+        ],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "inter_session_messages"
+      ],
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "recipient",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ],
+          "inter_session_messages": [
+            {
+              "label": "read",
+              "present": true,
+              "delivered": true
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "wake-turn-end-idles-excluded-session",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "none",
+        "step": null
+      },
+      "probe": "idle_empty",
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "child-run",
+            "status": "running",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "sessions": [
+          {
+            "label": "child",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": "child-run"
+          }
+        ],
+        "messages": [
+          {
+            "label": "unread",
+            "to": "child",
+            "wake_requested": true,
+            "delivered": false
+          }
+        ],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "child-run",
+            "session": "child",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "sessions",
+        "inter_session_messages"
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "child-run",
+              "present": true,
+              "status": "running",
+              "terminal_reason": null,
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": false,
+              "reconciliation_pending": true
+            }
+          ],
+          "sessions": [
+            {
+              "label": "child",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            },
+            {
+              "label": "parent",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ],
+          "inter_session_messages": [
+            {
+              "label": "unread",
+              "present": true,
+              "delivered": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [
+            "marker"
+          ],
+          "processed": {
+            "marker": "processing"
+          },
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "session-step-raises-later-slots-run",
+      "cp": 2,
+      "legs": [
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "raise",
+        "step": "restart_session_reconciliation"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "stale",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          },
+          {
+            "label": "recipient",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [
+          {
+            "label": "read",
+            "to": "recipient",
+            "wake_requested": true,
+            "delivered": true
+          }
+        ],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "inter_session_messages"
+      ],
+      "expect": {
+        "row_pending": true,
+        "replaced": false,
+        "unchanged": [
+          "sessions"
+        ],
+        "as_recorded": {
+          "inter_session_messages": "wake-no-undelivered-kill-before-open"
+        }
+      }
+    },
+    {
+      "name": "barrier-drain-raises-session-step-idles-nothing",
+      "cp": 2,
+      "legs": [
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "raise",
+        "step": "hook_inbox_drain"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "stale-pending",
+            "status": "pending",
+            "age_minutes": 120,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "sessions": [
+          {
+            "label": "stale",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "agent_runs"
+      ],
+      "expect": {
+        "row_pending": true,
+        "replaced": true,
+        "unchanged": [
+          "sessions",
+          "agent_runs"
+        ]
+      }
+    },
+    {
+      "name": "barrier-drain-raises-wake-slot-withheld",
+      "cp": 2,
+      "legs": [
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "raise",
+        "step": "hook_inbox_drain"
+      },
+      "probe": "idle_empty",
+      "control": "wake-turn-end-idles-excluded-session",
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "child-run",
+            "status": "running",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          },
+          {
+            "label": "stale-pending",
+            "status": "pending",
+            "age_minutes": 120,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "sessions": [
+          {
+            "label": "child",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": "child-run"
+          }
+        ],
+        "messages": [
+          {
+            "label": "unread",
+            "to": "child",
+            "wake_requested": true,
+            "delivered": false
+          }
+        ],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "child-run",
+            "session": "child",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "sessions",
+        "inter_session_messages"
+      ],
+      "expect": {
+        "row_pending": true,
+        "replaced": true,
+        "unchanged": [
+          "sessions",
+          "agent_runs",
+          "inter_session_messages"
+        ]
+      }
+    },
+    {
+      "name": "barrier-lookup-fails-once-replacement-wakes",
+      "cp": 2,
+      "legs": [
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "fail_run_lookup",
+        "step": "hook_barrier_classification",
+        "run": "child-run",
+        "once": true
+      },
+      "transport": "record",
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "child-run",
+            "status": "running",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "sessions": [
+          {
+            "label": "child",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": "child-run"
+          },
+          {
+            "label": "web-chat",
+            "status": "idle",
+            "session_type": "web_chat",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [
+          {
+            "label": "wake",
+            "to": "web-chat",
+            "wake_requested": true,
+            "delivered": false
+          }
+        ],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "child-run",
+            "session": "child",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "inter_session_messages"
+      ],
+      "expect": {
+        "row_pending": false,
+        "replaced": true,
+        "transport": {
+          "first_boot": [],
+          "later_boots": [
+            "web-chat"
+          ]
+        },
+        "acks": {
+          "first_boot": [],
+          "later_boots": [
+            {
+              "ack": "live_wake",
+              "session": "web-chat"
+            }
+          ]
+        },
+        "live_wake": {
+          "first_boot": [],
+          "end": [
+            "web-chat"
+          ]
+        },
+        "unchanged": [
+          "inter_session_messages"
+        ],
+        "as_recorded": {
+          "agent_runs": "wake-turn-end-idles-excluded-session"
+        }
+      }
     }
   ]
 }
