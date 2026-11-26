@@ -466,6 +466,179 @@ fn a_partial_package_dir_is_refused_and_the_next_candidate_wins() {
     );
 }
 
+/// A vendored tree pinning `one-1` and lazy `lazy-1`, with `one-1` unpacked
+/// in its `zig-pkg` and in the machine cache's `p`: both candidates pass
+/// the non-lazy prefilter. Returns (vendored, global cache, vendored
+/// packages, machine packages).
+fn two_complete_candidates(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let vendored = root.join("vendored");
+    let global_cache = root.join("global-cache");
+    write_zon(
+        &vendored,
+        &[pin("one", "one-1"), lazy_pin("lazy", "lazy-1")].join("\n"),
+    );
+    let vendored_packages = vendored.join("zig-pkg");
+    let machine_packages = global_cache.join("p");
+    for packages in [&vendored_packages, &machine_packages] {
+        unpack(packages, "one-1", "");
+    }
+    (vendored, global_cache, vendored_packages, machine_packages)
+}
+
+/// A fake Zig run that records each attempt and refuses a `--system` dir
+/// lacking the requested lazy `lazy-1`, as Zig does; a fetch succeeds
+/// unless `fetch_fails`.
+fn fake_zig(
+    calls: &mut Vec<Option<PathBuf>>,
+    fetch_fails: bool,
+) -> impl FnMut(Option<&Path>) -> Result<(), String> + '_ {
+    move |system| {
+        calls.push(system.map(Path::to_path_buf));
+        match system {
+            Some(dir) if !dir.join("lazy-1").is_dir() => {
+                Err(format!("{} lacks lazy-1", dir.display()))
+            }
+            Some(_) => Ok(()),
+            None if fetch_fails => Err("fetch failed".to_string()),
+            None => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn an_explicit_system_dir_is_the_only_attempt() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (vendored, global_cache, _, _) = two_complete_candidates(temp.path());
+    let explicit = temp.path().join("explicit");
+
+    assert_eq!(
+        build_zig::system_dir_attempts(Some(explicit.clone()), &vendored, Some(&global_cache)),
+        vec![Some(explicit)],
+        "an explicit dir is used alone, even with complete candidates"
+    );
+}
+
+#[test]
+fn the_automatic_attempts_are_the_complete_candidates_then_fetch() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (vendored, global_cache, vendored_packages, machine_packages) =
+        two_complete_candidates(temp.path());
+
+    assert_eq!(
+        build_zig::system_dir_attempts(None, &vendored, Some(&global_cache)),
+        vec![
+            Some(vendored_packages.clone()),
+            Some(machine_packages.clone()),
+            None
+        ],
+        "every complete candidate in order, then fetch"
+    );
+
+    write_zon(
+        &vendored,
+        &[
+            pin("one", "one-1"),
+            pin("two", "two-1"),
+            lazy_pin("lazy", "lazy-1"),
+        ]
+        .join("\n"),
+    );
+    unpack(&machine_packages, "two-1", "");
+    assert_eq!(
+        build_zig::system_dir_attempts(None, &vendored, Some(&global_cache)),
+        vec![Some(machine_packages), None],
+        "a candidate missing a non-lazy pin is left out"
+    );
+    assert_eq!(
+        build_zig::system_dir_attempts(None, &vendored, None),
+        vec![None],
+        "with no complete candidate the build only fetches"
+    );
+}
+
+#[test]
+fn a_refused_automatic_dir_falls_through_to_the_next_then_to_fetching() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (vendored, global_cache, vendored_packages, machine_packages) =
+        two_complete_candidates(temp.path());
+    unpack(&machine_packages, "lazy-1", "");
+    let attempts = build_zig::system_dir_attempts(None, &vendored, Some(&global_cache));
+
+    let mut calls = Vec::new();
+    assert_eq!(
+        build_zig::first_success(&attempts, fake_zig(&mut calls, false)),
+        Ok(Some(machine_packages.clone())),
+        "the machine cache holding the requested lazy pin wins"
+    );
+    assert_eq!(
+        calls,
+        [
+            Some(vendored_packages.clone()),
+            Some(machine_packages.clone())
+        ],
+        "the vendored dir Zig refused was tried first"
+    );
+
+    fs::remove_dir_all(machine_packages.join("lazy-1")).expect("drop the lazy package");
+    let mut calls = Vec::new();
+    assert_eq!(
+        build_zig::first_success(&attempts, fake_zig(&mut calls, false)),
+        Ok(None),
+        "with every local dir refused, fetching wins"
+    );
+    assert_eq!(
+        calls,
+        [Some(vendored_packages), Some(machine_packages), None],
+        "each attempt ran once, in order"
+    );
+}
+
+#[test]
+fn when_every_attempt_fails_each_error_is_returned_in_order() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (vendored, global_cache, vendored_packages, machine_packages) =
+        two_complete_candidates(temp.path());
+    let attempts = build_zig::system_dir_attempts(None, &vendored, Some(&global_cache));
+
+    let mut calls = Vec::new();
+    let result = build_zig::first_success(&attempts, fake_zig(&mut calls, true));
+    assert_eq!(
+        result,
+        Err(vec![
+            (
+                Some(vendored_packages.clone()),
+                format!("{} lacks lazy-1", vendored_packages.display())
+            ),
+            (
+                Some(machine_packages.clone()),
+                format!("{} lacks lazy-1", machine_packages.display())
+            ),
+            (None, "fetch failed".to_string()),
+        ]),
+        "every attempt is reported with its error"
+    );
+}
+
+#[test]
+fn a_failing_explicit_dir_does_not_fall_through() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (vendored, global_cache, _, _) = two_complete_candidates(temp.path());
+    let explicit = temp.path().join("explicit");
+    let attempts =
+        build_zig::system_dir_attempts(Some(explicit.clone()), &vendored, Some(&global_cache));
+
+    let mut calls = Vec::new();
+    assert_eq!(
+        build_zig::first_success(&attempts, fake_zig(&mut calls, false)),
+        Err(vec![(
+            Some(explicit.clone()),
+            format!("{} lacks lazy-1", explicit.display())
+        )]),
+        "the explicit dir's failure is the build's failure"
+    );
+    assert_eq!(calls, [Some(explicit)], "no candidate or fetch is tried");
+}
+
 fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
     move |name| {
         vars.iter()

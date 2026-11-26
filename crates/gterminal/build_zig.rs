@@ -222,6 +222,32 @@ pub fn system_dir_among(vendored: &Path, global_cache: Option<&Path>) -> Option<
         .find(|candidate| candidate.is_dir() && missing_pins(&manifest, candidate).is_empty())
 }
 
+/// The Zig package dirs a build of `vendored` tries, in order, `None` being
+/// a fetch: only `explicit` when set; else every complete candidate of
+/// `package_dir_candidates`, then `None`.
+// Red stub: build.rs adopts it with its implementation.
+#[allow(dead_code)]
+pub fn system_dir_attempts(
+    explicit: Option<PathBuf>,
+    vendored: &Path,
+    global_cache: Option<&Path>,
+) -> Vec<Option<PathBuf>> {
+    let _ = (explicit, vendored, global_cache);
+    Vec::new()
+}
+
+/// Runs `attempts` in order until `run` succeeds and returns that attempt;
+/// when every attempt fails, returns each with its error, in order.
+// Red stub: build.rs adopts it with its implementation.
+#[allow(dead_code)]
+pub fn first_success<E>(
+    attempts: &[Option<PathBuf>],
+    run: impl FnMut(Option<&Path>) -> Result<(), E>,
+) -> Result<Option<PathBuf>, Vec<(Option<PathBuf>, E)>> {
+    let _ = (attempts, run);
+    Err(Vec::new())
+}
+
 /// The Zig package dirs a `--system` build of `vendored` may use, in order:
 /// `vendored/zig-pkg`, then `global_cache/p`.
 pub fn package_dir_candidates(vendored: &Path, global_cache: Option<&Path>) -> Vec<PathBuf> {
