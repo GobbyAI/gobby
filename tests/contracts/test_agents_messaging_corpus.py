@@ -460,7 +460,7 @@ def _dispatcher_calls(case: Mapping[str, Any], method: str) -> list[Mapping[str,
     return [call for call in _calls(case, "wake_dispatcher") if call.get("method") == method]
 
 
-def test_withheld_wakes_coalesce_into_one_retry_per_session() -> None:
+def test_withheld_wakes_record_created_and_already_pending_retries() -> None:
     cases = _retry_scheduling_cases()
     assert cases, "a recorded withheld wake schedules a composer retry"
     pending = {
