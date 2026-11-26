@@ -10,9 +10,12 @@ run Python's own context derivation and dispatch with no policy pass and no offl
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
+import secrets
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -28,8 +31,18 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from gobby import runner_backend
 from gobby.config.bootstrap import is_loopback_host
 from gobby.hub.caller_scope import bind_caller, reset_caller, unbind_caller
-from gobby.mcp_proxy.services.server_resolution import caller_project_id
-from gobby.mcp_proxy.services.tool_execution import ProxyOutcomeClass, _call_tool_impl
+from gobby.mcp_proxy.models import ToolProxyErrorCode
+from gobby.mcp_proxy.services.schema_guidance import build_invalid_arguments_response
+from gobby.mcp_proxy.services.server_resolution import caller_project_id, resolve_server
+from gobby.mcp_proxy.services.tool_execution import (
+    ProxyOutcomeClass,
+    _call_tool_impl,
+    _CallToolOutcome,
+    _execute_tool_dispatch,
+    _inject_required_project_id_argument,
+    _inject_required_session_id_argument,
+    _server_is_dispatchable,
+)
 from gobby.servers.auth_service import request_path
 from gobby.servers.responses import JSONResponse
 from gobby.servers.routes._database import require_hub_database
@@ -77,6 +90,7 @@ _AUTHORITY_KEYS = frozenset(
 _NOT_ALLOWED = {"error": "daemon_owned_not_allowed"}
 _INVALID_REQUEST = {"error": "invalid request"}
 _TOO_LARGE_BODY = {"error": "request body too large"}
+_PREPARED_REFUSED = {"compat": 1, "refusal": "prepared_call_refused"}
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +559,11 @@ class PolicyTicket:
 _POLICY_TICKETS: dict[str, PolicyTicket] = {}
 
 
+def _args_digest(arguments: dict[str, Any]) -> str:
+    canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def issue_policy_ticket(
     *,
     server_name: str,
@@ -554,18 +573,208 @@ def issue_policy_ticket(
     project_id: str | None,
     target: PolicyTarget,
 ) -> str:
-    """Store a single-use ticket for one allowed decision and return its id."""
-    return ""
+    """Store a single-use ticket for one allowed decision and return its id.
+
+    Raises ``RuntimeError`` while ``POLICY_TICKET_MAX`` unexpired tickets are held, so a
+    decision that cannot be fenced fails closed.
+    """
+    now = time.monotonic()
+    tickets = _POLICY_TICKETS
+    for expired in [key for key, held in tickets.items() if held.expires_at <= now]:
+        del tickets[expired]
+    if len(tickets) >= POLICY_TICKET_MAX:
+        raise RuntimeError("policy ticket store is full")
+    ticket_id = secrets.token_urlsafe(32)
+    tickets[ticket_id] = PolicyTicket(
+        server_name=server_name,
+        tool_name=tool_name,
+        args_digest=_args_digest(arguments),
+        session_id=session_id,
+        project_id=project_id,
+        target=target,
+        expires_at=now + POLICY_TICKET_TTL_SECONDS,
+    )
+    return ticket_id
 
 
 def _take_policy_ticket(ticket_id: str) -> PolicyTicket | None:
     """Remove and return the ticket, or None when it is absent or expired."""
-    return None
+    ticket = _POLICY_TICKETS.pop(ticket_id, None)
+    if ticket is None or ticket.expires_at <= time.monotonic():
+        return None
+    return ticket
 
 
-async def _call_prepared_impl(service: Any, request: Request) -> Response:
-    """Dispatch a prepared call on its decided tuple, fenced by its policy ticket."""
-    return JSONResponse(status_code=501, content={})
+def _prepared_ticket_id(payload: dict[str, Any]) -> str:
+    prepared = payload["prepared"]
+    if not isinstance(prepared, dict) or set(prepared) != {"ticket"}:
+        raise _Refused(400, _INVALID_REQUEST)
+    ticket_id = prepared["ticket"]
+    if not isinstance(ticket_id, str):
+        raise _Refused(400, _INVALID_REQUEST)
+    return ticket_id
+
+
+def _redeem_policy_ticket(
+    ticket_id: str,
+    server_name: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    decided: tuple[str | None, str | None],
+) -> PolicyTicket:
+    """Steps 1 and 2: take the ticket and refuse one issued for another call or pair."""
+    ticket = _take_policy_ticket(ticket_id)
+    if ticket is None:
+        raise _Refused(409, {**_PREPARED_REFUSED, "reason": "ticket_invalid"})
+    if (
+        ticket.server_name != server_name
+        or ticket.tool_name != tool_name
+        or ticket.args_digest != _args_digest(arguments)
+        or (ticket.session_id, ticket.project_id) != decided
+    ):
+        raise _Refused(409, {**_PREPARED_REFUSED, "reason": "ticket_mismatch"})
+    return ticket
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedCall:
+    """A redeemed prepared call: the decided tuple, its ticket and the dispatch settings."""
+
+    ticket: PolicyTicket
+    arguments: dict[str, Any]
+    timeout: float
+
+
+def _target_changed(
+    server_name: str, tool_name: str, arguments: dict[str, Any], *, replaced: bool
+) -> _CallToolOutcome:
+    result: dict[str, Any] = {
+        "success": False,
+        "error": f"The decided target of '{server_name}/{tool_name}' changed after its decision",
+        "error_code": PREPARED_TARGET_CHANGED,
+        "server_name": server_name,
+        "tool_name": tool_name,
+    }
+    if replaced:
+        result["reason"] = "target_replaced"
+    return _CallToolOutcome(
+        result, ProxyOutcomeClass.INVALID_CALL, None, server_name, tool_name, arguments
+    )
+
+
+def _resolves_to_ticket(service: Any, ticket: PolicyTicket, project_id: str) -> bool | None:
+    """Steps 4 and 4a: True for the ticket's target, False when replaced, None when gone."""
+    name = ticket.server_name
+    internal_manager = service._internal_manager
+    if internal_manager is not None and internal_manager.is_internal(name):
+        if not _server_is_dispatchable(service, name):
+            return None
+        target = ticket.target
+        return isinstance(target, InternalTarget) and (
+            internal_manager.get_registry(name) is target.registry
+        )
+    config = resolve_server(service, name, project_id=project_id)
+    if config is None or config.name != name:
+        return None
+    return isinstance(ticket.target, ExternalTarget) and config.id == ticket.target.config_id
+
+
+def _target_still_live(service: Any, ticket: PolicyTicket) -> bool:
+    """Step 7a: the ticket's target is still the live one under its name, checked with no await."""
+    name = ticket.server_name
+    target = ticket.target
+    internal_manager = service._internal_manager
+    if isinstance(target, InternalTarget):
+        return internal_manager is not None and internal_manager.get_registry(name) is (
+            target.registry
+        )
+    if internal_manager is not None and internal_manager.is_internal(name):
+        return False
+    config = service._mcp_manager.get_server_config(target.config_id)
+    return config is not None and config.name == name
+
+
+async def _call_prepared_impl(
+    service: Any, request: _PreparedCall, caller: _Caller, dispatch_project: str
+) -> _CallToolOutcome:
+    """Dispatch a prepared call on its decided tuple, fenced by its policy ticket.
+
+    Python's pre-pass steps (alias, the create_task default, session references and
+    namespace re-entry) already ran before the decision and never run again here.
+    """
+    ticket = request.ticket
+    server_name, tool_name = ticket.server_name, ticket.tool_name
+    arguments = dict(request.arguments)
+    if server_name == "gobby":
+        return _target_changed(server_name, tool_name, arguments, replaced=False)
+    resolved = _resolves_to_ticket(service, ticket, dispatch_project)
+    if resolved is not True:
+        return _target_changed(server_name, tool_name, arguments, replaced=resolved is False)
+    try:
+        session_id = await asyncio.to_thread(service._get_effective_session_id, caller.session_id)
+    except ValueError as exc:
+        result = {
+            "success": False,
+            "error": f"Invalid session reference {caller.session_id!r}: {exc}",
+            "error_code": ToolProxyErrorCode.INVALID_ARGUMENTS.value,
+            "server_name": server_name,
+            "tool_name": tool_name,
+        }
+        return _CallToolOutcome(
+            result, ProxyOutcomeClass.INVALID_CALL, None, server_name, tool_name, arguments
+        )
+    # Schema pre-validation with injection, as _call_tool_impl runs it (parity-tested).
+    if service._validate_arguments:
+        schema_result: dict[str, Any] | None = None
+        try:
+            schema_result = await service.get_tool_schema(server_name, tool_name)
+        except Exception as schema_error:
+            logger.debug("Could not fetch schema for pre-validation: %s", schema_error)
+        if schema_result and schema_result.get("success"):
+            input_schema = schema_result.get("tool", {}).get("inputSchema", {})
+            if input_schema:
+                _inject_required_session_id_argument(arguments, input_schema, session_id)
+                _inject_required_project_id_argument(arguments, input_schema, dispatch_project)
+                validation_errors = service._check_arguments(arguments, input_schema)
+                if validation_errors:
+                    result = await asyncio.to_thread(
+                        build_invalid_arguments_response,
+                        server_name=server_name,
+                        tool_name=tool_name,
+                        validation_errors=validation_errors,
+                        input_schema=input_schema,
+                        error_message=None,
+                    )
+                    return _CallToolOutcome(
+                        result,
+                        ProxyOutcomeClass.INVALID_CALL,
+                        session_id,
+                        server_name,
+                        tool_name,
+                        arguments,
+                    )
+    # Steps 7a and 7b, with no await between them: the checked target is the invoked one.
+    if not _target_still_live(service, ticket):
+        return _target_changed(server_name, tool_name, arguments, replaced=True)
+    target = ticket.target
+    result = await _execute_tool_dispatch(
+        service=service,
+        server_name=server_name,
+        tool_name=tool_name,
+        arguments=arguments,
+        effective_session_id=session_id,
+        project_id=dispatch_project,
+        emit_after_workflow=False,
+        timeout=request.timeout,
+        wrapper_originated=False,
+        intent=None,
+        offload=False,
+        dispatch_id=target.config_id if isinstance(target, ExternalTarget) else None,
+        registry=target.registry if isinstance(target, InternalTarget) else None,
+    )
+    return _CallToolOutcome(
+        result, ProxyOutcomeClass.EXECUTED, session_id, server_name, tool_name, arguments
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -603,6 +812,7 @@ async def _call(server: HTTPServer, request: Request) -> Response:
         raise _Refused(400, _INVALID_REQUEST)
     service = _service(server)
     decided: tuple[str | None, str | None] | None = None
+    prepared: _PreparedCall | None = None
     if daemon_owned:
         authority = _authority(payload["authority"])
         if "decided" in payload or "prepared" in payload:
@@ -610,9 +820,13 @@ async def _call(server: HTTPServer, request: Request) -> Response:
         bound = _daemon_caller(server, payload, authority, service)
     else:
         decided = _decided_pair(payload)
-        if "prepared" in payload and decided is None:
-            raise _Refused(400, {"error": "prepared_requires_decided"})
-        # A prepared call takes the unprepared path until the prepared branch is bound.
+        if "prepared" in payload:
+            if decided is None:
+                raise _Refused(400, {"error": "prepared_requires_decided"})
+            ticket = _redeem_policy_ticket(
+                _prepared_ticket_id(payload), server_name, tool_name, arguments, decided
+            )
+            prepared = _PreparedCall(ticket, arguments, _call_timeout(server, payload))
         bound = _bound_caller(server, request, payload, service)
     async with bound as caller:
         if caller.refusal is not None:
@@ -621,19 +835,23 @@ async def _call(server: HTTPServer, request: Request) -> Response:
             raise _Refused(409, {"error": "caller_context_changed"})
         cli_token = cli_internal_request.set(cli_internal)
         try:
-            outcome = await _call_tool_impl(
-                service,
-                server_name,
-                tool_name,
-                arguments,
-                session_id=caller.session_id,
-                enforce_workflow=False,
-                timeout=_call_timeout(server, payload),
-                wrapper_originated=False,
-                project_id=caller.project_id,
-                offload=False,
-            )
-            dispatch_project = await _dispatch_project(service, caller)
+            if prepared is not None:
+                dispatch_project = await _dispatch_project(service, caller)
+                outcome = await _call_prepared_impl(service, prepared, caller, dispatch_project)
+            else:
+                outcome = await _call_tool_impl(
+                    service,
+                    server_name,
+                    tool_name,
+                    arguments,
+                    session_id=caller.session_id,
+                    enforce_workflow=False,
+                    timeout=_call_timeout(server, payload),
+                    wrapper_originated=False,
+                    project_id=caller.project_id,
+                    offload=False,
+                )
+                dispatch_project = await _dispatch_project(service, caller)
         finally:
             cli_internal_request.reset(cli_token)
     executed = outcome.outcome_class == ProxyOutcomeClass.EXECUTED
@@ -652,6 +870,14 @@ async def _call(server: HTTPServer, request: Request) -> Response:
     }
     if isinstance(result, dict) and isinstance(result.get("error_code"), str):
         reply["error_code"] = result["error_code"]
+        # Only the prepared branch's own refusal (never a handler's result) carries a reason.
+        if (
+            prepared is not None
+            and not executed
+            and result["error_code"] == PREPARED_TARGET_CHANGED
+            and "reason" in result
+        ):
+            reply["reason"] = result["reason"]
     size, over = _measure(reply, COMPAT_CALL_REPLY_MAX_BYTES)
     if not over:
         return _streamed((size, lambda: _iter_json(reply)))
