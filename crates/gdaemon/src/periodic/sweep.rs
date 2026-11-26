@@ -58,7 +58,10 @@ pub fn sweep_args() -> Vec<OsString> {
     .collect()
 }
 
-/// How the sweep child is launched. It has no `Debug`, so the database URL is never printed.
+/// How the sweep child is launched. It has no `Debug`, so formatting it cannot print the
+/// database URL. The [`Command`](tokio::process::Command) that [`SweepLauncher::command`]
+/// builds carries that URL in its environment and its `Debug` output shows it, so that
+/// command is never formatted or logged.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SweepLauncher {
     pub program: PathBuf,

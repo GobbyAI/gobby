@@ -1,10 +1,10 @@
-"""Allow-listed domain-invocation op table (R0 design 5.9, 5.10).
+"""Allow-listed domain-invocation op table.
 
-R0 registered no op (R11). Each later chunk adds one ``DomainOp(...)`` entry to
-``_REGISTRATIONS`` for each op it serves; R3 adds the recovery ops of
-``gobby.worker.recovery``.
+The table starts empty. Each op the worker serves is one ``DomainOp(...)`` entry in
+``_REGISTRATIONS``, such as the recovery ops of ``gobby.worker.recovery`` and the
+periodic ops.
 
-Caller ownership (R19, design 5.20). A worker op binds no caller and no daemon-owned
+Caller ownership. A worker op binds no caller and no daemon-owned
 execution. ``require_machine_owned`` returns at once because no caller scope is bound
 (``gobby.hub.caller_scope``), and ``is_daemon_execution`` reads False
 (``gobby.utils.session_context``). A native route that exposes a worker op checks machine
@@ -108,7 +108,7 @@ def _resolve_path(path: str, declared: frozenset[str]) -> Callable[..., object]:
         found: object = importlib.import_module(module_name)
     except Exception as exc:
         # A module that fails on import is a registration fault of any class, not only a
-        # missing module (R53). The text names the module and the failure.
+        # missing module. The text names the module and the failure.
         raise OpRegistrationError(f"op module does not import: {module_name}: {exc}") from exc
     for part in qualname.split("."):
         found = getattr(found, part, None)

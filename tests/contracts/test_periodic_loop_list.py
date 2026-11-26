@@ -3,7 +3,8 @@
 ``tests/contracts/periodic/loop_list.json`` is the single list of recurring Python work that the
 Rust runner drives. These tests diff it against the runtime census
 (``tests/contracts/runner_census.json``) in both directions. Every row set is derived from the
-census itself; no census row is named here except the two accepted rulings pinned at the end.
+census itself; no census row is named here except the two accepted owner decisions pinned at the
+end.
 
 List shape the tests read:
 
@@ -25,7 +26,9 @@ unobserved row and ``outside|creator|target`` otherwise. A cite is ``path:line``
 A ``start_owner`` or ``stop_owner`` is one of: ``R2:construction`` or ``R2:<phase id>`` from
 ``runner_lifecycle.json``; ``R3:<slot>`` from ``RecoverySlot::name``; ``R5:<start entry>``;
 ``R6:<stop>``; ``no-successor``; ``retired``; or ``handoff:<message>`` naming an entry of
-``accepted_handoffs``.
+``accepted_handoffs``. The ``R2``, ``R3``, ``R5`` and ``R6`` prefixes are owner values of the
+list's own data: the owners of runner construction, ordered recovery, the start list and the
+ordered stop. They cite no document.
 """
 
 from __future__ import annotations

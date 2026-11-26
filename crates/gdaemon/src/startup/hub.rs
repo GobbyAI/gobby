@@ -652,6 +652,10 @@ pub fn verify_database_identity(
 }
 
 /// The environment variable the schema CLI reads its database URL from first.
+///
+/// It and [`resolve_database_url`] live here, beside the hub's schema identity check, and not
+/// in `main.rs` where the schema CLI once kept them: the test-schema sweep's CLI entry is in the
+/// library, and the library cannot import from the binary root.
 pub const DATABASE_URL_ENV: &str = "GOBBY_DATABASE_URL";
 
 /// Resolves the schema CLI's database URL: [`DATABASE_URL_ENV`], else `bootstrap.yaml`.
