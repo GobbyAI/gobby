@@ -35,3 +35,16 @@ mod public_boundary;
 #[cfg(feature = "route-family")]
 #[path = "route_claims.rs"]
 mod route_claims;
+
+#[path = "tool_error_text_vectors.rs"]
+mod tool_error_text_vectors;
+
+#[path = "tool_results_config.rs"]
+mod tool_results_config;
+
+#[path = "tool_results_offload.rs"]
+mod tool_results_offload;
+
+#[cfg(all(feature = "postgres-pool", feature = "search"))]
+#[path = "tool_results_store.rs"]
+mod tool_results_store;
