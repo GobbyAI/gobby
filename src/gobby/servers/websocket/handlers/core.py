@@ -76,8 +76,9 @@ class HandlerMixin:
                 "tool_name": tool_name,
             }
         result = await self.mcp_manager.call_tool(server_id, tool_name=tool_name, arguments=args)
-        # The same encoder FastAPI applies to POST /api/mcp/tools/call, so an MCP
-        # CallToolResult reaches the frame in the REST route's JSON form.
+        # POST /api/mcp/tools/call is annotated dict[str, Any], so FastAPI serializes
+        # its result through the response field rather than jsonable_encoder; for an
+        # MCP CallToolResult both produce the same JSON, so the frame matches REST.
         return jsonable_encoder(result)
 
     async def _handle_tool_call(self, websocket: Any, data: dict[str, Any]) -> None:
