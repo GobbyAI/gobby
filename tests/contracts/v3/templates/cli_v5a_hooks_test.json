@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_test",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby hooks test",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "test",
+      "notification"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

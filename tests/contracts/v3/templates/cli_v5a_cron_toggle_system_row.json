@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_toggle_system_row",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby cron toggle",
+  "invocation": {
+    "argv": [
+      "cron",
+      "toggle",
+      "cli-v5a-system"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

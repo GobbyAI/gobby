@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_list",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby pipelines list",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "list",
+      "--tag",
+      "cli-v5a"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "mask": []
+}

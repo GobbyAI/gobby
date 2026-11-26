@@ -1,0 +1,9 @@
+{
+  "family": "cli_v5a",
+  "cannot_record": [
+    {"item": "CLI gobby pipelines approve success path", "reason": "Needs the random approval token a waiting run prints, which no argv can name", "owner": "V5A native tests"},
+    {"item": "CLI gobby pipelines reject success path", "reason": "Needs the random approval token a waiting run prints, which no argv can name", "owner": "V5A native tests"},
+    {"item": "CLI gobby webhooks test success path", "reason": "Sends a test event to a configured endpoint, and no loopback listener answers plain HTTP in the sandbox", "owner": "V5A native tests"}
+  ],
+  "admits": []
+}

@@ -725,9 +725,10 @@
     "tasks_mcp": {"parity": "proxy", "origin": "python"},
     "hooks": {"parity": "proxy", "origin": "python"},
     "closure": {"parity": "proxy", "origin": "python"},
-    "closure_nodefault": {"parity": "proxy", "origin": "python"}
+    "closure_nodefault": {"parity": "proxy", "origin": "python"},
+    "cli_v5a": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "cli_v5a"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -921,6 +922,20 @@
         "rules": [
           {"name": "synthetic-closure-children", "definition": {"event": "task_close", "when": "'synthetic-children' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])", "effects": [{"type": "block", "reason": "synthetic-closure-children"}]}}
         ]
+      }
+    },
+    "cli_v5a": {
+      "synthetic_only": true,
+      "definitions": {
+        "rules": [
+          {"name": "cli-v5a-rule", "definition": {"event": "stop", "when": "False", "group": "cli-v5a", "effects": [{"type": "block", "reason": "cli-v5a"}]}}
+        ],
+        "pipelines": [
+          {"name": "cli-v5a-pipeline", "definition": {"name": "cli-v5a-pipeline", "description": "Synthetic pipeline.", "tags": ["cli-v5a"], "steps": [{"id": "skipped", "exec": "true", "condition": "False"}]}}
+        ]
+      },
+      "git_histories": {
+        "cli-v5a-files": {"commits": [{"branch": "trunk", "message": "synthetic-cli-v5a-files", "files": {"cli-v5a-rules.yaml": "group: cli-v5a-imported\nrules:\n  cli-v5a-imported-rule:\n    event: stop\n    when: \"False\"\n    effects:\n      - type: block\n        reason: cli-v5a-imported\n", "cli-v5a.lobster": "name: cli-v5a-imported\ndescription: Synthetic imported pipeline.\nsteps:\n  - id: skipped\n    command: \"true\"\n    condition: \"False\"\n"}}], "expected_shas": ["c6d00879e518e305dd29875b2c31f0b6d87deb36"]}
       }
     }
   },

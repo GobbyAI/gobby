@@ -1,0 +1,253 @@
+"""The cli_v5a corpus: rules, pipelines, variables, hooks, webhooks and cron CLI rows.
+
+Every ledger row the V5A selector names has a recorded cli_v5a case. A group row has a ``--help``
+case and a case that names an unknown subcommand. A leaf row runs (not only its ``--help``) with
+a refusal case, and with a success case unless the family policy file lists its success path as
+one the sandbox cannot record. ``cron add`` of the handler kind records its success. Every case
+that lists, shows, exports or checks rule or pipeline definitions is scoped to the synthetic
+definitions the family startup declares, and that startup is synthetic-only. Every case passes
+the CLI send policy and names no bundled definition, and the family's pin module lists its case
+files.
+
+Each test first requires the family's recorded cases, so none passes on an absent corpus.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.contracts import pilot_family, pilot_policy
+from tests.contracts.cli_send_policy import check_cli_send
+
+pytestmark = pytest.mark.unit
+
+FAMILY = "cli_v5a"
+PREFIX = "cli_v5a_"
+PIN = ("cli_v5a", "CLI_V5A")
+SELECTOR = re.compile(r"^CLI gobby (cron|hooks|pipelines|rules|variables|webhooks)( |$)")
+GROUP_ROWS = (
+    "CLI gobby cron",
+    "CLI gobby hooks",
+    "CLI gobby pipelines",
+    "CLI gobby pipelines runs",
+    "CLI gobby rules",
+    "CLI gobby variables",
+    "CLI gobby webhooks",
+)
+LEAF_ROWS = (
+    "CLI gobby cron add",
+    "CLI gobby cron edit",
+    "CLI gobby cron list",
+    "CLI gobby cron park",
+    "CLI gobby cron remove",
+    "CLI gobby cron run",
+    "CLI gobby cron runs",
+    "CLI gobby cron toggle",
+    "CLI gobby cron wake",
+    "CLI gobby hooks disable",
+    "CLI gobby hooks enable",
+    "CLI gobby hooks list",
+    "CLI gobby hooks run",
+    "CLI gobby hooks status",
+    "CLI gobby hooks test",
+    "CLI gobby pipelines approve",
+    "CLI gobby pipelines check",
+    "CLI gobby pipelines history",
+    "CLI gobby pipelines import",
+    "CLI gobby pipelines list",
+    "CLI gobby pipelines reject",
+    "CLI gobby pipelines run",
+    "CLI gobby pipelines runs list",
+    "CLI gobby pipelines runs show",
+    "CLI gobby pipelines search",
+    "CLI gobby pipelines show",
+    "CLI gobby rules audit",
+    "CLI gobby rules disable",
+    "CLI gobby rules enable",
+    "CLI gobby rules export",
+    "CLI gobby rules import",
+    "CLI gobby rules list",
+    "CLI gobby rules show",
+    "CLI gobby variables get",
+    "CLI gobby variables set",
+    "CLI gobby webhooks list",
+    "CLI gobby webhooks test",
+)
+ROWS = tuple(sorted((*GROUP_ROWS, *LEAF_ROWS)))
+SUCCESS_SUFFIX = " success path"
+RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v5a_probe"
+# Rows that read definitions by a group or tag filter: the option each must pass.
+SCOPED_LISTINGS = {
+    "CLI gobby rules list": (("-g", "--group"), "rules", "group"),
+    "CLI gobby rules export": (("-g", "--group"), "rules", "group"),
+    "CLI gobby pipelines list": (("--tag",), "pipelines", "tags"),
+}
+# Rows that read one definition by name: the name must be one of the family's own.
+NAMED_READS = ("CLI gobby rules show", "CLI gobby pipelines show", "CLI gobby pipelines check")
+FAMILY_NAME_PREFIX = "cli-v5a-"
+
+
+def _cases() -> list[dict[str, Any]]:
+    cases = pilot_family.family_cases(FAMILY)
+    assert cases, f"the {FAMILY} family has no recorded case"
+    return cases
+
+
+def _words(key: str) -> list[str]:
+    return key.removeprefix("CLI gobby ").split(" ")
+
+
+def _argv(case: Mapping[str, Any]) -> list[str]:
+    invocation = case.get("invocation")
+    argv = invocation.get("argv") if isinstance(invocation, Mapping) else None
+    return [str(arg) for arg in argv] if isinstance(argv, list) else []
+
+
+def _exit(case: Mapping[str, Any]) -> Any:
+    response = case.get("response")
+    return response.get("exit") if isinstance(response, Mapping) else None
+
+
+def _runs(case: Mapping[str, Any]) -> bool:
+    """Whether the case runs its command rather than printing its help."""
+    return "--help" not in _argv(case)
+
+
+def _option_value(argv: list[str], names: tuple[str, ...]) -> str | None:
+    for index, arg in enumerate(argv[:-1]):
+        if arg in names:
+            return argv[index + 1]
+    return None
+
+
+def _startup_values(kind: str, field: str) -> set[str]:
+    """The values of ``field`` across the family startup's synthetic ``kind`` definitions."""
+    definitions = pilot_family.startup(FAMILY).get("definitions", {}) or {}
+    values: set[str] = set()
+    for item in definitions.get(kind, []) or []:
+        value = item.get("definition", {}).get(field)
+        if isinstance(value, str):
+            values.add(value)
+        elif isinstance(value, list):
+            values.update(str(entry) for entry in value)
+    return values
+
+
+def _unrecordable_successes() -> set[str]:
+    """The rows whose success path the family policy file lists as one it cannot record."""
+    document = pilot_policy.load_family_policies().get(FAMILY, {})
+    items = [str(row.get("item")) for row in document.get("cannot_record", [])]
+    return {item.removesuffix(SUCCESS_SUFFIX) for item in items if item.endswith(SUCCESS_SUFFIX)}
+
+
+def test_every_v5a_ledger_row_has_a_recorded_case() -> None:
+    selected = sorted(key for key in pilot_family.ledger_keys() if SELECTOR.match(key))
+    assert selected == list(ROWS), f"the V5A selector names {selected}, not the pinned rows"
+    covered = {str(case.get("ledger_key")) for case in pilot_family.family_cases(FAMILY)}
+    missing = [key for key in ROWS if key not in covered]
+    assert not missing, f"V5A ledger rows without a recorded {FAMILY} case: {missing}"
+
+
+def test_every_v5a_group_row_has_help_and_an_unknown_subcommand_case() -> None:
+    cases = _cases()
+    missing: list[str] = []
+    for key in GROUP_ROWS:
+        words = _words(key)
+        keyed = [case for case in cases if case.get("ledger_key") == key]
+        helps = [c for c in keyed if _argv(c) == [*words, "--help"] and _exit(c) == 0]
+        unknown = [
+            c for c in keyed if _argv(c)[: len(words)] == words and _runs(c) and _exit(c) != 0
+        ]
+        if not helps:
+            missing.append(f"{key} --help")
+        if not unknown:
+            missing.append(f"{key} unknown subcommand")
+    assert not missing, f"group rows without their help or refusal case: {missing}"
+
+
+def test_every_v5a_leaf_row_runs_with_a_success_and_a_refusal_case() -> None:
+    cases = _cases()
+    unrecordable = _unrecordable_successes()
+    assert unrecordable <= set(ROWS), f"the family policy names unknown rows {unrecordable}"
+    missing: list[str] = []
+    for key in LEAF_ROWS:
+        runs = [c for c in cases if c.get("ledger_key") == key and _runs(c)]
+        outcomes = {_exit(c) == 0 for c in runs if isinstance(_exit(c), int)}
+        needed = {False} if key in unrecordable else {True, False}
+        if not needed <= outcomes:
+            missing.append(key)
+    assert not missing, f"leaf rows without a run that succeeds and one that is refused: {missing}"
+
+
+def test_cron_add_of_the_handler_kind_records_its_success() -> None:
+    cases = _cases()
+    handler_adds = [
+        case
+        for case in cases
+        if case.get("ledger_key") == "CLI gobby cron add"
+        and _option_value(_argv(case), ("-t", "--action-type")) == "handler"
+        and _exit(case) == 0
+    ]
+    assert handler_adds, "no case records a successful cron add of the handler kind"
+
+
+def test_definition_reads_are_scoped_to_the_familys_synthetic_definitions() -> None:
+    cases = _cases()
+    assert pilot_family.startup(FAMILY).get("synthetic_only") is True, (
+        f"the {FAMILY} startup is not synthetic-only"
+    )
+    unscoped: list[str] = []
+    for case in cases:
+        key = str(case.get("ledger_key"))
+        argv = _argv(case)
+        if not _runs(case):
+            continue
+        if key in SCOPED_LISTINGS and _exit(case) == 0:
+            options, kind, field = SCOPED_LISTINGS[key]
+            value = _option_value(argv, options)
+            if value is None or value not in _startup_values(kind, field):
+                unscoped.append(str(case["name"]))
+        if key in NAMED_READS:
+            names = argv[len(_words(key)) :]
+            if not names or not names[0].startswith(FAMILY_NAME_PREFIX):
+                unscoped.append(str(case["name"]))
+    assert not unscoped, f"cases that may read a definition the family did not seed: {unscoped}"
+
+
+def test_every_cli_v5a_template_is_recorded_and_pinned() -> None:
+    files = pilot_family.case_file_names(_cases())
+    templates = sorted(
+        path.name
+        for path in (pilot_family.V3_DIR / "templates").glob(f"{PREFIX}*.json")
+        if json.loads(path.read_text()).get("family") == FAMILY
+    )
+    assert sorted(files) == templates, "the recorded cli_v5a cases differ from the templates"
+    pinned = pilot_family.pin(*PIN)
+    assert pinned is not None and sorted(pinned) == sorted(files), (
+        f"the {FAMILY} pin differs from its case files"
+    )
+    every = pilot_family.pin(None, "ALL")
+    assert every is not None and set(files) <= set(every), f"{FAMILY} is not in the full pin"
+    manifest = pilot_family.manifest()
+    assert manifest["families"].get(FAMILY) == {"parity": "proxy", "origin": "python"}
+    assert FAMILY in manifest.get("shared_families", []), f"{FAMILY} is not a shared family"
+
+
+def test_cli_v5a_cases_pass_the_send_policy_and_name_no_bundled_definition(
+    tmp_path: Path,
+) -> None:
+    cases = _cases()
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    for directory in (home, cwd):
+        directory.mkdir()
+    for case in cases:
+        assert case["kind"] == "cli" and str(case["name"]).startswith(PREFIX), case["name"]
+        check_cli_send(case, home=home, cwd=cwd, database_url=RUN_DATABASE_URL)
+    findings = pilot_family.bundled_name_findings(cases, [FAMILY])
+    assert not findings, f"cli_v5a files name bundled definitions: {findings}"
