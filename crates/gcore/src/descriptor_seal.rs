@@ -30,8 +30,34 @@ const _: fn() = || {
     moves_into_pre_exec::<SealPlan>();
 };
 
-/// Makes the plan for one fork child, in the parent.
-pub fn seal_plan() -> io::Result<SealPlan> {
+/// Whether the child tries its fast path (the descriptor listing on macOS, `close_range` on
+/// Linux) before the full-range scan. A test seam: production always uses [`FastPath::Use`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastPath {
+    /// Try the fast path, and scan only when it fails.
+    Use,
+    /// Treat the fast path as failed, so the full-range scan runs.
+    Refuse,
+}
+
+/// [`seal_inherited_descriptors`] with its fast path forced, so a caller's test can pin the
+/// fallback on every platform.
+///
+/// # Safety
+/// As [`seal_inherited_descriptors`].
+#[doc(hidden)]
+pub unsafe fn seal_inherited_descriptors_with(
+    plan: &mut SealPlan,
+    _fast: FastPath,
+) -> io::Result<()> {
+    // SAFETY: the caller upholds this function's contract, which is the callee's.
+    unsafe { seal_inherited_descriptors(plan) }
+}
+
+/// [`seal_plan`] reading the open descriptors from `fd_dir` in place of `/dev/fd`. A test seam.
+#[doc(hidden)]
+pub fn seal_plan_in(fd_dir: &std::path::Path) -> io::Result<SealPlan> {
     // Resolve the fallback bound before fork: sysconf and directory iteration
     // may allocate. Existing handles can exceed a subsequently lowered limit.
     // SAFETY: sysconf reads the current process limit and takes no pointers.
@@ -41,7 +67,7 @@ pub fn seal_plan() -> io::Result<SealPlan> {
         .filter(|limit| *limit > 0)
         .ok_or_else(|| io::Error::other("cannot determine backend descriptor bound"))?;
     let mut open = 0usize;
-    for entry in std::fs::read_dir("/dev/fd")? {
+    for entry in std::fs::read_dir(fd_dir)? {
         if let Some(fd) = entry?
             .file_name()
             .to_str()
@@ -67,6 +93,11 @@ pub fn seal_plan() -> io::Result<SealPlan> {
             open + LISTING_HEADROOM
         ],
     })
+}
+
+/// Makes the plan for one fork child, in the parent.
+pub fn seal_plan() -> io::Result<SealPlan> {
+    seal_plan_in(std::path::Path::new("/dev/fd"))
 }
 
 /// Mark inherited handles for closure at exec without closing Rust's exec-error pipe early.
@@ -154,3 +185,6 @@ unsafe fn seal_descriptor(fd: i32) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

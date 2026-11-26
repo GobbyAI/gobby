@@ -1,0 +1,98 @@
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::time::Duration;
+
+use super::*;
+
+/// A descriptor above 2 with close-on-exec clear, as a leaked handle would be.
+fn leaked_descriptor() -> OwnedFd {
+    let file = tempfile::tempfile().expect("temporary file");
+    // SAFETY: dup returns a fresh descriptor, without FD_CLOEXEC, that this OwnedFd then owns.
+    let raw = unsafe { libc::dup(file.as_raw_fd()) };
+    assert!(raw > 2, "dup gave {raw}");
+    // SAFETY: `raw` is open and owned by nothing else.
+    unsafe { OwnedFd::from_raw_fd(raw) }
+}
+
+/// Whether a child sealed with `fast` still sees `fd` after exec.
+fn child_sees(fd: &OwnedFd, fast: FastPath) -> bool {
+    let raw = fd.as_raw_fd();
+    let mut plan = seal_plan().expect("seal plan");
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", &format!("test -e /dev/fd/{raw}")]);
+    // SAFETY: the closure runs in the fork child and only seals through the parent's plan.
+    unsafe {
+        command.pre_exec(move || seal_inherited_descriptors_with(&mut plan, fast));
+    }
+    command.status().expect("sealed child").success()
+}
+
+fn children_cpu_time() -> Duration {
+    // SAFETY: an all-zero rusage is a valid value for getrusage to overwrite.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is valid and writable.
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) }, 0);
+    let time = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+#[test]
+fn the_fast_path_seals_a_leaked_descriptor() {
+    let fd = leaked_descriptor();
+    assert!(!child_sees(&fd, FastPath::Use));
+}
+
+#[test]
+fn the_forced_fallback_seals_a_leaked_descriptor() {
+    let fd = leaked_descriptor();
+    assert!(!child_sees(&fd, FastPath::Refuse));
+}
+
+/// A refused fast path really runs the full-range scan: at a soft limit of a million, that scan
+/// costs the child a few hundred milliseconds of CPU (about 0.3 s on a developer Mac), where the
+/// fast path costs a few. The measure is the child's own CPU time, which host load does not
+/// stretch. Nextest runs each test in its own process, so the raised limit stays here.
+#[test]
+fn a_refused_fast_path_runs_the_full_scan() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable rlimit for getrlimit to fill.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    if limit.rlim_max < 1 << 20 {
+        eprintln!("hard descriptor limit {} is below 2^20; nothing to measure", limit.rlim_max);
+        return;
+    }
+    limit.rlim_cur = 1 << 20;
+    // SAFETY: `limit` is initialized and its soft value does not exceed its hard value.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let fd = leaked_descriptor();
+    let before = children_cpu_time();
+    assert!(!child_sees(&fd, FastPath::Refuse));
+    let spent = children_cpu_time().saturating_sub(before);
+    assert!(
+        spent >= Duration::from_millis(50),
+        "a refused fast path at soft limit 2^20 spent only {spent:?} of child CPU time"
+    );
+}
+
+/// A host without a readable descriptor directory can still seal: the plan keeps the soft-limit
+/// bound alone, so the fallback scan still reaches every number below it.
+#[test]
+fn an_unreadable_descriptor_directory_still_makes_a_plan() {
+    let missing = tempfile::tempdir().expect("temporary root").path().join("no-fd-dir");
+    let plan = seal_plan_in(&missing);
+    assert!(
+        plan.is_ok(),
+        "a plan without {}: {:?}",
+        missing.display(),
+        plan.err()
+    );
+    // SAFETY: sysconf reads the current process limit and takes no pointers.
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    assert_eq!(i64::from(plan.expect("plan").bound), i64::from(limit));
+}
