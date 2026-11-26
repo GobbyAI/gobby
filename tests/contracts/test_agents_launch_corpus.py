@@ -1,4 +1,8 @@
-"""Agents launch vector family: local and remote spawn, hub-flow codes and the launcher guard.
+"""Agents launch vector family: spawn, hub-flow codes, termination, output and remote verdicts.
+
+The family covers local and remote spawn with the hub-flow codes, and the termination cases:
+local cancel and stop, the capture barrier, remote cancel and stop, the node terminate verdicts,
+live output and capture, ``wait_for_output`` and the remote idle verdicts with the health pass.
 
 The committed corpus is read through ``agents_launch_corpus``. The required case ids, their
 kinds and the production seam each one exercises are constants in this file, so editing the
@@ -139,6 +143,176 @@ HUB_FLOW_CODES: dict[str, str] = {
 }
 """Each recordable hub-flow result code and the case that records it."""
 
+TERMINATION_KINDS = (
+    "local_terminate",
+    "capture_barrier",
+    "remote_stop",
+    "remote_terminate",
+    "live_output",
+    "agent_capture",
+    "wait_for_output",
+    "remote_idle",
+    "health_pass",
+)
+"""The case kinds the termination, output and verdict cases add to the family."""
+
+_CANCELLATION = "gobby.mcp_proxy.tools.agent_cancellation"
+_CAPTURE = "gobby.agents.capture"
+_QUERY = "gobby.mcp_proxy.tools.agents_query_tools"
+_REMOTE_RUNTIME = "gobby.hub.remote_runtime"
+_REMOTE_CANCEL = "gobby.hub.remote_cancel"
+_STOPPED = ("gobby.hub.remote_cancel:StoppedResult", "model_validate")
+_PANE_STORE = "gobby.hub.remote_pane:RemotePaneStore"
+_NODE_RUNS = "gobby.servers.routes.node_runs"
+_IDLE_FACTS = ("gobby.agents.idle_check_handler:IdleCheckHandler", "_remote_pane_facts")
+_WAIT_ERROR = (_QUERY, "_wait_for_output_error")
+
+TERMINATION_CASES: dict[str, Required] = {
+    "local-cancel-captures-then-kills": Required(
+        "local_terminate", (_CANCELLATION, "terminalize_killed_agent_run")
+    ),
+    "local-stop-cancels-the-run": Required(
+        "local_terminate", (_CANCELLATION, "terminalize_cancelled_agent_run")
+    ),
+    "local-stop-retried-after-interrupt": Required(
+        "local_terminate",
+        ("gobby.agents.terminal_delivery", "deliver_existing_terminal_run_in_scope"),
+    ),
+    "capture-intent-persist-failed": Required("capture_barrier", (_CAPTURE, "_async_storage_call")),
+    "capture-slot-persist-failed": Required("capture_barrier", (_CAPTURE, "_persist_capture_sync")),
+    "capture-conflict-competing-terminator": Required(
+        "capture_barrier", (_CAPTURE, "_async_storage_call")
+    ),
+    "capture-lock-timeout": Required("capture_barrier", (_CAPTURE, "_capture_lock")),
+    "remote-cancel-stopped": Required("remote_cancel", _STOPPED),
+    "remote-cancel-close-terminal-settles": Required(
+        "remote_cancel", (_REMOTE_CANCEL, "_settle_terminal")
+    ),
+    "remote-cancel-not-found-counts-stopped": Required(
+        "remote_cancel", (_REMOTE_CANCEL, "_settle_terminal")
+    ),
+    "remote-cancel-reply-lost": Required("remote_cancel", _STOPPED),
+    "remote-stop-escalates-term-then-kill": Required("remote_stop", (_PANE_STORE, "mark_stopped")),
+    "remote-stop-kill-refused-leaves-flag-unset": Required("remote_stop", _STOPPED),
+    "remote-terminate-provider-stall-records-tail": Required(
+        "remote_terminate", (_PANE_STORE, "record_tail")
+    ),
+    "remote-terminate-bootstrap-stall-fails": Required(
+        "remote_terminate", (_NODE_RUNS, "bootstrap_accounting_stall_error")
+    ),
+    "remote-terminate-settled-run-not-retried": Required("remote_terminate", (_NODE_RUNS, "_run")),
+    "remote-terminate-recovery-protected-retries": Required(
+        "remote_terminate", (_NODE_RUNS, "is_recovery_protected")
+    ),
+    "remote-terminate-no-terminal-services-retries": Required(
+        "remote_terminate", (_NODE_RUNS, "is_recovery_protected")
+    ),
+    "local-live-output-bounded": Required("live_output", (_QUERY, "read_live_output")),
+    "local-live-output-services-unavailable": Required("live_output", (_QUERY, "read_live_output")),
+    "local-live-output-capture-failed": Required("live_output", (_QUERY, "read_live_output")),
+    "local-live-output-terminal-unavailable": Required("live_output", (_QUERY, "read_live_output")),
+    "remote-live-output-stored-tail": Required("live_output", (_REMOTE_RUNTIME, "_stored_tail")),
+    "local-agent-capture-page": Required("agent_capture", (_QUERY, "_agent_capture_parts")),
+    "remote-agent-capture-stored-result": Required(
+        "agent_capture", (_QUERY, "_agent_capture_parts")
+    ),
+    "wait-output-matched": Required("wait_for_output", (_QUERY, "_bounded_wait_output_excerpt")),
+    "wait-output-timeout": Required("wait_for_output", (_QUERY, "clamp_wait_tool_timeout")),
+    "wait-output-run-terminal": Required(
+        "wait_for_output", (_REMOTE_RUNTIME, "resolve_terminal_runtime")
+    ),
+    "wait-output-pane-lost": Required(
+        "wait_for_output", (_REMOTE_RUNTIME, "resolve_terminal_runtime")
+    ),
+    "wait-output-capture-failed": Required("wait_for_output", _WAIT_ERROR),
+    "wait-output-pattern-timeout": Required("wait_for_output", (_QUERY, "compile_safe_regex")),
+    "wait-output-invalid-run": Required("wait_for_output", _WAIT_ERROR),
+    "wait-output-no-terminal": Required("wait_for_output", _WAIT_ERROR),
+    "wait-output-invalid-pattern": Required("wait_for_output", (_QUERY, "compile_safe_regex")),
+    "wait-output-runtime-unavailable": Required("wait_for_output", _WAIT_ERROR),
+    "remote-idle-reprompted": Required("remote_idle", _IDLE_FACTS),
+    "remote-idle-reprompts-exhausted": Required("remote_idle", _IDLE_FACTS),
+    "remote-idle-context-full-fails": Required("remote_idle", _IDLE_FACTS),
+    "remote-idle-draft-holds": Required("remote_idle", _IDLE_FACTS),
+    "health-pass-calls-remote-reconciler": Required(
+        "health_pass", ("gobby.hub.remote_reconcile:RemoteRunReconciler", "reconcile")
+    ),
+}
+"""The cancel, stop, capture barrier, output, wait and remote verdict cases, by case id."""
+
+CAPTURE_BARRIER_CODES: dict[str, str] = {
+    "capture-intent-persist-failed": "capture_persist_failed",
+    "capture-slot-persist-failed": "capture_persist_failed",
+    "capture-conflict-competing-terminator": "capture_conflict",
+    "capture-lock-timeout": "capture_lock_timeout",
+}
+"""Each capture-barrier case and the termination error code it records."""
+
+RETRIED_STOP_CASE = "local-stop-retried-after-interrupt"
+# Call-log method names the recorder gives the collaborators these cases count.
+KILL_METHOD = "kill"
+TERMINAL_TRANSITION_METHOD = "terminalize"
+PARENT_DELIVERY_METHOD = "deliver"
+SLEEP_METHOD = "sleep"
+RECONCILE_METHOD = "reconcile"
+
+REMOTE_CANCEL_RESULTS: dict[str, tuple[bool, str | None]] = {
+    "remote-cancel-stopped": (True, None),
+    "remote-cancel-close-terminal-settles": (True, None),
+    "remote-cancel-not-found-counts-stopped": (True, None),
+    "remote-cancel-reply-lost": (False, "node_reply_lost"),
+}
+"""Each remote cancel case and its recorded ``(success, error_code)``."""
+
+REMOTE_STOP_FLAGS: dict[str, bool] = {
+    "remote-stop-escalates-term-then-kill": True,
+    "remote-stop-kill-refused-leaves-flag-unset": False,
+}
+"""Each remote stop case and whether it leaves the reported pane marked stopped."""
+
+TERMINATE_VERDICTS: dict[str, dict[str, bool]] = {
+    "remote-terminate-provider-stall-records-tail": {"terminated": True, "retry": False},
+    "remote-terminate-bootstrap-stall-fails": {"terminated": True, "retry": False},
+    "remote-terminate-settled-run-not-retried": {"terminated": False, "retry": False},
+    "remote-terminate-recovery-protected-retries": {"terminated": False, "retry": True},
+    "remote-terminate-no-terminal-services-retries": {"terminated": False, "retry": True},
+}
+"""Each node terminate post and the hub's recorded verdict."""
+
+LIVE_OUTPUT_REASONS: dict[str, str] = {
+    "local-live-output-services-unavailable": "terminal_services_unavailable",
+    "local-live-output-capture-failed": "capture_failed",
+    "local-live-output-terminal-unavailable": "terminal_unavailable",
+}
+"""Each unavailable live output case and the reason it records."""
+
+WAIT_REASONS: dict[str, str] = {
+    "wait-output-timeout": "timeout",
+    "wait-output-run-terminal": "terminal",
+    "wait-output-pane-lost": "pane_lost",
+}
+"""Each unmatched ``wait_for_output`` case and the reason it records."""
+
+WAIT_ERRORS: dict[str, str] = {
+    "wait-output-capture-failed": "capture_failed",
+    "wait-output-pattern-timeout": "pattern_timeout",
+    "wait-output-invalid-run": "invalid_run",
+    "wait-output-no-terminal": "no_terminal",
+    "wait-output-invalid-pattern": "invalid_pattern",
+    "wait-output-runtime-unavailable": "runtime_unavailable",
+}
+"""Each refused ``wait_for_output`` case and the error code it records."""
+
+IDLE_VERDICTS: dict[str, tuple[int, list[str]]] = {
+    "remote-idle-reprompted": (1, []),
+    "remote-idle-reprompts-exhausted": (0, ["TERM"]),
+    "remote-idle-context-full-fails": (0, ["TERM"]),
+    "remote-idle-draft-holds": (0, []),
+}
+"""Each remote idle verdict: the text writes it sends its node and its cancel signals."""
+
+SIGNAL_CALLS = ("os.kill", "os.killpg")
+
 UNEMITTED_HUB_FLOW_CODE = "remote_loopback_endpoint"
 UNEMITTED_LAUNCH_REFUSAL = "pending_recovery_refusal"
 PROJECT_METADATA_PLAN = ".gobby/plans/gdaemon-projects-files-docs-family.md"
@@ -188,6 +362,21 @@ def tripwires(monkeypatch: pytest.MonkeyPatch) -> Tripwires:
         module = importlib.import_module(module_name)
         if not hasattr(module, attribute):
             continue
+
+        def tripwire(*_args: object, _name: str = name, **_kwargs: object) -> None:
+            wires.reached.append(_name)
+
+        monkeypatch.setattr(module, attribute, tripwire)
+    return wires
+
+
+@pytest.fixture
+def signal_tripwires(monkeypatch: pytest.MonkeyPatch) -> Tripwires:
+    """Replace the process signal calls with stubs that record they were reached."""
+    wires = Tripwires()
+    for name in SIGNAL_CALLS:
+        module_name, attribute = name.rsplit(".", 1)
+        module = importlib.import_module(module_name)
 
         def tripwire(*_args: object, _name: str = name, **_kwargs: object) -> None:
             wires.reached.append(_name)
@@ -467,3 +656,190 @@ def test_recording_is_gated_and_reproduces_the_committed_expectations(
     assert {case["id"]: case.get("expect") for case in recorded} == {
         case["id"]: case.get("expect") for case in committed
     }, "re-recording reproduces every committed expectation"
+
+
+def _expect(case_id: str) -> dict[str, Any]:
+    """The recorded output of ``case_id``, asserting first that the corpus holds the case."""
+    case = _case(case_id)
+    assert case is not None, f"the corpus has no case {case_id}"
+    expect: dict[str, Any] = case.get("expect", {})
+    return expect
+
+
+def _calls_named(expect: Mapping[str, Any], method: str) -> list[dict[str, Any]]:
+    return [call for call in expect.get("calls", []) if call.get("method") == method]
+
+
+def _sent(expect: Mapping[str, Any], command: str) -> list[dict[str, Any]]:
+    return [frame for frame in expect.get("frames", []) if frame.get("command") == command]
+
+
+def test_manifest_declares_the_termination_kinds_and_cases() -> None:
+    manifest, _cases = _committed()
+
+    kinds = set(manifest.get("case_kinds", []))
+    assert sorted(set(TERMINATION_KINDS) - kinds) == [], "every termination kind is declared"
+    missing = sorted(set(TERMINATION_CASES) - set(manifest.get("required", {}).get("case", [])))
+    assert missing == [], "the manifest lists every required termination case"
+
+
+@pytest.mark.parametrize("case_id", sorted(TERMINATION_CASES))
+def test_termination_case_replays_to_its_recording_and_sends_no_signal(
+    case_id: str, signal_tripwires: Tripwires
+) -> None:
+    case = _case(case_id)
+
+    assert case is not None, f"the corpus has no case {case_id}"
+    assert case.get("kind") == TERMINATION_CASES[case_id].kind, "the case has its required kind"
+    assert "expect" in case, "the case carries its recorded output"
+    assert agents_launch_corpus.replay_case(case) == case["expect"], "replay equals recording"
+    assert signal_tripwires.reached == [], "no case signals a process"
+
+
+@pytest.mark.parametrize("case_id", sorted(TERMINATION_CASES))
+def test_termination_case_runs_under_the_launcher_guard(
+    case_id: str, monkeypatch: pytest.MonkeyPatch, tripwires: Tripwires
+) -> None:
+    case = _case(case_id)
+    assert case is not None, f"the corpus has no case {case_id}"
+    target, attribute = _seam_target(TERMINATION_CASES[case_id].seam)
+
+    def launch(*_args: object, **_kwargs: object) -> NoReturn:
+        subprocess.run(["synthetic-provider"], check=False)
+        raise _PathBrokenError(BROKEN_PATH)
+
+    monkeypatch.setattr(target, attribute, launch)
+
+    with pytest.raises(LaunchGuardViolation, match="subprocess.run"):
+        agents_launch_corpus.replay_case(case)
+    assert tripwires.reached == [], "the guarded launch never reached the entry point"
+
+
+@pytest.mark.parametrize("case_id", sorted(TERMINATION_CASES))
+def test_termination_case_changes_outcome_when_its_seam_is_broken(
+    case_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case(case_id)
+    assert case is not None, f"the corpus has no case {case_id}"
+    target, attribute = _seam_target(TERMINATION_CASES[case_id].seam)
+    monkeypatch.setattr(target, attribute, _broken)
+
+    assert _outcome(case) != case.get("expect"), "breaking the seam changes the outcome"
+
+
+@pytest.mark.parametrize("case_id", sorted(CAPTURE_BARRIER_CODES))
+def test_capture_barrier_refusal_is_recorded_with_no_kill_and_no_delivery(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    result = expect.get("result") or {}
+    assert result.get("success") is False, "the capture barrier refuses the termination"
+    assert result.get("error_code") == CAPTURE_BARRIER_CODES[case_id], "the refusal has its code"
+    assert result.get("kill_outcome") is None, "a refused termination reports no kill outcome"
+    assert _calls_named(expect, KILL_METHOD) == [], "the terminal is never killed"
+    assert _calls_named(expect, PARENT_DELIVERY_METHOD) == [], "no parent delivery is made"
+
+
+def test_retried_interrupted_stop_has_one_terminal_outcome_and_one_parent_delivery() -> None:
+    expect = _expect(RETRIED_STOP_CASE)
+
+    attempts = (expect.get("result") or {}).get("attempts", [])
+    assert len(attempts) == 2, "the case records the interrupted stop and its retry"
+    assert attempts[0].get("success") is not True, "the first stop is interrupted"
+    assert attempts[1].get("success") is True, "the retried stop succeeds"
+    transitions = _calls_named(expect, TERMINAL_TRANSITION_METHOD)
+    assert len(transitions) == 1, "the run reaches exactly one terminal outcome"
+    deliveries = _calls_named(expect, PARENT_DELIVERY_METHOD)
+    assert len(deliveries) == 1, "the parent receives exactly one delivery"
+    runs = expect.get("rows", {}).get("agent_runs", [])
+    assert [row.get("status") for row in runs] == ["cancelled"], "the run ends cancelled"
+
+
+@pytest.mark.parametrize("case_id", sorted(REMOTE_CANCEL_RESULTS))
+def test_remote_cancel_records_one_frame_and_its_result(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    success, error_code = REMOTE_CANCEL_RESULTS[case_id]
+    result = expect.get("result") or {}
+    assert result.get("success") is success, "the cancel records its outcome"
+    assert result.get("error_code") == error_code, "the cancel records its result code"
+    assert len(_sent(expect, "agent.cancel")) == 1, "exactly one agent.cancel frame is sent"
+
+
+@pytest.mark.parametrize("case_id", sorted(REMOTE_STOP_FLAGS))
+def test_remote_stop_escalates_term_then_kill_after_one_grace_sleep(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    cancels = _sent(expect, "agent.cancel")
+    assert [frame["payload"].get("signal") for frame in cancels] == ["TERM", "KILL"], (
+        "the stop escalates from TERM to KILL"
+    )
+    assert all(frame["payload"].get("close_terminal") is True for frame in cancels), (
+        "both frames close the terminal"
+    )
+    assert len(_calls_named(expect, SLEEP_METHOD)) == 1, "one grace sleep separates the frames"
+    assert (expect.get("result") or {}).get("stopped") is REMOTE_STOP_FLAGS[case_id], (
+        "the reported pane is marked stopped only when the node stopped the run"
+    )
+
+
+@pytest.mark.parametrize("case_id", sorted(TERMINATE_VERDICTS))
+def test_node_terminate_post_records_its_verdict(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    assert expect.get("result") == TERMINATE_VERDICTS[case_id], "the hub answers its verdict"
+
+
+@pytest.mark.parametrize("case_id", sorted(LIVE_OUTPUT_REASONS))
+def test_unavailable_live_output_records_its_reason(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    live = (expect.get("result") or {}).get("live_output") or {}
+    assert live.get("available") is False, "the live output is unavailable"
+    assert live.get("reason") == LIVE_OUTPUT_REASONS[case_id], "the live output has its reason"
+
+
+def test_wait_for_output_match_records_its_excerpt() -> None:
+    expect = _expect("wait-output-matched")
+
+    result = expect.get("result") or {}
+    assert result.get("success") is True, "a match is a successful wait"
+    assert result.get("matched") is True, "the wait records the match"
+    assert result.get("excerpt"), "the match carries its bounded excerpt"
+
+
+@pytest.mark.parametrize("case_id", sorted(WAIT_REASONS))
+def test_unmatched_wait_for_output_records_its_reason(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    result = expect.get("result") or {}
+    assert result.get("success") is True, "an unmatched wait still succeeds"
+    assert result.get("matched") is False, "the wait records no match"
+    assert result.get("reason") == WAIT_REASONS[case_id], "the wait records its reason"
+
+
+@pytest.mark.parametrize("case_id", sorted(WAIT_ERRORS))
+def test_refused_wait_for_output_records_its_error_code(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    result = expect.get("result") or {}
+    assert result.get("success") is False, "the wait is refused"
+    assert result.get("error") == WAIT_ERRORS[case_id], "the refusal has its error code"
+
+
+@pytest.mark.parametrize("case_id", sorted(IDLE_VERDICTS))
+def test_remote_idle_verdict_sends_its_node_commands(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    writes, signals = IDLE_VERDICTS[case_id]
+    texts = [
+        frame for frame in _sent(expect, "terminal.write") if frame["payload"].get("kind") == "text"
+    ]
+    assert len(texts) == writes, "the verdict sends its reprompt writes to the node"
+    cancels = [frame["payload"].get("signal") for frame in _sent(expect, "agent.cancel")]
+    assert cancels == signals, "the verdict sends its cancel signals to the node"
+
+
+def test_health_pass_calls_the_remote_reconciler_once() -> None:
+    expect = _expect("health-pass-calls-remote-reconciler")
+
+    assert len(_calls_named(expect, RECONCILE_METHOD)) == 1, "the health pass reconciles once"
