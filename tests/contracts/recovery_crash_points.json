@@ -673,6 +673,90 @@
       }
     },
     {
+      "name": "sessions-unsafe-barrier-keeps-active",
+      "cp": 2,
+      "legs": [
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "fail_run_lookup",
+        "step": "hook_barrier_classification",
+        "run": "child-run",
+        "once": false
+      },
+      "probe": "idle_empty",
+      "control": "wake-turn-end-idles-excluded-session",
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "child-run",
+            "status": "running",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          },
+          {
+            "label": "stale-pending",
+            "status": "pending",
+            "age_minutes": 120,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "sessions": [
+          {
+            "label": "child",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": "child-run"
+          }
+        ],
+        "messages": [
+          {
+            "label": "unread",
+            "to": "child",
+            "wake_requested": true,
+            "delivered": false
+          }
+        ],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "child-run",
+            "session": "child",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "sessions",
+        "inter_session_messages"
+      ],
+      "expect": {
+        "row_pending": true,
+        "replaced": true,
+        "unchanged": [
+          "sessions",
+          "agent_runs",
+          "inter_session_messages"
+        ]
+      }
+    },
+    {
       "name": "handoff-nothing-staged-kill-before-resume",
       "cp": 2,
       "legs": [
