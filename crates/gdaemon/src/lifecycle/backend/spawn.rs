@@ -65,9 +65,28 @@ pub(super) fn inherited_descriptor_bound() -> io::Result<i32> {
 
 /// Mark inherited handles for closure at exec without closing Rust's exec-error pipe early.
 ///
+/// Linux marks the whole range with one `close_range`. macOS seals the descriptors the kernel
+/// lists as open, so the work follows the open descriptors and not the open-file limit, which
+/// can be 1048576. On other systems, and when `close_range` is unsupported or the macOS listing
+/// fails or may be truncated, every number from 3 to `bound` is sealed.
+///
 /// # Safety
 /// Call only in the fork child before exec, with a bound resolved in its parent.
 pub(super) unsafe fn seal_inherited_descriptors(bound: i32) -> io::Result<()> {
+    // SAFETY: the caller's contract is this function's, and `seal_descriptor` is async-signal-safe.
+    unsafe { seal_inherited_descriptors_with(bound, seal_descriptor) }
+}
+
+/// The sealing walk with its per-descriptor seal as a parameter, so a test can count the
+/// descriptors one walk visits.
+///
+/// # Safety
+/// Call only in the fork child before exec, with a bound resolved in its parent. `seal` must be
+/// async-signal-safe and must not allocate.
+unsafe fn seal_inherited_descriptors_with(
+    bound: i32,
+    mut seal: impl FnMut(i32) -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: this syscall changes only this fork child's descriptor flags.
@@ -87,23 +106,78 @@ pub(super) unsafe fn seal_inherited_descriptors(bound: i32) -> io::Result<()> {
             return Err(error);
         }
     }
-    for fd in 3..bound {
-        // SAFETY: fcntl is async-signal-safe and checks each integer descriptor.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EBADF) {
-                continue;
+    #[cfg(target_os = "macos")]
+    {
+        // A fixed stack array, so the listing allocates nothing after fork.
+        let mut listed = [libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        }; LISTED_DESCRIPTOR_CAPACITY];
+        // SAFETY: proc_pidinfo (libproc.h, sys/proc_info.h) is one system call that writes at
+        // most the stated byte count into this child's own stack array and allocates nothing.
+        // This fork child is single-threaded, so no descriptor opens between the listing and
+        // the seals below.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                listed.as_mut_ptr().cast(),
+                LISTED_DESCRIPTOR_BYTES,
+            )
+        };
+        if let Some(count) = listed_descriptor_count(written, LISTED_DESCRIPTOR_CAPACITY) {
+            for info in &listed[..count] {
+                if (3..bound).contains(&info.proc_fd) {
+                    seal(info.proc_fd)?;
+                }
             }
-            return Err(error);
+            return Ok(());
         }
-        // SAFETY: the descriptor is open in this single-threaded fork child;
-        // preserve its flags while making it close on the forthcoming exec.
-        if flags & libc::FD_CLOEXEC == 0
-            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+    }
+    for fd in 3..bound {
+        seal(fd)?;
     }
     Ok(())
 }
+
+/// Open descriptors one macOS listing can hold; 32 KiB of stack in the fork child.
+#[cfg(target_os = "macos")]
+const LISTED_DESCRIPTOR_CAPACITY: usize = 4096;
+
+#[cfg(target_os = "macos")]
+const LISTED_DESCRIPTOR_BYTES: libc::c_int =
+    (LISTED_DESCRIPTOR_CAPACITY * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int;
+
+/// How many entries a `PROC_PIDLISTFDS` listing of `written` bytes holds, or `None` when the
+/// listing cannot be trusted as complete: the call failed, listed nothing, or filled all
+/// `capacity` entries and so may be truncated. `None` sends the caller to the full walk.
+#[cfg(target_os = "macos")]
+fn listed_descriptor_count(written: libc::c_int, capacity: usize) -> Option<usize> {
+    let count = usize::try_from(written).ok()? / std::mem::size_of::<libc::proc_fdinfo>();
+    (count > 0 && count < capacity).then_some(count)
+}
+
+/// Mark one descriptor close-on-exec, preserving its other flags; a closed number is skipped.
+fn seal_descriptor(fd: i32) -> io::Result<()> {
+    // SAFETY: fcntl is async-signal-safe and checks each integer descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EBADF) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    // SAFETY: the descriptor is open in this single-threaded fork child;
+    // preserve its flags while making it close on the forthcoming exec.
+    if flags & libc::FD_CLOEXEC == 0
+        && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
