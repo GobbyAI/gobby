@@ -1,0 +1,370 @@
+{
+  "cases": [
+    {
+      "id": "local-cancel-captures-then-kills",
+      "kind": "local_terminate",
+      "provenance": "synthetic",
+      "description": "A parent-side cancel captures the pane, kills the terminal, cancels the run and delivers once.",
+      "input": {
+        "action": "cancel"
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "message": "Closed managed terminal '@terminal@'",
+          "terminal_close": {
+            "success": true,
+            "method": "runtime_terminate",
+            "terminal_id": "@terminal@"
+          },
+          "method": "runtime_terminate",
+          "status": "cancelled",
+          "terminal_reason": "user_cancelled",
+          "workflow_stopped": true,
+          "dispatch_mutex_released": 0,
+          "agent_step_instances_deleted": 0
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [
+              "ht-1"
+            ],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "runtime",
+            "method": "kill",
+            "args": [
+              "@terminal@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "capture",
+            "method": "terminalize",
+            "args": [
+              "@run@",
+              "cancel",
+              "cancelled"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "parent",
+            "method": "deliver",
+            "args": [
+              "@parent@",
+              "Agent @run@ cancelled",
+              "cancelled"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@terminal@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:1@ ---\n{\"truncated\":false,\"dropped_bytes\":0,\"total_bytes\":37}\nsynthetic agent output\nstill working\n\n--- END GOBBY TERMINAL CAPTURE @uuid:1@ ---"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "synthetic-spawn-key",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-stop-cancels-the-run",
+      "kind": "local_terminate",
+      "provenance": "synthetic",
+      "description": "stop_agent_run captures, kills and cancels the run, then delivers it to the parent once.",
+      "input": {
+        "action": "stop"
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "message": "Agent run @run@ stopped",
+          "run_id": "@run@",
+          "status": "cancelled",
+          "terminal_reason": "user_cancelled",
+          "agent_step_instances_deleted": 0
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [
+              "ht-1"
+            ],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "runtime",
+            "method": "kill",
+            "args": [
+              "@terminal@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "capture",
+            "method": "terminalize",
+            "args": [
+              "@run@",
+              "cancel",
+              "cancelled"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "parent",
+            "method": "deliver",
+            "args": [
+              "@parent@",
+              "Agent @run@ cancelled",
+              "cancelled"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@terminal@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:1@ ---\n{\"truncated\":false,\"dropped_bytes\":0,\"total_bytes\":37}\nsynthetic agent output\nstill working\n\n--- END GOBBY TERMINAL CAPTURE @uuid:1@ ---"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "synthetic-spawn-key",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-stop-retried-after-interrupt",
+      "kind": "local_terminate",
+      "provenance": "synthetic",
+      "description": "A stop interrupted inside its kill after persisting intent and capture is retried: one terminal outcome, one parent delivery.",
+      "input": {
+        "action": "stop_retried"
+      },
+      "expect": {
+        "result": {
+          "attempts": [
+            {
+              "success": false,
+              "interrupted": true,
+              "detached_runs": [
+                "@run@"
+              ]
+            },
+            {
+              "success": true,
+              "message": "Agent run @run@ stopped",
+              "run_id": "@run@",
+              "status": "cancelled",
+              "terminal_reason": "user_cancelled",
+              "agent_step_instances_deleted": 0
+            }
+          ]
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [
+              "ht-1"
+            ],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "runtime",
+            "method": "kill",
+            "args": [
+              "@terminal@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "runtime",
+            "method": "kill",
+            "args": [
+              "@terminal@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "capture",
+            "method": "terminalize",
+            "args": [
+              "@run@",
+              "cancel",
+              "cancelled"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "parent",
+            "method": "deliver",
+            "args": [
+              "@parent@",
+              "Agent @run@ cancelled",
+              "cancelled"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@terminal@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:1@ ---\n{\"truncated\":false,\"dropped_bytes\":0,\"total_bytes\":37}\nsynthetic agent output\nstill working\n\n--- END GOBBY TERMINAL CAPTURE @uuid:1@ ---"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "synthetic-spawn-key",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    }
+  ]
+}

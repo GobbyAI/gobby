@@ -1,9 +1,12 @@
 # Agents launch corpus
 
-This directory holds the committed contract for launching an agent run: a local spawn through
-`execute_spawn`, a remote spawn through `spawn_remote_agent`, a call of the `spawn_agent` tool
-for either machine, and a remote cancel through `remote_cancel.cancel`. Every case is replayed
-in process; none starts a process, a terminal or a provider CLI.
+This directory holds the committed contract for launching an agent run and for ending and
+watching it: a local spawn through `execute_spawn`, a remote spawn through
+`spawn_remote_agent`, a call of the `spawn_agent` tool for either machine, a remote cancel
+through `remote_cancel.cancel`, local cancel and stop, the capture barrier, a remote stop and a
+node's terminate post, live output, agent capture, `wait_for_output`, the remote idle verdicts
+and the health pass. Every case is replayed in process; none starts a process, a terminal or
+a provider CLI, and none signals a process.
 
 - `manifest.json` names the schema version, the case kinds, the required case ids and the
   `cannot_record` entries: each code Python never emits, the contract that defines it and why
@@ -22,7 +25,25 @@ in process; none starts a process, a terminal or a provider CLI.
 - `cases/remote_spawn_tool.json`: the project agent cap, resume targets (another project's, a
   live one, a short reference, a retype granted by the definition) and closed-task refusal
   and override.
-- `cases/remote_cancel.json`: a cancel the node reports as not stopped.
+- `cases/remote_cancel.json`: a cancel the node reports as stopped, not stopped or not found,
+  a cancel that closes the terminal, and a reply the hub cannot read.
+- `cases/local_terminate.json`: a parent-side cancel, `stop_agent_run`, and a stop interrupted
+  inside its kill and retried, each with one terminal transition and one parent delivery.
+- `cases/capture_barrier.json`: termination refused before the kill by a failed intent write,
+  a failed capture slot write, a competing terminator's capture and a held capture lock.
+- `cases/remote_stop.json`: TERM, one grace sleep and KILL through the node, with and without
+  the run stopping.
+- `cases/remote_terminate.json`: a node's terminate post for a provider stall and a bootstrap
+  stall, and for a settled run, a run under recovery and a hub without terminal services.
+- `cases/live_output.json`: bounded local output, unavailable services, a failed capture, an
+  exited terminal and a remote run's reported tail.
+- `cases/agent_capture.json`: a local and a remote run's persisted capture page.
+- `cases/wait_for_output.json`: a match, timeout, an ended run, a lost pane, failed captures,
+  a pattern over its time budget, an unknown run, a run with no terminal, an invalid pattern
+  and a missing runtime registry.
+- `cases/remote_idle.json`: a reprompt through the node, exhausted reprompts, a full context
+  and a held draft.
+- `cases/health_pass.json`: one health pass calling the remote run reconciler.
 
 `expect` holds the call's result, the node frames sent, the collaborator call log, each fake
 runtime's launch record (argv, working directory, environment keys, title) and the rows of

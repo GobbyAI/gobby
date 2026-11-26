@@ -3,7 +3,10 @@
 Each case runs inside ``agents_launcher.fake_launcher`` (the no-subprocess guard, a
 ``FakeRuntime`` bound to every ``SpawnRequest``, the SRT preflight as a logged no-op and a
 scripted ``shutil.which``), with ``node_double.NodeDouble`` installed for node commands, a
-frozen clock, a migrated isolated test-hub schema and the process globals reset. The observed
+frozen clock, a migrated isolated test-hub schema and the process globals reset (including the
+reported-pane store, the node report inbox and the capture locks). Spawn kinds run here; the
+termination, output and node-verdict kinds run in ``agents_launch_terminate``,
+``agents_launch_output`` and ``agents_launch_node``. The observed
 output is the call's result, the node frames sent, the collaborator call log, the fake
 runtime's launch record and the row deltas, with UUIDs written as ordinals.
 
@@ -34,7 +37,8 @@ import psycopg
 from psycopg import sql
 from pydantic import BaseModel
 
-from gobby.hub import remote_spawn
+from gobby.agents import capture
+from gobby.hub import node_reports, remote_pane, remote_spawn
 from gobby.mcp_proxy.tools.spawn_agent import _implementation as spawn_impl
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.schema_contract import apply_schema
@@ -141,7 +145,14 @@ def _machine_identity_restored() -> Iterator[None]:
 
 
 def _runner(kind: str) -> Runner:
-    from tests.contracts import agents_launch_local, agents_launch_remote, agents_launch_tool
+    from tests.contracts import (
+        agents_launch_local,
+        agents_launch_node,
+        agents_launch_output,
+        agents_launch_remote,
+        agents_launch_terminate,
+        agents_launch_tool,
+    )
 
     runners: dict[str, Runner] = {
         "local_spawn": agents_launch_local.run_local_spawn,
@@ -149,6 +160,15 @@ def _runner(kind: str) -> Runner:
         "remote_spawn": agents_launch_remote.run_remote_spawn,
         "remote_spawn_tool": agents_launch_tool.run_remote_spawn_tool,
         "remote_cancel": agents_launch_remote.run_remote_cancel,
+        "local_terminate": agents_launch_terminate.run_local_terminate,
+        "capture_barrier": agents_launch_terminate.run_capture_barrier,
+        "remote_stop": agents_launch_node.run_remote_stop,
+        "remote_terminate": agents_launch_node.run_remote_terminate,
+        "live_output": agents_launch_output.run_live_output,
+        "agent_capture": agents_launch_output.run_agent_capture,
+        "wait_for_output": agents_launch_output.run_wait_for_output,
+        "remote_idle": agents_launch_node.run_remote_idle,
+        "health_pass": agents_launch_node.run_health_pass,
     }
     return runners[kind]
 
@@ -236,6 +256,10 @@ def replay_case(case: dict[str, Any]) -> dict[str, Any]:
     reset_process_globals()
     remote_spawn._MACHINE_LOCKS.clear()
     spawn_impl._spawn_background_tasks.clear()
+    # The reported-pane store, the node report inbox and the capture locks are process-wide.
+    remote_pane.remote_pane_store.cache_clear()
+    node_reports.node_report_inbox.cache_clear()
+    capture._capture_locks.clear()
     calls = CallLog()
     node = NodeDouble()
     with (
