@@ -18,9 +18,10 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.contracts import pilot_policy
+from tests.contracts import pilot_policy, recorder_v3_isolation
 from tests.contracts.pilot_policy import FamilyPolicyError, SendRefusedError
 from tests.contracts.pilot_send import PolicyTransport
+from tests.contracts.recorder_v3_isolation import RoleIssuerError
 
 pytestmark = pytest.mark.unit
 
@@ -138,13 +139,13 @@ def test_family_rows_join_the_cannot_record_index_tagged_with_their_family(
         "the family rows are missing from the index or not tagged with their family"
     )
     tags = [row.get("family") for row in index]
-    assert tags == [None] * 36 + [FAMILY, FAMILY], f"the index carries the family tags {tags}"
+    assert tags == [None] * 37 + [FAMILY, FAMILY], f"the index carries the family tags {tags}"
     loaded = families[FAMILY]["cannot_record"]
     assert all("family" not in row for row in loaded), "the index tagged the loaded rows in place"
     family_index = index[len(pilot_rows) :]
     shared = [row for row in loaded if any(row is tagged for tagged in family_index)]
     assert shared == [], f"the index holds the loaded family rows themselves: {shared}"
-    assert len(policy["cannot_record"]) == 36, "loading a family file changed the pilot rows"
+    assert len(policy["cannot_record"]) == 37, "loading a family file changed the pilot rows"
 
 
 @pytest.mark.parametrize(
@@ -488,4 +489,112 @@ def test_family_inventory_leaves_the_pilot_inventory_and_its_counts_unchanged(
     assert reached == 0 and refusal is not None, "a pilot case was admitted on a refusal-only pair"
     assert policy == snapshot, "loading or applying a family file changed the pilot policy"
     assert len(policy["routes"]["matrix_post_refusal_only"]) == 8, "the refusal-only count moved"
-    assert len(policy["cannot_record"]) == 36, "the pilot cannot-record count moved"
+    assert len(policy["cannot_record"]) == 37, "the pilot cannot-record count moved"
+
+
+ROLE_PREFIX = "synthetic_role_"
+FAMILY_ISSUER = f"{FAMILY}_mint_ok"
+OTHER_ISSUER = f"{OTHER}_mint_ok"
+
+
+def _load_or_refusal(
+    directory: Path, policy: Mapping[str, Any] | None = None
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """The loaded family files, or the loader's refusal as text."""
+    try:
+        return pilot_policy.load_family_policies(directory, policy=policy), None
+    except FamilyPolicyError as error:
+        return {}, str(error)
+
+
+def _issued_or_refusal(
+    case_name: str, issued: list[str], issuers: Mapping[str, list[str]]
+) -> tuple[tuple[str, ...], str | None]:
+    """The classes the role issuer check returns for ``case_name``, or its refusal as text."""
+    try:
+        return recorder_v3_isolation.check_role_issuers(case_name, issued, issuers), None
+    except RoleIssuerError as error:
+        return (), str(error)
+
+
+def test_family_role_issuers_join_the_pilot_role_issuer_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pilot = pilot_policy.load_policy()["role_issuers"]
+    shared = next(iter(pilot))
+    shared_issuer = f"{FAMILY}_shared_ok"
+    directory = tmp_path / "family_policy"
+    _write_family(
+        directory, FAMILY, role_issuers={ROLE_PREFIX: [FAMILY_ISSUER], shared: [shared_issuer]}
+    )
+    _write_family(directory, OTHER, role_issuers={ROLE_PREFIX: [OTHER_ISSUER]})
+    families, refusal = _load_or_refusal(directory)
+    assert refusal is None, f"a family file declaring its own role issuers was refused: {refusal}"
+    assert set(families) == {FAMILY, OTHER}, f"the family files loaded as {sorted(families)}"
+    monkeypatch.setattr(pilot_policy, "FAMILY_POLICY_DIR", directory)
+    block = recorder_v3_isolation.role_issuer_block()
+    expected = {prefix: set(names) for prefix, names in pilot.items()}
+    expected[ROLE_PREFIX] = {FAMILY_ISSUER, OTHER_ISSUER}
+    expected[shared] = expected[shared] | {shared_issuer}
+    found = {prefix: set(names) for prefix, names in block.items()}
+    assert found == expected, (
+        "the role issuer block is not the union of the pilot block and every family block"
+    )
+    assert len(block[shared]) == len(expected[shared]), "the merged block lists a case twice"
+    assert pilot_policy.load_policy()["role_issuers"] == pilot, "the pilot block changed"
+
+
+def test_family_role_issuer_still_refuses_a_class_it_did_not_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other_class = next(iter(pilot_policy.load_policy()["role_issuers"]))
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, role_issuers={ROLE_PREFIX: [FAMILY_ISSUER]})
+    monkeypatch.setattr(pilot_policy, "FAMILY_POLICY_DIR", directory)
+    block = recorder_v3_isolation.role_issuer_block()
+    outcome = _issued_or_refusal(FAMILY_ISSUER, [f"{ROLE_PREFIX}one"], block)
+    assert outcome == ((ROLE_PREFIX,), None), (
+        f"the family-listed issuer was not admitted for its own class: {outcome[1]}"
+    )
+    classes, refusal = _issued_or_refusal(FAMILY_ISSUER, [f"{other_class}one"], block)
+    assert refusal is not None and f"the block lists {ROLE_PREFIX}" in refusal, (
+        f"a family-listed issuer minting a class it did not list was not refused: {classes}"
+    )
+    _classes, refusal = _issued_or_refusal(FAMILY_ISSUER, [], block)
+    assert refusal is not None and "issued no role" in refusal, (
+        "a family-listed issuer that minted nothing was not refused"
+    )
+    _classes, refusal = _issued_or_refusal(OTHER_ISSUER, [f"{ROLE_PREFIX}two"], block)
+    assert refusal is not None and "not a listed issuer" in refusal, (
+        "an unlisted case minting the family's class was not refused"
+    )
+
+
+@pytest.mark.parametrize(
+    ("role_issuers", "message"),
+    [
+        ({ROLE_PREFIX: [OTHER_ISSUER]}, "outside the family"),
+        ({ROLE_PREFIX: ["synthetic_pilot_mint_ok"]}, "outside the family"),
+        ({ROLE_PREFIX: [f"{FAMILY}x_mint_ok"]}, "outside the family"),
+        ({ROLE_PREFIX: [FAMILY]}, "outside the family"),
+        ([FAMILY_ISSUER], "must map each role class prefix"),
+        ({ROLE_PREFIX: FAMILY_ISSUER}, "must map each role class prefix"),
+        ({ROLE_PREFIX: [7]}, "must map each role class prefix"),
+    ],
+    ids=[
+        "case_of_another_family",
+        "case_of_no_family",
+        "family_name_without_separator",
+        "bare_family_name",
+        "not_a_mapping",
+        "names_not_a_list",
+        "name_not_a_string",
+    ],
+)
+def test_family_role_issuers_refused_when_foreign_or_malformed(
+    tmp_path: Path, role_issuers: Any, message: str
+) -> None:
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, role_issuers=role_issuers)
+    with pytest.raises(FamilyPolicyError, match=re.escape(message)):
+        pilot_policy.load_family_policies(directory)
