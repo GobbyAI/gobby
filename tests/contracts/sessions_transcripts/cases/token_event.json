@@ -422,6 +422,450 @@
           }
         ]
       }
+    },
+    {
+      "id": "token_event_claude_usage",
+      "kind": "token_event",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Summarise the widget report.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-usage-1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"The widget report is green.\"}],\"usage\":{\"input_tokens\":1200,\"output_tokens\":300,\"cache_creation_input_tokens\":50,\"cache_read_input_tokens\":400}}}\n",
+      "expect": {
+        "message_count": 2,
+        "payloads": [
+          {
+            "type": "token_event",
+            "session_id": "synthetic-session",
+            "project_id": null,
+            "message_id": "msg-usage-1",
+            "source": "claude",
+            "origin": "transcript",
+            "event_at": "2026-08-27T12:00:01+00:00",
+            "model": "claude-sonnet-4-5",
+            "model_family": "claude-sonnet-4-5",
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "cache_creation_tokens": 50,
+            "cache_read_tokens": 400,
+            "context_window": null,
+            "session_totals": {
+              "input_tokens": 1200,
+              "output_tokens": 300,
+              "cache_creation_tokens": 50,
+              "cache_read_tokens": 400
+            }
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "backfill",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "transcript",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "record_batch",
+            "args": [
+              [
+                {
+                  "session_id": "synthetic-session",
+                  "project_id": null,
+                  "message_id": "msg-usage-1",
+                  "source": "claude",
+                  "origin": "transcript",
+                  "model": "claude-sonnet-4-5",
+                  "input_tokens": 1200,
+                  "output_tokens": 300,
+                  "cache_creation_tokens": 50,
+                  "cache_read_tokens": 400,
+                  "event_at": "2026-08-27T12:00:01+00:00",
+                  "context_window": null,
+                  "metadata": {
+                    "content_type": "text"
+                  },
+                  "model_family": null,
+                  "api_calls": 1
+                }
+              ]
+            ],
+            "kwargs": {
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_usage",
+            "args": [],
+            "kwargs": {
+              "session_id": "synthetic-session",
+              "input_tokens": 1200,
+              "output_tokens": 300,
+              "cache_creation_tokens": 50,
+              "cache_read_tokens": 400,
+              "context_window": null,
+              "model": "claude-sonnet-4-5"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_context_usage",
+            "args": [
+              "synthetic-session",
+              {
+                "source": "claude",
+                "model": "claude-sonnet-4-5",
+                "context_window": null,
+                "context_used_tokens": 1650,
+                "context_usage_ratio": null,
+                "confidence": "reported",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "raw_prompt_footprint": 1650,
+                "uncached_prompt_tokens": 1200,
+                "cache_read_tokens": 400,
+                "cache_creation_tokens": 50,
+                "output_tokens": 300,
+                "epoch_reset": false
+              }
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_event_codex_usage",
+      "kind": "token_event",
+      "provenance": "synthetic",
+      "cli_format": "codex",
+      "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:00.500Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5-codex\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Summarise the widget report.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"The widget report is green.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":1500,\"cached_input_tokens\":500,\"output_tokens\":200,\"total_tokens\":1700},\"total_token_usage\":{\"input_tokens\":1500,\"cached_input_tokens\":500,\"output_tokens\":200,\"total_tokens\":1700},\"model_context_window\":272000}}}\n",
+      "expect": {
+        "message_count": 4,
+        "payloads": [
+          {
+            "type": "token_event",
+            "session_id": "synthetic-session",
+            "project_id": null,
+            "message_id": "synthetic-session:codex:1700:1500:500:200",
+            "source": "codex",
+            "origin": "transcript",
+            "event_at": "2026-08-27T12:00:03+00:00",
+            "model": "gpt-5-codex",
+            "model_family": "gpt-5-codex",
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 500,
+            "context_window": 272000,
+            "session_totals": {
+              "input_tokens": 1000,
+              "output_tokens": 200,
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 500
+            }
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "backfill",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "transcript",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "record_batch",
+            "args": [
+              [
+                {
+                  "session_id": "synthetic-session",
+                  "project_id": null,
+                  "message_id": "synthetic-session:codex:1700:1500:500:200",
+                  "source": "codex",
+                  "origin": "transcript",
+                  "model": "gpt-5-codex",
+                  "input_tokens": 1000,
+                  "output_tokens": 200,
+                  "cache_creation_tokens": 0,
+                  "cache_read_tokens": 500,
+                  "event_at": "2026-08-27T12:00:03+00:00",
+                  "context_window": 272000,
+                  "metadata": {
+                    "content_type": "usage"
+                  },
+                  "model_family": null,
+                  "api_calls": 1
+                }
+              ]
+            ],
+            "kwargs": {
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_usage",
+            "args": [],
+            "kwargs": {
+              "session_id": "synthetic-session",
+              "input_tokens": 1000,
+              "output_tokens": 200,
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 500,
+              "context_window": 272000,
+              "model": "gpt-5-codex"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_context_usage",
+            "args": [
+              "synthetic-session",
+              {
+                "source": "codex",
+                "model": "gpt-5-codex",
+                "context_window": 272000,
+                "context_used_tokens": 1500,
+                "context_usage_ratio": 0.0055147058823529415,
+                "confidence": "reported",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "raw_prompt_footprint": 1500,
+                "uncached_prompt_tokens": 1000,
+                "cache_read_tokens": 500,
+                "cache_creation_tokens": 0,
+                "output_tokens": 200,
+                "epoch_reset": false
+              }
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_event_grok_usage",
+      "kind": "token_event",
+      "provenance": "synthetic",
+      "cli_format": "grok",
+      "text": "{\"jsonrpc\":\"2.0\",\"method\":\"_x.ai/session/update\",\"params\":{\"sessionId\":\"synthetic-grok\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Summarise the widget report.\"}}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"_x.ai/session/update\",\"params\":{\"sessionId\":\"synthetic-grok\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"The widget report is green.\"}}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"_x.ai/session/update\",\"params\":{\"sessionId\":\"synthetic-grok\",\"_meta\":{\"totalTokens\":2100},\"update\":{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"synthetic-prompt-1\",\"usage\":{\"inputTokens\":1800,\"outputTokens\":300,\"cachedReadTokens\":600,\"cacheCreationTokens\":100}}}}\n",
+      "expect": {
+        "message_count": 3,
+        "payloads": [
+          {
+            "type": "token_event",
+            "session_id": "synthetic-session",
+            "project_id": null,
+            "message_id": "synthetic-session:grok:2:synthetic-prompt-1",
+            "source": "grok",
+            "origin": "transcript",
+            "event_at": "2026-11-23T12:00:00+00:00",
+            "model": null,
+            "model_family": null,
+            "input_tokens": 1100,
+            "output_tokens": 300,
+            "cache_creation_tokens": 100,
+            "cache_read_tokens": 600,
+            "context_window": null,
+            "session_totals": {
+              "input_tokens": 1100,
+              "output_tokens": 300,
+              "cache_creation_tokens": 100,
+              "cache_read_tokens": 600
+            }
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "backfill",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "delete_session_events",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {
+              "origin": "transcript",
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "record_batch",
+            "args": [
+              [
+                {
+                  "session_id": "synthetic-session",
+                  "project_id": null,
+                  "message_id": "synthetic-session:grok:2:synthetic-prompt-1",
+                  "source": "grok",
+                  "origin": "transcript",
+                  "model": null,
+                  "input_tokens": 1100,
+                  "output_tokens": 300,
+                  "cache_creation_tokens": 100,
+                  "cache_read_tokens": 600,
+                  "event_at": "2026-11-23T12:00:00+00:00",
+                  "context_window": null,
+                  "metadata": {
+                    "content_type": "turn_completed"
+                  },
+                  "model_family": null,
+                  "api_calls": null
+                }
+              ]
+            ],
+            "kwargs": {
+              "retention_cutoff": "<retention_cutoff>"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "token_event_store",
+            "method": "get_session_totals",
+            "args": [
+              "synthetic-session"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_usage",
+            "args": [],
+            "kwargs": {
+              "session_id": "synthetic-session",
+              "input_tokens": 1100,
+              "output_tokens": 300,
+              "cache_creation_tokens": 100,
+              "cache_read_tokens": 600,
+              "context_window": null,
+              "model": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "update_context_usage",
+            "args": [
+              "synthetic-session",
+              {
+                "source": "grok",
+                "model": null,
+                "context_window": null,
+                "context_used_tokens": 2100,
+                "context_usage_ratio": null,
+                "confidence": "reported",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "raw_prompt_footprint": 2100,
+                "uncached_prompt_tokens": null,
+                "cache_read_tokens": null,
+                "cache_creation_tokens": null,
+                "output_tokens": null,
+                "epoch_reset": false
+              }
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
     }
   ]
 }

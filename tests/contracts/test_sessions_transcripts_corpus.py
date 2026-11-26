@@ -7,14 +7,15 @@ against small synthetic corpora written to ``tmp_path`` from the dictionaries be
 against a copy of the committed corpus.
 
 The committed cases are checked against ``REQUIRED_CASES`` and ``REQUIRED_LIVE_CASES`` (windows,
-search, status, cursors, Codex compact boundaries and the live processor): each required id must
-be present with its declared kind, provenance, fixture or CLI format, edge case and operation, must replay
-to its recorded ``expect``, and must change outcome when the production path it exercises is
-broken. That path is derived here from the case's kind and CLI format or operation, never read
-from the case, so a case cannot name a path it does not reach. A broken path is replaced in
-every loaded module that binds it (a class method on its class), so the recorder may import it
-by name or through its module. Each of those tests asserts the required-case floor before it
-replays anything, so an empty corpus fails rather than passing vacuously.
+search, status, cursors, Codex compact boundaries and the live processor): each required id
+must be present with its declared kind, provenance, fixture or CLI format, edge case and
+operation, must replay to its recorded ``expect``, and must change outcome when the production
+path it exercises is broken. That path is derived here from the case's kind and CLI format or
+operation, never read from the case, so a case cannot name a path it does not reach. A broken
+path is replaced in every loaded module that binds it (a class method on its class), so the
+recorder may import it by name or through its module. Each of those tests asserts the
+required-case floor before it replays anything, so an empty corpus fails rather than passing
+vacuously.
 """
 
 from __future__ import annotations
@@ -31,7 +32,6 @@ from unittest import mock
 
 import pytest
 
-from gobby.sessions.transcript_window import MAX_WINDOW_SPAN_BYTES
 from gobby.sessions.transcripts import PARSER_REGISTRY
 from tests.contracts import sessions_transcripts_corpus
 
@@ -278,12 +278,20 @@ def _required(kind: str, provenance: str, **fields: str) -> dict[str, str]:
     return {"kind": kind, "provenance": provenance, **fields}
 
 
+# CLI formats whose parser reports token usage, each with a synthetic usage-bearing
+# ``token_event`` case beside its fixture case. The AGY parser builds every message with no
+# usage, so its fixture case already records the only answer that path can give.
+USAGE_TOKEN_EVENT_FORMATS = ("claude", "codex", "grok")
 # Each required case id with the attributes its committed case must carry.
 REQUIRED_CASES: dict[str, dict[str, str]] = {
     **{
         _fixture_case_id(kind, fixture): _required(kind, "provider_fixture", fixture=fixture)
         for kind in PER_FIXTURE_KINDS
         for fixture in REQUIRED_FIXTURES
+    },
+    **{
+        f"token_event_{cli}_usage": _required("token_event", "synthetic", cli_format=cli)
+        for cli in USAGE_TOKEN_EVENT_FORMATS
     },
     "observation_claude_unknown_block": _required("observation", "synthetic", cli_format="claude"),
     **{
@@ -330,8 +338,9 @@ REQUIRED_CASES: dict[str, dict[str, str]] = {
         "index", "synthetic", cli_format="claude", operation="gzip_stale"
     ),
 }
-# The second slice: windows, search, status, cursors, Codex compact boundaries and the live
-# processor, with the same attribute, replay and broken-path checks as ``REQUIRED_CASES``.
+# The rendered-read and live cases: windows, search, status, cursors, Codex compact boundaries
+# and the live processor, with the same attribute, replay and broken-path checks as
+# ``REQUIRED_CASES``.
 REQUIRED_LIVE_CASES: dict[str, dict[str, str]] = {
     **{
         f"window_tail_{fixture.replace('-', '_')}": _required(
@@ -661,10 +670,47 @@ def test_committed_corpus_carries_the_live_cases() -> None:
 
 def test_size_limit_edge_case_exceeds_its_window_span() -> None:
     case = _required_cases(REQUIRED_LIVE_CASES)["edge_above_rendered_size_limit"]
-    span = case.get("max_span", MAX_WINDOW_SPAN_BYTES)
+    span = case.get("max_span")
     size = len(str(case.get("text", "")).encode())
     assert isinstance(span, int) and 0 < span < size, (
         f"the size-limit edge case's text ({size} bytes) must exceed its window span {span!r}"
+    )
+    widened = [query["max_span"] for query in case.get("windows", []) if "max_span" in query]
+    assert widened and all(isinstance(width, int) and width >= size for width in widened), (
+        f"the size-limit edge case needs a window query whose own max_span covers its {size}-byte "
+        f"text, not {widened!r}"
+    )
+
+
+def test_usage_token_event_cases_record_a_token_event() -> None:
+    cases = _required_cases()
+    wrong: list[str] = []
+    for cli in USAGE_TOKEN_EVENT_FORMATS:
+        case_id = f"token_event_{cli}_usage"
+        expect = cases[case_id].get("expect") or {}
+        methods = [call.get("method") for call in expect.get("calls", [])]
+        if not expect.get("payloads") or "record_batch" not in methods:
+            wrong.append(f"{case_id}: payloads {expect.get('payloads')!r}, calls {methods}")
+    assert not wrong, f"usage-bearing token cases that record no token event: {wrong}"
+
+
+def test_out_of_band_watch_records_the_scheduled_public_entry() -> None:
+    case = _required_cases(REQUIRED_LIVE_CASES)["compact_boundary_out_of_band_watch"]
+    scenarios = {str(item.get("name")): item for item in case.get("scenarios", [])}
+    recorded = {
+        str(item.get("name")): item for item in (case.get("expect") or {}).get("scenarios", [])
+    }
+    scheduled = [
+        name
+        for name, scenario in scenarios.items()
+        if scenario.get("entry") == "public"
+        and recorded.get(name, {}).get("returned") is True
+        and recorded.get(name, {}).get("polls", 0) > 0
+        and recorded.get(name, {}).get("calls")
+    ]
+    assert scheduled, (
+        "the out-of-band watch case needs a public-entry scenario that schedules the watch, "
+        f"returns True and records its polls and calls; recorded {recorded}"
     )
 
 

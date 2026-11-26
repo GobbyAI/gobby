@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
 import gobby.sessions.transcript_processing as processing_module
@@ -36,6 +36,9 @@ from tests.contracts.sessions_lifecycle_support import (
 )
 from tests.contracts.vector_clock import FIXED_INSTANT
 from tests.contracts.vector_support import CallLog, IdNormalizer, InjectedFailure
+
+if TYPE_CHECKING:
+    from gobby.storage.sessions import SessionManager
 
 SESSION_ID_PREFIX = "5e55a11f-0000-4000-9000-"
 TRANSCRIPT_DIR = "transcripts"
@@ -135,7 +138,7 @@ def replay_processing_cycle(case: Mapping[str, Any], context: CaseContext) -> di
     names = {session.id: name for name, session in sessions.items()}
     log = CallLog()
     manager = lifecycle_manager(Marker("<unused database>"), config)
-    manager.session_manager = _ProcessingManagerDouble(log, case, sessions)  # type: ignore[assignment]
+    manager.session_manager = cast("SessionManager", _ProcessingManagerDouble(log, case, sessions))
     cursor = case.get("cursor")
     if cursor is not None:
         start = sessions[str(cursor)]
@@ -175,9 +178,14 @@ def replay_processing_cycle(case: Mapping[str, Any], context: CaseContext) -> di
     def backup(*args: Any) -> None:
         log.record("transcript_processing", "backup_transcript", describe(args))
 
-    manager._process_session_transcript = stats  # type: ignore[method-assign]
-    manager._generate_artifacts_if_needed = artifacts  # type: ignore[method-assign]
-    with mock.patch.object(processing_module, "backup_transcript", backup):
+    with (
+        mock.patch.multiple(
+            manager,
+            _process_session_transcript=stats,
+            _generate_artifacts_if_needed=artifacts,
+        ),
+        mock.patch.object(processing_module, "backup_transcript", backup),
+    ):
         processed = run(manager._process_pending_transcripts(config))
     answer = {
         "processed": processed,
@@ -211,9 +219,9 @@ def replay_processing_loop(case: Mapping[str, Any], context: CaseContext) -> dic
             raise InjectedFailure("synthetic processing failure")
         return 0
 
-    manager._process_pending_transcripts = cycle  # type: ignore[method-assign]
     manager._running = True
-    run(manager._process_loop())
+    with mock.patch.object(manager, "_process_pending_transcripts", cycle):
+        run(manager._process_loop())
     return {"calls": log.entries(), "sleeps": list(context.clock.sleeps)}
 
 

@@ -5,7 +5,9 @@
   ``incremental`` feeds ``render_incremental`` in batches against ``render_transcript``;
   ``reader_limit`` reads ``TranscriptReader.get_rendered_messages`` per limit; ``gzip``
   windows a blocked gzip archive, directly and through the reader's archive fallback;
-  ``budget`` windows a transcript larger than the case's ``max_span``.
+  ``budget`` windows a transcript larger than the case's required ``max_span``; a window
+  query may carry its own ``max_span`` in place of the case's, and the head and tail pages
+  read the case's.
 - ``search``: ``search_rendered_messages`` per query over the full render.
 - ``status``: ``TranscriptReader.get_transcript_status`` per queried session id.
 
@@ -162,7 +164,7 @@ def _window_paged(case: Mapping[str, Any], home: Path) -> dict[str, Any]:
         index,
         order=str(case["operation"]),
         limit=int(case["limit"]),
-        max_span=int(case.get("max_span", transcript_window.MAX_WINDOW_SPAN_BYTES)),
+        max_span=transcript_window.MAX_WINDOW_SPAN_BYTES,
     )
     return {
         "total_groups": index.total_groups,

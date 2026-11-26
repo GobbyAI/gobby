@@ -505,13 +505,27 @@
       "arguments": {
         "timeout_hours": 24
       },
+      "processes": [
+        {
+          "pid": 4194330,
+          "create_time": 2.0
+        },
+        {
+          "pid": 4194331,
+          "create_time": 1.0
+        },
+        {
+          "pid": 4194332,
+          "create_time": 1.0
+        }
+      ],
       "sessions": [
         {
           "name": "synthetic-unvouched-pid",
           "status": "active",
           "last_activity_minutes_ago": 1500,
           "terminal_context": {
-            "parent_pid": "self",
+            "parent_pid": 4194330,
             "parent_create_time": 1.0
           }
         },
@@ -520,7 +534,7 @@
           "status": "idle",
           "last_activity_minutes_ago": 1500,
           "terminal_context": {
-            "parent_pid": "self"
+            "parent_pid": 4194331
           }
         },
         {
@@ -529,7 +543,7 @@
           "machine": "remote",
           "last_activity_minutes_ago": 1500,
           "terminal_context": {
-            "parent_pid": "self",
+            "parent_pid": 4194332,
             "parent_create_time": 1.0
           }
         }

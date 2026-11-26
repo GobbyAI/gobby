@@ -43,8 +43,9 @@ SCHEMA_VERSION = 1
 RECORD_ENV = "GOBBY_CORPUS_RECORD"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LEDGER_DIR = REPO_ROOT / "docs" / "contracts" / "parity-ledger-status.d"
-# Every case kind of the family: this slice's kinds and the handoff, web-chat, expire and
-# fresh-session kinds the next slice records.
+# Every case kind of the family: the expiry, processing, lineage, drop and remote-owner kinds
+# checked here and the handoff, web-chat, expire and fresh-session kinds the handoff corpus
+# test checks.
 CASE_KINDS = (
     "expiry",
     "processing",
@@ -57,8 +58,8 @@ CASE_KINDS = (
     "expire",
     "fresh_session",
 )
-# The operations each of this slice's kinds must declare.
-SLICE_OPERATIONS: dict[str, tuple[str, ...]] = {
+# The operations each kind checked here must declare.
+CORE_OPERATIONS: dict[str, tuple[str, ...]] = {
     "expiry": (
         "cycle_order",
         "cycle",
@@ -84,7 +85,7 @@ def _manifest() -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "layer": LAYER,
         "case_kinds": list(CASE_KINDS),
-        "operations": {kind: list(ops) for kind, ops in SLICE_OPERATIONS.items()},
+        "operations": {kind: list(ops) for kind, ops in CORE_OPERATIONS.items()},
     }
 
 
@@ -152,11 +153,11 @@ def test_committed_manifest_declares_every_case_kind() -> None:
     )
 
 
-def test_committed_manifest_declares_the_slice_operations() -> None:
+def test_committed_manifest_declares_the_core_operations() -> None:
     declared = _committed_manifest().get("operations", {})
     missing = {
         kind: sorted(set(ops) - set(declared.get(kind, [])))
-        for kind, ops in SLICE_OPERATIONS.items()
+        for kind, ops in CORE_OPERATIONS.items()
         if set(ops) - set(declared.get(kind, []))
     }
     assert not missing, f"the committed manifest lacks operations {missing}"
@@ -247,6 +248,16 @@ DROPPED_SURFACES = (
 )
 LEDGER_DROPPED = "dropped by decision "
 _DECISION = re.compile(r"#[1-9][0-9]*")
+# The sessions family plan, whose debt table records the decision that drops each CLI verb
+# the ledger still lists as proxied; an archived plan moves under ``completed/``.
+SESSIONS_PLAN_PATHS = (
+    REPO_ROOT / ".gobby" / "plans" / "sessions-family.md",
+    REPO_ROOT / ".gobby" / "plans" / "completed" / "sessions-family.md",
+)
+# A debt-table row: its backticked CLI command, then the decision that drops it.
+_PLAN_DROP_ROW = re.compile(
+    r"^\| B[0-9]+ \| `([^`]+)`.*`dropped by decision (#[1-9][0-9]*)`", re.MULTILINE
+)
 # Each required case id with the attributes its committed case must carry.
 REQUIRED_CASES: dict[str, dict[str, str]] = {
     "expiry_cycle_step_order": _required("expiry", "cycle_order"),
@@ -517,6 +528,29 @@ def test_lineage_cases_seed_their_relation() -> None:
     assert not wrong, f"lineage cases off their seeded relation: {wrong}"
 
 
+# Above the largest pid any supported host can allocate, so no seeded pid names a process.
+MAX_HOST_PID = 4_194_304
+# The stale-expiry row whose pid is live but recorded with another start time.
+UNVOUCHED_CASE, UNVOUCHED_ROW = "expiry_stale_unvouched_synthetic_pid", "synthetic-unvouched-pid"
+
+
+def test_unvouched_pid_case_seeds_a_live_synthetic_process_with_another_identity() -> None:
+    case = _required_cases()[UNVOUCHED_CASE]
+    processes = {entry.get("pid"): entry.get("create_time") for entry in case.get("processes", [])}
+    rows = {str(row.get("name")): row for row in case.get("sessions", [])}
+    context = rows.get(UNVOUCHED_ROW, {}).get("terminal_context") or {}
+    pid = context.get("parent_pid")
+    assert isinstance(pid, int) and pid > MAX_HOST_PID, f"unvouched row pid {pid!r}"
+    assert pid in processes and processes[pid] != context.get("parent_create_time"), (
+        f"unvouched row {context} must name a live synthetic process {processes} whose start "
+        "time differs from the recorded one"
+    )
+    pids = [(row.get("terminal_context") or {}).get("parent_pid") for row in rows.values()]
+    assert all(isinstance(item, int) and item > MAX_HOST_PID for item in pids), (
+        f"seeded pids {pids} must all be synthetic pids above {MAX_HOST_PID}"
+    )
+
+
 def _ledger() -> dict[str, dict[str, Any]]:
     """Every ledger key with its status entry, across the status group files."""
     rows: dict[str, dict[str, Any]] = {}
@@ -530,15 +564,37 @@ def _ledger_keys() -> frozenset[str]:
     return frozenset(_ledger())
 
 
-def _drop_problems(case: dict[str, Any], ledger: dict[str, dict[str, Any]]) -> list[str]:
+def _plan_drop_decisions() -> dict[str, str]:
+    """Each CLI surface the sessions plan's debt table drops, with the decision it names."""
+    plan = next((path for path in SESSIONS_PLAN_PATHS if path.is_file()), None)
+    assert plan is not None, f"no sessions family plan at {[str(p) for p in SESSIONS_PLAN_PATHS]}"
+    rows = _PLAN_DROP_ROW.findall(plan.read_text())
+    assert rows, f"the sessions family plan {plan} records no dropped CLI verb"
+    return {f"CLI {command}": decision for command, decision in rows}
+
+
+def _recorded_decision(
+    surface: str, ledger: dict[str, dict[str, Any]], plan: dict[str, str]
+) -> str | None:
+    """The decision the ledger records for ``surface``, else the plan's debt table."""
+    status = str(ledger.get(surface, {}).get("status", ""))
+    if status.startswith(LEDGER_DROPPED):
+        return status.removeprefix(LEDGER_DROPPED)
+    return plan.get(surface)
+
+
+def _drop_problems(
+    case: dict[str, Any], ledger: dict[str, dict[str, Any]], plan: dict[str, str]
+) -> list[str]:
     surface = str(case.get("surface"))
     decision = str(case.get("decision"))
-    status = str(ledger.get(surface, {}).get("status", ""))
+    recorded = _recorded_decision(surface, ledger, plan)
     checks = {
         "surface is not an exact ledger key": surface in ledger,
         f"decision {decision!r} is not a #N reference": _DECISION.fullmatch(decision) is not None,
-        f"decision {decision!r} differs from the ledger's {status!r}": (
-            not status.startswith(LEDGER_DROPPED) or status == LEDGER_DROPPED + decision
+        "neither the ledger nor the sessions plan records its drop decision": recorded is not None,
+        f"decision {decision!r} differs from the recorded {recorded!r}": (
+            recorded is None or decision == recorded
         ),
         "carries a native expectation": "native" not in case,
         "records no Python answer": bool(case.get("expect")),
@@ -554,7 +610,8 @@ def test_drop_cases_name_their_dropped_surface_and_no_native_expectation() -> No
         f"the drop cases cover {surfaces}, not the dropped surfaces"
     )
     ledger = _ledger()
-    wrong = [problem for case in drops for problem in _drop_problems(case, ledger)]
+    plan = _plan_drop_decisions()
+    wrong = [problem for case in drops for problem in _drop_problems(case, ledger, plan)]
     assert not wrong, f"drop cases off their contract: {wrong}"
 
 
@@ -567,7 +624,9 @@ WAIVER_SURFACES = {
     "sessions.http-stop-delete.ref-resolution": "HTTP DELETE /api/sessions/{session_id}/stop",
     "sessions.http-get.unified-time-bounds": "HTTP GET /api/sessions/{session_id}",
     "sessions.http-get.stats-storage-errors": "HTTP GET /api/sessions/{session_id}",
-    "sessions.mcp-get-session-commits.unified-time-bounds": "MCP gobby-sessions:get_session_commits",
+    "sessions.mcp-get-session-commits.unified-time-bounds": (
+        "MCP gobby-sessions:get_session_commits"
+    ),
     "sessions.http-bulk-move.typed-row-errors": "HTTP POST /api/sessions/bulk-move",
     "sessions.http-update-status.invalid-transition": "HTTP POST /api/sessions/update_status",
     "sessions.mcp-mark-loop-complete.internal-error-redaction": (

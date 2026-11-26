@@ -11,7 +11,9 @@ The lifecycle and turn-initiated interrupt operations answer one ``queries`` ent
 Compact boundaries: ``between`` asks ``codex_compact_boundary_between`` per query; the fresh
 compacted operations are cursor scenarios; ``watch`` drives the out-of-band Codex compact
 watch on a clock that moves only when the watch sleeps, with the handoff continuation and
-release recorded as calls; ``reconcile`` is a processor replay.
+release recorded as calls. A scenario with ``entry: public`` calls the public entry; when it
+schedules the watch on the running loop, the replay waits for that task before it records the
+scenario. ``reconcile`` is a processor replay.
 """
 
 from __future__ import annotations
@@ -288,9 +290,13 @@ async def _run_watch(scenario: Mapping[str, Any], home: Path, clock: _WatchClock
                 session_id, "synthetic-attempt", "synthetic-handoff", None
             )
             arm_compact_boundary_waiter(session_id, "synthetic-attempt")
-        return codex_compact_watch.watch_codex_out_of_band_compact(
+        scheduled = codex_compact_watch.watch_codex_out_of_band_compact(
             NO_DATABASE, session, loop=None, terminal_manager=None, terminal_runtime_registry=None
         )
+        current = asyncio.current_task()
+        pending = [task for task in asyncio.all_tasks() if task is not current]
+        await asyncio.gather(*pending)
+        return scheduled
     cursor = CodexRolloutCursor.at_eof(session.transcript_path)
     return await codex_compact_watch._watch(
         NO_DATABASE,

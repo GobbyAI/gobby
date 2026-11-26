@@ -1093,6 +1093,24 @@
               "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
             }
           ]
+        },
+        {
+          "name": "public entry schedules the watch",
+          "entry": "public",
+          "session_id": "synthetic-session-scheduled",
+          "transcript": "work/scheduled.jsonl",
+          "files": [
+            {
+              "path": "work/scheduled.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ],
+          "poll_actions": [
+            {
+              "poll": 1,
+              "append": "{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:30:00+00:00\"}\n"
+            }
+          ]
         }
       ],
       "expect": {
@@ -1179,6 +1197,32 @@
             "polls": 0,
             "elapsed_seconds": 0.0,
             "calls": []
+          },
+          {
+            "name": "public entry schedules the watch",
+            "returned": true,
+            "polls": 1,
+            "elapsed_seconds": 2.0,
+            "calls": [
+              {
+                "collaborator": "compact_watch",
+                "method": "continue_pending_handoff",
+                "args": [
+                  "synthetic-session-scheduled"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "compact_watch",
+                "method": "release_awaiting_handoff",
+                "args": [
+                  "synthetic-session-scheduled"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ]
           }
         ]
       }

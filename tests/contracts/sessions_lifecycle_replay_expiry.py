@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
 import gobby.sessions.lifecycle as lifecycle_module
@@ -35,6 +35,9 @@ from tests.contracts.sessions_lifecycle_support import (
     seeded_world,
 )
 from tests.contracts.vector_support import CallLog, InjectedFailure
+
+if TYPE_CHECKING:
+    from gobby.storage.sessions import SessionManager
 
 # Each store-step operation's session manager method.
 STORE_STEPS = {
@@ -122,7 +125,7 @@ def replay_cycle_order(case: Mapping[str, Any], context: CaseContext) -> dict[st
     results = case.get("step_results", {})
     log = CallLog()
     manager = lifecycle_manager(Marker("<unused database>"), config)
-    manager.session_manager = _StepManagerDouble(log, results)  # type: ignore[assignment]
+    manager.session_manager = cast("SessionManager", _StepManagerDouble(log, results))
     with mock.patch.multiple(
         lifecycle_module,
         **{name: _foreign_step(log, name, results.get(name, 0)) for name in FOREIGN_STEPS},
@@ -149,11 +152,10 @@ def replay_loop(case: Mapping[str, Any], context: CaseContext) -> dict[str, Any]
             manager._running = False
         return 0
 
-    manager._sweep_shared_rows = sweep  # type: ignore[method-assign]
-    manager._cleanup_prompt_files = cleanup  # type: ignore[assignment,method-assign]
     manager._running = True
     manager._machine_local_only = bool(case.get("machine_local_only", False))
-    run(manager._expire_loop())
+    with mock.patch.multiple(manager, _sweep_shared_rows=sweep, _cleanup_prompt_files=cleanup):
+        run(manager._expire_loop())
     return {"calls": log.entries(), "sleeps": list(context.clock.sleeps)}
 
 

@@ -35,6 +35,13 @@ shared helpers in `sessions_lifecycle_support.py`, and the replays in
 `sessions_lifecycle_replay_expiry.py`, `sessions_lifecycle_replay_processing.py` and
 `sessions_lifecycle_replay_surfaces.py`.
 
+A seeded `terminal_context.parent_pid` is a synthetic pid above any host's largest pid
+(4,194,304); the seed refuses any other value, so no row names the test runner or another
+real process. A case's `processes` (`pid`, `create_time`) are the live synthetic processes the
+recorded-process probe answers for while the case runs; every other pid answers as no such
+process. A row whose `parent_create_time` differs from its process's `create_time` is a live
+pid with a mismatching identity.
+
 `expect` is written by the recorder, never by hand: `GOBBY_CORPUS_RECORD=1` fills every case's
 `expect` block from a fresh replay; a default run leaves the case files unchanged. To
 re-record:

@@ -14,21 +14,32 @@ Session rows: ``name`` (also the external id) plus optional ``status``, ``source
 ``terminal_context`` and the ages ``created_minutes_ago``, ``updated_minutes_ago`` and
 ``last_activity_minutes_ago``. ``parent`` names another seeded session; parents are linked
 after every row exists, so a seeded parent cycle is possible. In ``terminal_context``,
-``gobby_terminal`` names a seeded terminal and ``parent_pid: "self"`` stands for this test
-process, whose recorded ``parent_create_time`` a case sets to a value that cannot match it.
+``gobby_terminal`` names a seeded terminal and ``parent_pid`` is a synthetic pid above any
+host's largest pid; the seed refuses any other value, so no row can name a real process.
+
+A case's ``processes`` (``pid`` and ``create_time``) are the live synthetic processes the
+recorded-process probe sees while the case runs (``synthetic_process_table``): a row whose
+``parent_create_time`` differs from its process's ``create_time`` is a live pid with a
+mismatching identity. Any other pid answers as no such process, and no real process is ever
+inspected.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
-import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
+import psutil
+
+import gobby.terminal_ownership as terminal_ownership
 from gobby.sessions.operator_claim_hold import (
     OPERATOR_CLAIM_HOLD_VARIABLE,
     operator_claim_hold_payload,
@@ -49,8 +60,10 @@ OWNER_USER_ID = "5e55a11f-0000-4000-8000-00000000000c"
 PROJECT_NAME = "synthetic-project"
 STEP_AGENT_NAME = "synthetic-step-agent"
 INTERACTION_KIND = "synthetic-interaction"
-# A pid no seeded process identity can vouch for: its recorded start time never matches.
-THREAD_HOST_PID = 4_194_301
+# The largest pid any supported host can allocate; every seeded pid is above it.
+HOST_PID_CEILING = 4_194_304
+# A pid no seeded process identity can vouch for: no process answers for it.
+THREAD_HOST_PID = 4_194_305
 # The host epoch an attachable seeded terminal records.
 HOST_EPOCH = "synthetic-epoch"
 
@@ -109,9 +122,53 @@ def _terminal_context(world: World, raw: Mapping[str, Any] | None) -> str | None
     terminal = context.pop("gobby_terminal", None)
     if terminal is not None:
         context["gobby_terminal_id"] = world.terminals[str(terminal)]
-    if context.get("parent_pid") == "self":
-        context["parent_pid"] = os.getpid()
+    if "parent_pid" in context:
+        synthetic_pid(context["parent_pid"])
     return json.dumps(context)
+
+
+def synthetic_pid(value: object) -> int:
+    """``value`` as a seeded pid; anything a host could allocate is refused."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= HOST_PID_CEILING:
+        raise ValueError(f"seeded pid {value!r} is not a synthetic pid above {HOST_PID_CEILING}")
+    return value
+
+
+@dataclass(frozen=True)
+class _SyntheticProcess:
+    pid: int
+    started: float
+
+    def create_time(self) -> float:
+        return self.started
+
+
+@contextlib.contextmanager
+def synthetic_process_table(case: Mapping[str, Any]) -> Iterator[None]:
+    """Answer the recorded-process probe from the case's ``processes`` only.
+
+    The probe's ``psutil`` name is replaced by a view whose ``Process`` serves each declared
+    synthetic process and raises ``NoSuchProcess`` for every other pid, so a replay never
+    inspects a real process.
+    """
+    table = {
+        synthetic_pid(entry["pid"]): float(entry["create_time"])
+        for entry in case.get("processes", [])
+    }
+
+    def process(pid: int) -> _SyntheticProcess:
+        if pid not in table:
+            raise psutil.NoSuchProcess(pid)
+        return _SyntheticProcess(pid, table[pid])
+
+    view = SimpleNamespace(
+        Process=process,
+        NoSuchProcess=psutil.NoSuchProcess,
+        ZombieProcess=psutil.ZombieProcess,
+        AccessDenied=psutil.AccessDenied,
+    )
+    with mock.patch.object(terminal_ownership, "psutil", view):
+        yield
 
 
 def _insert_session(world: World, row: Mapping[str, Any]) -> None:

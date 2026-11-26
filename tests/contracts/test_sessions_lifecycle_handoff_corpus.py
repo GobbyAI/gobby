@@ -1,4 +1,5 @@
-"""Sessions lifecycle handoff cases: set_handoff, compact delivery, web chat, expire, fresh sessions.
+"""Sessions lifecycle handoff cases: set_handoff, compact delivery, web chat, expire and fresh
+sessions.
 
 The committed corpus is read through ``sessions_lifecycle_corpus.load_corpus``, the loader the
 family test checks. The operations each of these kinds must declare and the required case ids
@@ -36,7 +37,7 @@ import pytest
 
 from tests.contracts import sessions_lifecycle_corpus
 
-# The operations each handoff-slice kind must declare.
+# The operations each handoff, web-chat, expire and fresh-session kind must declare.
 HANDOFF_OPERATIONS: dict[str, tuple[str, ...]] = {
     "set_handoff": ("gate", "reuse", "stage", "claim", "restore"),
     "compact_delivery": (
@@ -184,6 +185,7 @@ GATE_ERROR_CODES = {
     "set_handoff_gate_headless_agent_run": "headless_agent_run",
     "set_handoff_gate_terminal_target_unavailable": "terminal_target_unavailable",
     "set_handoff_gate_terminal_target_not_live": "terminal_target_not_live",
+    "set_handoff_gate_expired_reactivation_refused": "compact_identity_conflict",
     "set_handoff_gate_interrupt_observation_unavailable": "interrupt_observation_unavailable",
     "set_handoff_gate_staging_refused_during_shutdown": "staging_failed",
 }

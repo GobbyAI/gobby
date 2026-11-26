@@ -7,7 +7,7 @@ the production answer:
 - ``parsed``: the parser's records in source order.
 - ``normalized``: ``normalize_transcript_records`` over those records for the CLI format.
 - ``statistics``: ``compute_message_stats`` over the records the full-file path counts
-  (every normalized record for AGY, the parsed messages otherwise), with the CLI format as
+  (every normalized record for AGY, the normalized messages otherwise), with the CLI format as
   the source.
 - ``token_event``: ``TranscriptProcessingMixin._persist_session_token_usage`` over the
   normalized messages, on a host whose token-event store and session manager are call-log

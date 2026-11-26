@@ -1,8 +1,9 @@
 """Shared helpers for the sessions lifecycle recorder and its replay modules.
 
 - ``CaseContext``: the case home and frozen clock a replay runs under.
-- ``seeded_world``: an isolated test-hub schema with the case's rows seeded, and the
-  status transitions the session manager announces while the case runs.
+- ``seeded_world``: an isolated test-hub schema with the case's rows seeded, the case's
+  synthetic process table, and the status transitions the session manager announces while
+  the case runs.
 - ``lifecycle_manager``: a ``SessionLifecycleManager`` whose runtime bundle holds a
   ``DaemonConfig`` built from the case's ``config`` (session lifecycle fields).
 - ``Marker`` and ``describe``: collaborator arguments in JSON form for the call log, with a
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from gobby.config.app import DaemonConfig
 from gobby.config.sessions import SessionLifecycleConfig
@@ -27,7 +28,7 @@ from gobby.sessions.lifecycle import SessionLifecycleManager
 from gobby.sessions.status_events import SessionStatusTransition
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions import SessionManager
-from tests.contracts.sessions_lifecycle_seed import World, seed_world
+from tests.contracts.sessions_lifecycle_seed import World, seed_world, synthetic_process_table
 from tests.contracts.vector_clock import FrozenClock
 from tests.contracts.vector_support import isolated_hub_database
 
@@ -56,8 +57,11 @@ class SeededWorld:
 
 @contextlib.contextmanager
 def seeded_world(case: Mapping[str, Any], context: CaseContext) -> Iterator[SeededWorld]:
-    """Seed the case's rows on an isolated schema; record announced status transitions."""
-    with isolated_hub_database(SCHEMA_LABEL) as db:
+    """Seed the case's rows on an isolated schema; record announced status transitions.
+
+    The recorded-process probe answers only from the case's synthetic ``processes``.
+    """
+    with isolated_hub_database(SCHEMA_LABEL) as db, synthetic_process_table(case):
         world = seed_world(db, context.home, case)
         seeded = SeededWorld(world=world, manager=SessionManager(db))
 
@@ -82,7 +86,7 @@ def lifecycle_manager(db: HubDatabase | object, config: DaemonConfig) -> Session
     def capture_bundle() -> Any:
         return bundle
 
-    return SessionLifecycleManager(db, capture_bundle)  # type: ignore[arg-type]
+    return SessionLifecycleManager(cast("HubDatabase", db), capture_bundle)
 
 
 @dataclass(frozen=True)

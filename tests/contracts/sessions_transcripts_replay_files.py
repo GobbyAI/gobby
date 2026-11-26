@@ -411,10 +411,29 @@ def _archive_restore(case: Mapping[str, Any], home: Path) -> dict[str, Any]:
     return {"answers": answers, "home_files": tree(home)}
 
 
+def _contained_dir_override(home: Path, override: Any) -> str | None:
+    """A raw ``get_archive_dir`` override that stays under the case home.
+
+    ``None`` and the empty string select the default directory. Any other override must be
+    ``~/<relative path>``, which the production call expands against the case ``HOME``, and
+    its relative part passes the same containment check as every other case path. The raw
+    string is returned so the call still expands it.
+    """
+    if override is None:
+        return None
+    text = str(override)
+    if text == "":
+        return text
+    if not text.startswith("~/"):
+        raise ValueError(f"archive_dir override {text!r} is not under the case home (~/...)")
+    home_path(home, text[2:])
+    return text
+
+
 def _archive_dir(case: Mapping[str, Any], home: Path) -> dict[str, Any]:
     answers: list[dict[str, Any]] = []
     for override in case["overrides"]:
-        resolved = get_archive_dir(override)
+        resolved = get_archive_dir(_contained_dir_override(home, override))
         answers.append({"override": override, "dir": resolved, "is_dir": resolved.is_dir()})
     return {"answers": answers, "home_files": tree(home)}
 

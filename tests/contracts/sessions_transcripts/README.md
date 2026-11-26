@@ -71,7 +71,10 @@ Kinds the recorder replays:
   inserts), the host has no hub database and no application context, so context windows
   resolve from the bundled provider catalog and the default model aliases, and the snapshot
   clock is the vector clock. `expect` holds the broadcast payloads and the collaborator calls;
-  the store's retention cutoff, a wall-clock value, is written as `<retention_cutoff>`.
+  the store's retention cutoff, a wall-clock value, is written as `<retention_cutoff>`. Each
+  provider fixture has one case; Claude, Codex and Grok also have a synthetic usage-bearing
+  case (`token_event_<cli>_usage`) that records a token event, its batch write and the usage
+  and context snapshots. The AGY parser reports no usage, so its fixture case is its only one.
 - `observation`: `render_transcript` over the parsed messages with an `ObservationTracker`
   whose store is a call-log double; `expect` holds the store writes and the rendered groups'
   ids and roles.
@@ -84,7 +87,9 @@ Kinds the recorder replays:
 - `archive` (by `operation`): `backup` (`backup_transcript`, its archive's decompressed bytes
   and block sidecar), `restore` (`restore_transcript` over present, missing, corrupt and
   truncated archives) and `archive_dir` (`get_archive_dir` per override); each lists the files
-  left under the home.
+  left under the home. An `archive_dir` override is `null`, empty or `~/<relative path>`, and a
+  backup or restore entry's `archive_dir` is a path relative to the home; either one that
+  would leave the case home is refused before the production call runs.
 - `index` (by `operation`): `build` (`build_index_from_file`), `sidecar`
   (`rebuild_and_persist_index`, its cache files, sidecar and checkpoint, and a reload),
   `resume` (`extend_index_from_file` after an append, against a rebuild), `gzip_seek` (a blocked
@@ -96,8 +101,11 @@ Kinds the recorder replays:
   `TranscriptReader.get_rendered_messages` per query (the limit clamp, offsets, an unknown and
   a remote-owned session); `gzip` windows a blocked gzip archive directly and through the
   reader's archive fallback; `budget` (the above-rendered-size-limit edge case) windows a
-  transcript larger than the case's `max_span`, recording the degraded window and the shrinking
-  head and tail pages. Groups are recorded by their wire form, `to_dict()`.
+  transcript larger than the case's required `max_span`, recording the degraded window and the
+  shrinking head and tail pages; a `windows` query may carry its own `max_span`, which replaces
+  the case's for that query only (the size-limit case widens one query past the text size).
+  `tail` and `head` page at the production window span. Groups are recorded by their wire
+  form, `to_dict()`.
 - `search`: `search_rendered_messages` per query over the full render.
 - `status`: `TranscriptReader.get_transcript_status` per queried session id.
 - `cursor` (by `operation`): `tail`, `fresh_records`, `queued_prompt`, `interrupt_observer`
@@ -108,7 +116,9 @@ Kinds the recorder replays:
   `codex_fresh_compacted` and `droid_fresh_compacted` (cursor scenarios), `reconcile`
   (processor steps calling `reconcile_codex_transcript`) and `watch` (the out-of-band Codex
   compact watch on a clock that moves only when it sleeps, with the handoff continuation and
-  release recorded as calls).
+  release recorded as calls). A scenario with `entry: public` calls the public entry: its
+  refusals return `false`, and when it schedules the watch it returns `true` and the replay
+  waits for the scheduled watch before recording its polls and calls.
 - `processor` (by `operation`): `steps` against one `SessionMessageProcessor` on call-log
   doubles (websocket server, session manager, communications manager, observation store, the
   turn lifecycle reducer and the transcript-order hold) with no hub database: register,
