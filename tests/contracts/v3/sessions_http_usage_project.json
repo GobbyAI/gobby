@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_usage_project",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b078effed9fa85ce03fc116cf710ddb8d68e8d71"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/usage",
+    "query": {
+      "days": "1",
+      "project_id": "fe1baf3a-53c6-5f89-a76a-595e2f5ab54d"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total_input_tokens": 0,
+      "total_output_tokens": 0,
+      "total_cache_creation_tokens": 0,
+      "total_cache_read_tokens": 0,
+      "session_count": 0,
+      "usage_by_model": {},
+      "usage_by_source": {},
+      "period_days": 1
+    }
+  },
+  "mask": []
+}

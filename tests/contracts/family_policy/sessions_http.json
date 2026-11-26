@@ -1,6 +1,22 @@
 {
   "family": "sessions_http",
-  "cannot_record": [],
+  "cannot_record": [
+    {
+      "item": "sessions.http-list.resumability-storage-errors",
+      "reason": "The resumability lookups of GET /api/sessions fail only on a storage exception; a daemon case has no injection point that raises one, so the debug-logged fallback is not reachable over HTTP",
+      "owner": "SES-1 native tests (sessions plan leaf 8.5)"
+    },
+    {
+      "item": "sessions.http-get.stats-storage-errors",
+      "reason": "The activity-stat queries of GET /api/sessions/{session_id} fail only on a storage exception; a daemon case has no injection point that raises one, so the zero-count fallback is not reachable over HTTP",
+      "owner": "SES-1 native tests (sessions plan leaf 1.3)"
+    },
+    {
+      "item": "sessions.ws-stop-request.ref-resolution",
+      "reason": "The stop_request message is a WebSocket frame and the pilot lint refuses the ws kind in a pilot family, so no sessions_http case can send it",
+      "owner": "SES-1 native tests (sessions plan leaf 8.7)"
+    }
+  ],
   "admits": [],
   "routes": {
     "http": [

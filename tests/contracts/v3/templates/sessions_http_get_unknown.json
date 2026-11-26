@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_get_unknown",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/7fc9ce15-ab33-575a-a3ac-b0dc4f126082",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

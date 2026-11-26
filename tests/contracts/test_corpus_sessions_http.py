@@ -38,7 +38,10 @@ STOP_ROUTE = "/api/sessions/{session_id}/stop"
 STOP_TABLE = "session_stop_signals"
 RUN_TABLE = "agent_runs"
 TERMINAL_TABLE = "terminals"
+# Every table whose name starts with this prefix belongs to terminal composition.
+TERMINAL_TABLE_PREFIX = "terminal"
 REACH_TABLES = (RUN_TABLE, TERMINAL_TABLE)
+_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _VARIABLE = re.compile(r"\{[^{}/]+\}")
 
 # Each sessions debt entry (its waiver id, hyphenated) on the row its case is sent to; the
@@ -132,9 +135,13 @@ def _exempt_names() -> set[str]:
 
 
 def _key_shape(name: str) -> str | None:
-    """The row shape of an ``HTTP <METHOD> <route>`` ledger key, else None."""
+    """The row shape of an ``HTTP <METHOD> <route>`` ledger key or a ``<METHOD> <route>`` item.
+
+    A cannot-record row names its route as ``<METHOD> <route>``, the form the pilot policy
+    reads as a never-sent row; a recorded case's ledger key carries the ``HTTP`` prefix.
+    """
     method, _, route = name.removeprefix("HTTP ").partition(" ")
-    return _shape(method, route) if name.startswith("HTTP ") and route else None
+    return _shape(method, route) if method in _HTTP_METHODS and route.startswith("/") else None
 
 
 def _row_exempt(method: str, route: str, exempt: set[str]) -> bool:
@@ -361,7 +368,9 @@ def test_write_cells_reach_no_run_or_terminal() -> None:
             for part in ("added", "removed", "changed")
             for table, _row in pilot_family.recorded_rows(case, part)
         }
-        reached = sorted(t for t in touched if t in REACH_TABLES)
+        reached = sorted(
+            t for t in touched if t == RUN_TABLE or t.startswith(TERMINAL_TABLE_PREFIX)
+        )
         if reached:
             wrong.append(f"{case['name']}: records rows in {reached}")
     assert not wrong, f"sessions write cells that reach a run or a terminal: {wrong}"

@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_delete_prefix_ref",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "debt:sessions.http-stop-delete.ref-resolution"
+  ],
+  "ledger_key": "HTTP DELETE /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/sessions/705f8cd9/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_delete_prefix_ref.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_stop_signals",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "source",
+        "reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ]
+    }
+  ],
+  "mask": []
+}

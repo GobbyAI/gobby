@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_summary_remote_owner",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b078effed9fa85ce03fc116cf710ddb8d68e8d71",
+    "debt:sessions.http-generate-summary.remote-owner-served"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/generate-summary",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/764e9db2-7419-5960-8927-4d154ccf8b5d/generate-summary",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_summary_remote_owner.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Session 764e9db2-7419-5960-8927-4d154ccf8b5d belongs to remote machine 21000000-0000-4000-8000-0000000000a7; local machine is 21000000-0000-4000-8000-000000000002"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status",
+        "summary_markdown"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

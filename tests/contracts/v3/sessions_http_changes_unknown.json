@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_changes_unknown",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b078effed9fa85ce03fc116cf710ddb8d68e8d71"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/ee2f28cc-f7c5-5c31-aba9-46b923ea83d4/changes",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Session working directory not found"
+    }
+  },
+  "mask": []
+}

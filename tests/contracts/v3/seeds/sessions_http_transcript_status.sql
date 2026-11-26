@@ -1,0 +1,3 @@
+-- A local session with a live transcript in its checkout.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity, transcript_path)
+SELECT 'a08086af-e484-54b3-8673-5306b7e5783b', 'sessions_http_transcript_status/subject', '21000000-0000-4000-8000-000000000002', 'claude', 'b236e276-9bac-5e1d-9e1b-72c06e7c360e', 'expired', 1, TRUE, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', (SELECT root_path || '/synthetic/transcript.jsonl' FROM project_checkouts WHERE project_id = 'b236e276-9bac-5e1d-9e1b-72c06e7c360e' AND machine_id = '21000000-0000-4000-8000-000000000002');

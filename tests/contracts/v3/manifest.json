@@ -712,7 +712,39 @@
     "closure_invalid_session_blocked.json",
     "closure_task_close_scope_forbidden_blocked.json",
     "closure_task_protected_blocked.json",
-    "closure_close_state_changed_blocked.json"
+    "closure_close_state_changed_blocked.json",
+    "sessions_http_list_project.json",
+    "sessions_http_list_limit_invalid.json",
+    "sessions_http_list_resumability_exact_page.json",
+    "sessions_http_usage_project.json",
+    "sessions_http_usage_days_invalid.json",
+    "sessions_http_get.json",
+    "sessions_http_get_unknown.json",
+    "sessions_http_get_time_bounds.json",
+    "sessions_http_token_events.json",
+    "sessions_http_token_events_unknown.json",
+    "sessions_http_changes.json",
+    "sessions_http_changes_unknown.json",
+    "sessions_http_changes_diff.json",
+    "sessions_http_changes_diff_outside_path.json",
+    "sessions_http_messages_local.json",
+    "sessions_http_messages_remote_owner.json",
+    "sessions_http_transcript_status.json",
+    "sessions_http_transcript_status_no_credential.json",
+    "sessions_http_transcript.json",
+    "sessions_http_transcript_missing.json",
+    "sessions_http_stop_get_absent.json",
+    "sessions_http_stop_get_pending.json",
+    "sessions_http_stop_get_prefix_ref.json",
+    "sessions_http_stop_post_prefix_ref.json",
+    "sessions_http_stop_delete_prefix_ref.json",
+    "sessions_http_bulk_move_row_errors.json",
+    "sessions_http_update_status_invalid_transition.json",
+    "sessions_http_summary_remote_owner.json",
+    "sessions_http_find_current.json",
+    "sessions_http_find_current_missing_fields.json",
+    "sessions_http_find_by_terminal_context.json",
+    "sessions_http_find_by_terminal_context_invalid_pid.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -725,9 +757,10 @@
     "tasks_mcp": {"parity": "proxy", "origin": "python"},
     "hooks": {"parity": "proxy", "origin": "python"},
     "closure": {"parity": "proxy", "origin": "python"},
-    "closure_nodefault": {"parity": "proxy", "origin": "python"}
+    "closure_nodefault": {"parity": "proxy", "origin": "python"},
+    "sessions_http": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "sessions_http"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -921,6 +954,16 @@
         "rules": [
           {"name": "synthetic-closure-children", "definition": {"event": "task_close", "when": "'synthetic-children' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])", "effects": [{"type": "block", "reason": "synthetic-closure-children"}]}}
         ]
+      }
+    },
+    "sessions_http": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-sessions-*"], "exclude": []}}}}
+        ]
+      },
+      "git_histories": {
+        "base": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]}
       }
     }
   },

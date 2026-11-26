@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_changes",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/dfc41d4f-504f-5ba6-bc14-74ad7ddc7e90/changes",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_changes.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_get_pending",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b078effed9fa85ce03fc116cf710ddb8d68e8d71"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/eafce656-5c9a-545c-935d-0d5c25380653/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_get_pending.sql"
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Internal server error"
+    }
+  },
+  "mask": []
+}

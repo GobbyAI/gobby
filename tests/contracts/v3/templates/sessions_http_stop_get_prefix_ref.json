@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_get_prefix_ref",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "debt:sessions.http-stop-get.ref-resolution"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/28daeadf/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_get_prefix_ref.sql"
+    }
+  ],
+  "mask": []
+}
