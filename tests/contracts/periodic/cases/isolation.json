@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "about": "Corpus cases for the isolation module's periodic group (R4-27). The group is recorded by running its original Python loop for two iterations on one retained instance, and replayed through the worker's periodic ops on the same seed. The loop sleeps before its first pass. Seeds use fixed timestamps: expired cleanup windows in 2020, so no value depends on when a case runs. A seed statement takes the named parameters project_id, machine_id, session_id, present_path (a directory that exists) and absent_path (a directory that does not). The seeded project is the checkout-free personal project, so every Git-verified deletion is refused with a logged error inside its own per-candidate try, and only records whose directory is gone are removed by the later missing-record step. tables lists every table the seed writes, cleared in that order before each seeding. failure names the callee the failure case makes raise, as a dotted import path.",
+  "aged": "2020-01-01T00:00:00+00:00",
+  "groups": {
+    "expired-isolation-cleanup": {
+      "leading_sleeps": 1,
+      "tables": ["clones", "worktrees"],
+      "seed": [
+        "INSERT INTO clones (id, project_id, machine_id, branch_name, clone_path, status, cleanup_after) VALUES ('2a000000-0000-4000-8000-000000000001', %(project_id)s, %(machine_id)s, 'periodic-case/absent-clone', concat(%(absent_path)s::text, '/absent-clone'), 'active', NULL), ('2a000000-0000-4000-8000-000000000002', %(project_id)s, %(machine_id)s, 'periodic-case/present-clone', %(present_path)s, 'active', NULL), ('2a000000-0000-4000-8000-000000000003', %(project_id)s, %(machine_id)s, 'periodic-case/expired-clone', concat(%(absent_path)s::text, '/expired-clone'), 'merged', '2020-01-01T00:00:00+00:00')",
+        "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path, status, cleanup_after) VALUES ('2b000000-0000-4000-8000-000000000001', %(project_id)s, %(machine_id)s, 'periodic-case/expired-worktree', concat(%(absent_path)s::text, '/expired-worktree'), 'merged', '2020-01-01T00:00:00+00:00'), ('2b000000-0000-4000-8000-000000000002', %(project_id)s, %(machine_id)s, 'periodic-case/present-worktree', %(present_path)s, 'active', NULL)"
+      ],
+      "watches": [
+        {"table": "clones", "key": ["id"], "columns": ["id", "branch_name", "status", "cleanup_after"], "order": "set"},
+        {"table": "worktrees", "key": ["id"], "columns": ["id", "branch_name", "status", "cleanup_after"], "order": "set"}
+      ],
+      "expired_clone": "2a000000-0000-4000-8000-000000000003",
+      "failure": "gobby.storage.worktrees.LocalWorktreeManager.find_expired",
+      "next_delay_ms": 3600000,
+      "failure_next_delay_ms": 3600000
+    }
+  }
+}
