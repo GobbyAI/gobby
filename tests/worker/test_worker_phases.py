@@ -35,6 +35,9 @@ INVENTORY = ROOT / "tests/contracts/runner_lifecycle.json"
 CENSUS = ROOT / "tests/contracts/runner_census.json"
 BUNDLED_WORKFLOWS = ROOT / "src/gobby/install/shared/workflows"
 BUNDLED_KINDS = ("agents", "pipelines", "rules")
+# Bundled names that are also product vocabulary, each mapped to its product reason. The rule-16
+# scan does not match a listed word. The list lives in this data file, never in a test body.
+PRODUCT_WORDS_FILE = ROOT / "tests/worker/bundled_name_product_words.json"
 # The branch the port lands on. The rule-16 scan measures from its merge base with HEAD.
 INTEGRATION_BRANCH = "0.9.0"
 # Every .py and .rs file the port owns or adds to. The rule-16 scan reads only the lines the
@@ -522,6 +525,91 @@ def _bundled_definition_names() -> set[str]:
     return names
 
 
+def _product_words(path: Path = PRODUCT_WORDS_FILE) -> dict[str, object]:
+    """The `product_words` mapping in `path`: each exempt word and its product reason."""
+    return {}
+
+
+def _product_word_problems(words: dict[str, object], names: set[str]) -> list[str]:
+    """Why listed product words are not valid exemptions, one line per problem, sorted by word.
+
+    A word that is not a collected bundled name is stale. A reason that is not a non-empty string
+    is missing. An empty list means every entry is valid.
+    """
+    return []
+
+
+def _bundled_name_matcher(names: set[str], exempt: set[str]) -> re.Pattern[str]:
+    """A matcher for every collected name except the exempt product words.
+
+    Whole tokens, case-sensitive: a name must not touch another identifier character. Bundled
+    names are kebab-case, so a hyphen joins a token: a name inside a longer hyphenated word (a
+    URL slug such as webhooks-<name>) is another token, not a mention of the definition.
+    """
+    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9_-])(?:{alternatives})(?![A-Za-z0-9_-])")
+
+
+def _matching_names(matcher: re.Pattern[str], names: set[str]) -> set[str]:
+    """The names the matcher flags, each standing alone in a synthetic added line."""
+    return {name for name in names if matcher.search(f"x = {name!r}  # {name} y") is not None}
+
+
+def test_product_words_load_from_the_data_file(tmp_path: Path) -> None:
+    word = sorted(_bundled_definition_names())[0]
+    path = tmp_path / "product_words.json"
+    document = {"product_words": {word: "a product module names it"}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    assert _product_words(path) == {word: "a product module names it"}
+
+
+def test_the_product_word_file_lists_valid_exemptions() -> None:
+    names = _bundled_definition_names()
+    words = _product_words()
+
+    assert words, f"{PRODUCT_WORDS_FILE.name} lists no product word"
+    assert _product_word_problems(words, names) == []
+
+
+def test_a_stale_product_word_is_a_problem() -> None:
+    names = _bundled_definition_names()
+    listed = sorted(names)[0]
+    stale = "synthetic-product-word"
+    assert stale not in names
+
+    problems = _product_word_problems({listed: "a product reason", stale: "a reason"}, names)
+
+    assert problems == [f"{stale}: not a collected bundled name"]
+
+
+@pytest.mark.parametrize("reason", ["", "   ", 7, None], ids=["empty", "blank", "number", "null"])
+def test_a_product_word_without_a_reason_is_a_problem(reason: object) -> None:
+    names = _bundled_definition_names()
+    word = sorted(names)[0]
+
+    assert _product_word_problems({word: reason}, names) == [f"{word}: no reason"]
+
+
+def test_listed_product_words_do_not_match_and_every_other_name_does() -> None:
+    names = _bundled_definition_names()
+    words = set(_product_words())
+    assert words, f"{PRODUCT_WORDS_FILE.name} lists no product word"
+
+    matcher = _bundled_name_matcher(names, words)
+
+    assert _matching_names(matcher, names) == names - words
+
+
+def test_the_matcher_subtracts_exactly_the_exempt_words() -> None:
+    names = _bundled_definition_names()
+    exempt = {sorted(names)[0], sorted(names)[-1]}
+
+    matcher = _bundled_name_matcher(names, exempt)
+
+    assert _matching_names(matcher, names) == names - exempt
+
+
 def _git(*args: str, root: Path = ROOT) -> str:
     """Run git in `root` with path quoting off, so a non-ASCII path prints as itself."""
     return subprocess.run(
@@ -618,17 +706,16 @@ def test_no_bundled_definition_names_in_added_lines() -> None:
     names = _bundled_definition_names()
     assert names, "no bundled definition names were collected"
     assert "default" not in names
-    # Whole tokens, case-sensitive: a name must not touch another identifier character. Bundled
-    # names are kebab-case, so a hyphen joins a token: a name inside a longer hyphenated word
-    # (a URL slug such as webhooks-<name>) is another token, not a mention of the definition.
-    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    matcher = re.compile(rf"(?<![A-Za-z0-9_-])(?:{alternatives})(?![A-Za-z0-9_-])")
-    # Self-check: the matcher flags a collected name standing alone, and a hyphenated name in
+    words = _product_words()
+    assert _product_word_problems(words, names) == []
+    matched = names - set(words)
+    matcher = _bundled_name_matcher(names, set(words))
+    # Self-check: the matcher flags a matched name standing alone, and a hyphenated name in
     # full, and does not flag a name embedded in a longer hyphenated token.
-    sample = sorted(names)[0]
+    sample = sorted(matched)[0]
     assert matcher.search(f"x {sample} y") is not None
     assert matcher.search(f"rules/{sample}.yaml") is not None
-    hyphenated = sorted(name for name in names if "-" in name)[0]
+    hyphenated = sorted(name for name in matched if "-" in name)[0]
     found = matcher.search(f'"{hyphenated}"')
     assert found is not None and found.group(0) == hyphenated
     assert matcher.search(f"x pre-{sample}-post y") is None
