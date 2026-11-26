@@ -168,7 +168,7 @@ def _cookie_expired(context: AdminContext) -> dict[str, str]:
 
 
 def _browser_testing_live(context: AdminContext) -> dict[str, str]:
-    """A browser-testing cookie minted by a live seat through Python's own sign-in link."""
+    """A browser sign-in cookie minted by a live seat through Python's own sign-in link."""
     origin = str(context.client.base_url).rstrip("/")
     seat = context.seat(PLAIN_DEFINITION)
     minted = context.client.post(SIGN_IN_LINK_PATH, headers={**seat.headers(), "Origin": origin})
