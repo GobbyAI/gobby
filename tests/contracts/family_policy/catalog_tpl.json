@@ -3,13 +3,13 @@
   "cannot_record": [
     {
       "item": "POST /api/agents/definitions/import/{name}",
-      "reason": "A success copies a file from the bundled agents tree, so the case would name a bundled definition (ruling 39); only the refusals are recorded",
-      "owner": "TPL (#25980) native tests over a synthetic agents tree"
+      "reason": "A success copies a file from the bundled agents tree, so the case would name a bundled definition; only the refusals are recorded",
+      "owner": "TPL native tests over a synthetic agents tree"
     },
     {
       "item": "POST /api/variables/{ref}/restore-from-template",
-      "reason": "A success needs a bundled variable template in the template hash cache, so the case would name a bundled definition (ruling 39); only the refusals are recorded",
-      "owner": "TPL (#25980) native tests over a synthetic template cache"
+      "reason": "A success needs a bundled variable template in the template hash cache, so the case would name a bundled definition; only the refusals are recorded",
+      "owner": "TPL native tests over a synthetic template cache"
     }
   ],
   "admits": [],
