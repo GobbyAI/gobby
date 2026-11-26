@@ -11,7 +11,10 @@ depends on a case recorded before it.
 ``dryrun_targets`` answers the targets of ``dryrun.json`` (one synthetic definition through
 the rule validation paths, the agent and pipeline dry runs, or the variables, MCP template and
 prompt parsers) and ``generator.json`` (a synthetic tree through ``dryrun.generate``). They need
-no database. ``record_family`` takes one mapping, so a recording passes the union of both.
+no database. ``rule_generic`` runs grouped YAML text; ``rule_body`` enters ``validate_rule``
+directly with a body mapping or JSON text, which reaches the schema arms the grouped path has
+already validated. Both take an optional plain context and an ``event`` spec built into the
+engine's hook event. ``record_family`` takes one mapping, so a recording passes the union of both.
 """
 
 from __future__ import annotations
@@ -19,10 +22,13 @@ from __future__ import annotations
 import functools
 import tempfile
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from gobby.hooks.events import HookEvent, HookEventType, SessionSource
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.workflows.rule_validation import validate_rule
 from gobby.workflows.rule_validation_yaml import validate_rule_yaml
 from tests.contracts.catalog.catalog_tpl import dryrun, sync_run
 from tests.contracts.catalog.corpus import jsonable
@@ -46,9 +52,41 @@ class _Inventory:
         return {server: [{"name": name} for name in names] for server, names in tools.items()}
 
 
-def _rule_generic(text: str, context: Mapping[str, Any] | None = None) -> list[Any]:
-    reports = dryrun.scrub(jsonable(validate_rule_yaml(text, context=context)), {})
+def _rule_context(
+    context: Mapping[str, Any] | None, event: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """The case's evaluation context, with ``event`` built as the engine's hook event."""
+    if event is None:
+        return None if context is None else dict(context)
+    built = HookEvent(
+        event_type=HookEventType(event["event_type"]),
+        session_id=str(event["session_id"]),
+        source=SessionSource(event["source"]),
+        timestamp=datetime.fromisoformat(event["timestamp"]),
+        data=dict(event.get("data", {})),
+    )
+    return {**(context or {}), "event": built}
+
+
+def _rule_generic(
+    text: str,
+    context: Mapping[str, Any] | None = None,
+    event: Mapping[str, Any] | None = None,
+) -> list[Any]:
+    validated = validate_rule_yaml(text, context=_rule_context(context, event))
+    reports = dryrun.scrub(jsonable(validated), {})
     return [{key: value for key, value in report.items() if key != "source"} for report in reports]
+
+
+def _rule_body(
+    definition: Mapping[str, Any] | str,
+    context: Mapping[str, Any] | None = None,
+    event: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """``validate_rule`` entered directly with a body mapping or JSON text, as a caller does."""
+    report = validate_rule(definition, context=_rule_context(context, event))
+    dumped = {key: value for key, value in jsonable(report).items() if key != "source"}
+    return dict(dryrun.scrub({**dumped, "valid": report.valid}, {}))
 
 
 def _rule_sync(text: str, relative: str = "group/rule.yaml") -> dict[str, Any]:
@@ -80,6 +118,7 @@ def dryrun_targets() -> dict[str, Callable[..., Any]]:
     """The targets ``dryrun.json`` and ``generator.json`` name, keyed by target name."""
     return {
         "rule_generic": _rule_generic,
+        "rule_body": _rule_body,
         "rule_sync": _rule_sync,
         "agent": _agent,
         "pipeline": dryrun.pipeline_output,

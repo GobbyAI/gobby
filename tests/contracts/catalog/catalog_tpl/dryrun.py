@@ -1,11 +1,11 @@
 """Name-free dry-run generator for a template tree.
 
-``enumerate_tree`` walks an install directory's ``shared`` tree with each family's sync
-enumerator, never a test glob: rules recursively with the deprecated skip (sync_rules.py:51-59),
-agents non-recursively (agents/sync.py:118), pipelines from the workflows root and the
-pipelines directory (sync_pipelines.py:41-46), variables non-recursively (sync_variables.py:86),
-MCP templates recursively with the deprecated skip (mcp_proxy/sync_templates.py:120-126) and
-prompts recursively (prompts/sync.py:74).
+``enumerate_tree`` walks an install directory's ``shared`` tree as each family's sync does. Rules
+(sync_rules.py:51-59), pipelines (sync_pipelines.py:41-46) and MCP templates
+(mcp_proxy/sync_templates.py:120-126) call the sync's own enumerator. The agents
+(agents/sync.py:118), variables (sync_variables.py:86) and prompts (prompts/sync.py:74) syncs
+walk inline with no enumerator to call, so the generator states their globs, and the live test
+checks those against the files the real sync loops open.
 
 ``generate`` answers ``{family: {sha256 of the file bytes: canonical output}}`` for every
 enumerated file. The output never carries a file path or file name: a definition's own name

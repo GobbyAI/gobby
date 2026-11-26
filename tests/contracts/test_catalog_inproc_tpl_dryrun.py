@@ -13,19 +13,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from gobby.agents.sync import get_bundled_agents_path
+from gobby.agents.sync import get_bundled_agents_path, sync_bundled_agents
 from gobby.mcp_proxy.templates import get_bundled_templates_path
 from gobby.paths import get_install_dir
-from gobby.prompts.sync import get_bundled_prompts_path
+from gobby.prompts.sync import get_bundled_prompts_path, sync_bundled_prompts
 from gobby.workflows.sync_pipelines import get_bundled_pipelines_path, iter_bundled_pipeline_files
 from gobby.workflows.sync_rules import get_bundled_rules_path
-from gobby.workflows.sync_variables import get_bundled_variables_path
+from gobby.workflows.sync_variables import get_bundled_variables_path, sync_bundled_variables
 from tests.contracts import pilot_family, rules_corpus
 from tests.contracts.catalog import corpus
 from tests.contracts.catalog.catalog_tpl import dryrun, targets
@@ -57,6 +58,15 @@ DRYRUN_CASE_IDS = (
     "dryrun_rule_template_error",
     "dryrun_rule_regex_error",
     "dryrun_rule_disabled_entry_validated",
+    "dryrun_rule_context_variables_resolved",
+    "dryrun_rule_event_live_field_unresolved",
+    "dryrun_rule_template_local_macro",
+    # validate_rule entered directly: the schema arms the grouped YAML path validates first.
+    "dryrun_rule_body_valid_mapping",
+    "dryrun_rule_body_schema_field_error",
+    "dryrun_rule_body_json_valid",
+    "dryrun_rule_body_json_not_object",
+    "dryrun_rule_body_json_malformed",
     # Sync rule path, labelled apart from the generic path.
     "dryrun_rule_sync_valid",
     "dryrun_rule_sync_unresolved_warning_filtered",
@@ -86,6 +96,11 @@ DRYRUN_CASE_IDS = (
     "dryrun_agent_unknown_mcp_tool",
     "dryrun_agent_unknown_mcp_handler_target",
     "dryrun_agent_mcp_query_failed",
+    "dryrun_agent_step_mcp_query_failed",
+    "dryrun_agent_step_mcp_refs_resolved",
+    "dryrun_agent_mcp_handler_ref_shapes",
+    "dryrun_agent_declared_variable_ref",
+    "dryrun_agent_tool_lists_disjoint",
     # Pipeline dry run (load only, dry_run.py:139-182).
     "dryrun_pipeline_valid",
     "dryrun_pipeline_load_error",
@@ -128,25 +143,70 @@ DRYRUN = FILE_CASES.get(DRYRUN_FILE, {})
 GENERATOR = FILE_CASES.get(GENERATOR_FILE, {})
 
 
+class _ReadTraced(Exception):
+    """Raised for each traced file read, so the sync loop records the file and moves on."""
+
+
+def _files_the_sync_reads(root: Path, sync: Callable[[], Any], manager: str) -> set[Path]:
+    """The files under ``root`` that the real ``sync`` loop opens, with its registry stubbed.
+
+    The agents, variables and prompts syncs walk inline, with no enumerator to call, so the
+    sync itself runs. Every read under ``root`` is recorded and then refused; the loop logs the
+    refusal per file and continues, and a sync with errors writes nothing and sweeps nothing.
+    """
+    read: set[Path] = set()
+    original = Path.read_text
+
+    def traced(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.is_relative_to(root):
+            read.add(self)
+            raise _ReadTraced(str(self))
+        return original(self, *args, **kwargs)
+
+    with patch.object(Path, "read_text", traced), patch(manager, lambda *args, **kwargs: None):
+        answer = sync()
+    assert answer["errors"], f"the sync under {root} read nothing"
+    return read
+
+
 def _sync_enumeration() -> dict[str, set[Path]]:
-    """The bundled files each family's sync reads, mirroring the sync modules' own walks."""
+    """The bundled files each family's sync reads.
+
+    Pipelines call the sync's own enumerator. Agents, variables and prompts run the real sync
+    loop and record what it opens. Rules and MCP templates restate the recursive walk with its
+    deprecated-directory skip, so the generator's call of the sync enumerator is checked against
+    an independent statement of it.
+    """
     rules_root = get_bundled_rules_path()
     templates_root = get_bundled_templates_path()
+    no_db: Any = None
     return {
         "rules": {
             path
             for path in rules_root.rglob("*.yaml")
             if "deprecated" not in path.relative_to(rules_root).parts
         },
-        "agents": set(get_bundled_agents_path().glob("*.yaml")),
+        "agents": _files_the_sync_reads(
+            get_bundled_agents_path(),
+            lambda: sync_bundled_agents(no_db),
+            "gobby.agents.sync.AgentDefinitionManager",
+        ),
         "pipelines": set(iter_bundled_pipeline_files(get_bundled_pipelines_path())),
-        "variables": set(get_bundled_variables_path().glob("*.yaml")),
+        "variables": _files_the_sync_reads(
+            get_bundled_variables_path(),
+            lambda: sync_bundled_variables(no_db),
+            "gobby.workflows.sync_variables.SessionVariableDefaultManager",
+        ),
         "mcp_templates": {
             path
             for path in templates_root.rglob("*.yaml")
             if "deprecated" not in path.relative_to(templates_root).parts
         },
-        "prompts": set(get_bundled_prompts_path().rglob("*.md")),
+        "prompts": _files_the_sync_reads(
+            get_bundled_prompts_path(),
+            lambda: sync_bundled_prompts(no_db),
+            "gobby.storage.prompts.LocalPromptManager",
+        ),
     }
 
 
