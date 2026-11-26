@@ -1053,7 +1053,7 @@ def test_recorder_daemon_without_a_provider_edge_is_refused(
 
     monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon", fake_launch)
     monkeypatch.setattr(subprocess, "Popen", _CountedPopen)
-    run = SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
+    run = recorder_v3.RunDatabase(name="gobby_harness_1_0123456789ab", url="", base_url="")
     refusal: str | None = None
     try:
         with recorder_v3_isolation.isolated_recorder_daemon(
