@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_update",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP PUT /api/mcp/servers/{name}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/mcp/servers/mux-stdio",
+    "query": {},
+    "headers": {},
+    "body": {
+      "description": "The scripted stdio fixture.",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "name": "mux-stdio",
+      "id": "2a6f851a-b1f9-56b7-b3f9-5bc0c533ebb2",
+      "template": null
+    }
+  },
+  "mask": []
+}

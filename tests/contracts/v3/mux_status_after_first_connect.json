@@ -1,0 +1,184 @@
+{
+  "schema_version": 3,
+  "name": "mux_status_after_first_connect",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/tools/call",
+        "credential": "operator",
+        "body": {
+          "server_name": "mux-stdio",
+          "tool_name": "echo",
+          "arguments": {
+            "text": "first"
+          }
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/tools/call",
+        "credential": "operator",
+        "body": {
+          "server_name": "mux-http",
+          "tool_name": "echo",
+          "arguments": {
+            "text": "first"
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "total_servers": 24,
+      "connected_servers": 23,
+      "cached_tools": 325,
+      "server_health": {
+        "gobby-decisions": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-tasks": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-tasks-ops": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-plans": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-feedback": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-results": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-sessions": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-memory": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-review-learning": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-workflows": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-metrics": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-agents": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-worktrees": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-workspaces": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-clones": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-merge": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-hub": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-config": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-voice": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-skills": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-cron": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "mux-http": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "mux-stdio": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "mux-stdio-refusing": {
+          "state": "pending",
+          "health": "healthy",
+          "failures": 0
+        }
+      }
+    }
+  },
+  "mask": []
+}

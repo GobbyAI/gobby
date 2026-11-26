@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Rank and alias normalizer vectors, replayed by the Python normalizers and by normalize.rs.",
+  "description": "Rank, alias and seconds_text normalizer vectors, replayed by the Python normalizers and by normalize.rs.",
   "window": {
     "start": "2026-03-01T12:00:00+00:00",
     "end": "2026-03-01T12:00:05+00:00"
@@ -118,6 +118,30 @@
       "document": {"response": {"body": {"ref": "0e9d8c7b-6a59-4f3e-8d2c-1b0a9f8e7d6c"}}},
       "expect": "fail",
       "error": "alias refuses a UUID"
+    },
+    {
+      "id": "V10",
+      "kind": "document",
+      "normalizers": {"/response/body/error": "seconds_text"},
+      "document": {"response": {"body": {"error": "Open for 'v1.5s'. Retry in 29.9s, then 0.25s; build 3.2s1"}}},
+      "expect": "pass",
+      "normalized": {"response": {"body": {"error": "Open for 'v1.5s'. Retry in @secs@, then @secs@; build 3.2s1"}}}
+    },
+    {
+      "id": "V11",
+      "kind": "document",
+      "normalizers": {"/response/body/error": "seconds_text"},
+      "document": {"response": {"body": {"error": "Retry in @secs@"}}},
+      "expect": "pass",
+      "normalized": {"response": {"body": {"error": "Retry in @secs@"}}}
+    },
+    {
+      "id": "V12",
+      "kind": "document",
+      "normalizers": {"/response/body/error": "seconds_text"},
+      "document": {"response": {"body": {"error": "Retry in 30s"}}},
+      "expect": "fail",
+      "error": "seconds_text finds no seconds figure"
     }
   ]
 }

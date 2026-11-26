@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "mux_ws_tool_call_unknown_server",
+  "kind": "ws",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "WS message tool_call",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"tool_call\", \"request_id\": \"mux-ws-unknown\", \"mcp\": \"mux-unknown\", \"tool\": \"echo\", \"args\": {\"text\": \"hello\"}}"
+    ],
+    "until": {
+      "request_id": "mux-ws-unknown"
+    }
+  },
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"request_id\":\"mux-ws-unknown\",\"result\":{\"error\":\"Server 'mux-unknown' not found in project scope 00000000-0000-0000-0000-000000000002\",\"error_code\":\"SERVER_NOT_FOUND\",\"server_name\":\"mux-unknown\",\"success\":false,\"tool_name\":\"echo\"},\"type\":\"tool_result\"}"
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal"
+  },
+  "mask": []
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "mux_refresh_unknown_server",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/refresh",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/refresh",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server": "mux-unknown"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "Unknown MCP server: 'mux-unknown' (searched global scope)",
+      "error_code": "unknown_server"
+    }
+  },
+  "mask": []
+}

@@ -34,7 +34,17 @@ V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.jso
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
 CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
 FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
+    {
+        "uuid_ordinal",
+        "monotonic",
+        "timestamp",
+        "bytes",
+        "none",
+        "ts_rank",
+        "seq_rank",
+        "alias",
+        "seconds_text",
+    }
 )
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
@@ -46,8 +56,9 @@ TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded"
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup keys the daemon start applies around the family startup: the engine switches
-# (recorder_v3_stores) and the fake agents it puts on the daemon's PATH (recorder_v3_agents).
-RUN_STARTUP_KEYS = frozenset({"engines", "fake_agents"})
+# (recorder_v3_stores), the fake agents it puts on the daemon's PATH (recorder_v3_agents) and
+# the fixture MCP servers it launches and registers (recorder_v3_mcp_fixtures).
+RUN_STARTUP_KEYS = frozenset({"engines", "fake_agents", "mcp_fixtures"})
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
 # The first three are applied as landed, the next five are the pilot keys the startup applier owns,
 # keep_cors_origins sets a variable in the daemon's environment, and the run startup keys are

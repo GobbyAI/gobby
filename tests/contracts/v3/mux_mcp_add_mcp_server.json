@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_add_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "MCP HTTP gobby:add_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "add_mcp_server",
+    "arguments": {
+      "name": "mux-stdio-added",
+      "transport": "stdio",
+      "command": "mux-stdio",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "@alias:1@",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "message": "Server mux-stdio-added added successfully",
+        "connected": true,
+        "name": "mux-stdio-added",
+        "id": "@uuid:1@",
+        "scope": "global",
+        "template": null,
+        "missing_secrets": [],
+        "needs_configuration": false,
+        "configure": []
+      }
+    }
+  },
+  "normalizers": {
+    "/response/result/content/0/text": "alias",
+    "/response/result/structuredContent/id": "uuid_ordinal"
+  },
+  "mask": []
+}

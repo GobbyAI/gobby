@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_import_mcp_server_no_source",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "MCP HTTP gobby:import_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "import_mcp_server",
+    "arguments": {}
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": false,\n  \"error\": \"Specify at least one: from_project, github_url, or query\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": false,
+        "error": "Specify at least one: from_project, github_url, or query"
+      }
+    }
+  },
+  "mask": []
+}

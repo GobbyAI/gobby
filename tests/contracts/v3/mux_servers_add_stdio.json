@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_add_stdio",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/servers",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "mux-stdio-added",
+      "transport": "stdio",
+      "command": "mux-stdio",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "message": "Server mux-stdio-added added successfully",
+      "connected": true,
+      "name": "mux-stdio-added",
+      "id": "@uuid:1@",
+      "scope": "global",
+      "template": null,
+      "missing_secrets": [],
+      "needs_configuration": false,
+      "configure": []
+    }
+  },
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal"
+  },
+  "mask": []
+}

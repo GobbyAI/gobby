@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "mux_stdio_add_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7",
+    "known_bad_candidate:stdio-mcp-registry-tools-refused"
+  ],
+  "ledger_key": "MCP stdio gobby:add_mcp_server",
+  "invocation": {
+    "transport": "stdio",
+    "server": "gobby",
+    "tool": "add_mcp_server",
+    "arguments": {
+      "name": "mux-stdio-added",
+      "transport": "stdio",
+      "command": "mux-stdio",
+      "scope": "global"
+    }
+  },
+  "seed": [
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": false,\n  \"error\": \"HTTP 401: {\\\"error\\\":\\\"Request rejected\\\",\\\"code\\\":\\\"route_not_permitted\\\"}\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": false,
+        "error": "HTTP 401: {\"error\":\"Request rejected\",\"code\":\"route_not_permitted\"}"
+      }
+    }
+  },
+  "mask": []
+}

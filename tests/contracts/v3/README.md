@@ -137,3 +137,28 @@ with the interpreter's hash seed, so that message is aliased too.
 
 `POST /api/sessions/web-chat` is the sessions family's row (REC-SESSIONS-AGENTS, `sessions_http`).
 No case here records it: a `chat_message` registers its own web chat session.
+
+## External MCP pool family
+
+The `mux` family records the external MCP pool over two scripted fixture servers
+(`tests/contracts/fixtures/mcp/`): `mux-stdio` over stdio and `mux-http` over streamable HTTP,
+plus `mux-stdio-refusing`, a stdio server scripted to exit before its handshake. Its startup
+entry's `mcp_fixtures` key (`tests/contracts/recorder_v3_mcp_fixtures.py`) writes a launcher for
+each stdio fixture into the run's `path-bin`, so a server row names the bare command; starts each
+http fixture on a free loopback port under the run root; and registers every fixture as a global
+server row whose id is fixed by its name. A case names an http fixture's URL with the send-time
+token `@mcp_fixture_url:<name>@`, so no case holds a port, and the one listing that echoes the URL
+masks it. The daemon start stops each http fixture in its teardown, after checking that the pid
+still runs that fixture with its ready file, and before the run-process check.
+
+Every case runs on a daemon of its own, so the lazy first connect and the circuit breaker start
+from a fresh pool. `mux_status_pending` shows the fixtures unconnected and
+`mux_status_after_first_connect` connected after one call each. The refusing server's first call
+answers the connect failure; after a refresh has spent its connect attempts, the next call answers
+the open breaker, whose remaining time is normalized inside the message by `seconds_text`.
+
+The stdio `add_mcp_server`, `remove_mcp_server` and `import_mcp_server` tools record Python's
+refusals only, for a session-bound CLI (`route_not_permitted`) and an unbound one
+(`session_credential_unbound`), each tagged `known_bad_candidate`: the port admits them for an
+agent with a session. The network-bound github_url and query imports are `cannot_record` rows in
+`tests/contracts/family_policy/mux.json`.

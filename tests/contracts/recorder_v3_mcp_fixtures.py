@@ -1,0 +1,309 @@
+"""Scripted fixture MCP servers for a recording family's daemon: launched, registered, stopped.
+
+A family whose cases drive the external MCP pool (the mux family) declares an ``mcp_fixtures``
+startup key in the manifest: a list of ``{"name", "transport", "script"}`` entries, where
+``transport`` is ``stdio`` or ``http`` and ``script`` names a file in
+``tests/contracts/fixtures/mcp/scripts/`` that serves a server of that ``name``.
+
+``install_mcp_fixtures`` runs before the daemon starts. A stdio fixture gets a launcher of its
+name in the run's ``path-bin``, the directory the isolated daemon's PATH starts with, so a
+server row names the bare command and no committed case holds a host path. An http fixture is
+started on a free loopback port, with its working directory under the run root, and its URL is
+kept in the run's fixture directory. Every fixture is then registered as a global MCP server
+row, so the daemon loads it at start and connects it on first use, as the pool does any lazy
+server.
+
+A case names an http fixture's URL with the send-time token ``@mcp_fixture_url:<name>@``;
+``expand`` replaces it just before the request leaves, so the case bytes hold no port.
+``stop_mcp_fixtures`` stops every http fixture the run started; the daemon start calls it in
+its teardown, before it checks that no process of the run is left.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from tests.contracts.pilot_family import CONTRACTS_DIR
+from tests.contracts.recorder_v3_isolation import PATH_BIN_NAME
+
+MCP_FIXTURES_KEY = "mcp_fixtures"
+FIXTURE_DIR = CONTRACTS_DIR / "fixtures" / "mcp"
+STDIO_SERVER = FIXTURE_DIR / "stdio_server.py"
+HTTP_SERVER = FIXTURE_DIR / "http_server.py"
+SCRIPTS_DIR = FIXTURE_DIR / "scripts"
+ENTRY_KEYS = frozenset({"name", "transport", "script"})
+TRANSPORTS = ("stdio", "http")
+# The run directory that holds the http fixtures' ready files, pids, logs and URLs.
+RUN_FIXTURE_DIR = "mcp-fixtures"
+URLS_FILE = "urls.json"
+READY_CAP_SECONDS = 30.0
+READY_POLL_SECONDS = 0.05
+STOP_CAP_SECONDS = 10.0
+TOKEN = re.compile(r"@mcp_fixture_url:([a-z][a-z0-9-]*)@")
+FIXTURE_ID_NAMESPACE = uuid.UUID("6d75785f-6669-7874-7572-655f69643031")
+
+
+class McpFixturesError(ValueError):
+    """An mcp_fixtures block is malformed, or a fixture did not start."""
+
+
+def _entries(block: Any) -> list[dict[str, str]]:
+    if not isinstance(block, list) or not block:
+        raise McpFixturesError(f"{MCP_FIXTURES_KEY} must list fixture servers")
+    entries: list[dict[str, str]] = []
+    names: set[str] = set()
+    for entry in block:
+        if not isinstance(entry, Mapping) or set(entry) != ENTRY_KEYS:
+            raise McpFixturesError(f"a fixture entry takes exactly {sorted(ENTRY_KEYS)}: {entry}")
+        name, transport, script = (str(entry[key]) for key in ("name", "transport", "script"))
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name in names:
+            raise McpFixturesError(f"the fixture name {name!r} is malformed or repeated")
+        if transport not in TRANSPORTS:
+            raise McpFixturesError(f"the fixture {name} transport {transport!r} is not stdio/http")
+        path = PurePosixPath(script)
+        if len(path.parts) != 1 or path.suffix != ".json" or not (SCRIPTS_DIR / script).is_file():
+            raise McpFixturesError(f"the fixture {name} script {script!r} is not a scripts file")
+        served = json.loads((SCRIPTS_DIR / script).read_text(encoding="utf-8"))
+        if (served.get("server") or {}).get("name") != name:
+            raise McpFixturesError(f"the script {script} does not serve a server named {name}")
+        names.add(name)
+        entries.append({"name": name, "transport": transport, "script": script})
+    return entries
+
+
+def _launcher_source(script: Path) -> str:
+    """A launcher that runs the stdio fixture server on ``script`` with this interpreter."""
+    argv = [sys.executable, "-I", str(STDIO_SERVER), str(script)]
+    return (
+        f"#!{sys.executable}\n"
+        '"""Fixture MCP server launcher: the scripted stdio server under this command name."""\n'
+        "import os\n"
+        "import sys\n\n"
+        f"os.execv({sys.executable!r}, [*{argv!r}, *sys.argv[1:]])\n"
+    )
+
+
+def _install_launcher(path_bin: Path, name: str, script: Path) -> None:
+    launcher = path_bin / name
+    launcher.write_text(_launcher_source(script), encoding="utf-8")
+    launcher.chmod(0o755)
+    if os.name == "nt":
+        # Windows resolves a bare name through PATHEXT, so the name needs a .cmd beside it.
+        command = path_bin / f"{name}.cmd"
+        command.write_text(f'@"{sys.executable}" "{launcher}" %*\r\n', encoding="utf-8")
+
+
+def _start_http(run_dir: Path, name: str, script: Path) -> str:
+    ready = run_dir / f"{name}.ready"
+    log = run_dir / f"{name}.log"
+    command = [sys.executable, "-I", str(HTTP_SERVER), "--script", str(script)]
+    command += ["--port", "0", "--ready-file", str(ready)]
+    with log.open("w", encoding="utf-8") as output:
+        process = subprocess.Popen(
+            command, cwd=run_dir, stdin=subprocess.DEVNULL, stdout=output, stderr=output
+        )
+    (run_dir / f"{name}.pid").write_text(str(process.pid), encoding="utf-8")
+    deadline = time.monotonic() + READY_CAP_SECONDS
+    while time.monotonic() < deadline and process.poll() is None:
+        if ready.is_file():
+            return ready.read_text(encoding="utf-8").strip()
+        time.sleep(READY_POLL_SECONDS)
+    raise McpFixturesError(
+        f"the http fixture {name} wrote no URL within {READY_CAP_SECONDS}s "
+        f"(exit {process.poll()}): {log.read_text(encoding='utf-8', errors='replace')[-2000:]}"
+    )
+
+
+def _register(database: PostgresHubDatabase, entry: Mapping[str, str], url: str | None) -> None:
+    from gobby.storage.mcp import LocalMCPManager
+    from gobby.storage.projects import GLOBAL_PROJECT_ID
+
+    stdio = entry["transport"] == "stdio"
+    row = LocalMCPManager(database).insert_server(
+        name=entry["name"],
+        transport=entry["transport"],
+        project_id=GLOBAL_PROJECT_ID,
+        url=None if stdio else url,
+        command=entry["name"] if stdio else None,
+        args=[] if stdio else None,
+        enabled=True,
+    )
+    if row is None:
+        raise McpFixturesError(f"the fixture server {entry['name']} is already registered")
+    # The row id is fixed by the fixture's name, so a case that names it records it as it is.
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE mcp_servers SET id = %s WHERE id = %s",
+            (fixture_server_id(entry["name"]), row.id),
+        )
+
+
+def fixture_server_id(name: str) -> str:
+    """The fixed id of the fixture server row named ``name``."""
+    return str(uuid.uuid5(FIXTURE_ID_NAMESPACE, name))
+
+
+def install_mcp_fixtures(
+    block: Any, *, database: PostgresHubDatabase, project_root: Path
+) -> dict[str, str]:
+    """Install, start and register every fixture ``block`` lists; the http URLs by name.
+
+    Every entry is checked before the first write or start.
+    """
+    entries = _entries(block)
+    path_bin = project_root / PATH_BIN_NAME
+    path_bin.mkdir(parents=True, exist_ok=True)
+    run_dir = project_root / RUN_FIXTURE_DIR
+    run_dir.mkdir(parents=True, exist_ok=True)
+    urls: dict[str, str] = {}
+    for entry in entries:
+        script = SCRIPTS_DIR / entry["script"]
+        if entry["transport"] == "stdio":
+            _install_launcher(path_bin, entry["name"], script)
+        else:
+            urls[entry["name"]] = _start_http(run_dir, entry["name"], script)
+            (run_dir / URLS_FILE).write_text(json.dumps(urls, sort_keys=True), encoding="utf-8")
+    for entry in entries:
+        _register(database, entry, urls.get(entry["name"]))
+    return urls
+
+
+def fixture_urls(run_root: Path) -> dict[str, str]:
+    """The URLs of the http fixtures the run started, by name; empty when it started none."""
+    path = run_root / RUN_FIXTURE_DIR / URLS_FILE
+    if not path.is_file():
+        return {}
+    urls: dict[str, str] = json.loads(path.read_text(encoding="utf-8"))
+    return urls
+
+
+def _map_texts(value: Any, change: Any) -> Any:
+    if isinstance(value, str):
+        return change(value)
+    if isinstance(value, Mapping):
+        return {key: _map_texts(item, change) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_map_texts(item, change) for item in value]
+    return value
+
+
+def expand(case: Any, *, run_root: Path) -> Any:
+    """A copy of ``case`` with every fixture URL token replaced by the run's URL.
+
+    A case with no token is returned as it is; a token naming a fixture the run did not start
+    is refused, so a case never sends the token itself.
+    """
+    if not TOKEN.search(json.dumps(case)):
+        return case
+    urls = fixture_urls(run_root)
+
+    def replace(hit: re.Match[str]) -> str:
+        url = urls.get(hit[1])
+        if url is None:
+            raise McpFixturesError(f"the run started no http fixture named {hit[1]}")
+        return url
+
+    return _map_texts(case, lambda text: TOKEN.sub(replace, text))
+
+
+def stop_mcp_fixtures(run_root: Path) -> None:
+    """Stop every http fixture the run started: a terminate, then a kill after the cap."""
+    run_dir = run_root / RUN_FIXTURE_DIR
+    if not run_dir.is_dir():
+        return
+    for pid_file in sorted(run_dir.glob("*.pid")):
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        if not _is_fixture(pid, run_dir / f"{pid_file.stem}.ready"):
+            # The fixture is gone and its pid may name another process now: nothing to stop.
+            pid_file.unlink()
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pid_file.unlink()
+            continue
+        deadline = time.monotonic() + STOP_CAP_SECONDS
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(READY_POLL_SECONDS)
+        if _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+        pid_file.unlink()
+
+
+def _is_fixture(pid: int, ready: Path) -> bool:
+    """Whether ``pid`` is still the http fixture this run started with the ``ready`` file."""
+    import psutil
+
+    try:
+        argv = psutil.Process(pid).cmdline()
+    except psutil.ZombieProcess:
+        _alive(pid)  # an exited child of this process: reaped here
+        return False
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
+    return str(HTTP_SERVER) in argv and str(ready) in argv
+
+
+def _alive(pid: int) -> bool:
+    try:
+        finished, _status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    return finished == 0
+
+
+def caller_project(context: Any) -> dict[str, str]:
+    """The caller project header for the project a case seeded, under its recipe context."""
+    from tests.contracts.recorder_v3_credentials import CALLER_PROJECT_HEADER
+
+    return {CALLER_PROJECT_HEADER: str(context.project_id)}
+
+
+@contextmanager
+def bound_cli_session(home: Path, headers: Mapping[str, str] | None) -> Iterator[str | None]:
+    """Bind a session credential to this process, as a CLI's SessionStart hook binds it.
+
+    The stdio wrapper runs as this process's child, so it reads the owner-only record keyed by
+    this pid under ``home``. ``headers`` are a session recipe's bearer, session and caller
+    project headers; with none nothing is bound. Yields the bound session's project, or None.
+    The record is removed when the send ends.
+    """
+    if headers is None:
+        yield None
+        return
+    from gobby.utils.session_credential_record import cli_pid_key, record_path
+    from tests.contracts.recorder_v3_credentials import (
+        AUTHORIZATION,
+        CALLER_PROJECT_HEADER,
+        SESSION_HEADER,
+    )
+
+    record = {
+        "token": headers[AUTHORIZATION].removeprefix("Bearer ").strip(),
+        "session_id": headers[SESSION_HEADER],
+        "project_id": headers.get(CALLER_PROJECT_HEADER, ""),
+    }
+    path = record_path(home, cli_pid_key(os.getpid()))
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.touch(mode=0o600)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    try:
+        yield record["project_id"] or None
+    finally:
+        path.unlink(missing_ok=True)

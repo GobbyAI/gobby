@@ -244,6 +244,15 @@ fn r7_alias_vectors() {
 }
 
 #[test]
+fn r7_seconds_text_vectors() {
+    assert_eq!(
+        replay_vectors("seconds_text"),
+        3,
+        "the seconds_text vectors are not all present"
+    );
+}
+
+#[test]
 fn r8_changed_only_form() {
     let window = window_of(&vector_file());
     let entry = json!({"table": "config_store", "key": ["key"], "order": "set", "normalizers": {}});

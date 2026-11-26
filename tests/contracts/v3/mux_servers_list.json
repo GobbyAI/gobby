@@ -1,0 +1,255 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_list",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/servers",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "servers": [
+        {
+          "name": "gobby-decisions",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-tasks",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-tasks-ops",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-plans",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-feedback",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-results",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-sessions",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-memory",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-review-learning",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-workflows",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-metrics",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-agents",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-worktrees",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-workspaces",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-clones",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-merge",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-hub",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-config",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-voice",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-skills",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-cron",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "mux-http",
+          "id": "8498e26c-31f7-5e2f-ae11-fd6fafd380c5",
+          "state": "pending",
+          "transport": "http",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": null,
+          "template_values": null,
+          "missing_secrets": [],
+          "description": null,
+          "url": "@mask@",
+          "command": null,
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-stdio",
+          "id": "2a6f851a-b1f9-56b7-b3f9-5bc0c533ebb2",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": null,
+          "template_values": null,
+          "missing_secrets": [],
+          "description": null,
+          "url": null,
+          "command": "mux-stdio",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-stdio-refusing",
+          "id": "15bfe231-46dd-5a5b-8abb-d20af02ee849",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": null,
+          "template_values": null,
+          "missing_secrets": [],
+          "description": null,
+          "url": null,
+          "command": "mux-stdio-refusing",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        }
+      ],
+      "templates": [],
+      "total": 24,
+      "connected": 21
+    }
+  },
+  "mask": [
+    "/response/body/servers/21/url"
+  ]
+}

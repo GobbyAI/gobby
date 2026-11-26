@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_update_rename",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP PUT /api/mcp/servers/{name}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/mcp/servers/mux-stdio",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "mux-stdio-renamed",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "success": false,
+        "error": "MCP server names cannot be changed"
+      }
+    }
+  },
+  "mask": []
+}

@@ -387,10 +387,11 @@ BAD_PILOT_SHAPES: dict[str, Any] = {
 
 def test_loader_and_applier_agree_on_the_startup_key_set() -> None:
     from tests.contracts.recorder_v3_agents import FAKE_AGENTS_KEY
+    from tests.contracts.recorder_v3_mcp_fixtures import MCP_FIXTURES_KEY
     from tests.contracts.recorder_v3_stores import ENGINES_KEY
 
     landed = {"config", "channels", "secrets"}
-    run = {ENGINES_KEY, FAKE_AGENTS_KEY}
+    run = {ENGINES_KEY, FAKE_AGENTS_KEY, MCP_FIXTURES_KEY}
     expected = (
         landed
         | recorder_v3_startup.PILOT_STARTUP_KEYS
@@ -520,6 +521,11 @@ def test_seq_rank_vectors(vector: dict[str, Any]) -> None:
 @pytest.mark.parametrize("vector", _vectors("alias"), ids=lambda vector: vector["id"])
 def test_alias_vectors(vector: dict[str, Any]) -> None:
     assert _vector_problem(vector) is None, "an alias vector does not hold"
+
+
+@pytest.mark.parametrize("vector", _vectors("seconds_text"), ids=lambda vector: vector["id"])
+def test_seconds_text_vectors(vector: dict[str, Any]) -> None:
+    assert _vector_problem(vector) is None, "a seconds_text vector does not hold"
 
 
 def test_tags_key_vocabulary(tmp_path: Path) -> None:

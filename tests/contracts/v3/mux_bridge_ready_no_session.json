@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "mux_bridge_ready_no_session",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/bridge/ready",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/bridge/ready",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "No session resolved for bridge report"
+    }
+  },
+  "mask": []
+}

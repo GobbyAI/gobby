@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_delete_unknown",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP DELETE /api/mcp/servers/{name}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/mcp/servers/mux-unknown",
+    "query": {
+      "scope": "global"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "success": false,
+        "error": "Server 'mux-unknown' not found"
+      }
+    }
+  },
+  "mask": []
+}

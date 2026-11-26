@@ -112,20 +112,25 @@ def apply_run_startup(
     project_root: Path,
     machine_id: str,
 ) -> None:
-    """Apply one daemon's startup entry: its fake agents, then its engines or family keys.
+    """Apply one daemon's startup entry: its run fixtures, then its engines or family keys.
 
-    The fake agents go into the run root's ``path-bin``. An entry with ``engines`` is applied
+    The fake agents go into the run root's ``path-bin``; the fixture MCP servers are installed,
+    started and registered by ``recorder_v3_mcp_fixtures``. An entry with ``engines`` is applied
     through the engine startup with run-unique store names. A switch that needs the LLM edge is
     refused, so no embedding value is written without an edge to serve it.
     """
     from tests.contracts import recorder_v3_stores as stores
+    from tests.contracts.recorder_v3_mcp_fixtures import MCP_FIXTURES_KEY, install_mcp_fixtures
     from tests.contracts.recorder_v3_startup import apply_family_startup
 
-    family = {key: value for key, value in entry.items() if key != FAKE_AGENTS_KEY}
+    run_keys = (FAKE_AGENTS_KEY, MCP_FIXTURES_KEY)
+    family = {key: value for key, value in entry.items() if key not in run_keys}
     if FAKE_AGENTS_KEY in entry:
         path_bin = project_root / PATH_BIN_NAME
         path_bin.mkdir(parents=True, exist_ok=True)
         install_family_agents(entry, path_bin)
+    if MCP_FIXTURES_KEY in entry:
+        install_mcp_fixtures(entry[MCP_FIXTURES_KEY], database=database, project_root=project_root)
     if stores.ENGINES_KEY not in family:
         apply_family_startup(
             family, database=database, home=home, project_root=project_root, machine_id=machine_id

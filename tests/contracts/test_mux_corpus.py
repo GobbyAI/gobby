@@ -73,6 +73,18 @@ FAILURE_ROWS = frozenset(
         "MCP HTTP gobby:remove_mcp_server",
     }
 )
+# The advertised stdio registry tools Python refuses for every caller: a session-bound CLI is
+# refused route_not_permitted and an unbound one session_credential_unbound. The port admits them
+# for an agent with a session, so each row records only Python's refusals, every one tagged
+# known_bad_candidate, and needs no success case.
+KNOWN_BAD_ROWS = frozenset(
+    {
+        "MCP stdio gobby:add_mcp_server",
+        "MCP stdio gobby:import_mcp_server",
+        "MCP stdio gobby:remove_mcp_server",
+    }
+)
+KNOWN_BAD_REFUSALS = ("route_not_permitted", "session_credential_unbound")
 ADD_ROWS = frozenset({"HTTP POST /api/mcp/servers", "MCP HTTP gobby:add_mcp_server"})
 CALL_ROWS = frozenset(
     {
@@ -83,6 +95,9 @@ CALL_ROWS = frozenset(
     }
 )
 STATUS_ROW = "HTTP GET /api/mcp/status"
+# The import route and tool whose network-bound sources the family file indexes.
+IMPORT_ROUTE = "POST /api/mcp/servers/import"
+IMPORT_TOOL = "gobby:import_mcp_server"
 SCRIPT: dict[str, Any] = {
     "server": {"name": "probe-fixture", "version": "1.0.0"},
     "tools": [
@@ -370,11 +385,27 @@ def test_family_file_declares_its_rows_and_cannot_record_index() -> None:
     assert rows and shaped == rows, (
         f"cannot_record rows need an item, a reason and an owner: {rows}"
     )
-    imports = [str(r["item"]).lower() for r in rows if "import" in str(r["item"]).lower()]
-    for source in ("github", "query"):
-        assert any(source in item for item in imports), (
-            f"the network-bound {source} import has no cannot_record row"
-        )
+    declared = {
+        f"{entry.get('method')} {entry.get('route')}"
+        for block in (policy.get("routes") or {}).values()
+        for entry in block
+    } | {
+        f"{entry.get('server')}:{entry.get('tool')}"
+        for block in (policy.get("tools") or {}).values()
+        for entry in block
+    }
+    assert {IMPORT_ROUTE, IMPORT_TOOL} <= declared, (
+        f"the family file does not declare {IMPORT_ROUTE} and {IMPORT_TOOL}: {sorted(declared)}"
+    )
+    for source in ("github_url", "query"):
+        named = [
+            item
+            for row in rows
+            if IMPORT_ROUTE in (item := str(row["item"]))
+            and IMPORT_TOOL in item
+            and f"a {source} import" in item
+        ]
+        assert named, f"the network-bound {source} import has no cannot_record row of its own"
     servers = {
         str(entry.get("server"))
         for block in (policy.get("tools") or {}).values()
@@ -394,11 +425,49 @@ def test_every_mux_row_has_its_cases_or_a_cannot_record_row() -> None:
         mine = [case for case in cases if case.get("ledger_key") == key]
         if key in indexed:
             continue
+        if key in KNOWN_BAD_ROWS:
+            tagged = [case for case in mine if _known_bad(case) and not _succeeded(case)]
+            if not mine or tagged != mine:
+                missing.append(f"{key}: only tagged known_bad_candidate refusals")
+            continue
         if not any(_succeeded(case) for case in mine):
             missing.append(f"{key}: success")
         if key in FAILURE_ROWS and all(_succeeded(case) for case in mine):
             missing.append(f"{key}: failure")
     assert not missing, f"{FAMILY} rows without their cases: {missing}"
+
+
+def test_ws_tool_call_failure_is_a_refused_tool_result() -> None:
+    refused = [
+        str(case["name"])
+        for case in _cases()
+        if case.get("kind") == "ws"
+        and not _succeeded(case)
+        and any(
+            frame.get("type") == "tool_result"
+            and isinstance(answer := frame.get("result"), Mapping)
+            and answer.get("success") is False
+            for frame in _frames(case)
+        )
+    ]
+    assert refused, f"no {FAMILY} WS case records a tool_result frame answering success: false"
+
+
+def _known_bad(case: Mapping[str, Any]) -> bool:
+    return any(str(tag).startswith("known_bad_candidate:") for tag in case.get("tags") or [])
+
+
+@pytest.mark.parametrize("row", sorted(KNOWN_BAD_ROWS))
+def test_known_bad_stdio_rows_record_each_refusal_class(row: str) -> None:
+    mine = [case for case in _cases() if case.get("ledger_key") == row]
+    indexed = {str(entry["item"]) for entry in _family_policy().get("cannot_record") or []}
+    assert mine, f"{row} has no case"
+    assert row not in indexed, f"a cannot_record row closes the known-bad row {row}"
+    for refusal in KNOWN_BAD_REFUSALS:
+        found = [case for case in mine if refusal in json.dumps(case.get("response"))]
+        assert found, f"no {row} case records Python's {refusal} refusal"
+    unmarked = [str(case["name"]) for case in mine if not _known_bad(case) or _succeeded(case)]
+    assert not unmarked, f"{row} cases that are not tagged known-bad refusals: {unmarked}"
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_import_project",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/servers/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/servers/import",
+    "query": {},
+    "headers": {},
+    "body": {
+      "from_project": "mux_servers_import_project-source"
+    }
+  },
+  "seed": [
+    {
+      "project": {
+        "as": "source"
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/servers",
+        "credential": "operator",
+        "body": {
+          "name": "mux-stdio-source",
+          "transport": "stdio",
+          "command": "mux-stdio",
+          "project_id": "4028099c-f5de-527d-9020-a31c36df23ff"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "imported": [
+        "mux-stdio-source"
+      ],
+      "message": "Imported 1 server(s) from project 'mux_servers_import_project-source'"
+    }
+  },
+  "mask": []
+}

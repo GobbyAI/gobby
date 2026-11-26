@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "mux_ws_tool_call_stdio",
+  "kind": "ws",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d6a6be15e7153cea2181dbfd43948c78b16ae5a7"
+  ],
+  "ledger_key": "WS message tool_call",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"tool_call\", \"request_id\": \"mux-ws-stdio\", \"mcp\": \"mux-stdio\", \"tool\": \"echo\", \"args\": {\"text\": \"hello\"}}"
+    ],
+    "until": {
+      "request_id": "mux-ws-stdio"
+    }
+  },
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"request_id\":\"mux-ws-stdio\",\"result\":{\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"mux-stdio\",\"version\":\"1.0.0\"}},\"content\":[{\"_meta\":null,\"annotations\":null,\"text\":\"hello\",\"type\":\"text\"}],\"isError\":false,\"resultType\":\"complete\",\"structuredContent\":null},\"type\":\"tool_result\"}"
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal"
+  },
+  "mask": []
+}

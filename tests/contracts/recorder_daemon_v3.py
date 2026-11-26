@@ -40,6 +40,7 @@ from tests.contracts.recorder_v3_isolation import (
     prebuild_native_bin,
     start_isolated_daemon,
 )
+from tests.contracts.recorder_v3_mcp_fixtures import stop_mcp_fixtures
 from tests.contracts.recorder_v3_startup import daemon_variables
 from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
@@ -381,6 +382,8 @@ def isolated_daemon(
     finally:
         if database is not None:
             database.close()
+        # A fixture MCP server runs under the run root, so it stops before the run-process check.
+        stop_mcp_fixtures(root)
         pilot_teardown.stop_run_hosts(socket_dir, root)
         shutil.rmtree(socket_dir, ignore_errors=True)
         if owned:

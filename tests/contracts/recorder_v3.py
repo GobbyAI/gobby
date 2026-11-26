@@ -323,14 +323,23 @@ def _stdio_env(home: Path, daemon_url: str) -> dict[str, str]:
 
 
 def send_mcp_stdio(
-    invocation: Mapping[str, Any], *, home: Path, cwd: Path, scratch: Path, daemon_url: str
+    invocation: Mapping[str, Any],
+    *,
+    home: Path,
+    cwd: Path,
+    scratch: Path,
+    daemon_url: str,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     """Run one JSON-RPC tools/call through the stdio MCP wrapper, as its clients spawn it.
 
     The wrapper's environment comes from ``_stdio_env``: the per-run home and the per-run daemon
-    URL only. Its stderr goes to a scratch file for diagnosis.
+    URL only, plus ``GOBBY_PROJECT_ID`` when a bound session's project is given, so the wrapper
+    names that project as a CLI inside its checkout does. Its stderr goes to a scratch file.
     """
     env = _stdio_env(home, daemon_url)
+    if project_id:
+        env["GOBBY_PROJECT_ID"] = project_id
     with (scratch / "mcp-stdio-stderr.log").open("w") as stderr:
         process = subprocess.Popen(
             [sys.executable, "-m", "gobby.mcp_proxy.stdio"],
@@ -687,11 +696,13 @@ def _send(
     """Send one case of the given kind and return its raw response, redacted by kind.
 
     With a recipe ``context`` the case's declared credential sends its recipe's headers. Each
-    large-body placeholder is expanded here, just before the request leaves.
+    large-body placeholder and fixture URL token is expanded here, just before the request leaves.
     """
+    from tests.contracts.recorder_v3_case import LANDED_CREDENTIALS as LANDED
     from tests.contracts.recorder_v3_case import case_headers
+    from tests.contracts.recorder_v3_mcp_fixtures import bound_cli_session, caller_project, expand
 
-    case = pilot_large_body.expand(case)
+    case = expand(pilot_large_body.expand(case), run_root=Path(daemon.home).parent)
 
     def credential() -> dict[str, str]:
         return case_headers(
@@ -720,14 +731,20 @@ def _send(
             rest = operator if context is None else credential()
             return send_mcp_rest(client, invocation, operator=rest)
         if invocation["transport"] == "stdio":
-            return send_mcp_stdio(
-                invocation,
-                home=daemon.home,
-                cwd=daemon.project_dir,
-                scratch=scratch,
-                daemon_url=daemon.http_url,
-            )
-        return send_mcp_http(client, invocation, operator=operator)
+            # A session recipe is bound to the wrapper, as its CLI's SessionStart binds it.
+            caller = None if context is None or case["credential"] in LANDED else credential()
+            with bound_cli_session(daemon.home, caller) as bound_project:
+                return send_mcp_stdio(
+                    invocation,
+                    home=daemon.home,
+                    cwd=daemon.project_dir,
+                    scratch=scratch,
+                    daemon_url=daemon.http_url,
+                    project_id=bound_project,
+                )
+        # /mcp admits the operator only; a case that seeds a project names it as the caller's.
+        project = {} if context is None or not context.project_id else caller_project(context)
+        return send_mcp_http(client, invocation, operator={**operator, **project})
     invocation = case["invocation"]
     if kind == "ws":
         return send_ws(
