@@ -205,47 +205,62 @@ fn zon_is_lazy(table: &str) -> bool {
         .any(|value| value.starts_with("true"))
 }
 
-/// The Zig package dir a `--system` build of `vendored` can use offline:
+/// The first local Zig package dir a build of `vendored` tries:
 /// `vendored/zig-pkg`, then this machine's Zig package cache, whichever
-/// first holds every non-lazy pin.
+/// first holds every non-lazy pin. Only the tests read it; build.rs tries
+/// every attempt of `system_dir_attempts`.
+#[allow(dead_code)]
 pub fn default_system_dir(vendored: &Path) -> Option<PathBuf> {
     let global_cache = zig_global_cache_dir(|name| env::var_os(name), cfg!(windows));
     system_dir_among(vendored, global_cache.as_deref())
 }
 
-/// The first of `vendored/zig-pkg` and `global_cache/p` that resolves every
-/// non-lazy pin of `vendored/build.zig.zon`.
+/// The first local dir among the automatic attempts for `vendored`. Only
+/// the tests read it.
+#[allow(dead_code)]
 pub fn system_dir_among(vendored: &Path, global_cache: Option<&Path>) -> Option<PathBuf> {
-    let manifest = vendored.join("build.zig.zon");
-    package_dir_candidates(vendored, global_cache)
+    system_dir_attempts(None, vendored, global_cache)
         .into_iter()
-        .find(|candidate| candidate.is_dir() && missing_pins(&manifest, candidate).is_empty())
+        .flatten()
+        .next()
 }
 
 /// The Zig package dirs a build of `vendored` tries, in order, `None` being
-/// a fetch: only `explicit` when set; else every complete candidate of
-/// `package_dir_candidates`, then `None`.
-// Red stub: build.rs adopts it with its implementation.
-#[allow(dead_code)]
+/// a fetch: only `explicit` when set; else every candidate of
+/// `package_dir_candidates` that resolves every non-lazy pin of
+/// `vendored/build.zig.zon`, then `None`. Such a candidate can still lack a
+/// lazy pin the build requests, which only Zig can tell.
 pub fn system_dir_attempts(
     explicit: Option<PathBuf>,
     vendored: &Path,
     global_cache: Option<&Path>,
 ) -> Vec<Option<PathBuf>> {
-    let _ = (explicit, vendored, global_cache);
-    Vec::new()
+    if let Some(explicit) = explicit {
+        return vec![Some(explicit)];
+    }
+    let manifest = vendored.join("build.zig.zon");
+    package_dir_candidates(vendored, global_cache)
+        .into_iter()
+        .filter(|candidate| candidate.is_dir() && missing_pins(&manifest, candidate).is_empty())
+        .map(Some)
+        .chain([None])
+        .collect()
 }
 
 /// Runs `attempts` in order until `run` succeeds and returns that attempt;
 /// when every attempt fails, returns each with its error, in order.
-// Red stub: build.rs adopts it with its implementation.
-#[allow(dead_code)]
 pub fn first_success<E>(
     attempts: &[Option<PathBuf>],
-    run: impl FnMut(Option<&Path>) -> Result<(), E>,
+    mut run: impl FnMut(Option<&Path>) -> Result<(), E>,
 ) -> Result<Option<PathBuf>, Vec<(Option<PathBuf>, E)>> {
-    let _ = (attempts, run);
-    Err(Vec::new())
+    let mut failures = Vec::new();
+    for attempt in attempts {
+        match run(attempt.as_deref()) {
+            Ok(()) => return Ok(attempt.clone()),
+            Err(error) => failures.push((attempt.clone(), error)),
+        }
+    }
+    Err(failures)
 }
 
 /// The Zig package dirs a `--system` build of `vendored` may use, in order:
