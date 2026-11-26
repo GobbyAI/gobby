@@ -11,8 +11,15 @@
 //! [`OutcomeWrites`] for the caller to apply.
 //!
 //! JSON text is read as Python's `json.loads` reads it. Before `serde_json` parses it,
-//! bare `NaN`, `Infinity` and `-Infinity` outside string literals become `null`, and a
-//! lone surrogate escape inside one becomes U+FFFD.
+//! bare `NaN`, `Infinity` and `-Infinity` outside string literals become `null`, a lone
+//! surrogate escape inside one becomes U+FFFD, and a float literal (a number token with
+//! `.`, `e` or `E`) of magnitude at least 2^63 becomes a string holding Python's repr of
+//! it. `serde_json` would read that literal as the same `f64` as integer text beyond
+//! `i64`; as a string it is no exit code, as Python's float is, and a canonical
+//! provenance keeps Python's `str()` spelling of it.
+//!
+//! A truthy scalar canonical provenance is spelled as Python's `str()` spells it: a
+//! string as is, an integer in decimal, `true` as `True`, and a float in Python's repr.
 //!
 //! Native answers where Python's differ:
 //! - bracket-leading text that `serde_json` refuses for its nesting depth or for a
@@ -26,10 +33,13 @@
 //! - a null `isError` falls through to `is_error`, and the signal names the field that
 //!   supplied the bool;
 //! - an integer exit code outside `i64` still decides the outcome, but the outcome
-//!   carries no exit code; a float literal of magnitude at least 2^63 reads as such an
-//!   integer, where Python reads a float as no exit code;
-//! - a canonical status whose `provenance` is truthy but not a string takes the path,
-//!   not Python's `str()` of the value.
+//!   carries no exit code; in an already parsed value, which keeps no raw text, an
+//!   integral `f64` of magnitude at least 2^63 reads as such an integer, where Python
+//!   holding a float reads no exit code;
+//! - a canonical status whose `provenance` is a non-empty mapping or list takes the
+//!   path, not Python's `str()` of the value; integer text beyond `u64` or below `i64`
+//!   reaches a provenance as an `f64` and is spelled as Python spells that float, not as
+//!   Python's digits.
 
 use std::borrow::Cow;
 
@@ -343,9 +353,51 @@ fn unicode_escape(bytes: &[u8], at: usize) -> Option<u16> {
     })
 }
 
-/// Rewrites the spellings Python's `json.loads` accepts and `serde_json` refuses: bare
-/// `NaN`, `Infinity` and `-Infinity` outside string literals become `null`, and a lone
-/// surrogate escape inside one becomes `�`. Everything else is copied unchanged.
+/// Python's `repr` of a float: the shortest round-trip digits, positional with at least
+/// one fractional digit for a decimal exponent from -4 to 15, otherwise scientific with
+/// a signed exponent of at least two digits.
+fn python_float_repr(float: f64) -> String {
+    if !float.is_finite() {
+        return match (float.is_nan(), float.is_sign_negative()) {
+            (true, _) => "nan".into(),
+            (false, true) => "-inf".into(),
+            (false, false) => "inf".into(),
+        };
+    }
+    let scientific = format!("{float:e}");
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("a finite float formats with an exponent");
+    let exponent: i32 = exponent.parse().expect("the exponent is decimal");
+    if (-4..16).contains(&exponent) {
+        let positional = float.to_string();
+        return if positional.contains('.') {
+            positional
+        } else {
+            format!("{positional}.0")
+        };
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
+}
+
+/// A valid JSON float literal (a number token with `.`, `e` or `E`) whose finite value
+/// has a magnitude of at least 2^63, the range where `serde_json` gives integer text
+/// beyond `i64` the same `f64`.
+fn integral_range_float_literal(token: &str) -> Option<f64> {
+    if !token.contains(['.', 'e', 'E']) {
+        return None;
+    }
+    serde_json::from_str::<f64>(token)
+        .ok()
+        .filter(|float| float.abs() >= I64_MAGNITUDE)
+}
+
+/// Rewrites the spellings Python's `json.loads` accepts and `serde_json` refuses or reads
+/// differently: bare `NaN`, `Infinity` and `-Infinity` outside string literals become
+/// `null`, a float literal of magnitude at least 2^63 outside them becomes a string of
+/// its Python repr, and a lone surrogate escape inside one becomes `�`. Everything else
+/// is copied unchanged.
 fn python_json_spellings(text: &str) -> Cow<'_, str> {
     const TOKENS: [&[u8]; 3] = [b"-Infinity", b"Infinity", b"NaN"];
     let bytes = text.as_bytes();
@@ -363,6 +415,17 @@ fn python_json_spellings(text: &str) -> Cow<'_, str> {
             if let Some(token) = TOKENS.iter().find(|token| bytes[at..].starts_with(token)) {
                 replace(at, at + token.len(), "null");
                 at += token.len();
+            } else if bytes[at] == b'-' || bytes[at].is_ascii_digit() {
+                let end = bytes[at..]
+                    .iter()
+                    .position(|byte| {
+                        !matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                    })
+                    .map_or(bytes.len(), |length| at + length);
+                if let Some(float) = integral_range_float_literal(&text[at..end]) {
+                    replace(at, end, &format!("\"{}\"", python_float_repr(float)));
+                }
+                at = end;
             } else {
                 in_string = bytes[at] == b'"';
                 at += 1;
@@ -408,10 +471,23 @@ fn canonical_signal(value: &Map<String, Value>, path: &str, trust: Trust) -> Opt
     };
     let provenance = value
         .get("provenance")
-        .and_then(Value::as_str)
-        .filter(|provenance| !provenance.is_empty())
-        .map_or_else(|| format!("{path}.status"), str::to_string);
+        .and_then(python_scalar_str)
+        .unwrap_or_else(|| format!("{path}.status"));
     Some(Signal::new(succeeded, provenance, trust))
+}
+
+/// Python's `str()` of a truthy scalar; `None` for a falsy value, a mapping or a list.
+fn python_scalar_str(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()).filter(|text| !text.is_empty()),
+        Value::Bool(true) => Some("True".into()),
+        Value::Number(number) if number.is_f64() => number
+            .as_f64()
+            .filter(|float| *float != 0.0)
+            .map(python_float_repr),
+        Value::Number(number) => Some(number.to_string()).filter(|digits| digits != "0"),
+        _ => None,
+    }
 }
 
 fn collect_mapping_signals(
