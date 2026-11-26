@@ -58,6 +58,61 @@ assert os.read(int(os.environ['GOBBY_SUPERVISOR_FD']),4096).endswith(b'\n')
     Ok(())
 }
 
+/// CPU time, user and system, of this process's reaped children.
+fn children_cpu_time() -> io::Result<Duration> {
+    // SAFETY: rusage is plain data; getrusage fills the zeroed value it is handed.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid, writable rusage.
+    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let micros = |time: libc::timeval| {
+        u64::try_from(time.tv_sec).unwrap_or(0) * 1_000_000
+            + u64::try_from(time.tv_usec).unwrap_or(0)
+    };
+    Ok(Duration::from_micros(
+        micros(usage.ru_utime) + micros(usage.ru_stime),
+    ))
+}
+
+/// The fork child's sealing work follows the descriptors it holds, not the soft descriptor
+/// limit. A daemon started from a shell keeps that shell's limit, a million on a developer
+/// Mac, and a scan of every number below it costs the child about 0.3 s of CPU before exec on
+/// each backend spawn, which host load stretches to seconds of wall time. The measure is the
+/// child's own CPU time, which load does not stretch; a spawn at a 4096 limit spends about 6 ms.
+#[tokio::test]
+async fn backend_seal_work_does_not_follow_the_descriptor_limit() -> anyhow::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable rlimit for getrlimit to fill.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    limit.rlim_cur = (1 << 20).min(limit.rlim_max);
+    // SAFETY: `limit` is initialized and its soft value does not exceed its hard value; nextest
+    // runs this test in its own process.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let home = tempfile::tempdir()?;
+    let command = serde_json::to_string(&["/usr/bin/true"])?;
+    let config = BackendConfig::from_command_json(home.path(), Some(&command))?;
+    let before = children_cpu_time()?;
+    let mut backend = BackendChild::spawn(&config, None).await?;
+    let status = timeout(Duration::from_secs(10), backend.child.wait()).await??;
+    backend.finish_stderr().await;
+    assert!(status.success());
+    let spent = children_cpu_time()?.saturating_sub(before);
+    assert!(
+        spent < Duration::from_millis(50),
+        "a spawn at soft limit {} spent {spent:?} of child CPU time",
+        limit.rlim_cur
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn sealed_backend_exec_still_reports_spawn_errors() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;

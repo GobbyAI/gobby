@@ -41,9 +41,7 @@ mod spawn;
 
 use handshake::HandshakeStep;
 use monitor::Pulse;
-use spawn::{
-    SPAWN_DEADLINE, inherited_descriptor_bound, seal_inherited_descriptors, spawn_bounded,
-};
+use spawn::{SPAWN_DEADLINE, seal_inherited_descriptors, seal_plan, spawn_bounded};
 
 pub use gobby_core::family::BackendStatus;
 pub use monitor::{HEARTBEAT_LOCK_LIMIT, LeaseScoped};
@@ -695,13 +693,14 @@ impl BackendChild {
             worker_raw.map(|(channel, _)| channel),
             worker_raw.map(|(_, credential)| credential),
         ];
-        let descriptor_bound = inherited_descriptor_bound()?;
+        let mut seal = seal_plan()?;
         // SAFETY: this closure runs only in the child after fork. It calls only
-        // async-signal-safe descriptor operations and reads captured integers.
+        // async-signal-safe descriptor operations, reads captured integers and writes
+        // only into the listing buffer the parent allocated.
         // Seal all inherited FDs; only the descriptors captured in `inherited` survive.
         unsafe {
             command.pre_exec(move || {
-                seal_inherited_descriptors(descriptor_bound)?;
+                seal_inherited_descriptors(&mut seal)?;
                 for fd in inherited.into_iter().flatten() {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
