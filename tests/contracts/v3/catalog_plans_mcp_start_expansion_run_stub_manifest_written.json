@@ -1,0 +1,134 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_start_expansion_run_stub_manifest_written",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "daemon": "own",
+  "tags": [
+    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "start_expansion_run",
+    "arguments": {
+      "task_id": "#1",
+      "project": "25488315-56fc-5bf6-8c67-02e34d605c56"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_start_expansion_run_stub_manifest_written.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run_id": "@uuid:1@",
+      "status": "running",
+      "reused": false,
+      "run": {
+        "run_id": "@uuid:1@",
+        "id": "@uuid:1@",
+        "parent_task_id": "76031376-df1d-5fb6-8c5d-8fe9e84eb0b4",
+        "project_id": "25488315-56fc-5bf6-8c67-02e34d605c56",
+        "triggering_session_id": "@uuid:2@",
+        "status": "pending",
+        "input_source": "plan",
+        "plan_file": ".gobby/plans/task-1-synthetic.md",
+        "provider": null,
+        "model": null,
+        "options": {
+          "auto_apply": true
+        },
+        "compiled_spec": null,
+        "qa_result": null,
+        "task_id_map": null,
+        "created_task_ids": null,
+        "error": null,
+        "logs": null,
+        "checkpoints": null,
+        "started_at": "@mask@",
+        "completed_at": "@mask@",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "compiled_summary": {
+          "phase_count": 0,
+          "task_count": 0,
+          "dependency_count": 0
+        }
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "expansion_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "parent_task_id",
+        "input_source",
+        "plan_file",
+        "options_json",
+        "triggering_session_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "parent_task_id": "uuid_ordinal",
+        "triggering_session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "parent_task_id": "@uuid:2@",
+            "input_source": "plan",
+            "plan_file": ".gobby/plans/task-1-synthetic.md",
+            "options_json": {
+              "auto_apply": true
+            },
+            "triggering_session_id": "@uuid:3@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "normalizers": {
+    "/response/result/run_id": "uuid_ordinal",
+    "/response/result/run/id": "uuid_ordinal",
+    "/response/result/run/run_id": "uuid_ordinal",
+    "/response/result/run/triggering_session_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

@@ -1,0 +1,4 @@
+-- Tasks of the case project.
+INSERT INTO tasks (id, project_id, parent_task_id, title, description, priority, task_type, review_status, category, review_fail_count, seq_num, path_cache, created_at, updated_at) VALUES ('c78fb9ee-1c22-50b1-809c-f43cb5cbbe78', '1d1c5f05-9566-52e2-8556-d21b5a26affd', NULL, 'Synthetic expansion root', NULL, 2, 'epic', 'pending', 'code', 0, 1, '1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+-- Registered plan rows of the case project.
+INSERT INTO plans (id, project_id, plan_id, plan_path, plan_hash, plan_kind, state, root_task_ref, created_at, updated_at, archived_at) VALUES ('ee8e5fb2-64e3-5dfc-bc49-e9eda233eada', '1d1c5f05-9566-52e2-8556-d21b5a26affd', 'task-1-synthetic', '.gobby/plans/task-1-synthetic.md', '0000000000000000000000000000000000000000000000000000000000000000', 'implementation', 'active', '1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);

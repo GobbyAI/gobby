@@ -5,6 +5,11 @@
       "item": "The rendered bytes of a synthetic template on a successful expansion render",
       "reason": "A successful render's bytes go only to the model call, and no case matches on the fake model's received arguments; the stored override and the render refusals (missing variable, sandbox refusal) are cases of their own",
       "owner": "PLANS (#25987) native tests"
+    },
+    {
+      "item": "Daemon case: cancel_expansion_run on a run the daemon is still executing in the background",
+      "reason": "A daemon case cannot hold a run in flight: a run started by a seed step gets a fresh run id the case cannot name, and renaming its row detaches it from the daemon's scheduled task; the scheduled cancel with its notify and wake is recorded in process (catalog/catalog_plans, cancel_scheduled_run_notifies)",
+      "owner": "PLANS (#25987) native tests"
     }
   ],
   "admits": [],
@@ -40,6 +45,16 @@
       {"server": "gobby-tasks-ops", "tool": "validate_plan_file"},
       {"server": "gobby-tasks-ops", "tool": "start_expansion_run"},
       {"server": "gobby-tasks-ops", "tool": "get_latest_expansion_run"}
+    ],
+    "expansion": [
+      {"server": "gobby-tasks-ops", "tool": "resume_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "cancel_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "get_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "reset_expansion_output"},
+      {"server": "gobby-tasks-ops", "tool": "validate_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "save_expansion_qa_result"},
+      {"server": "gobby-tasks-ops", "tool": "run_expansion_qa_coverage"},
+      {"server": "gobby-tasks-ops", "tool": "check_expansion_qa_result"}
     ]
   }
 }

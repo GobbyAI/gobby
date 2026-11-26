@@ -18,10 +18,11 @@ from typing import Any
 import pytest
 
 from tests.contracts.catalog import corpus
+from tests.contracts.catalog.catalog_plans import expansion_targets
 
 FAMILY = "catalog_plans"
-# The replay targets the cases name; filled when the cases are recorded.
-TARGETS: dict[str, Callable[..., Any]] = {}
+# The replay targets the cases name.
+TARGETS: dict[str, Callable[..., Any]] = {"expansion": expansion_targets.run_scenario}
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
 # pilot_scan's proof-shape rule refuses a case id of exactly this length.

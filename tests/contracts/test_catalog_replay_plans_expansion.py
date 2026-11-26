@@ -69,10 +69,11 @@ OUTCOMES: dict[str, tuple[str, ...]] = {
         "compiled_auto_apply_on",
         "compiled_auto_apply_off",
     ),
+    # A daemon case cannot name a run the daemon still executes in the background; that
+    # cancel is a cannot_record row in the family policy and an in-process case.
     "cancel_expansion_run": (
         "not_found",
         "not_active",
-        "active_scheduled_run",
         "active_unscheduled_run",
     ),
     "get_expansion_run": (
@@ -102,7 +103,6 @@ RUN_ROW_CASES = tuple(
         "start_expansion_run_contract_plan_compiled_only",
         "start_expansion_run_force_new_second_run",
         "start_expansion_run_stale_run_failed_first",
-        "cancel_expansion_run_active_scheduled_run",
         "cancel_expansion_run_active_unscheduled_run",
     )
 )
