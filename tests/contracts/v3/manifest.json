@@ -712,7 +712,69 @@
     "closure_invalid_session_blocked.json",
     "closure_task_close_scope_forbidden_blocked.json",
     "closure_task_protected_blocked.json",
-    "closure_close_state_changed_blocked.json"
+    "closure_close_state_changed_blocked.json",
+    "catalog_plans_mcp_list_tools_gobby_plans.json",
+    "catalog_plans_mcp_create_plan_ok.json",
+    "catalog_plans_mcp_create_plan_invalid_kind.json",
+    "catalog_plans_mcp_create_plan_without_root_task_ref.json",
+    "catalog_plans_mcp_create_plan_duplicate.json",
+    "catalog_plans_mcp_create_plan_reactivate_archived.json",
+    "catalog_plans_mcp_get_plan_by_id.json",
+    "catalog_plans_mcp_get_plan_by_ref.json",
+    "catalog_plans_mcp_get_plan_not_found.json",
+    "catalog_plans_mcp_list_plans_state_filter.json",
+    "catalog_plans_mcp_list_plans_by_project.json",
+    "catalog_plans_mcp_archive_plan_ok.json",
+    "catalog_plans_mcp_archive_plan_with_reason.json",
+    "catalog_plans_mcp_delete_plan_ok.json",
+    "catalog_plans_mcp_update_plan_hash_match.json",
+    "catalog_plans_mcp_update_plan_hash_drift.json",
+    "catalog_plans_mcp_regenerate_coverage_manifest_ok.json",
+    "catalog_plans_mcp_validate_plan_valid.json",
+    "catalog_plans_mcp_validate_plan_missing_file.json",
+    "catalog_plans_mcp_validate_plan_contract_invalid.json",
+    "catalog_plans_mcp_validate_plan_with_warning.json",
+    "catalog_plans_mcp_get_plan_review_snapshot_ok.json",
+    "catalog_plans_mcp_get_plan_review_snapshot_refused.json",
+    "catalog_plans_mcp_bind_static_review_seats_ok.json",
+    "catalog_plans_mcp_bind_static_review_seats_refused.json",
+    "catalog_plans_mcp_expire_plan_review_evidence_ok.json",
+    "catalog_plans_mcp_expire_plan_review_evidence_refused.json",
+    "catalog_plans_mcp_verify_plan_unchanged_ok.json",
+    "catalog_plans_mcp_verify_plan_unchanged_refused.json",
+    "catalog_plans_mcp_derive_plan_review_manifest_ok.json",
+    "catalog_plans_mcp_derive_plan_review_manifest_refused.json",
+    "catalog_plans_mcp_derive_plan_handoff_manifest_ok.json",
+    "catalog_plans_mcp_derive_plan_handoff_manifest_refused.json",
+    "catalog_plans_mcp_apply_plan_handoff_manifest_ok.json",
+    "catalog_plans_mcp_apply_plan_handoff_manifest_refused.json",
+    "catalog_plans_mcp_validate_plan_review_coverage_ok.json",
+    "catalog_plans_mcp_validate_plan_review_coverage_refused.json",
+    "catalog_plans_mcp_apply_plan_review_manifest_ok.json",
+    "catalog_plans_mcp_apply_plan_review_manifest_refused.json",
+    "catalog_plans_mcp_render_plan_changelog_round_ok.json",
+    "catalog_plans_mcp_render_plan_changelog_round_refused.json",
+    "catalog_plans_mcp_append_plan_changelog_round_ok.json",
+    "catalog_plans_mcp_append_plan_changelog_round_refused.json",
+    "catalog_plans_mcp_finalize_plan_review_evidence_ok.json",
+    "catalog_plans_mcp_finalize_plan_review_evidence_refused.json",
+    "catalog_plans_mcp_apply_plan_review_repairs_ok.json",
+    "catalog_plans_mcp_apply_plan_review_repairs_refused.json",
+    "catalog_plans_mcp_checkpoint_plan_review_lesson_mint_ok.json",
+    "catalog_plans_mcp_checkpoint_plan_review_lesson_mint_refused.json",
+    "catalog_plans_mcp_prepare_plan_review_round_outside_root.json",
+    "catalog_plans_mcp_prepare_plan_review_round_symlinked_path.json",
+    "catalog_plans_mcp_validate_plan_file_phase_heading_p_form.json",
+    "catalog_plans_mcp_validate_plan_file_phase_heading_word_form.json",
+    "catalog_plans_mcp_validate_plan_file_phase_heading_number_form.json",
+    "catalog_plans_mcp_validate_plan_file_marker_without_entries.json",
+    "catalog_plans_mcp_validate_plan_file_no_deliverables.json",
+    "catalog_plans_mcp_validate_plan_file_warnings_as_errors.json",
+    "catalog_plans_mcp_validate_plan_file_missing_acceptance_artifacts.json",
+    "catalog_plans_mcp_validate_plan_file_symbol_validation.json",
+    "catalog_plans_mcp_validate_plan_file_compile_regression_fixture.json",
+    "catalog_plans_mcp_validate_plan_file_routing_bridge_fixture.json",
+    "catalog_plans_mcp_validate_plan_file_missing_file.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -725,9 +787,10 @@
     "tasks_mcp": {"parity": "proxy", "origin": "python"},
     "hooks": {"parity": "proxy", "origin": "python"},
     "closure": {"parity": "proxy", "origin": "python"},
-    "closure_nodefault": {"parity": "proxy", "origin": "python"}
+    "closure_nodefault": {"parity": "proxy", "origin": "python"},
+    "catalog_plans": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "catalog_plans"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -920,6 +983,13 @@
         ],
         "rules": [
           {"name": "synthetic-closure-children", "definition": {"event": "task_close", "when": "'synthetic-children' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])", "effects": [{"type": "block", "reason": "synthetic-closure-children"}]}}
+        ]
+      }
+    },
+    "catalog_plans": {
+      "definitions": {
+        "agents": [
+          {"name": "synthetic-plain", "definition": {"name": "synthetic-plain", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-plans-*"], "exclude": []}}}}
         ]
       }
     }
