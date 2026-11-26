@@ -39,7 +39,7 @@ DEFAULT_CWD = "scratch"
 CLI_FILES_CHANNEL = "cli_files_write"
 CLI_FILES_ROOTS = frozenset({"home", "cwd"})
 SYNTHETIC_ONLY_KEY = "synthetic_only"
-# The system definitions code may name (ruling 39), read from the gate's data, never spelled here.
+# The system definitions code may name, read from the gate's data, never spelled here.
 GATE_FILE = Path(__file__).resolve().parents[1] / "ci" / "rust_bundled_definition_gate.json"
 # A git fixture lives at <home>/<dir>/<case name>, so a case name is one plain directory name.
 _CASE_DIR_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")

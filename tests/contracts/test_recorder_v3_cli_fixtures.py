@@ -44,7 +44,7 @@ FAMILY_DAEMON_URL = "http://127.0.0.1:61234"
 HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
 FIXTURES = json.loads(recorder_v3_cli_fixtures.FIXTURES_FILE.read_text(encoding="utf-8"))
 GIT_FIXTURE = FIXTURES["git"]
-# The system definitions code may name (ruling 39), read from the gate's data, never spelled here.
+# The system definitions code may name, read from the gate's data, never spelled here.
 GATE_FILE = Path(__file__).resolve().parents[1] / "ci" / "rust_bundled_definition_gate.json"
 SYSTEM_DEFINITIONS = frozenset(
     json.loads(GATE_FILE.read_text(encoding="utf-8"))["system_definitions"]
