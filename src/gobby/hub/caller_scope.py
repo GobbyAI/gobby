@@ -37,6 +37,11 @@ def bind_caller(user_id: str | None, database: Any) -> Token[CallerScope | None]
     return _caller_scope.set(CallerScope(user_id=user_id, database=database))
 
 
+def unbind_caller() -> Token[CallerScope | None]:
+    """Clear any binding for this task and the tasks it creates."""
+    return _caller_scope.set(None)
+
+
 def bind_decision(decision: Any, database: Any) -> Token[CallerScope | None] | None:
     """Bind an allowed decision. Break-glass stays unbound."""
     if getattr(decision, "break_glass", False):

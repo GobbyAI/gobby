@@ -123,6 +123,12 @@ _AGENT_CAPABILITY_MATRIX: tuple[_AgentRoute, ...] = (
     _AgentRoute("POST", "/api/mcp/*/tools/*", True),
     _AgentRoute("POST", "/api/mcp/bridge/ready", True),
     _AgentRoute("GET", "/api/mcp/bridge/tool-timeouts", False),
+    # The loopback compatibility endpoint, which gdaemon calls with the caller's own
+    # credential and identity headers after its MCP routes admitted them.
+    _AgentRoute("POST", "/api/internal/mcp-compat/tools/context", True),
+    _AgentRoute("POST", "/api/internal/mcp-compat/tools/list", True),
+    _AgentRoute("POST", "/api/internal/mcp-compat/tools/schema", True),
+    _AgentRoute("POST", "/api/internal/mcp-compat/tools/call", True),
     # Session-scoped variables (stdio proxy get/set_variable).
     _AgentRoute("POST", "/api/sessions/*/variables/get", True),
     _AgentRoute("POST", "/api/sessions/*/variables/set", True),

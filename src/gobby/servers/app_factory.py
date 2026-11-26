@@ -196,6 +196,9 @@ def create_app(server: "HTTPServer") -> FastAPI:
     from gobby.servers.middleware.auth import AuthMiddleware
 
     app.add_middleware(AuthMiddleware, server=server)
+    from gobby.servers.routes.mcp.endpoints.compat import CompatGate
+
+    app.add_middleware(CompatGate, server=server)
 
     # Outermost middleware so responses returned directly by auth still carry
     # CORS headers and preflight requests do not require authentication.

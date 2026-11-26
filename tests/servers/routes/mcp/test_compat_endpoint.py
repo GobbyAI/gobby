@@ -32,6 +32,7 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import gobby.runner_backend as runner_backend
+import gobby.servers.auth_service as auth_service
 from gobby.communications.models import ChannelConfig
 from gobby.config.app import DaemonConfig
 from gobby.hooks.hook_manager import HookManager
@@ -48,6 +49,7 @@ from gobby.mcp_proxy.wait_tools import (
     MCP_WRAPPER_PROTOCOL_VERSION_HEADER,
 )
 from gobby.servers.auth_service import AuthService
+from gobby.servers.browser_sessions import browser_route_allowed
 from gobby.servers.grant_auth import AuthDecision
 from gobby.servers.http import HTTPServer
 from gobby.servers.routes.mcp.endpoints import compat
@@ -428,7 +430,9 @@ def _comms_manager() -> MagicMock:
         "conversation_id": "dm:42",
         "session_id": None,
     }
-    message = MagicMock(status="sent", id=str(uuid.uuid4()), error=None, platform_message_id="p1")
+    message = MagicMock(
+        status="sent", id=str(uuid.uuid4()), error=None, platform_message_id="p1", content=None
+    )
     attachment = MagicMock(
         id="att",
         message_id="delivered",
@@ -856,11 +860,20 @@ async def test_a_chunked_body_within_the_bound_reaches_auth_and_the_endpoint_who
 ) -> None:
     monkeypatch.setattr(compat, "COMPAT_BODY_MAX_BYTES", 4_096)
     cookie = await _browser_cookie(world)
+    # A browser session may POST no tool route, so its authority is widened to this one
+    # path here only, to reach the body checks AuthMiddleware runs behind it.
+    monkeypatch.setattr(
+        auth_service,
+        "browser_route_allowed",
+        lambda method, path: path == f"{PREFIX}/tools/context"
+        or browser_route_allowed(method, path),
+    )
     headers: dict[str, str | bytes] = {"content-type": "application/json", "cookie": cookie}
     headers.update(PROOF)
 
     def chunked(project_id: str) -> list[bytes]:
-        raw = _json({"surface": "rest", "arguments": {}, "body": {}, "project_id": project_id})
+        # The REST surface reads the caller's project from the forwarded route body.
+        raw = _json({"surface": "rest", "arguments": {}, "body": {"project_id": project_id}})
         return [raw[index : index + 7] for index in range(0, len(raw), 7)]
 
     matched = await _asgi(
@@ -1510,8 +1523,15 @@ async def test_an_authority_from_an_ordinary_caller_answers_400_with_no_handler_
 
     reply = await _compat(world, "tools/call", payload, credential)
 
-    assert reply.status == 400
-    assert reply.json() == {"error": "daemon_owned_not_allowed"}
+    if credential_kind == "browser":
+        # A browser session may POST no tool route, so it is refused as Python refuses it.
+        python = await _python_route(world, payload, credential)
+        assert python.status == 403
+        assert reply.status == 403
+        assert reply.json() == python.json()
+    else:
+        assert reply.status == 400
+        assert reply.json() == {"error": "daemon_owned_not_allowed"}
     assert world.probes.echo == []
 
 
