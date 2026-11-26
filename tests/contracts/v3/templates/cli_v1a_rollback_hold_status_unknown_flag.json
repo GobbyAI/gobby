@@ -1,16 +1,17 @@
 {
   "schema_version": 3,
-  "name": "cli_v1a_rollback_restore_unknown_generation",
+  "name": "cli_v1a_rollback_hold_status_unknown_flag",
   "kind": "cli",
   "family": "cli_v1a",
   "backend": "up",
   "credential": "none",
-  "ledger_key": "CLI gobby rollback restore",
+  "ledger_key": "CLI gobby rollback hold status",
   "invocation": {
     "argv": [
       "rollback",
-      "restore",
-      "1"
+      "hold",
+      "status",
+      "--no-such-option"
     ],
     "stdin": null
   },
