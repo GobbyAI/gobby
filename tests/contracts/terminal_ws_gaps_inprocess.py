@@ -7,6 +7,9 @@ or terminal manager that is missing or refuses, a caller whose machine ownership
 proved, a confined browser connection, or a workspace op the dispatcher refuses before any
 storage call are recorded here instead. Each case drives the real ``WebSocketServer``
 dispatcher over a fake terminal manager, runtime and workspace ops, as the golden corpus does.
+The list paging, states filter and page bound cases list a fake manager's several rows past a
+machine ownership check that succeeds. The op-held busy case has a second connection start an
+op the fake holds open until the case releases it after its own frames.
 
 Each recording is one JSON document in ``INPROCESS_DIR``, named after its case:
 
@@ -15,7 +18,8 @@ Each recording is one JSON document in ``INPROCESS_DIR``, named after its case:
 - ``replies``: for each frame, the messages the connection received, each as the UTF-8 text of
   ``gobby.terminals.ws_protocol.encode_message``, so they compare as the golden files do; a
   reply that encoder refuses is written in the same canonical form (``canonical_text``);
-- ``peer_replies``: the messages a second connection of the case received, when it has one;
+- ``peer_replies``: the messages a second connection of the case received, when it has one,
+  for each frame and then, when that connection holds an op, once the case releases it;
 - ``op_calls``: the workspace ops the fake recorded, as ``[method, arguments]``.
 
 Ids, epochs and times are the fixed values of the fakes, so a fresh recording equals the
@@ -24,10 +28,12 @@ committed one.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -40,7 +46,11 @@ from gobby.servers.browser_sessions import BrowserSession
 from gobby.servers.websocket.server import WebSocketServer
 from gobby.terminals.workspace_contract import WorkspaceOpError
 from gobby.terminals.workspace_ops import WorkspaceOps
-from gobby.terminals.ws_protocol import SafeIntegerOverflowError, encode_message
+from gobby.terminals.ws_protocol import (
+    TERMINAL_LIST_MAX_ENCODED_BYTES,
+    SafeIntegerOverflowError,
+    encode_message,
+)
 from gobby.utils.local_token import AgentApiTokenClaims
 from tests.servers import test_terminal_ws_golden as golden
 from tests.servers.terminal_fakes import MockWebSocket
@@ -116,6 +126,11 @@ LEDGER_KEYS: dict[str, str] = {
     "workspace_op_not_found": WORKSPACE_OP,
     "workspace_snapshot_not_found": WORKSPACE_SNAPSHOT,
     "workspace_attach_not_configured": WORKSPACE_ATTACH,
+    "list_first_page": LIST,
+    "list_next_page": LIST,
+    "list_states_match": LIST,
+    "list_page_too_large": LIST,
+    "workspace_op_busy_held": WORKSPACE_OP,
 }
 CASE_NAMES = tuple(LEDGER_KEYS)
 
@@ -127,6 +142,18 @@ CONFINED_SESSION = "0b5f0000-0000-4000-8000-00000000c0f1"
 NOT_FOUND = f"No workspace, tab, or pane has id {UNKNOWN}"
 # The machine ownership check the attach and list handlers run for the caller.
 OWNERSHIP_CHECK = "gobby.servers.websocket.terminal_ws.require_machine_owned"
+# The machine id the list handler reads before that check.
+MACHINE_ID_READ = "gobby.servers.websocket.terminal_ws.require_machine_id"
+# The listed rows after the golden row: a live one a second later and an exited one after it.
+SECOND_TERMINAL = "0b5f0000-0000-4000-8000-0000000000b2"
+EXITED_TERMINAL = "0b5f0000-0000-4000-8000-0000000000c3"
+# The cursor a one-row first page answers: the golden row's creation time and id.
+FIRST_PAGE_CURSOR = f"{golden.FIXTURE_TIME.isoformat()}|{TERMINAL}"
+# The reason the fake ops give a pane op while another op on that pane is held open, in the
+# words the workspace storage guard uses for a pane whose spawn is in flight.
+HELD_REASON = "Pane {pane} has a spawn in flight; retry"
+# A bound on waiting for the held op to start, so a broken fake fails instead of hanging.
+HOLD_START_SECONDS = 10.0
 
 
 class _Socket(MockWebSocket):
@@ -142,6 +169,36 @@ class _Fixture:
     peer: MockWebSocket | None = None
     ops: MagicMock | None = None
     ownership_error: Exception | None = None
+    owned: bool = False
+    held: asyncio.Task[None] | None = None
+    release: asyncio.Event | None = None
+
+
+class _PagedManager(golden._GoldenManager):
+    """The golden manager listing several rows by creation time and id, as the store pages."""
+
+    def __init__(self, rows: Sequence[golden._GoldenRow]) -> None:
+        super().__init__(rows[0])
+        self.rows = list(rows)
+
+    def list_page(
+        self,
+        _project_ids: object,
+        *,
+        limit: int,
+        states: Sequence[str] = (),
+        cursor_created_at: Any = None,
+        cursor_id: str | None = None,
+        **_kwargs: object,
+    ) -> tuple[list[golden._GoldenRow], bool]:
+        matching = sorted(
+            (row for row in self.rows if row.state in states),
+            key=lambda row: (row.created_at, row.id),
+        )
+        if cursor_created_at is not None:
+            after = (cursor_created_at, cursor_id or "")
+            matching = [row for row in matching if (row.created_at, row.id) > after]
+        return matching[:limit], len(matching) > limit
 
 
 @dataclass
@@ -251,6 +308,58 @@ def _confined(then: Setup = _plain) -> Setup:
             user_id="test-user", claims=claims, expires_at=0
         )
         await then(harness)
+
+    return setup
+
+
+def _three_rows() -> list[golden._GoldenRow]:
+    first = golden._GoldenRow()
+    second = replace(first, id=SECOND_TERMINAL, created_at=first.created_at + timedelta(seconds=1))
+    exited = replace(
+        first,
+        id=EXITED_TERMINAL,
+        state="exited",
+        created_at=first.created_at + timedelta(seconds=2),
+    )
+    return [first, second, exited]
+
+
+def _listed(rows: Callable[[], list[golden._GoldenRow]]) -> Setup:
+    async def setup(harness: _Harness) -> None:
+        harness.server.terminal_manager = _PagedManager(rows())
+        harness.fixture.owned = True
+
+    return setup
+
+
+def _oversized_row() -> list[golden._GoldenRow]:
+    return [replace(golden._GoldenRow(), title="x" * (TERMINAL_LIST_MAX_ENCODED_BYTES + 1))]
+
+
+def _op_held_by_peer() -> Setup:
+    async def setup(harness: _Harness) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def split(_actor: object, *, pane: str, **_kwargs: object) -> None:
+            started.set()
+            await release.wait()
+
+        async def close(_actor: object, *, pane: str, **_kwargs: object) -> None:
+            if started.is_set() and not release.is_set():
+                raise WorkspaceOpError("busy", HELD_REASON.format(pane=pane))
+
+        ops = MagicMock(spec=WorkspaceOps)
+        ops.pane_split = AsyncMock(side_effect=split)
+        ops.pane_close = AsyncMock(side_effect=close)
+        harness.server.workspace_ops = ops
+        harness.fixture.ops = ops
+        peer = MockWebSocket()
+        harness.server.clients[peer] = {}
+        harness.fixture.peer = peer
+        harness.fixture.release = release
+        frame = json.dumps(_workspace_op("pane.split", **_SPLIT))
+        harness.fixture.held = asyncio.create_task(harness.server._handle_message(peer, frame))
+        await asyncio.wait_for(started.wait(), HOLD_START_SECONDS)
 
     return setup
 
@@ -384,6 +493,30 @@ CASES: dict[str, tuple[list[dict[str, Any]], Setup]] = {
         [{"type": "workspace_attach", "request_id": "r1"}],
         _plain,
     ),
+    "list_first_page": (
+        [{"type": "terminal_list", "limit": 1, "request_id": "r1"}],
+        _listed(_three_rows),
+    ),
+    "list_next_page": (
+        [
+            {
+                "type": "terminal_list",
+                "limit": 1,
+                "cursor": FIRST_PAGE_CURSOR,
+                "request_id": "r1",
+            }
+        ],
+        _listed(_three_rows),
+    ),
+    "list_states_match": (
+        [{"type": "terminal_list", "states": ["exited"], "request_id": "r1"}],
+        _listed(_three_rows),
+    ),
+    "list_page_too_large": (
+        [{"type": "terminal_list", "request_id": "r1"}],
+        _listed(_oversized_row),
+    ),
+    "workspace_op_busy_held": ([_workspace_op("pane.close", pane="p")], _op_held_by_peer()),
 }
 
 
@@ -424,14 +557,34 @@ def _op_calls(ops: MagicMock | None) -> list[list[Any]]:
     ]
 
 
+def _patches(fixture: _Fixture) -> ExitStack:
+    """The ownership patches a case's setup asked for: a refusal, a success, or none."""
+    stack = ExitStack()
+    if fixture.ownership_error is not None:
+        stack.enter_context(patch(OWNERSHIP_CHECK, side_effect=fixture.ownership_error))
+    elif fixture.owned:
+        stack.enter_context(patch(OWNERSHIP_CHECK, return_value=None))
+        stack.enter_context(patch(MACHINE_ID_READ, return_value=golden.MACHINE_ID))
+    return stack
+
+
+async def _release_held(fixture: _Fixture, peer_replies: list[list[str]]) -> None:
+    """Release the op a second connection holds and keep what it then received."""
+    if fixture.release is None or fixture.held is None or fixture.peer is None:
+        return
+    sent = len(fixture.peer.sent_messages)
+    fixture.release.set()
+    await fixture.held
+    peer_replies.append(_encoded(fixture.peer.sent_messages[sent:]))
+
+
 async def _run(name: str, harness: _Harness) -> dict[str, Any]:
     frames, setup = CASES[name]
     await setup(harness)
-    error = harness.fixture.ownership_error
     replies: list[list[str]] = []
     peer_replies: list[list[str]] = []
     peer = harness.fixture.peer
-    with nullcontext() if error is None else patch(OWNERSHIP_CHECK, side_effect=error):
+    with _patches(harness.fixture):
         for frame in frames:
             sent = len(harness.websocket.sent_messages)
             peer_sent = 0 if peer is None else len(peer.sent_messages)
@@ -439,6 +592,7 @@ async def _run(name: str, harness: _Harness) -> dict[str, Any]:
             replies.append(_encoded(harness.websocket.sent_messages[sent:]))
             if peer is not None:
                 peer_replies.append(_encoded(peer.sent_messages[peer_sent:]))
+        await _release_held(harness.fixture, peer_replies)
     document: dict[str, Any] = {
         "name": name,
         "ledger_key": LEDGER_KEYS[name],
@@ -462,6 +616,12 @@ async def record_case(name: str) -> dict[str, Any]:
     try:
         return await _run(name, harness)
     finally:
+        held = harness.fixture.held
+        if harness.fixture.release is not None:
+            harness.fixture.release.set()
+        if held is not None and not held.done():
+            held.cancel()
+            await asyncio.gather(held, return_exceptions=True)
         await server.lease_registry.shutdown_lifecycle_publication()
 
 

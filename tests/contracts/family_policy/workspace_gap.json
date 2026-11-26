@@ -7,8 +7,8 @@
       "owner": "tests/mcp_proxy/test_workspaces_registry.py"
     },
     {
-      "item": "MCP gobby-workspaces:get_workspace keeping a pane whose spawn is in flight, and a layout tool answering busy for a pane or terminal an op holds",
-      "reason": "The in-flight spawn set lives in daemon memory between the spawn's two writes, which no seed or single request can hold open",
+      "item": "MCP gobby-workspaces:get_workspace keeping a pane whose spawn is in flight, and an MCP layout tool answering busy from the storage guard for that pane",
+      "reason": "The in-flight spawn set lives in daemon memory between the spawn's two writes, which no seed or single request can hold open; the WS workspace_op busy answer while another connection's op is held open is recorded in-process as tests/contracts/terminal_ws_gaps/workspace_op_busy_held.json",
       "owner": "tests/storage/test_workspaces.py"
     },
     {

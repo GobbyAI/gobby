@@ -134,7 +134,9 @@ def test_every_gap_case_is_recorded_on_its_ledger_row() -> None:
 
 
 def test_case_table_covers_every_ws_row_of_the_ledger() -> None:
-    assert sorted(EXPECTED) == sorted(gaps.CASE_NAMES), "EXPECTED and CASE_NAMES differ"
+    pinned = sorted({*EXPECTED, *LIST_AND_HOLD})
+    assert pinned == sorted(gaps.CASE_NAMES), "EXPECTED, LIST_AND_HOLD and CASE_NAMES differ"
+    assert not set(EXPECTED) & set(LIST_AND_HOLD), "a case is pinned in both tables"
     ledger = set(pilot_family.ledger_keys())
     rows = sorted(set(gaps.LEDGER_KEYS.values()))
     absent = [row for row in rows if row not in ledger]
