@@ -16,8 +16,6 @@ use gobby_core::bootstrap::{
 };
 #[cfg(unix)]
 use gobby_core::bootstrap::{RunMode, backend_ports, bootstrap_path};
-#[cfg(unix)]
-use gobby_core::family::Extensions;
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 use hyper::server::conn::http1;
@@ -31,11 +29,14 @@ use tokio_rustls::rustls::ServerConfig;
 
 #[cfg(unix)]
 use crate::family_start::ActiveConfigSource;
+use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::front_door::auth::AuthState;
 #[cfg(unix)]
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
 use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
+#[cfg(unix)]
+use crate::front_door::internal_call::InternalCaller;
 #[cfg(unix)]
 use crate::front_door::registry::selectable;
 use crate::front_door::routes::{FAMILIES, RouteTable};
@@ -345,7 +346,11 @@ where
                     cpu_count: std::thread::available_parallelism()
                         .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
                     families: families.to_vec(),
-                    extensions: Extensions::new(),
+                    extensions: InternalCaller::extensions(
+                        SocketAddr::from(([127, 0, 0, 1], backend_http)),
+                        Arc::clone(&auth),
+                        form,
+                    ),
                     startup: None,
                 },
                 progress: crate::startup::progress::shared(),
@@ -457,6 +462,8 @@ where
                 native_ws: Some(native_ws),
                 context,
                 start_form: Some(form),
+                session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
+                credential_home: Some(Arc::from(home)),
             },
             async {
                 tokio::select! {
@@ -743,6 +750,10 @@ struct ListenerShared {
     context: Option<Arc<FamilyContext>>,
     /// The start form each listener's proxy client is built for; `None` keeps the worker's.
     start_form: Option<StartForm>,
+    /// The class A cookie verifier over the serve pool; `None` refuses class A cookies.
+    session_cookies: Option<Arc<SessionCookieVerifier>>,
+    /// The Gobby home holding the break-glass credential; `None` never admits break-glass.
+    credential_home: Option<Arc<Path>>,
 }
 
 async fn serve_with_runtime(
@@ -766,6 +777,8 @@ async fn serve_with_runtime(
             native: shared.native.clone(),
             compare_log: shared.compare_log.clone(),
             ws_listener,
+            session_cookies: shared.session_cookies.clone(),
+            credential_home: shared.credential_home.clone(),
             ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
         };
         if let Some(native_ws) = &shared.native_ws {
@@ -773,6 +786,10 @@ async fn serve_with_runtime(
         }
         if let Some(context) = &shared.context {
             state.context = Arc::clone(context);
+            // CORS is restart-bound, so the door reads it once, from the epoch at its start.
+            let epoch = context.config_epoch();
+            let policy = crate::front_door::cors::CorsPolicy::from_values(&epoch.active_values);
+            state = state.with_cors(policy);
         }
         if let Some(form) = shared.start_form {
             state.client = crate::front_door::proxy::client_for(form);
@@ -847,16 +864,20 @@ async fn accept(
         };
         let front_door = front_door.clone();
         let acceptor = acceptor.clone();
+        // The connection's own local address, as uvicorn reports the ASGI `server`: on a
+        // wildcard bind it is the interface the peer reached, not the listener's address.
+        let local = stream.local_addr().ok();
         tokio::spawn(async move {
+            let connection = Connection { peer, local };
             let Some(acceptor) = acceptor else {
-                return serve_connection(stream, peer, false, front_door).await;
+                return serve_connection(stream, connection, false, front_door).await;
             };
             match tokio::time::timeout(PREAUTH_DEADLINE, preauth(stream, peer, &acceptor)).await {
                 Ok(Ok(Preauth::Tls(stream))) => {
-                    serve_connection(stream, peer, true, front_door).await
+                    serve_connection(stream, connection, true, front_door).await
                 }
                 Ok(Ok(Preauth::Plain(stream))) => {
-                    serve_connection(stream, peer, false, front_door).await
+                    serve_connection(stream, connection, false, front_door).await
                 }
                 Ok(Ok(Preauth::Refused) | Err(_)) | Err(_) => {}
             }
@@ -889,13 +910,27 @@ async fn preauth(
     }
 }
 
-async fn serve_connection<S>(stream: S, peer: SocketAddr, https: bool, front_door: FrontDoor)
+/// The two socket addresses of one accepted connection.
+#[derive(Clone, Copy)]
+struct Connection {
+    peer: SocketAddr,
+    local: Option<SocketAddr>,
+}
+
+async fn serve_connection<S>(stream: S, connection: Connection, https: bool, front_door: FrontDoor)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Connection { peer, local } = connection;
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
         let front_door = front_door.clone();
-        async move { Ok::<_, Infallible>(front_door.handle(request.map(Body::new), peer, https).await) }
+        let mut request = request.map(Body::new);
+        if let Some(local) = local {
+            request
+                .extensions_mut()
+                .insert(crate::front_door::browser_testing::LocalAddress(local));
+        }
+        async move { Ok::<_, Infallible>(front_door.handle(request, peer, https).await) }
     });
     let _ = http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)

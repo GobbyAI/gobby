@@ -19,6 +19,10 @@ path = "tests/suite.rs"
 
 [dependencies]
 anyhow = "1"
+# The test-only capability token minter; both versions are already in the lockfile, and
+# hmac 0.13 pairs with sha2 0.11 below.
+base64 = "0.22"
+hmac = "0.13"
 # Same 0.8 line as gobby-core and gobby-daemon, so the workspace compiles one copy.
 rand = "0.8"
 # Same features as gobby-daemon's serde_json, so JSON fixtures parse the same way here.

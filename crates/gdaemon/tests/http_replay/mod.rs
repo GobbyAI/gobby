@@ -843,8 +843,8 @@ fn cited_kinds_replay_waived() {
     let kinds = [
         (
             "http",
-            "HTTP GET /api/probe/shared",
-            json!({"method": "GET", "path": "/api/probe/shared", "query": {}, "headers": {}, "body": null}),
+            "HTTP GET /probe/shared",
+            json!({"method": "GET", "path": "/probe/shared", "query": {}, "headers": {}, "body": null}),
             json!({"status": 200, "headers": {}, "body": "python"}),
             json!({"status": 200, "headers": {}, "body": "native"}),
         ),

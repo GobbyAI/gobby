@@ -622,7 +622,7 @@ mod tests {
             family: "probe".to_owned(),
             target: "front_door".to_owned(),
             backend: "up".to_owned(),
-            ledger_key: Some("HTTP GET /api/probe/native".to_owned()),
+            ledger_key: Some("HTTP GET /probe/native".to_owned()),
             request: None,
             invocation: None,
             response: None,

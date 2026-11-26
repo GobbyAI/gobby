@@ -15,13 +15,14 @@ use axum::body::Body;
 #[cfg(unix)]
 use axum::http::StatusCode;
 use axum::http::{Request, Response};
-use gobby_core::route_family::{Credential, Gate, PeerRule};
+use gobby_core::route_family::{Credential, Gate, Kind, PeerRule};
 
-use super::FrontDoorState;
+use super::browser_testing::{self, Step};
 #[cfg(unix)]
 use super::health::{self, BackendState};
 use super::routes::RouteTable;
 use super::ws;
+use super::{FrontDoorState, admission, auth, proxy, request_path};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendStatus;
 use crate::nodes::internal_api;
@@ -41,6 +42,14 @@ const BEFORE_REFUSAL_UNCHECKED: Phase = (Gate::BeforeRefusal, Credential::Unchec
 const BEFORE_REFUSAL_AUTHENTICATED: Phase = (Gate::BeforeRefusal, Credential::AfterAuthenticate);
 const AFTER_REFUSAL_UNCHECKED: Phase = (Gate::AfterRefusal, Credential::Unchecked);
 const AFTER_REFUSAL_AUTHENTICATED: Phase = (Gate::AfterRefusal, Credential::AfterAuthenticate);
+
+/// The claim phases in the order a request passes them.
+pub(super) const PHASES: [Phase; 4] = [
+    BEFORE_REFUSAL_UNCHECKED,
+    BEFORE_REFUSAL_AUTHENTICATED,
+    AFTER_REFUSAL_UNCHECKED,
+    AFTER_REFUSAL_AUTHENTICATED,
+];
 
 /// Runs every claim phase for one backend-door request, in order. The state is the
 /// request's own copy, so the backend state the refusal gate writes reaches the fallback.
@@ -120,7 +129,7 @@ async fn serve_phase(
     let Some((family, claim)) = table.claimant(
         state,
         request.method(),
-        request.uri().path(),
+        &request_path::of(&request),
         upgrade,
         gate,
         credential,
@@ -130,12 +139,30 @@ async fn serve_phase(
     if !peer_admitted(claim.peer, peer.ip()) {
         return Err(internal_api::not_found());
     }
+    let request = match browser_testing::step(state, request).await {
+        Step::Proceed(request) => request,
+        Step::Decline(request) => return Ok(request),
+        Step::Answer(response) => return Err(response),
+    };
     let request = if credential == Credential::AfterAuthenticate {
-        authenticate_once(state, request, authenticated).await?
+        let mut request = authenticate_once(state, request, authenticated).await?;
+        // A refused admission answers a claimed request before its handler runs. An
+        // upgrade-only claim just carries it: its handler owns WebSocket admission and may
+        // hand the upgrade on to Python, whose HTTP middleware never sees a WebSocket.
+        if let Some(refusal) = admission::attach(state, &mut request).await
+            && claim.kind != Kind::UpgradeOnly
+        {
+            return Err(refusal.into_response());
+        }
+        request
     } else {
         request
     };
-    family.serve_claim(state, peer, request).await
+    // The handler reads the decoded path; a request it passes on gets its raw target back.
+    let request = request_path::for_native(request);
+    let (mut parts, body) = family.serve_claim(state, peer, request).await?.into_parts();
+    request_path::restore(&mut parts.uri, &mut parts.extensions);
+    Ok(Request::from_parts(parts, body))
 }
 
 /// Whether a claim's peer rule admits the peer. The loopback test is the canonical one,
@@ -156,12 +183,33 @@ async fn authenticate_once(
     if !*authenticated {
         state
             .auth
-            .authenticate(request.headers_mut())
+            .authenticate(&mut request)
             .await
             .map_err(|response| *response)?;
         *authenticated = true;
     }
     Ok(request)
+}
+
+/// Forwards a CORS preflight the front door does not own. Python's CORS layer answers every
+/// preflight before routing and authentication, so no claim phase runs and nothing is
+/// authenticated: only the identity and proof headers a client sent are removed, and
+/// Authorization reaches Python unchanged. The refusal gate still runs, because a refused
+/// backend has no Python to answer, and the upgrade-only listener still names the upgrade
+/// it needs.
+pub async fn forward_preflight(
+    state: &FrontDoorState,
+    mut request: Request<Body>,
+) -> Response<Body> {
+    let mut state = state.clone();
+    if let Some(response) = refusal_gate(&mut state) {
+        return response;
+    }
+    if state.ws_listener {
+        return super::upgrade_required();
+    }
+    auth::strip_authenticated(request.headers_mut());
+    proxy::forward(&state, request).await
 }
 
 /// The refusal and standby gate. While the runtime is present it records the backend

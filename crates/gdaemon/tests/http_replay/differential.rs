@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn equal_legs_with_no_deltas_match() {
-        let case = http_case("equal", "probe", "up", "/api/probe/native");
+        let case = http_case("equal", "probe", "up", "/probe/native");
         let leg = observation(json!({"status": 200, "body": "same"}));
         assert_eq!(
             compare_legs(&case, &wide_window(), &leg, &leg).expect("compares"),
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_db_delta_difference_is_a_diff_at_its_recorded_pointer() {
-        let case = http_case("db", "probe", "up", "/api/probe/native");
+        let case = http_case("db", "probe", "up", "/probe/native");
         let proxy = Observation {
             response: json!({"status": 200, "body": "same"}),
             db_delta: vec![json!({
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_side_effect_difference_is_a_diff_at_its_recorded_pointer() {
-        let case = http_case("effects", "probe", "up", "/api/probe/native");
+        let case = http_case("effects", "probe", "up", "/probe/native");
         let proxy = Observation {
             response: json!({"status": 200, "body": "same"}),
             db_delta: Vec::new(),
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn a_timestamp_outside_the_window_is_an_error_not_a_verdict() {
-        let mut case = http_case("timestamp", "probe", "up", "/api/probe/native");
+        let mut case = http_case("timestamp", "probe", "up", "/probe/native");
         case.normalizers
             .insert("/response/body/at".to_owned(), json!("timestamp"));
         let leg = observation(json!({"status": 200, "body": {"at": "2023-11-15T00:00:00Z"}}));
@@ -746,7 +746,7 @@ mod tests {
     async fn a_native_response_mismatch_is_a_diff_at_the_response_pointer() {
         let (target, _seen) = stub_target().await;
         let home = tempfile::tempdir().expect("home");
-        let case = http_case("probe_native", "probe", "up", "/api/probe/native");
+        let case = http_case("probe_native", "probe", "up", "/probe/native");
         let verdict = run_differential(
             &case,
             &[&PROBE],
@@ -896,7 +896,7 @@ mod tests {
     async fn a_path_without_a_native_handler_is_a_fall_through_never_a_match() {
         let (target, seen) = stub_target().await;
         let home = tempfile::tempdir().expect("home");
-        let case = http_case("probe_shared", "probe", "up", "/api/probe/shared");
+        let case = http_case("probe_shared", "probe", "up", "/probe/shared");
         let verdict = run_differential(
             &case,
             &[&PROBE],
@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn a_verdict_line_names_the_case_family_outcome_and_pointer() {
-        let case = http_case("line", "probe", "up", "/api/probe/native");
+        let case = http_case("line", "probe", "up", "/probe/native");
         assert_eq!(
             record_line(&case, &Verdict::Match),
             json!({"case": "line", "family": "probe", "outcome": "match", "pointer": null})

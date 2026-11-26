@@ -1,6 +1,7 @@
 //! `gdaemon serve` tests: bootstrap loading, bind addresses, the accept loop and the fd limit.
 
 use super::*;
+use gobby_core::family::Extensions;
 
 #[test]
 fn disabled_front_door_refuses_with_typed_message() {
@@ -101,6 +102,189 @@ async fn accept_loop_serves_after_transient_emfile() -> Result<()> {
 
     assert!(response.starts_with("HTTP/1.1 "), "{response}");
     accept_loop.abort();
+    Ok(())
+}
+
+/// A liveness check that reports every capability live.
+struct AlwaysLive;
+
+impl crate::front_door::admission::browser::CapabilityLiveness for AlwaysLive {
+    fn is_live<'a>(
+        &'a self,
+        _claims: &'a gobby_core::admission::AgentClaims,
+    ) -> gobby_core::route_family::BoxFut<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
+/// Without a usable Host header, a native class B decision reads the host from the
+/// accepted connection's local address, as Starlette reads the ASGI `server` address. A
+/// loopback connection is admitted, while a remote Host on the same connection is refused.
+#[tokio::test]
+async fn class_b_host_falls_back_to_the_connection_local_address() -> Result<()> {
+    use crate::front_door::admission::browser::{BrowserTestingOwner, BrowserTestingRegistry};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let auth = Arc::new(AuthState::new(
+        "test-secret".into(),
+        None,
+        Default::default(),
+    )?);
+    let registry = Arc::new(BrowserTestingRegistry::new());
+    let claims = gobby_core::admission::AgentClaims {
+        kind: "agent_run".into(),
+        session_id: "sess-1".into(),
+        project_id: "proj-a".into(),
+        machine_id: "machine-1".into(),
+        agent_run_id: Some("run-1".into()),
+        managed_execution_id: None,
+        iat: 0,
+        exp: 0,
+    };
+    let cookie = format!("gobby_session={}", registry.mint("user-1", &claims));
+    let state = FrontDoorState::new("127.0.0.1:1".parse()?, BackendState::Down, auth)
+        .with_browser_testing(BrowserTestingOwner::Native, registry, Arc::new(AlwaysLive));
+    let routes = BTreeMap::from([("health".to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    let accept_loop = tokio::spawn(accept(listener, FrontDoor::new(state, table), None));
+
+    let status_line = |host: &'static str| {
+        let request = format!("GET /api/health HTTP/1.0\r\n{host}Cookie: {cookie}\r\n\r\n");
+        async move {
+            let mut client = TcpStream::connect(addr).await?;
+            client.write_all(request.as_bytes()).await?;
+            let mut response = String::new();
+            client.read_to_string(&mut response).await?;
+            anyhow::Ok(response.lines().next().unwrap_or_default().to_owned())
+        }
+    };
+    let lines = tokio::time::timeout(Duration::from_secs(10), async {
+        anyhow::Ok([
+            status_line("").await?,
+            status_line("Host: gobby.example\r\n").await?,
+        ])
+    })
+    .await??;
+    accept_loop.abort();
+
+    // Admitted, the native health route answers the unreachable backend's typed 503.
+    assert_eq!(
+        lines,
+        ["HTTP/1.0 503 Service Unavailable", "HTTP/1.0 403 Forbidden"]
+    );
+    Ok(())
+}
+
+/// A configuration epoch whose `cors_origins` lists only `origin`.
+fn cors_epoch(revision: i64, origin: &str) -> gobby_core::family::ConfigEpoch {
+    let serde_json::Value::Object(values) = serde_json::json!({ "cors_origins": [origin] }) else {
+        unreachable!("the literal is an object");
+    };
+    gobby_core::family::ConfigEpoch {
+        revision,
+        active_values: Arc::new(values),
+    }
+}
+
+/// The `Access-Control-Allow-Origin` a served door answers a refused request from `origin`
+/// with, if any.
+async fn echoed_origin(addr: SocketAddr, origin: &str) -> Result<Option<String>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let request = format!(
+        "GET /api/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\n\
+         Authorization: Bearer\r\nConnection: close\r\n\r\n"
+    );
+    let mut client = TcpStream::connect(addr).await?;
+    client.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    client.read_to_string(&mut response).await?;
+    anyhow::ensure!(
+        response.starts_with("HTTP/1.1 401 "),
+        "the malformed bearer is refused: {response}"
+    );
+    Ok(response.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("access-control-allow-origin")
+            .then(|| value.trim().to_owned())
+    }))
+}
+
+/// The CORS policy is restart-bound: each door reads it once, from the configuration epoch
+/// current when the door starts, and a later epoch changes nothing. A start whose families
+/// failed passes no family context, and its doors keep Python's default origins.
+#[tokio::test]
+async fn doors_read_cors_origins_from_the_start_epoch_and_default_without_a_context() -> Result<()>
+{
+    const CONFIGURED: &str = "https://app.example.test";
+    const LOCALHOST: &str = "http://localhost:5173";
+
+    let context = Arc::new(FamilyContext::unconfigured());
+    context
+        .config_publisher()
+        .reload(|| async { anyhow::Ok(cors_epoch(1, CONFIGURED)) })
+        .await?;
+    let mut observed = Vec::new();
+    for (revision, label, door_context) in [
+        (2, "start epoch", Some(Arc::clone(&context))),
+        (3, "no context", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let auth = Arc::new(AuthState::new(
+            "test-secret".into(),
+            None,
+            Default::default(),
+        )?);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let listeners = vec![PublicListener {
+                listener,
+                backend: "127.0.0.1:1".parse()?,
+                ws_listener: false,
+            }];
+            let shared = ListenerShared {
+                context: door_context,
+                ..ListenerShared::default()
+            };
+            let shutdown = async {
+                let _ = stopped.await;
+            };
+            serve_with_runtime(listeners, &BTreeMap::new(), None, auth, shared, shutdown).await
+        });
+        let rows = tokio::time::timeout(Duration::from_secs(10), async {
+            let at_start = [
+                echoed_origin(addr, CONFIGURED).await?,
+                echoed_origin(addr, LOCALHOST).await?,
+            ];
+            // A later epoch that lists only localhost, published after the door started.
+            let published = context
+                .config_publisher()
+                .reload(|| async { anyhow::Ok(cors_epoch(revision, LOCALHOST)) })
+                .await?;
+            anyhow::ensure!(published, "the later epoch is published");
+            let after_publish = [
+                echoed_origin(addr, CONFIGURED).await?,
+                echoed_origin(addr, LOCALHOST).await?,
+            ];
+            anyhow::Ok((at_start, after_publish))
+        })
+        .await??;
+        let _ = stop.send(());
+        server.await??;
+        observed.push((label, rows));
+    }
+    let configured = [Some(CONFIGURED.to_owned()), None];
+    let default = [None, Some(LOCALHOST.to_owned())];
+    assert_eq!(
+        observed,
+        [
+            ("start epoch", (configured.clone(), configured)),
+            ("no context", (default.clone(), default)),
+        ]
+    );
     Ok(())
 }
 
