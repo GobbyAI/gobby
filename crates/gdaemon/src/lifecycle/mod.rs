@@ -3,6 +3,8 @@
 #[cfg(unix)]
 pub mod pid_file;
 
+pub mod recovery;
+
 pub mod shutdown_intent;
 
 pub mod worker_channel;

@@ -576,6 +576,124 @@ fn start_serves_auth_status_and_tears_down() {
     assert!(!report.processes_alive_at_drop);
 }
 
+/// `GET /api/auth/status` with `key` as the bearer: the status and the `authenticated` field.
+fn auth_status_with(daemon: &FullDaemon, key: &str) -> (u16, Value) {
+    let url = format!("{}/api/auth/status", daemon.front_door());
+    let response = agent()
+        .get(&url)
+        .set("Authorization", &format!("Bearer {key}"))
+        .call()
+        .unwrap_or_else(|error| panic!("{url} answers: {error}"));
+    let status = response.status();
+    let body: Value = serde_json::from_str(&response.into_string().expect("the body is text"))
+        .expect("the auth status body is JSON");
+    (status, body["authenticated"].clone())
+}
+
+/// The process groups among `groups` that still have a member, from one `ps` read.
+fn live_groups(groups: &[u32]) -> Vec<u32> {
+    let mut live: Vec<u32> = process_rows()
+        .into_iter()
+        .map(|(_, _, pgid, _)| pgid)
+        .filter(|pgid| groups.contains(pgid))
+        .collect();
+    live.sort_unstable();
+    live.dedup();
+    live
+}
+
+/// A hard-killed daemon (default gdaemon, Python mode) relaunches on the same home and run
+/// database: the operator key minted before the kill still authenticates, and the worker is new.
+#[test]
+fn a_hard_killed_daemon_relaunches_on_the_same_home_and_database() {
+    let Some(_url) = test_hub() else { return };
+    let mut daemon = start_daemon().expect("the full daemon starts");
+    let key = daemon.operator_key().to_owned();
+    assert_eq!(
+        auth_status_with(&daemon, &key),
+        (200, Value::Bool(true)),
+        "the minted key authenticates before the kill"
+    );
+    let first_daemon = daemon.daemon_pid();
+    let first_worker = daemon.worker_pid().expect("readiness recorded the worker");
+
+    daemon.kill_hard().expect("the hard kill completes");
+    assert_eq!(
+        live_groups(&[first_daemon, first_worker]),
+        Vec::<u32>::new(),
+        "both recorded process groups are gone after the hard kill"
+    );
+    assert!(
+        !pid_alive(first_daemon),
+        "gdaemon is gone after the hard kill"
+    );
+    assert!(
+        !pid_alive(first_worker),
+        "the worker is gone after the hard kill"
+    );
+
+    daemon.relaunch().expect("the daemon relaunches");
+    assert_eq!(
+        auth_status_with(&daemon, &key),
+        (200, Value::Bool(true)),
+        "the key minted before the kill authenticates after the relaunch: the same database"
+    );
+    let second_worker = daemon.worker_pid().expect("the relaunch recorded a worker");
+    assert_ne!(
+        second_worker, first_worker,
+        "the relaunched worker is a new pid"
+    );
+    assert_ne!(
+        daemon.daemon_pid(),
+        first_daemon,
+        "the relaunched gdaemon is a new pid"
+    );
+    let report = daemon.teardown().expect("teardown after the relaunch");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// The worker's command line, as `ps` prints it.
+fn command_line(pid: u32) -> String {
+    let output = Command::new("ps")
+        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Choosing the backend script changes only the bootstrap in the backend argv: the start is as
+/// today, and the worker runs the chosen script, then `gobby.runner --config <config>`.
+#[test]
+fn a_chosen_backend_script_replaces_only_the_bootstrap() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .backend_script("tests/e2e/readiness_bootstrap.py")
+        .seed(python_seed)
+        .start()
+        .expect("the full daemon starts with the chosen backend script");
+    let status = get_status(&format!("{}/api/auth/status", daemon.front_door()))
+        .expect("the auth status answers");
+    assert_eq!(status, 200);
+    let worker = daemon.worker_pid().expect("readiness recorded the worker");
+    let argv = command_line(worker);
+    let script = argv
+        .find("tests/e2e/readiness_bootstrap.py")
+        .unwrap_or_else(|| panic!("the worker runs the chosen script: {argv}"));
+    let runner = argv
+        .find("gobby.runner --config ")
+        .unwrap_or_else(|| panic!("the worker runs gobby.runner with its config: {argv}"));
+    assert!(
+        script < runner,
+        "the script comes before the runner module: {argv}"
+    );
+    assert!(
+        argv.trim_end().ends_with("config.yaml"),
+        "the config path ends the argv: {argv}"
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
 #[test]
 fn teardown_stops_daemon_and_worker_before_the_database_drops() {
     let Some(url) = test_hub() else { return };
