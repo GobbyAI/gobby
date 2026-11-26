@@ -6,12 +6,10 @@
 //! `tailscale`. The child inherits this process's environment, as Python's
 //! call passes no `env=`. On Unix every descriptor beyond stdio is marked
 //! close-on-exec in the child, as Python's default `close_fds=True` closes
-//! them. Where `close_range` serves, one call in the child marks every
-//! descriptor. Elsewhere, or when the child's call fails, the child marks the
-//! descriptors listed from /dev/fd before fork. A descriptor that another
-//! thread opens without close-on-exec after that listing and before the fork
-//! is not in the list, so it can reach the child; std opens every descriptor
-//! close-on-exec, so only a raw open leaves one. Every failure answers none and
+//! them, through the shared seal in `crate::descriptor_seal`: its plan is made
+//! in the parent before each spawn, and the child seals before exec. A child
+//! that cannot seal every descriptor fails the spawn rather than run with one
+//! unmarked. Every failure answers none and
 //! logs one warning, as `_admitted_mcp_hosts` in src/gobby/servers/app_factory.py
 //! does; no failure panics.
 

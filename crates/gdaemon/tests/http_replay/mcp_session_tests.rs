@@ -37,7 +37,8 @@ use tokio::task::JoinHandle;
 
 use super::corpus::{Case, Kind};
 use super::differential::{
-    DifferentialError, Extras, Verdict, run_differential, run_leg, spawn_listener_target,
+    DifferentialError, Extras, FailingAccept, Verdict, run_differential, run_leg,
+    spawn_listener_target,
 };
 use super::{
     DriverError, Replay, Transports, classify, expanded, mcp_session, no_waivers, observe,
@@ -644,6 +645,30 @@ async fn a_serve_error_in_the_session_stub_fails_the_observation() {
     assert!(
         matches!(&observed, Err(DriverError::Io(error)) if error.to_string() == "injected stub serve error"),
         "the stub's serve error fails the observation: {observed:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_accept_error_in_the_session_stub_fails_the_observation() {
+    let (_, case) = v3_case(HTTP_CASE);
+    let home = tempfile::tempdir().expect("home");
+    let observed = mcp_session::observe_through_stub(
+        &case,
+        home.path(),
+        &open_window(),
+        None,
+        |call_reply| async move {
+            let failing = FailingAccept(Some(std::io::Error::other("injected stub accept error")));
+            let stub = mcp_session::session_stub_on(failing, call_reply);
+            // The accept fails before the session starts, so stopping the stub reports it.
+            stub.accept_ended().await;
+            stub
+        },
+    )
+    .await;
+    assert!(
+        matches!(&observed, Err(DriverError::Io(error)) if error.to_string() == "injected stub accept error"),
+        "the stub's accept error fails the observation: {observed:?}"
     );
 }
 

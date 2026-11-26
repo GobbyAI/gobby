@@ -47,7 +47,7 @@ use crate::common::{close_read_client, serve_http1};
 use super::backend::{Backends, Leg};
 use super::corpus::{Case, Kind};
 use super::differential::{
-    DifferentialError, Extras, Observation, RecordedTarget, spawn_listener_target,
+    Accept, DifferentialError, Extras, Observation, RecordedTarget, spawn_listener_target,
 };
 use super::normalize::Window;
 use super::{
@@ -483,6 +483,12 @@ async fn session_stub(call_reply: Value) -> RecordedTarget {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind the session stub");
+    session_stub_on(listener, call_reply)
+}
+
+/// [`session_stub`] accepting its connections from `listener`, so a test can give it one whose
+/// accept fails.
+pub(super) fn session_stub_on(listener: impl Accept, call_reply: Value) -> RecordedTarget {
     spawn_listener_target(listener, move |stream| {
         let call_reply = call_reply.clone();
         let service = service_fn(move |request: Request<Incoming>| {
