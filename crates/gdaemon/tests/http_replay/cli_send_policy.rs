@@ -5,7 +5,8 @@
 //! the same rules in the same order, so a replay runs exactly the argv recording ran, and refuses
 //! what recording refuses:
 //!
-//! - the invocation gives only `argv`, `stdin`, `timeout_s` and `sandbox`, and a `sandbox` mode
+//! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox` and `cwd`, a `cwd` that
+//!   names a fixture `tests/contracts/cli_cwd_fixtures.json` lists, and a `sandbox` mode
 //!   that is a name the policy defines and, when the policy lists the case's ledger row, one that
 //!   row declares;
 //! - a `ledger_key`, when given, is a string, and the argv is a list of strings;
@@ -54,9 +55,17 @@ pub(super) const POLICY_PATH: &str = concat!(
     "/../../tests/contracts/cli_send_policy.json"
 );
 
+/// The shared cwd fixture file, which the Python recorder reads too; a case's `cwd` names one of
+/// its `fixtures`.
+pub(super) const CWD_FIXTURES_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/contracts/cli_cwd_fixtures.json"
+);
+
 const MODE_KEY: &str = "sandbox";
+const CWD_KEY: &str = "cwd";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
-const INVOCATION_KEYS: [&str; 4] = ["argv", "stdin", "timeout_s", MODE_KEY];
+const INVOCATION_KEYS: [&str; 5] = ["argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY];
 const POLICY_KEYS: [&str; 6] = [
     "default_mode",
     "modes",
@@ -626,6 +635,23 @@ pub(super) fn case_document(case: &Case) -> Value {
     })
 }
 
+/// The cwd fixture names the shared fixture file lists, in file order.
+pub(super) fn cwd_fixture_names() -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(CWD_FIXTURES_PATH)
+        .map_err(|error| format!("cannot read the cwd fixture file: {error}"))?;
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("the cwd fixture file is not JSON: {error}"))?;
+    document["fixtures"]
+        .as_array()
+        .and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        })
+        .ok_or_else(|| "the cwd fixture file lists no fixture names".to_owned())
+}
+
 /// Refuse `case` (a case document) unless `policy` admits it; else the argv its child runs.
 pub(super) fn check_cli_send(
     case: &Value,
@@ -659,6 +685,17 @@ fn check_case(case: &Value, roots: &SendRoots<'_>, policy: &CliPolicy) -> Result
         return Err(format!(
             "gives the invocation keys {unknown:?}, which a cli invocation does not have"
         ));
+    }
+    if let Some(cwd) = invocation.get(CWD_KEY) {
+        let fixtures = cwd_fixture_names()?;
+        if !cwd
+            .as_str()
+            .is_some_and(|cwd| fixtures.iter().any(|name| name == cwd))
+        {
+            return Err(format!(
+                "names the cwd {cwd}, which is not a cwd fixture ({fixtures:?})"
+            ));
+        }
     }
     let mode = match invocation.get(MODE_KEY) {
         None => policy.default_mode.as_str(),

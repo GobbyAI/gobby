@@ -16,8 +16,10 @@ from typing import Any
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 
+# A startup key that leaves the family project holding no bundled definition copy.
+SYNTHETIC_ONLY_KEY = "synthetic_only"
 PILOT_STARTUP_KEYS = frozenset(
-    {"definitions", "mcp_servers", "break_glass", "git_histories", "sql"}
+    {"definitions", "mcp_servers", "break_glass", "git_histories", "sql", SYNTHETIC_ONLY_KEY}
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 # Startup keys applied as daemon environment variables, never as rows: key to (variable, value).
@@ -146,7 +148,9 @@ def apply_pilot_startup(
 ) -> None:
     """Apply the pilot startup keys of ``entry`` before the daemon starts.
 
-    Every definition is validated before any is written, so a refused entry writes no row.
+    Every definition is validated before any is written, so a refused entry writes no row. A
+    ``synthetic_only`` entry also removes the harness's bundled definition copies from the
+    project, so the daemon starts with only the entry's synthetic definitions.
     """
     from gobby.storage.definitions.agents import AgentDefinitionManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
@@ -175,6 +179,10 @@ def apply_pilot_startup(
             apply_git_histories(entry["git_histories"] or {}, run_root=project_root)
         except GitHistoryError as error:
             raise StartupError(str(error)) from error
+    if entry.get(SYNTHETIC_ONLY_KEY) is True:
+        from tests.contracts.recorder_v3_cli_fixtures import strip_bundled_definitions
+
+        strip_bundled_definitions(project_root)
     for kind in DEFINITION_KINDS:
         for item in definitions.get(kind, []) or []:
             validate_definition(kind, item["definition"])

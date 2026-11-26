@@ -19,6 +19,9 @@ use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
 use super::corpus_pilot::{check_pilot_keys, is_known_credential, is_seed_step, target_of};
 use super::normalize::parse_unordered;
 
+#[path = "corpus_cli_files.rs"]
+mod cli_files;
+
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
 pub const ACCEPTED_SCHEMAS: [u64; 2] = [2, 3];
 
@@ -42,12 +45,13 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 5] = [
+const CHANNELS: [&str; 6] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
     "external_argv",
+    "cli_files_write",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
@@ -308,6 +312,7 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
     for effect in entries(value, case, "side_effects")? {
         check_side_effect(case, &effect)?;
         check_external_argv(case, value.get("kind").and_then(Value::as_str), &effect)?;
+        cli_files::check_cli_files(case, value.get("kind").and_then(Value::as_str), &effect)?;
     }
     Ok(())
 }

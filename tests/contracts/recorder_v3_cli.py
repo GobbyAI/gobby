@@ -5,7 +5,8 @@ CLI home under the run root. That home's bootstrap.yaml (mode 0600) names the fa
 port, the run's own derived database on the isolated test hub, and a credential minted at run
 time. GOBBY_DAEMON_URL points at the family daemon, which is never on an operator port. The
 child gets an explicit stdin (the empty string when the case gives none), a per-case timeout
-whose expiry is a recorded failure rather than an exception, the sandbox cwd, and an env built
+whose expiry is a recorded failure rather than an exception, the case's cwd fixture
+(``recorder_v3_cli_fixtures``; the sandbox cwd by default), and an env built
 from nothing: no GOBBY_*, PG* or DATABASE_URL variable is inherited. The sandbox root never lies
 under the account's real home.
 
@@ -26,7 +27,7 @@ import subprocess
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -45,6 +46,7 @@ from tests.fixtures.hub_guard import HARNESS_DATABASE_PATTERN, HubGuardError, ch
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
     from tests.contracts.recorder_v3 import RunDatabase
+    from tests.contracts.recorder_v3_cli_fixtures import CliFilesCapture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLI_ENTRY_POINT = REPO_ROOT / ".venv" / "bin" / "gobby"
@@ -351,28 +353,41 @@ def run_cli(
 
 
 def send_cli_case(
-    case: Mapping[str, Any], *, run: RunDatabase, daemon: RecorderDaemon, scratch: Path
+    case: Mapping[str, Any],
+    *,
+    run: RunDatabase,
+    daemon: RecorderDaemon,
+    scratch: Path,
+    cli_files: Sequence[CliFilesCapture] = (),
 ) -> dict[str, Any]:
     """Run one cli case in its family's sealed home, bound to ``daemon`` and ``run``.
 
-    The credential is the daemon's bootstrap key, minted when the run's daemon started. Its
-    stdout and stderr come back with the sandbox's roots and ports, and the ids, timestamps and
-    SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
+    The credential is the daemon's bootstrap key, minted when the run's daemon started. The
+    child runs in the case's cwd fixture (``recorder_v3_cli_fixtures``): the sandbox cwd, the
+    daemon's project directory or a fresh git repository under the home. Its stdout and stderr
+    come back with the sandbox's roots (that cwd among them) and ports, and the ids, timestamps
+    and SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
     clocks compare equal. The CLI send policy (``cli_send_policy``) checks the case before its
-    child starts and expands the run placeholders in its argv; a refused case runs nothing. A
-    timeout notice names the case's raw argv, never the expanded one.
+    child starts and expands the run placeholders in its argv; a refused case runs nothing. Each
+    ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts.
+    A timeout notice names the case's raw argv, never the expanded one.
     """
+    from tests.contracts.recorder_v3_cli_fixtures import arm_cli_files, open_case_cwd
+
     invocation = case["invocation"]
-    sandbox = open_cli_sandbox(
+    opened = open_cli_sandbox(
         cli_sandbox_root(scratch, str(case["family"])),
         run=run,
         daemon_url=daemon.http_url,
         credential=daemon.operator_token(),
         websocket_port=daemon.ws_port,
     )
+    project_dir = getattr(daemon, "project_dir", None)
+    sandbox = replace(opened, cwd=open_case_cwd(opened, case, project_dir=project_dir))
     sent = check_cli_send(
         case, home=sandbox.home, cwd=sandbox.cwd, database_url=sandbox.database_url
     )
+    arm_cli_files(cli_files, sandbox)
     result = run_cli(
         sent.argv,
         sandbox=sandbox,

@@ -600,21 +600,28 @@ def _run_case(
                     captures[index] = stack.enter_context(
                         recorder_v3_cli.external_argv_capture(root, effect["match"]["tools"])
                     )
+                elif channel == "cli_files_write":
+                    from tests.contracts.recorder_v3_cli_fixtures import cli_files_capture
+
+                    captures[index] = cli_files_capture(effect["match"])
+            # A cli run arms these once its sandbox and cwd fixture are open.
+            cli_files = [
+                captures[i] for i, e in enumerate(effects) if e["channel"] == "cli_files_write"
+            ]
 
             def deliver(sent: Mapping[str, Any]) -> Any:
-                if context is None:
-                    return _send(
-                        kind, sent, client, daemon, operator=operator, scratch=scratch, run=run
-                    )
+                # With a recipe context the prepared send goes out; without one, ``context`` is
+                # _send's own default.
                 return _send(
                     kind,
-                    prepared.sent,
+                    sent if context is None else prepared.sent,
                     client,
                     daemon,
                     operator=operator,
                     scratch=scratch,
                     context=context,
                     run=run,
+                    cli_files=cli_files,
                 )
 
             sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
@@ -676,11 +683,13 @@ def _send(
     scratch: Path,
     context: Any = None,
     run: RunDatabase | None = None,
+    cli_files: Sequence[Any] = (),
 ) -> Any:
     """Send one case of the given kind and return its raw response, redacted by kind.
 
     With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
-    case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``.
+    case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
+    and arms its ``cli_files`` captures just before its child starts.
     Each large-body placeholder is expanded here, just before the request leaves.
     """
     from tests.contracts.recorder_v3_case import case_headers
@@ -730,7 +739,7 @@ def _send(
 
         if run is None:
             raise RecorderError("a cli case needs its run database")
-        return send_cli_case(case, run=run, daemon=daemon, scratch=scratch)
+        return send_cli_case(case, run=run, daemon=daemon, scratch=scratch, cli_files=cli_files)
     raise RecorderError(f"unknown kind {kind!r}")
 
 

@@ -22,7 +22,9 @@
 //! either leg come from the recording, as they do for an HTTP observation.
 //!
 //! The sealed run mirrors the Python recorder's sandbox layout: a temporary root holding `home`
-//! and `cwd`, with the CLI started in `cwd`. Its stdout and stderr come back with that root, its
+//! and `cwd`, with the CLI started in the case's cwd fixture (`cwd`): that empty `cwd`, or a fresh
+//! git repository under the home. A `project` fixture is refused, because a replay target has no
+//! family project. Its stdout and stderr come back with that root, its
 //! home and cwd, the daemon's port, and the ids, timestamps and SHAs they print aliased
 //! (`text_alias`), as the recorder aliases them, so the recording and the run compare equal.
 
@@ -146,6 +148,8 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         format!("bind_host: {host}\ndaemon_port: {port}\n"),
     )
     .map_err(DriverError::Io)?;
+    // The case's cwd fixture: the empty cwd, or a fresh git repository under the home.
+    let cwd = cwd::case_cwd(case, &home, &cwd).map_err(shape)?;
     let roots = SendRoots {
         home: &home,
         cwd: &cwd,

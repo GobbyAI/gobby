@@ -33,8 +33,17 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
 CHANNELS = frozenset(
-    {"pg_notify", "ws_publish", "files_home_write", "provider_edge", "external_argv"}
+    {
+        "pg_notify",
+        "ws_publish",
+        "files_home_write",
+        "provider_edge",
+        "external_argv",
+        "cli_files_write",
+    }
 )
+# The roots a cli case's cli_files_write side effect may snapshot: the CLI home or its cwd.
+CLI_FILES_ROOTS = frozenset({"home", "cwd"})
 FIELD_NORMALIZERS = frozenset(
     {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
 )
@@ -48,8 +57,9 @@ TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded"
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
-# The first three are applied as landed, the next five are the pilot keys the startup applier owns,
-# and the last sets a variable in the daemon's environment.
+# The first three are applied as landed, keep_cors_origins sets a variable in the daemon's
+# environment, and the rest are the pilot keys the startup applier owns; synthetic_only removes the
+# harness's bundled definition copies from the family project before the daemon starts.
 STARTUP_KEYS = frozenset(
     {
         "config",
@@ -61,6 +71,7 @@ STARTUP_KEYS = frozenset(
         "git_histories",
         "sql",
         "keep_cors_origins",
+        "synthetic_only",
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.
@@ -295,6 +306,7 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
     for effect in case.get("side_effects", []):
         _check_side_effect(effect, file_name)
         _check_external_argv(effect, kind, file_name)
+        _check_cli_files(effect, kind, file_name)
     _check_mask_resolves(case, file_name)
 
 
@@ -697,6 +709,24 @@ def _check_external_argv(effect: Mapping[str, Any], kind: str, file_name: str) -
         raise CorpusError(f"{file_name}: an external_argv side effect needs a tools list")
 
 
+def _check_cli_files(effect: Mapping[str, Any], kind: str, file_name: str) -> None:
+    """A ``cli_files_write`` side effect belongs to a cli case; its ``match`` names a root in
+    CLI_FILES_ROOTS and a non-empty relative glob with no ``..`` segment."""
+    if effect["channel"] != "cli_files_write":
+        return
+    if kind != "cli":
+        raise CorpusError(f"{file_name}: a cli_files_write side effect is only for kind cli")
+    root = effect["match"].get("root")
+    if not isinstance(root, str) or root not in CLI_FILES_ROOTS:
+        raise CorpusError(
+            f"{file_name}: a cli_files_write side effect needs a root in {sorted(CLI_FILES_ROOTS)}"
+        )
+    if not _relative_file(effect["match"].get("glob")):
+        raise CorpusError(
+            f"{file_name}: a cli_files_write side effect needs a relative glob with no .. segment"
+        )
+
+
 def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> None:
     """Validate the schema 3 startup block: keyed by declared families, with known keys only."""
     if not isinstance(startup, dict):
@@ -739,6 +769,8 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
         raise CorpusError(f"{label}: startup {family!r} break_glass must be true or false")
     if "keep_cors_origins" in entry and entry["keep_cors_origins"] is not True:
         raise CorpusError(f"{label}: startup {family!r} keep_cors_origins, when present, is true")
+    if "synthetic_only" in entry and entry["synthetic_only"] is not True:
+        raise CorpusError(f"{label}: startup {family!r} synthetic_only must be true when present")
     _check_startup_mcp_servers(entry.get("mcp_servers", []), family, label)
     _check_startup_git_histories(entry.get("git_histories", {}), family, label)
     sql = entry.get("sql", [])
