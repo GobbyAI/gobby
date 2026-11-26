@@ -1,4 +1,4 @@
-"""Replay target for the catalog_tpl dry-run vectors and the name-free tree generator (K4).
+"""Replay target for the catalog_tpl dry-run vectors and the name-free tree generator.
 
 ``catalog/catalog_tpl/dryrun.json`` holds synthetic definitions, each run through one dry run
 with its full output recorded: the generic rule path (rule_validation_yaml.py:36-65), the sync

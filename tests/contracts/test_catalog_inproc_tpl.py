@@ -1,10 +1,10 @@
-"""Replay target for the catalog_tpl template sync cases (read-tpl.md section 4, K13).
+"""Replay target for the catalog_tpl template sync cases.
 
 ``catalog/catalog_tpl/sync.json`` holds the sync scenarios, each run in process against a
 synthetic template tree on the isolated test hub: rules, pipelines, variables, agent
 definitions, prompts, MCP templates, detection manifests, the integrity and start-publish
-gates, the whole-set runs and the soft-delete purge. The CLI exit-code row (section 4 item 36)
-belongs to REC-CLI (K13) and is not named. Each case id below must be recorded, with nothing
+gates, the whole-set runs and the soft-delete purge. The CLI exit-code row
+is recorded elsewhere and is not named. Each case id below must be recorded, with nothing
 else in its file, and must replay to its recorded ``expect`` block.
 """
 
@@ -24,71 +24,70 @@ pytestmark = pytest.mark.unit
 FAMILY = "catalog_tpl"
 SYNC_FILE = "sync.json"
 
-# Item numbers refer to read-tpl.md section 4.
 SYNC_CASE_IDS = (
-    "sync_rules_first_full",  # 1
-    "sync_rules_repeat_no_write",  # 2
-    "sync_rules_enabled_default_flip",  # 3
-    "sync_rules_explicit_disable_preserved",  # 3
-    "sync_rules_user_row_not_overwritten",  # 4
-    "sync_rules_override_takes_template_name",  # 4
-    "sync_rules_soft_deleted_template_row_restored",  # 5
-    "sync_rules_soft_deleted_user_row_adopted",  # 5
-    "sync_rules_orphan_soft_deleted",  # 6
-    "sync_rules_invalid_when_siblings_written",  # 7
-    "sync_rules_invalid_tags_type",  # 8
-    "sync_rules_invalid_sources_type",  # 8
-    "sync_rules_entry_not_mapping",  # 8
-    "sync_rules_missing_rules_mapping",  # 8
-    "sync_rules_duplicate_key_file_refused",  # 9
-    "sync_rules_delivery_disposition_migrated",  # 10
-    "sync_rules_unresolved_warning_filtered",  # 11
-    "sync_rules_ambiguous_row_rolls_back",  # 12
-    "sync_rules_partial_write_fails_rolls_back",  # 12
-    "sync_rules_concurrent_edit_rolls_back",  # 12
-    "sync_rules_project_root_scoped",  # 13
-    "sync_pipelines_first",  # 14
-    "sync_pipelines_repeat_no_write",  # 15
-    "sync_pipelines_removed_file_soft_deleted",  # 16
-    "sync_pipelines_invalid_definition",  # 17
-    "sync_pipelines_incomplete_scan_keeps_orphans",  # 18
-    "sync_pipelines_workflows_root_yaml",  # 19
-    "sync_variables_first",  # 20
-    "sync_variables_repeat_no_write",  # 20
-    "sync_variables_value_changed",  # 20
-    "sync_variables_invalid_value",  # 20
-    "sync_agents_first_with_step_workflow",  # 21
-    "sync_agents_repeat_no_write",  # 22
-    "sync_agents_step_workflow_changed",  # 22
-    "sync_agents_step_workflow_removed",  # 22
-    "sync_agents_swept_row_restored",  # 23
-    "sync_agents_invalid_body",  # 24
-    "sync_agents_enabled_excluded_from_drift",  # 24
-    "sync_prompts_create",  # 25
-    "sync_prompts_repeat_no_write",  # 25
-    "sync_prompts_update_on_change",  # 25
-    "sync_prompts_removed_file_deleted",  # 25
-    "sync_prompts_frontmatter_variables",  # 26
-    "sync_mcp_templates_global_and_project_override_guard",  # 27
-    "sync_mcp_templates_adopt_exact_legacy_rows",  # 28
-    "sync_mcp_templates_project_row_not_adopted",  # 29
-    "sync_mcp_templates_removed_file_pruned",  # 30
-    "sync_mcp_templates_last_file_gone_pruned",  # 31
-    "sync_mcp_templates_missing_root_no_prune",  # 31
-    "sync_mcp_templates_instance_hook_retrofitted",  # 32
-    "sync_detection_manifests_written",  # 33
-    "sync_detection_user_manifest_saved",  # 33
-    "sync_integrity_dirty_tree_refused_dev_mode",  # 34
-    "sync_integrity_clean_tree_proceeds",  # 34
-    "sync_integrity_exact_override_bypasses",  # 35
-    "sync_bundled_logging_changed_info",  # 37
-    "sync_bundled_logging_noop_debug",  # 37
-    "sync_bundled_logging_failure",  # 37
-    "sync_all_families_first_run",  # 38
-    "sync_all_families_second_run_no_revision_bump",  # 39
-    "sync_start_publish_dev_mode_only",  # 40 (K6)
-    "sync_purge_soft_deleted_over_30_days",  # 41
-    "sync_purge_soft_deleted_under_30_days_kept",  # 41
+    "sync_rules_first_full",
+    "sync_rules_repeat_no_write",
+    "sync_rules_enabled_default_flip",
+    "sync_rules_explicit_disable_preserved",
+    "sync_rules_user_row_not_overwritten",
+    "sync_rules_override_takes_template_name",
+    "sync_rules_soft_deleted_template_row_restored",
+    "sync_rules_soft_deleted_user_row_adopted",
+    "sync_rules_orphan_soft_deleted",
+    "sync_rules_invalid_when_siblings_written",
+    "sync_rules_invalid_tags_type",
+    "sync_rules_invalid_sources_type",
+    "sync_rules_entry_not_mapping",
+    "sync_rules_missing_rules_mapping",
+    "sync_rules_duplicate_key_file_refused",
+    "sync_rules_delivery_disposition_migrated",
+    "sync_rules_unresolved_warning_filtered",
+    "sync_rules_ambiguous_row_rolls_back",
+    "sync_rules_partial_write_fails_rolls_back",
+    "sync_rules_concurrent_edit_rolls_back",
+    "sync_rules_project_root_scoped",
+    "sync_pipelines_first",
+    "sync_pipelines_repeat_no_write",
+    "sync_pipelines_removed_file_soft_deleted",
+    "sync_pipelines_invalid_definition",
+    "sync_pipelines_incomplete_scan_keeps_orphans",
+    "sync_pipelines_workflows_root_yaml",
+    "sync_variables_first",
+    "sync_variables_repeat_no_write",
+    "sync_variables_value_changed",
+    "sync_variables_invalid_value",
+    "sync_agents_first_with_step_workflow",
+    "sync_agents_repeat_no_write",
+    "sync_agents_step_workflow_changed",
+    "sync_agents_step_workflow_removed",
+    "sync_agents_swept_row_restored",
+    "sync_agents_invalid_body",
+    "sync_agents_enabled_excluded_from_drift",
+    "sync_prompts_create",
+    "sync_prompts_repeat_no_write",
+    "sync_prompts_update_on_change",
+    "sync_prompts_removed_file_deleted",
+    "sync_prompts_frontmatter_variables",
+    "sync_mcp_templates_global_and_project_override_guard",
+    "sync_mcp_templates_adopt_exact_legacy_rows",
+    "sync_mcp_templates_project_row_not_adopted",
+    "sync_mcp_templates_removed_file_pruned",
+    "sync_mcp_templates_last_file_gone_pruned",
+    "sync_mcp_templates_missing_root_no_prune",
+    "sync_mcp_templates_instance_hook_retrofitted",
+    "sync_detection_manifests_written",
+    "sync_detection_user_manifest_saved",
+    "sync_integrity_dirty_tree_refused_dev_mode",
+    "sync_integrity_clean_tree_proceeds",
+    "sync_integrity_exact_override_bypasses",
+    "sync_bundled_logging_changed_info",
+    "sync_bundled_logging_noop_debug",
+    "sync_bundled_logging_failure",
+    "sync_all_families_first_run",
+    "sync_all_families_second_run_no_revision_bump",
+    "sync_start_publish_dev_mode_only",
+    "sync_purge_soft_deleted_over_30_days",
+    "sync_purge_soft_deleted_under_30_days_kept",
 )
 
 

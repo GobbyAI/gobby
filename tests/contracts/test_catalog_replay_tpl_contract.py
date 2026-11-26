@@ -27,7 +27,7 @@ HTTP_PREFIXES = (
     "/api/config/prompts",
     "/api/config/template",
 )
-# Deferred by pilot ruling O39: the send policy cannot yet match a {path:path} route, so these
+# Deferred: the send policy cannot yet match a {path:path} route, so these
 # rows are recorded in a later commit and are not required here.
 DEFERRED_ROWS = (
     "HTTP GET /api/config/prompts/{path:path}",

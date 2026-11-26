@@ -1,4 +1,4 @@
-"""Name-free dry-run generator for a template tree (REC-CATALOG ruling K4).
+"""Name-free dry-run generator for a template tree.
 
 ``enumerate_tree`` walks an install directory's ``shared`` tree with each family's sync
 enumerator, never a test glob: rules recursively with the deprecated skip (sync_rules.py:51-59),
@@ -47,7 +47,7 @@ from gobby.workflows.definitions import (
 from gobby.workflows.dry_run import evaluate_agent_definition, evaluate_pipeline_definition
 from gobby.workflows.rule_validation_yaml import validate_rule_yaml
 from gobby.workflows.sync_pipelines import iter_bundled_pipeline_files
-from tests.contracts.catalog.catalog_tpl.support import PYDANTIC_LINK
+from tests.contracts.catalog.catalog_tpl.fixture_tree import PYDANTIC_LINK
 from tests.contracts.catalog.corpus import jsonable
 
 DRYRUN_FAMILIES = ("rules", "agents", "pipelines", "variables", "mcp_templates", "prompts")
@@ -123,9 +123,9 @@ def rule_sync_path(rules_root: Path, rule_file: Path) -> dict[str, Any]:
     """The sync rule path over one file: its result counts and what it would create."""
     registry = _NoRowRegistry()
     result = sync_rules._new_rules_sync_result()
-    manager: Any = registry
+    rule_store: Any = registry
     sync_rules._sync_rule_file(
-        manager=manager,
+        manager=rule_store,
         current_rules_path=rules_root,
         yaml_file=rule_file,
         tag="gobby",

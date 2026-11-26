@@ -39,7 +39,7 @@ from unittest.mock import patch
 
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.projects import GLOBAL_PROJECT_ID, LocalProjectManager
-from tests.contracts.catalog.catalog_tpl import support
+from tests.contracts.catalog.catalog_tpl import fixture_tree
 
 TABLE_QUERIES = {
     "rule_definitions": "SELECT * FROM rule_definitions ORDER BY name, project_id",
@@ -105,8 +105,8 @@ def resolve(name: str) -> Any:
 def ensure_case_project(db: HubDatabase) -> None:
     """Create the case project once; later cases reuse it."""
     projects = LocalProjectManager(db)
-    if projects.get(support.CASE_PROJECT_ID) is None:
-        projects.create(name="catalog-tpl-case-project", project_id=support.CASE_PROJECT_ID)
+    if projects.get(fixture_tree.CASE_PROJECT_ID) is None:
+        projects.create(name="catalog-tpl-case-project", project_id=fixture_tree.CASE_PROJECT_ID)
 
 
 def _argument(value: Any, root: Path, db: HubDatabase) -> Any:
@@ -116,11 +116,11 @@ def _argument(value: Any, root: Path, db: HubDatabase) -> Any:
         return {key: _argument(item, root, db) for key, item in value.items()}
     if not isinstance(value, str):
         return value
-    if value.startswith(support.TREE_LABEL):
-        return root / value[len(support.TREE_LABEL) :].lstrip("/")
-    if value == support.CASE_PROJECT_LABEL:
+    if value.startswith(fixture_tree.TREE_LABEL):
+        return root / value[len(fixture_tree.TREE_LABEL) :].lstrip("/")
+    if value == fixture_tree.CASE_PROJECT_LABEL:
         ensure_case_project(db)
-        return support.CASE_PROJECT_ID
+        return fixture_tree.CASE_PROJECT_ID
     if value.startswith("<template:") and value.endswith(">"):
         store = resolve(REGISTRIES["mcp"])(db)
         template = store.get_template(value[len("<template:") : -1], project_id=GLOBAL_PROJECT_ID)
@@ -339,11 +339,11 @@ def run_sync_case(
             db.execute(f"DELETE FROM {table}")
     baseline = _revisions(db)
     observed: list[Any] = []
-    with support.synthetic_tree(tree) as root:
-        label = support.Labeller(root)
+    with fixture_tree.synthetic_tree(tree) as root:
+        label = fixture_tree.Labeller(root)
         for step in steps:
             if "files" in step:
-                support.write_tree(root, step["files"])
+                fixture_tree.write_tree(root, step["files"])
                 observed.append("files")
             elif "unreadable" in step:
                 for relative in step["unreadable"]:
