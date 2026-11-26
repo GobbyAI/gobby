@@ -6,7 +6,8 @@ clock, the fake launcher's no-subprocess guard, the node double and the launch w
 process globals are reset (the terminal delivery offload and in-flight maps among them) and the
 delivery admission is reopened before and after every case. ``agents_completion_world`` seeds
 the run and subscribers and builds the logged completion registry; the runners live in
-``agents_completion_delivery`` and ``agents_completion_waits``.
+``agents_completion_delivery``, ``agents_completion_waits`` and
+``agents_completion_lifecycle``.
 
 The observed output is the call's ``result``, or its ``error`` (``type`` and ``message``)
 when it raised; the collaborator ``calls``; the ``registry`` state; and the ``rows`` of the
@@ -54,12 +55,18 @@ def hub_schema() -> Iterator[None]:
 
 def _runner(kind: str) -> tuple[Runner, str]:
     """The runner for ``kind`` and the completion id its cases subscribe to."""
-    from tests.contracts import agents_completion_delivery, agents_completion_waits
+    from tests.contracts import (
+        agents_completion_delivery,
+        agents_completion_lifecycle,
+        agents_completion_waits,
+    )
 
     runners: dict[str, tuple[Runner, str]] = {
         "terminal_delivery": (agents_completion_delivery.run_terminal_delivery, RUN_ID),
         "completion_wait": (agents_completion_waits.run_completion_wait, COMPLETION_ID),
         "wait_for_agent": (agents_completion_waits.run_wait_for_agent, RUN_ID),
+        "run_transition": (agents_completion_lifecycle.run_transition, RUN_ID),
+        "watchdog_sweep": (agents_completion_lifecycle.run_watchdog_sweep, RUN_ID),
     }
     return runners[kind]
 

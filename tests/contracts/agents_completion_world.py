@@ -9,6 +9,13 @@ local and a remote machine, one project and an active parent session, plus the c
   or ``missing`` (no row; its id is still named ``@run@``). With ``"terminal": true`` the run
   is bound to a live fake-runtime terminal as the agents launch family seeds it. A case with
   no ``run`` seeds none.
+- ``stored_run``: the one agent run written straight to storage in its final state, for the
+  lifecycle and sweep cases: ``status``, ``terminal_reason``, ``machine`` (``local`` or
+  ``remote``), ``child`` (a seeded session the run owns: its ``agent_run_id`` names the run),
+  ``timeout_seconds``, ``resume_metadata``, ``age_minutes`` (how long ago the run was
+  created, started and last updated, by the database clock), ``child_age_minutes`` (the
+  child session's last update) and ``terminal`` (``pending``, ``live`` or ``exited``: a
+  terminal row bound to the run).
 - ``absent_sessions``: session names whose ids name no session row.
 - ``durable``: session names holding a durable ``completion_subscribers`` row for the case's
   completion id; ``registered``: session names registered in memory for it, with
@@ -44,6 +51,7 @@ from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.inter_session_messages import InterSessionMessage, InterSessionMessageManager
 from gobby.storage.pipeline_subscribers import CompletionSubscriberManager
 from gobby.storage.sessions import SessionManager
+from gobby.storage.terminals import TerminalManager
 from tests.contracts.agents_completion_checks import (
     CLEANUP,
     NOTIFY,
@@ -51,15 +59,18 @@ from tests.contracts.agents_completion_checks import (
     WAIT,
     WAKE_SESSIONS,
 )
-from tests.contracts.agents_launch_cases import LOCAL_MACHINE_ID, CaseContext
+from tests.contracts.agents_launch_cases import LOCAL_MACHINE_ID, MACHINES, CaseContext
 from tests.contracts.agents_launch_terminate import (
+    HOST_TERMINAL_ID,
     LOCAL_PANE,
     RUN_ID,
+    TERMINAL_ID,
     KillRecordingRuntime,
     local_services,
     seed_local_run,
 )
 from tests.contracts.vector_support import CallLog
+from tests.terminals.fakes import FakeRuntime
 
 COMPLETION_ID = "a1a00000-0000-4000-8006-000000000001"
 ABSENT_SESSION_BASE = "a1a00000-0000-4000-8007-0000000000"
@@ -83,6 +94,13 @@ _RUN_COLUMNS = (
 _SESSION_COLUMNS = ("id", "parent_session_id", "status", "agent_run_id")
 _TERMINAL_COLUMNS = ("id", "state", "session_id", "agent_run_id")
 _MESSAGE_COLUMNS = ("from_session", "to_session", "content", "message_type", "priority")
+
+
+def _decoded(column: str, value: object) -> object:
+    """A run column's value, with the resume metadata the database returns as text decoded."""
+    if column == "resume_metadata_json" and isinstance(value, str):
+        return json.loads(value)
+    return value
 
 
 class RecordingRegistry(CompletionEventRegistry):
@@ -217,7 +235,9 @@ class World:
         runs = db.fetchall(
             f"SELECT {', '.join(_RUN_COLUMNS)} FROM agent_runs ORDER BY created_at, id", ()
         )
-        snapshot["agent_runs"] = [{column: row[column] for column in _RUN_COLUMNS} for row in runs]
+        snapshot["agent_runs"] = [
+            {column: _decoded(column, row[column]) for column in _RUN_COLUMNS} for row in runs
+        ]
         sessions = db.fetchall(
             f"SELECT {', '.join(_SESSION_COLUMNS)} FROM sessions"
             " ORDER BY created_at, seq_num NULLS LAST, id",
@@ -300,7 +320,87 @@ def _seed_run(world: World, spec: Mapping[str, Any]) -> None:
         runs.cancel(RUN_ID, terminal_reason="user_cancelled")
 
 
-def _wake_callback(world: World) -> WakeCallback:
+def _seed_stored_terminal(world: World, state: str) -> None:
+    """A terminal row bound to the run in ``state`` (``pending``, ``live`` or ``exited``)."""
+    context = world.context
+    seeded = context.seeded
+    terminals = TerminalManager(context.db)
+    terminals.create_pending(
+        seeded.alias(TERMINAL_ID, "terminal"),
+        seeded.project_id,
+        "native",
+        "gobby",
+        "synthetic-spawn-key",
+        machine_id=LOCAL_MACHINE_ID,
+        agent_run_id=RUN_ID,
+    )
+    if state != "pending":
+        terminals.promote_to_live(
+            TERMINAL_ID,
+            locator={"host_terminal_id": HOST_TERMINAL_ID},
+            locator_key="synthetic-locator",
+            host_epoch=FakeRuntime().host_epoch,
+        )
+    if state == "exited":
+        terminals.transition_for_test(TERMINAL_ID, "live", "exited")
+    context.db.execute(
+        "UPDATE agent_runs SET terminal_id = %s WHERE id = %s", (TERMINAL_ID, RUN_ID)
+    )
+
+
+def _seed_stored_run(world: World, spec: Mapping[str, Any]) -> None:
+    """One run written straight to storage in its final state, through no lifecycle method.
+
+    The run is created pending and its status, terminal reason and ages are then set by SQL,
+    so seeding never passes a lifecycle seam a case breaks. Ages count back from the
+    database clock, which the stale-run sweeps compare against.
+    """
+    context = world.context
+    db = context.db
+    seeded = context.seeded
+    seeded.alias(RUN_ID, "run")
+    child = spec.get("child")
+    child_id = None if child is None else world.session(str(child))
+    LocalAgentRunManager(db).create(
+        parent_session_id=seeded.parent_session_id,
+        provider="claude",
+        prompt="Run the synthetic lifecycle",
+        agent_name="synthetic-agent",
+        run_id=RUN_ID,
+        machine_id=MACHINES[str(spec.get("machine", "local"))],
+        child_session_id=child_id,
+        timeout_seconds=spec.get("timeout_seconds"),
+        resume_metadata_json=spec.get("resume_metadata"),
+    )
+    status = str(spec.get("status", "running"))
+    age = int(spec.get("age_minutes", 0))
+    db.execute(
+        """
+        UPDATE agent_runs
+        SET status = %s,
+            terminal_reason = %s,
+            created_at = NOW() - (%s * INTERVAL '1 minute'),
+            updated_at = NOW() - (%s * INTERVAL '1 minute'),
+            started_at = CASE WHEN %s = 'pending' THEN NULL
+                ELSE NOW() - (%s * INTERVAL '1 minute') END
+        WHERE id = %s
+        """,
+        (status, spec.get("terminal_reason"), age, age, status, age, RUN_ID),
+    )
+    if child_id is not None:
+        db.execute(
+            """
+            UPDATE sessions
+            SET agent_run_id = %s, updated_at = NOW() - (%s * INTERVAL '1 minute')
+            WHERE id = %s
+            """,
+            (RUN_ID, int(spec.get("child_age_minutes", 0)), child_id),
+        )
+    if "terminal" in spec:
+        _seed_stored_terminal(world, str(spec["terminal"]))
+
+
+def wake_callback(world: World) -> WakeCallback:
     """The registry's wake collaborator: a real dispatcher or scripted outcomes, logged."""
     case_input = world.case_input
     calls = world.calls
@@ -346,11 +446,13 @@ def build_world(context: CaseContext, case_input: Mapping[str, Any], completion_
         seeded.sessions[str(name)] = seeded.alias(absent, f"session:{name}")
     if "run" in case_input:
         _seed_run(world, case_input["run"])
+    if "stored_run" in case_input:
+        _seed_stored_run(world, case_input["stored_run"])
     if case_input.get("hold_first_wake"):
         world.gate = WakeGate()
     if case_input.get("registry", True):
         world.registry = RecordingRegistry(
-            context.calls, _wake_callback(world), case_input.get("registry_fails", ())
+            context.calls, wake_callback(world), case_input.get("registry_fails", ())
         )
         registered = world.sessions("registered")
         if registered:
