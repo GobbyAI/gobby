@@ -3512,3 +3512,26 @@ fn grant_field_inventory_matches_expected_api_contract() {
     let actual = serialized_field_inventory(&value);
     assert_eq!(actual, GRANT_FIELD_INVENTORY);
 }
+
+/// The lease, the grant and Python must agree on one deployment token, so the grant's derivation
+/// is Python's (`gobby_core::deployment::deployment_token`): a missing home is normalized
+/// lexically and a link loop keeps the looping path. The golden is Python's, recorded in
+/// `crate::deployment::tests`.
+#[cfg(unix)]
+#[test]
+fn grant_deployment_token_is_the_python_faithful_derivation() {
+    assert_eq!(
+        deployment_token(Path::new("/nonexistent-gobby-golden/a/../b")),
+        "1bf17e883d885502",
+        "a missing home normalizes `..` as Python's resolve does"
+    );
+    let dir = tempfile::tempdir().expect("temporary root");
+    let root = dir.path().canonicalize().expect("canonical root");
+    std::os::unix::fs::symlink("loop2", root.join("loop1")).expect("loop1");
+    std::os::unix::fs::symlink("loop1", root.join("loop2")).expect("loop2");
+    let looping = root.join("loop1").join("x");
+    assert_eq!(
+        deployment_token(&looping),
+        crate::deployment::deployment_token(&looping)
+    );
+}
