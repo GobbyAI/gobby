@@ -88,7 +88,10 @@ DECLARED_CLASS = {
 }
 # The one machine credential that presents the bootstrap bearer, admitted on the backend leg only.
 BOOTSTRAP_MACHINE = "machine:bootstrap"
-_SEGMENT = re.compile(r"\{[a-z_]+\}|\*")
+# A one-segment placeholder: ``{name}``, ``{name:converter}`` or ``*``. A ``{name:path}``
+# converter instead spans one or more segments.
+_SEGMENT = re.compile(r"\{[a-z_]+(?::[a-z]+)?\}|\*")
+_PATH_SEGMENT = re.compile(r"\{[a-z_]+:path\}")
 
 
 class SendRefusedError(RuntimeError):
@@ -130,12 +133,43 @@ def _pair_matches(pair: Mapping[str, Any], method: str, route: str) -> bool:
     return pair.get("method") == method and (template == route or route_matches(template, route))
 
 
-def _routes_overlap(left: str, right: str) -> bool:
-    """Whether some path matches both routes: each segment is equal or a placeholder."""
-    first, second = left.split("/"), right.split("/")
+def _path_span(parts: list[str]) -> tuple[list[str], list[str]] | None:
+    """The segments before and after the first ``{name:path}`` segment, or None without one."""
+    for index, part in enumerate(parts):
+        if _PATH_SEGMENT.fullmatch(part) is not None:
+            return parts[:index], parts[index + 1 :]
+    return None
+
+
+def _segments_overlap(first: list[str], second: list[str]) -> bool:
     return len(first) == len(second) and all(
         a == b or _SEGMENT.fullmatch(a) is not None or _SEGMENT.fullmatch(b) is not None
         for a, b in zip(first, second, strict=True)
+    )
+
+
+def _routes_overlap(left: str, right: str) -> bool:
+    """Whether some path matches both routes: each segment is equal or a placeholder, and a
+    path converter spans one or more segments. Two path converters overlap when the segments
+    both routes fix before and after them agree."""
+    first, second = left.split("/"), right.split("/")
+    span, other = _path_span(first), _path_span(second)
+    if span is None and other is None:
+        return _segments_overlap(first, second)
+    if span is None:
+        first, second, span, other = second, first, other, span
+    assert span is not None
+    prefix, suffix = span
+    if other is None:
+        if len(second) < len(prefix) + 1 + len(suffix):
+            return False
+        return _segments_overlap(prefix, second[: len(prefix)]) and _segments_overlap(
+            suffix, second[len(second) - len(suffix) :]
+        )
+    head = min(len(prefix), len(other[0]))
+    tail = min(len(suffix), len(other[1]))
+    return _segments_overlap(prefix[:head], other[0][:head]) and _segments_overlap(
+        suffix[len(suffix) - tail :], other[1][len(other[1]) - tail :]
     )
 
 
@@ -448,13 +482,27 @@ def canonical_path(request: httpx.Request, *, origin: str) -> str:
 
 
 def route_matches(template: str, path: str) -> bool:
-    """Whether ``path`` matches ``template``: ``{name}`` and ``*`` each stand for one segment."""
+    """Whether ``path`` matches ``template``: ``{name}``, ``{name:converter}`` and ``*`` each
+    stand for one non-empty segment, and ``{name:path}`` for one or more of them."""
     left, right = template.split("/"), path.split("/")
-    if len(left) != len(right):
+    span = _path_span(left)
+    if span is None:
+        return _segments_match(left, right)
+    prefix, suffix = span
+    if len(right) < len(prefix) + 1 + len(suffix):
         return False
-    return all(
+    middle = right[len(prefix) : len(right) - len(suffix)]
+    return (
+        _segments_match(prefix, right[: len(prefix)])
+        and _segments_match(suffix, right[len(right) - len(suffix) :])
+        and all(value != "" for value in middle)
+    )
+
+
+def _segments_match(template: list[str], values: list[str]) -> bool:
+    return len(template) == len(values) and all(
         (_SEGMENT.fullmatch(part) is not None and value != "") or part == value
-        for part, value in zip(left, right, strict=True)
+        for part, value in zip(template, values, strict=True)
     )
 
 
