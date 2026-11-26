@@ -15,11 +15,11 @@
     "multipart": [
       {
         "name": "file",
-        "text": "not a file"
+        "value": "not a file"
       },
       {
         "name": "project_id",
-        "text": "ee8cce55-8259-55c8-9d56-b31fbe6979f2"
+        "value": "ee8cce55-8259-55c8-9d56-b31fbe6979f2"
       }
     ]
   },

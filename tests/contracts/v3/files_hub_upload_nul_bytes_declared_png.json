@@ -20,11 +20,11 @@
         "name": "file",
         "filename": "blob.png",
         "content_type": "image/png",
-        "base64": "PGh0bWw+AAA8L2h0bWw+"
+        "content_base64": "PGh0bWw+AAA8L2h0bWw+"
       },
       {
         "name": "project_id",
-        "text": "8e8385b0-1396-5687-8732-909e4b5b37cc"
+        "value": "8e8385b0-1396-5687-8732-909e4b5b37cc"
       }
     ]
   },

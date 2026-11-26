@@ -17,11 +17,11 @@
         "name": "file",
         "filename": "bad.txt",
         "content_type": "text/plain",
-        "base64": "Y2Fm6SD/"
+        "content_base64": "Y2Fm6SD/"
       },
       {
         "name": "project_id",
-        "text": "afb45611-dbcc-51e8-b314-3033dcb1e62a"
+        "value": "afb45611-dbcc-51e8-b314-3033dcb1e62a"
       }
     ]
   },

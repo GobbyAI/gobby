@@ -231,8 +231,13 @@ def _wire(case: Mapping[str, Any], root: Path) -> tuple[list[httpx.Request], str
 
 
 MULTIPART = [
-    {"name": "file", "filename": "note.txt", "content_type": "text/plain", "text": "hello probe"},
-    {"name": "purpose", "text": "chat"},
+    {
+        "name": "file",
+        "filename": "note.txt",
+        "content_type": "text/plain",
+        "content_base64": base64.b64encode(b"hello probe").decode(),
+    },
+    {"name": "purpose", "value": "chat"},
 ]
 
 
@@ -478,11 +483,13 @@ MALFORMED = {
         request=_request("POST", PROBE_ROUTE, multipart=MULTIPART, content=RAW_CONTENT),
     ),
     "part_without_name": _corpus_case(
-        "platform_probe_bad", request=_request("POST", PROBE_ROUTE, multipart=[{"text": "x"}])
+        "platform_probe_bad", request=_request("POST", PROBE_ROUTE, multipart=[{"value": "x"}])
     ),
-    "part_with_text_and_base64": _corpus_case(
+    "part_with_value_and_content_base64": _corpus_case(
         "platform_probe_bad",
-        request=_request("POST", PROBE_ROUTE, multipart=[{"name": "f", "text": "x", "base64": ""}]),
+        request=_request(
+            "POST", PROBE_ROUTE, multipart=[{"name": "f", "value": "x", "content_base64": ""}]
+        ),
     ),
     "content_without_base64": _corpus_case(
         "platform_probe_bad",
@@ -494,7 +501,18 @@ MALFORMED = {
     ),
     "part_base64_malformed": _corpus_case(
         "platform_probe_bad",
-        request=_request("POST", PROBE_ROUTE, multipart=[{"name": "f", "base64": "not base64!!"}]),
+        request=_request(
+            "POST",
+            PROBE_ROUTE,
+            multipart=[
+                {
+                    "name": "f",
+                    "filename": "probe.bin",
+                    "content_type": "application/octet-stream",
+                    "content_base64": "not base64!!",
+                }
+            ],
+        ),
     ),
     "expected_status_off_rest": _rest_case(
         "platform_probe_bad", {**REST_INVOCATION, "transport": "http", "expected_status": 404}

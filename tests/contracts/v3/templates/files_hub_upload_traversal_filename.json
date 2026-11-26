@@ -17,11 +17,11 @@
         "name": "file",
         "filename": "../../etc/passwd.txt",
         "content_type": "text/plain",
-        "text": "name only\n"
+        "content_base64": "bmFtZSBvbmx5Cg=="
       },
       {
         "name": "project_id",
-        "text": "4a87bde1-1486-5f4f-ba6c-b95686112662"
+        "value": "4a87bde1-1486-5f4f-ba6c-b95686112662"
       }
     ]
   },

@@ -239,10 +239,116 @@ fn is_observed_tag(tag: &str) -> bool {
         })
 }
 
+/// The request key that lists multipart form parts (Python `http_corpus.MULTIPART_KEY`).
+pub const MULTIPART_KEY: &str = "multipart";
+const MULTIPART_FIELD_KEYS: [&str; 2] = ["name", "value"];
+const MULTIPART_FILE_KEYS: [&str; 4] = ["content_base64", "content_type", "filename", "name"];
+const MULTIPART_BOUNDARY: &str = "gobby-corpus-multipart";
+
+fn shape_error(case: &str, detail: impl Into<String>) -> CorpusError {
+    CorpusError::Shape {
+        case: case.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+/// A request's `multipart` key (Python `http_corpus.check_multipart`): no body beside it, and each
+/// part exactly a field `{name, value}` or a file `{name, filename, content_type, content_base64}`
+/// whose bytes are valid base64.
+pub fn check_multipart(request: &Value, case: &str) -> Result<(), CorpusError> {
+    let Some(parts) = request.get(MULTIPART_KEY) else {
+        return Ok(());
+    };
+    if !request.get("body").is_none_or(Value::is_null) {
+        return Err(shape_error(case, "a multipart request carries no body"));
+    }
+    let parts = parts
+        .as_array()
+        .filter(|parts| !parts.is_empty())
+        .ok_or_else(|| shape_error(case, "multipart must be a non-empty list of parts"))?;
+    for part in parts {
+        check_multipart_part(part, case)?;
+    }
+    Ok(())
+}
+
+fn check_multipart_part(part: &Value, case: &str) -> Result<(), CorpusError> {
+    let Some(object) = part.as_object() else {
+        return Err(shape_error(case, "a multipart part must be an object"));
+    };
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys != MULTIPART_FIELD_KEYS && keys != MULTIPART_FILE_KEYS {
+        return Err(shape_error(
+            case,
+            "a multipart part is a field {name, value} or a file {name, filename, content_type, content_base64}",
+        ));
+    }
+    for (key, value) in object {
+        let Some(text) = value.as_str() else {
+            return Err(shape_error(case, "multipart part values must be strings"));
+        };
+        if text.is_empty() && key != "value" {
+            return Err(shape_error(
+                case,
+                "multipart part keys must be non-empty strings",
+            ));
+        }
+    }
+    if let Some(encoded) = object.get("content_base64").and_then(Value::as_str) {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| shape_error(case, "multipart content_base64 is not base64"))?;
+    }
+    Ok(())
+}
+
+/// The `multipart/form-data` encoding of a loaded request's parts, in the listed order: the
+/// content type header value and the body bytes. The boundary is a fixed text, lengthened until
+/// no part holds it.
+pub fn multipart_body(parts: &[Value]) -> (String, Vec<u8>) {
+    use base64::Engine as _;
+    let text = |part: &Value, key: &str| part.get(key).and_then(Value::as_str).map(str::to_owned);
+    let contents: Vec<Vec<u8>> = parts
+        .iter()
+        .map(|part| match text(part, "content_base64") {
+            Some(encoded) => base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .expect("loaded multipart bytes are base64"),
+            None => text(part, "value").unwrap_or_default().into_bytes(),
+        })
+        .collect();
+    let mut boundary = MULTIPART_BOUNDARY.to_owned();
+    while contents.iter().any(|content| {
+        content
+            .windows(boundary.len())
+            .any(|window| window == boundary.as_bytes())
+    }) {
+        boundary.push('-');
+    }
+    let mut body = Vec::new();
+    for (part, content) in parts.iter().zip(&contents) {
+        let name = text(part, "name").unwrap_or_default();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        let mut disposition = format!("Content-Disposition: form-data; name=\"{name}\"");
+        if let Some(filename) = text(part, "filename") {
+            disposition.push_str(&format!("; filename=\"{filename}\""));
+        }
+        body.extend_from_slice(format!("{disposition}\r\n").as_bytes());
+        if let Some(content_type) = text(part, "content_type") {
+            body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(content);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
 /// The non-JSON request body forms a platform case may declare (Python `platform_http.BODY_FORMS`).
 const BODY_FORMS: [&str; 2] = ["multipart", "content"];
-/// The keys a multipart part may carry.
-const PART_KEYS: [&str; 5] = ["name", "filename", "content_type", "text", "base64"];
 
 /// The platform keys (Python `platform_http.case_key_refusal`): `platform_http` is true on an
 /// http case, a `multipart` or `content` request body comes with a null `body`, and
@@ -299,13 +405,9 @@ fn check_platform_request(request: &Value) -> Result<(), &'static str> {
     if request.get("body").is_some_and(|body| !body.is_null()) {
         return Err("a request with multipart or content has a null body");
     }
-    if *form == "multipart" {
-        let parts = request
-            .get("multipart")
-            .and_then(Value::as_array)
-            .filter(|parts| !parts.is_empty())
-            .ok_or("multipart is a non-empty list of parts")?;
-        return parts.iter().try_for_each(check_part);
+    if *form == MULTIPART_KEY {
+        // The parts are checked by `check_multipart`, which the loader runs on every request.
+        return Ok(());
     }
     let content = request
         .get("content")
@@ -328,39 +430,4 @@ fn check_platform_request(request: &Value) -> Result<(), &'static str> {
 fn is_base64(text: &Value) -> bool {
     text.as_str()
         .is_some_and(|text| PYTHON_BASE64.decode(text).is_ok())
-}
-
-fn check_part(part: &Value) -> Result<(), &'static str> {
-    let part = part
-        .as_object()
-        .filter(|map| map.keys().all(|key| PART_KEYS.contains(&key.as_str())))
-        .ok_or(
-            "each multipart part is an object of name, filename, content_type, text or base64",
-        )?;
-    if !part
-        .get("name")
-        .and_then(Value::as_str)
-        .is_some_and(|name| !name.is_empty())
-    {
-        return Err("each multipart part needs a name");
-    }
-    for key in ["filename", "content_type"] {
-        if part.get(key).is_some_and(|value| !value.is_string()) {
-            return Err("a multipart part's filename and content_type are strings");
-        }
-    }
-    let payloads: Vec<&Value> = ["text", "base64"]
-        .iter()
-        .filter_map(|key| part.get(*key))
-        .collect();
-    match payloads.as_slice() {
-        [payload] if payload.is_string() => match part.get("base64") {
-            Some(encoded) if !is_base64(encoded) => {
-                Err("a multipart part's base64 is not valid base64")
-            }
-            _ => Ok(()),
-        },
-        [_] => Err("a multipart part's text or base64 is a string"),
-        _ => Err("each multipart part holds exactly one of text or base64"),
-    }
 }

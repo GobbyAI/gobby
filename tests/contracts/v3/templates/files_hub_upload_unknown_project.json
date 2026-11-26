@@ -17,11 +17,11 @@
         "name": "file",
         "filename": "hello.txt",
         "content_type": "text/plain",
-        "text": "hello\n"
+        "content_base64": "aGVsbG8K"
       },
       {
         "name": "project_id",
-        "text": "0b5f0000-0000-4000-8000-00000000f404"
+        "value": "0b5f0000-0000-4000-8000-00000000f404"
       }
     ]
   },

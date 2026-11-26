@@ -18,11 +18,11 @@
         "name": "file",
         "filename": "big.txt",
         "content_type": "text/plain",
-        "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        "content_base64": "Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pw=="
       },
       {
         "name": "project_id",
-        "text": "a8bc0be7-60e3-5619-9176-4e69b5e0036b"
+        "value": "a8bc0be7-60e3-5619-9176-4e69b5e0036b"
       }
     ]
   },

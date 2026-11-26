@@ -360,8 +360,9 @@ fn a_case_without_the_key_keeps_only_its_allowlisted_headers() {
 /// The multipart parts of a platform probe request: one file part and one form field.
 fn multipart_parts() -> Value {
     json!([
-        {"name": "file", "filename": "note.txt", "content_type": "text/plain", "text": "hello probe"},
-        {"name": "purpose", "text": "chat"}
+        {"name": "file", "filename": "note.txt", "content_type": "text/plain",
+         "content_base64": "aGVsbG8gcHJvYmU="},
+        {"name": "purpose", "value": "chat"}
     ])
 }
 
@@ -464,16 +465,16 @@ fn the_loader_refuses_a_malformed_platform_case_key() {
             "a part without a name",
             platform_case(
                 None,
-                probe_request(&[("multipart", json!([{"text": "x"}]))]),
+                probe_request(&[("multipart", json!([{"value": "x"}]))]),
             ),
         ),
         (
-            "a part with text and base64",
+            "a part with a value and content_base64",
             platform_case(
                 None,
                 probe_request(&[(
                     "multipart",
-                    json!([{"name": "f", "text": "x", "base64": ""}]),
+                    json!([{"name": "f", "value": "x", "content_base64": ""}]),
                 )]),
             ),
         ),
@@ -513,20 +514,30 @@ fn the_loader_refuses_a_malformed_platform_case_key() {
 
 #[test]
 fn the_loader_refuses_request_base64_that_does_not_decode_strictly() {
-    // Python platform_http: base64.b64decode(text, validate=True) refuses a character outside the
-    // alphabet, a missing pad and an embedded newline, for a multipart part and for content alike.
+    // Python base64.b64decode(text, validate=True) refuses a character outside the alphabet, a
+    // missing pad and an embedded newline, for a multipart file part (http_corpus.check_multipart)
+    // and for content (platform_http) alike.
     for text in ["not base64!!", "AAE", "AA\nEC"] {
         let content = json!({"content_type": "application/octet-stream", "base64": text});
-        let part = json!([{"name": "file", "filename": "probe.bin", "base64": text}]);
-        for (form, request) in [
-            ("content", probe_request(&[("content", content)])),
-            ("multipart", probe_request(&[("multipart", part)])),
+        let part = json!([{"name": "file", "filename": "probe.bin",
+                           "content_type": "application/octet-stream", "content_base64": text}]);
+        for (form, request, refusal) in [
+            (
+                "content",
+                probe_request(&[("content", content)]),
+                "content's base64 is not valid base64",
+            ),
+            (
+                "multipart",
+                probe_request(&[("multipart", part)]),
+                "multipart content_base64 is not base64",
+            ),
         ] {
             let value = platform_case(Some(json!(true)), request);
             let refused = parse_case(&value).and_then(|_| check_pilot_keys(&value));
             let detail = refused.map_or_else(|error| error.to_string(), |_| String::new());
             assert!(
-                detail.contains("base64 is not valid base64"),
+                detail.contains(refusal),
                 "the loader accepts {form} base64 {text:?}: {detail:?}"
             );
         }

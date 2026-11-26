@@ -23,6 +23,7 @@ from tests.contracts.http_corpus import (
     PARITY_VALUES,
     SCHEMA_VERSIONS,
     CorpusError,
+    check_multipart,
     is_known_credential,
 )
 from tests.contracts.platform_http import case_key_refusal
@@ -405,6 +406,7 @@ def _check_request(case: Mapping[str, Any], file_name: str) -> None:
         or not isinstance(request.get("path"), str)
     ):
         raise CorpusError(f"{file_name}: request needs a method and a path")
+    check_multipart(request, file_name)
 
 
 def _check_response(response: Any, kind: str, file_name: str) -> None:

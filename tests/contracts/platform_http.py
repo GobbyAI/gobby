@@ -10,8 +10,12 @@ An http case with ``platform_http: true`` records what the pilot's form drops:
 
 A request may declare a ``multipart`` list or a raw ``content`` object in place of its JSON
 ``body``, and a REST tool invocation may declare its ``expected_status``. Every form is opt-in,
-so a case without these keys records and sends the same bytes as before. This module imports no
-other harness module, so the corpus loader, the corpus helpers and the sender can all use it.
+so a case without these keys records and sends the same bytes as before. The ``multipart`` parts
+take the shared field and file shapes of ``http_corpus``: the corpus loader checks them with
+``http_corpus.check_multipart`` and the sender encodes them with
+``http_corpus.request_body_arguments``. The raw ``content`` form is this module's own.
+``http_corpus`` is the one harness module imported here, as a module, because it imports this
+one.
 """
 
 from __future__ import annotations
@@ -22,6 +26,8 @@ from collections.abc import Mapping
 from typing import Any
 
 import httpx
+
+from tests.contracts import http_corpus
 
 CASE_KEY = "platform_http"
 SESSION_COOKIE = "gobby_session"
@@ -36,7 +42,6 @@ PLATFORM_RESPONSE_HEADERS = (
     "content-length",
 )
 BODY_FORMS = ("multipart", "content")
-_PART_KEYS = frozenset({"name", "filename", "content_type", "text", "base64"})
 _CONTENT_KEYS = frozenset({"content_type", "base64"})
 _REDACTED = re.compile(r"@redacted:[a-z][a-z0-9_]*@")
 _TEXT_SUFFIXES = ("+json", "+xml")
@@ -114,32 +119,17 @@ def unredacted_session_cookie(response: Any) -> bool:
 def body_arguments(request: Mapping[str, Any], headers: Mapping[str, str]) -> dict[str, Any]:
     """The ``httpx`` keyword arguments that send a declared request body, headers included.
 
-    A JSON ``body`` is sent as before. Every ``multipart`` part goes through ``files`` so the
-    declared order holds; a part without a filename is a plain form field. A raw ``content``
-    body is sent as its decoded bytes with its declared content type.
+    A raw ``content`` body is sent as its decoded bytes with its declared content type. Any other
+    request goes through ``http_corpus.request_body_arguments``: its ``multipart`` parts as
+    ``files`` in the declared order, else its JSON ``body`` as before.
     """
-    if "multipart" in request:
-        files = [
-            (
-                str(part["name"]),
-                (part.get("filename"), _part_bytes(part), part.get("content_type")),
-            )
-            for part in request["multipart"]
-        ]
-        return {"headers": dict(headers), "files": files}
     if "content" in request:
         content = request["content"]
         return {
             "headers": {**dict(headers), "content-type": str(content["content_type"])},
             "content": base64.b64decode(str(content["base64"]), validate=True),
         }
-    return {"headers": dict(headers), "json": request["body"]}
-
-
-def _part_bytes(part: Mapping[str, Any]) -> bytes:
-    if "text" in part:
-        return str(part["text"]).encode()
-    return base64.b64decode(str(part["base64"]), validate=True)
+    return {"headers": dict(headers), **http_corpus.request_body_arguments(request)}
 
 
 def declared_body_form(case: Mapping[str, Any]) -> str | None:
@@ -153,24 +143,6 @@ def declared_body_form(case: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _check_part(part: Any) -> str | None:
-    if not isinstance(part, Mapping) or not set(part) <= _PART_KEYS:
-        return "each multipart part is an object of name, filename, content_type, text or base64"
-    if not isinstance(part.get("name"), str) or not part["name"]:
-        return "each multipart part needs a name"
-    for key in ("filename", "content_type"):
-        if key in part and not isinstance(part[key], str):
-            return f"a multipart part's {key} is a string"
-    if ("text" in part) == ("base64" in part):
-        return "each multipart part holds exactly one of text or base64"
-    payload = part.get("text", part.get("base64"))
-    if not isinstance(payload, str):
-        return "a multipart part's text or base64 is a string"
-    if "base64" in part and not _is_base64(payload):
-        return "a multipart part's base64 is not valid base64"
-    return None
-
-
 def _is_base64(text: str) -> bool:
     """Whether ``text`` decodes as the send path decodes it (strict alphabet and padding)."""
     try:
@@ -181,6 +153,11 @@ def _is_base64(text: str) -> bool:
 
 
 def _check_request(request: Any) -> str | None:
+    """Why the request's body forms are malformed, or None.
+
+    The ``multipart`` parts themselves are left to ``http_corpus.check_multipart``, which the
+    corpus loader runs on every request.
+    """
     if not isinstance(request, Mapping):
         return None
     forms = [form for form in BODY_FORMS if form in request]
@@ -191,13 +168,6 @@ def _check_request(request: Any) -> str | None:
     if request.get("body") is not None:
         return f"a request with {forms[0]} has a null body"
     if forms[0] == "multipart":
-        parts = request["multipart"]
-        if not isinstance(parts, list) or not parts:
-            return "multipart is a non-empty list of parts"
-        for part in parts:
-            refusal = _check_part(part)
-            if refusal is not None:
-                return refusal
         return None
     content = request["content"]
     if (

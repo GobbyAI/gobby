@@ -17,11 +17,11 @@
         "name": "file",
         "filename": "pixel.png",
         "content_type": "image/png",
-        "base64": "R0lGODlhAQABAA=="
+        "content_base64": "R0lGODlhAQABAA=="
       },
       {
         "name": "project_id",
-        "text": "8e968856-edd9-5083-b621-c8b278a75584"
+        "value": "8e968856-edd9-5083-b621-c8b278a75584"
       }
     ]
   },

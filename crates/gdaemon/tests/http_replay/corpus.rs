@@ -15,6 +15,7 @@ use std::path::Path;
 use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
+use super::corpus_pilot::check_multipart;
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
 use super::corpus_pilot::{check_pilot_keys, is_known_credential, is_seed_step, target_of};
 use super::normalize::parse_unordered;
@@ -482,7 +483,7 @@ fn check_request_shape(request: &Value, case: &str) -> Result<(), CorpusError> {
     if request.get("method").is_some_and(Value::is_string)
         && request.get("path").is_some_and(Value::is_string)
     {
-        Ok(())
+        check_multipart(request, case)
     } else {
         Err(shape(case, "request needs a method and a path"))
     }

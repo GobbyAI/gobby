@@ -7,7 +7,7 @@
   "credential": "operator",
   "group": "small_limit",
   "tags": [
-    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+    "head:1a93144b12b84985732554a64a2b3ce389e7b6ab"
   ],
   "ledger_key": "HTTP POST /api/chat/attachments",
   "request": {
@@ -21,11 +21,11 @@
         "name": "file",
         "filename": "big.txt",
         "content_type": "text/plain",
-        "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        "content_base64": "Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pw=="
       },
       {
         "name": "project_id",
-        "text": "a8bc0be7-60e3-5619-9176-4e69b5e0036b"
+        "value": "a8bc0be7-60e3-5619-9176-4e69b5e0036b"
       }
     ]
   },
