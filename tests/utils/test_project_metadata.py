@@ -632,3 +632,62 @@ def test_update_creates_a_missing_file_with_the_default_mode(tmp_path: Path) -> 
     assert project_file.read_text(encoding="utf-8") == _sorted_lines({"name": "demo"})
     assert _mode(project_file) == 0o644
     assert _leftovers(project_file) == []
+
+
+# Valid JSON whose root is not an object, which every reader must read as malformed JSON.
+NON_OBJECT_CONTENTS = {"array": b"[]", "string": b'"demo"', "number": b"1", "null": b"null"}
+
+
+def _site_outcome(site: Callable[[Path], object], root: Path) -> object:
+    """Return the site's answer, or the name of any error it let escape."""
+    try:
+        return site(root)
+    except Exception as exc:  # the escape itself is the finding, whatever its type
+        return ("raised", type(exc).__name__)
+
+
+@pytest.mark.parametrize("content", NON_OBJECT_CONTENTS.values(), ids=NON_OBJECT_CONTENTS.keys())
+@pytest.mark.parametrize("site", sorted(READER_SITES))
+def test_reader_site_reads_a_non_object_root_as_malformed(
+    site: str, content: bytes, tmp_path: Path
+) -> None:
+    """A JSON array, string, number or null answers as malformed JSON does and keeps its bytes."""
+    read = READER_SITES[site]
+    malformed_root = tmp_path / "malformed"
+    _seed_bytes(malformed_root, b"{not json")
+    non_object_root = tmp_path / "non_object"
+    project_file = _seed_bytes(non_object_root, content)
+    expected = _site_outcome(read, malformed_root)
+
+    answer = _site_outcome(read, non_object_root)
+
+    assert answer == expected, f"{site}: {answer!r} != {expected!r}"
+    assert project_file.read_bytes() == content
+    assert _mode(project_file) == 0o755
+    assert _leftovers(project_file) == []
+
+
+# A verification block or its custom map that is not an object holds no entry to keep.
+NON_OBJECT_VERIFICATION = {
+    "verification_array": {"name": "demo", "verification": []},
+    "custom_array": {"name": "demo", "verification": {"lint": "ruff", "custom": []}},
+}
+
+
+@pytest.mark.parametrize(
+    "payload", NON_OBJECT_VERIFICATION.values(), ids=NON_OBJECT_VERIFICATION.keys()
+)
+def test_verification_update_replaces_a_non_object_verification_block(
+    payload: dict[str, Any], tmp_path: Path
+) -> None:
+    """The detected commands replace a non-object block, and the other keys are kept."""
+    root = tmp_path / "repo"
+    project_file = _seed(root, payload)
+
+    escaped = _site_outcome(_verification_update, root)
+
+    assert escaped is None, repr(escaped)
+    assert json.loads(project_file.read_text(encoding="utf-8")) == {
+        "name": "demo",
+        "verification": VerificationCommands(unit_tests="uv run pytest").to_dict(),
+    }
