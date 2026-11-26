@@ -1454,7 +1454,7 @@
         "durable": [
           "sub-a"
         ],
-        "continuation_prompt": "Synthetic continuation: review the result",
+        "continuation_prompt": "Synthetic continuation: inspect the result",
         "result": {
           "status": "success"
         },
@@ -1566,10 +1566,10 @@
             {
               "from_session": "@session:sub-a@",
               "to_session": "@session:sub-a@",
-              "content": "Synthetic continuation: review the result",
+              "content": "Synthetic continuation: inspect the result",
               "message_type": "completion_notification",
               "priority": "normal",
-              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"continuation_prompt\":\"Synthetic continuation: review the result\",\"run_id\":\"@run@\",\"status\":\"success\"}"
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Synthetic run finished\",\"continuation_prompt\":\"Synthetic continuation: inspect the result\",\"run_id\":\"@run@\",\"status\":\"success\"}"
             }
           ]
         }

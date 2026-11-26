@@ -18,8 +18,8 @@ agents registry over the case database with the logged registry (none with
 ``registry: false``) as the session ``input.caller`` names (``null`` for no session context),
 for the seeded run or, with ``run_ref: "missing"``, an id no run has. ``calls`` repeats the
 call; ``settle_during_subscription`` completes the run as soon as the subscription is
-written; ``subscription_write: "fails"`` fails the durable subscription write. The result is the last
-call's answer.
+written; ``subscription_write: "fails"`` fails the durable subscription write. The result is
+the last call's answer.
 """
 
 from __future__ import annotations
