@@ -346,7 +346,8 @@ async fn completed_group_signal_leaves_leader_unreaped_and_drops_the_group() -> 
 async fn memberless_group_is_not_complete() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let mut backend = spawn_shell(home.path(), "exit 0").await?;
-    let group = backend.group.context("the child owns its group")?;
+    // Disown the group before the reap, so Drop never signals the released ID.
+    let group = backend.group.take().context("the child owns its group")?;
     timeout(DRAIN_CAP, backend.child.wait()).await??;
     assert!(
         !child::group_is_complete(group),

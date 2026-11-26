@@ -229,6 +229,8 @@ async fn group_signal_after_leader_exit_is_not_a_permission_error() -> anyhow::R
                 "trial {trial}: signalling a group whose leader exited: {signalled:?}"
             );
             if backend.child.try_wait()?.is_some() {
+                // The leader is reaped, so Drop must not signal its released group ID.
+                backend.group = None;
                 reaped = true;
                 break;
             }
