@@ -1176,6 +1176,164 @@ fn raw_object_flag_beside_text_past_ten_thousand_levels_fails_closed_where_pytho
     );
 }
 
+/// A `success` or `error` flag beside an `isError`-marked wrapper whose single text block
+/// holds nested arrays. Python returns on `success: false` or a present `error` before it
+/// reads the wrapper's text, so those cells give Python's answer at every depth. Beside
+/// `success: true` Python parses the text: at 10,000 levels it answers from `isError`
+/// (`isError: false` succeeds on it, and `isError: true` conflicts with the success flag,
+/// which outranks the conflict), and past 10,000 levels the port fails closed as
+/// `raw_result.unparsed_container`, where Python answers as at 10,000 levels up to 60,000
+/// arrays and raises `RecursionError` at 100,000 arrays.
+#[test]
+fn flag_beside_a_wrapper_text_block_past_ten_thousand_levels_fails_closed_where_python_parses_it() {
+    let outcome = |status: &str, provenance: &str| json!({"status": status, "exit_code": null, "provenance": provenance});
+    let unparsed = unparsed_container();
+    let cells = [
+        (
+            ("success", json!(false)),
+            false,
+            outcome("failed", "raw_result.success"),
+            None,
+        ),
+        (
+            ("success", json!(false)),
+            true,
+            outcome("failed", "raw_result.success"),
+            None,
+        ),
+        (
+            ("error", json!("boom")),
+            false,
+            outcome("failed", "raw_result.error"),
+            None,
+        ),
+        (
+            ("error", json!("boom")),
+            true,
+            outcome("failed", "raw_result.error"),
+            None,
+        ),
+        (
+            ("success", json!(true)),
+            false,
+            outcome("succeeded", "tool_output.isError"),
+            Some(&unparsed),
+        ),
+        (
+            ("success", json!(true)),
+            true,
+            outcome("succeeded", "raw_result.default_success"),
+            Some(&unparsed),
+        ),
+    ];
+    let mut checks = 0;
+    let mut mismatches = Vec::new();
+    for ((key, value), is_error, at_ceiling, past_ceiling) in &cells {
+        for levels in [10_000, 10_001, 100_000] {
+            let result = json!({
+                *key: value,
+                "isError": is_error,
+                "content": [{"type": "text", "text": arrays(levels)}],
+            });
+            let want = match past_ceiling {
+                Some(past) if levels > 10_000 => *past,
+                _ => at_ceiling,
+            };
+            let got = replay_form(&classify_raw_tool_result(&result));
+            checks += 1;
+            if got != *want {
+                mismatches.push(format!(
+                    "{key} {value} beside isError {is_error}, {levels} levels: got {} want {}",
+                    short(&got),
+                    short(want)
+                ));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {checks} wrapper cells differ:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// A wrapper's body read before the walk, beside nested arrays. A `structuredContent`
+/// body reporting failure fails the result as `raw_result.wrapped_failure` before Python
+/// reads any text, so it keeps that answer at every depth. An `isError`-marked wrapper's
+/// single block with no `type` holds text Python parses as the wrapper's body and the
+/// walk then skips: past 10,000 levels the port fails closed as
+/// `raw_result.unparsed_container` beside either `isError`, where Python answers from
+/// `isError` up to 60,000 arrays and raises `RecursionError` at 100,000 arrays. At 10,000
+/// levels `isError: true` fails on it, as in Python, and `isError: false` fails closed, as
+/// `serde_json` refuses the text for its depth.
+#[test]
+fn wrapper_body_beside_text_past_ten_thousand_levels_fails_closed_unless_a_structured_body_fails() {
+    let outcome = |status: &str, provenance: &str| json!({"status": status, "exit_code": null, "provenance": provenance});
+    let unparsed = unparsed_container();
+    let wrapped_failure = outcome("failed", "raw_result.wrapped_failure");
+    // A result built around the text, then the answers wanted at 10,000 levels and past.
+    type Cell<'a> = (&'a str, fn(String) -> Value, Value, &'a Value);
+    let cells: [Cell<'_>; 4] = [
+        (
+            "failing structured body beside content text",
+            |text| json!({"structuredContent": {"success": false}, "content": text}),
+            wrapped_failure.clone(),
+            &wrapped_failure,
+        ),
+        (
+            "failing structured body beside a text block",
+            |text| {
+                json!({
+                    "structuredContent": {"success": false},
+                    "isError": false,
+                    "content": [{"type": "text", "text": text}],
+                })
+            },
+            wrapped_failure.clone(),
+            &wrapped_failure,
+        ),
+        (
+            "untyped block beside isError false",
+            |text| json!({"isError": false, "content": [{"text": text}]}),
+            unparsed.clone(),
+            &unparsed,
+        ),
+        (
+            "untyped block beside isError true",
+            |text| json!({"isError": true, "content": [{"text": text}]}),
+            outcome("failed", "tool_output.isError"),
+            &unparsed,
+        ),
+    ];
+    let mut checks = 0;
+    let mut mismatches = Vec::new();
+    for (name, build, at_ceiling, past_ceiling) in &cells {
+        for levels in [10_000, 10_001, 100_000] {
+            let want = if levels > 10_000 {
+                *past_ceiling
+            } else {
+                at_ceiling
+            };
+            let got = replay_form(&classify_raw_tool_result(&build(arrays(levels))));
+            checks += 1;
+            if got != *want {
+                mismatches.push(format!(
+                    "{name}, {levels} levels: got {} want {}",
+                    short(&got),
+                    short(want)
+                ));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {checks} wrapper body cells differ:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
 /// A Gobby call the provider reported successful is checked against its payload, and a
 /// payload of refused container text fails that check. Python parses the text, reads its
 /// success flag and keeps the provider's success.

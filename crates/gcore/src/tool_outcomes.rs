@@ -22,18 +22,20 @@
 //! also beyond `u64` or below `i64`), `true` as `True`, and a float in Python's repr.
 //!
 //! Native answers where Python's differ:
-//! - bracket-leading text that `serde_json` refuses for its nesting depth, which Python
-//!   parses (or, very deep, raises `RecursionError` on), fails a raw result closed as
+//! - bracket-leading text nested no deeper than 10,000 levels that `serde_json` refuses
+//!   for its nesting depth, which Python parses, fails a raw result closed as
 //!   `raw_result.unparsed_container` unless an explicit top-level success flag decides it;
 //! - an event's own output field holding such text is read as Python reads it, past
 //!   `serde_json`'s depth limit up to 10,000 levels counting the outer container;
 //! - one fixed ceiling of 10,000 levels, counting the outer container, applies to raw
 //!   result text and event output text alike: deeper text `serde_json` refuses for its
-//!   depth fails closed as `raw_result.unparsed_container`, unless a raw result's explicit
-//!   top-level success flag decides it, or as `event.unparsed_container`, whatever else
-//!   the text holds, integer text Python's `int()` refuses included, where Python parses
-//!   on until it runs out of the calling thread's stack and may answer, so the port is
-//!   stricter than Python there and never more permissive;
+//!   depth fails closed as `raw_result.unparsed_container` wherever Python parses it,
+//!   whatever top-level flag sits beside it (only `success: false`, a present `error` and
+//!   a `structuredContent` body reporting failure, which Python reads before any text,
+//!   still decide), or as `event.unparsed_container`, whatever else the text holds,
+//!   integer text Python's `int()` refuses included, where Python parses on until it runs
+//!   out of the calling thread's stack and may answer, so the port is stricter than Python
+//!   there and never more permissive;
 //! - a non-finite number other than an `error` value reads as null, so a `NaN` `isError`
 //!   falls through to `is_error` and a `NaN` provenance takes the path;
 //! - a lone surrogate Python keeps in a `str` surfaces as U+FFFD;
@@ -261,8 +263,17 @@ struct Signals {
     found: Vec<Signal>,
     /// The first terminal-only status seen, used when no signal decides.
     unknown_provenance: Option<String>,
-    /// Container text the walk could not read as Python reads it was walked past.
-    refused_container: bool,
+    /// The container text the walk could not read as Python reads it.
+    refused: Refusals,
+}
+
+/// Which container text a walk passed without reading it.
+#[derive(Debug, Default, Clone, Copy)]
+struct Refusals {
+    /// Some text the port cannot read as Python reads it, whatever its depth.
+    any: bool,
+    /// Some of that text is nested past the depth ceiling.
+    past_ceiling: bool,
 }
 
 fn is_python_space(c: char) -> bool {
@@ -423,7 +434,12 @@ fn collect_output_signals(value: &Value, path: &str, signals: &mut Signals, walk
             return;
         }
         ContainerText::Refused => {
-            signals.refused_container = true;
+            signals.refused.any = true;
+            return;
+        }
+        ContainerText::PastCeiling => {
+            signals.refused.any = true;
+            signals.refused.past_ceiling = true;
             return;
         }
         ContainerText::Plain => {}
@@ -510,8 +526,8 @@ fn resolve_outcome(signals: &Signals) -> ToolOutcome {
 /// An empty `provenance` counts as none, as Python's `provenance or ...` does. An output
 /// field holding container text nested past 10,000 levels fails the event as
 /// `event.unparsed_container`, whatever the explicit flag, the event's other fields or
-/// the integers the text holds say. Container text Python parses within that depth, however large its integers, is
-/// read as Python reads it.
+/// the integers the text holds say. Container text Python parses within that depth,
+/// however large its integers, is read as Python reads it.
 pub fn normalize_tool_outcome(
     data: &Map<String, Value>,
     explicit_success: Option<bool>,
@@ -519,7 +535,7 @@ pub fn normalize_tool_outcome(
 ) -> NormalizedOutcome {
     let (normalized, refused) =
         normalize_reporting_refusals(data, explicit_success, provenance, Reading::Event);
-    if !refused {
+    if !refused.any {
         return normalized;
     }
     let outcome = ToolOutcome::new(
@@ -533,21 +549,21 @@ pub fn normalize_tool_outcome(
     NormalizedOutcome { outcome, writes }
 }
 
-/// [`normalize_tool_outcome`] with its text read as `reading` says, plus whether the walk
-/// passed refused container text.
+/// [`normalize_tool_outcome`] with its text read as `reading` says, plus the container
+/// text the walk passed without reading it.
 fn normalize_reporting_refusals(
     data: &Map<String, Value>,
     explicit_success: Option<bool>,
     provenance: Option<&str>,
     reading: Reading,
-) -> (NormalizedOutcome, bool) {
+) -> (NormalizedOutcome, Refusals) {
     let mut signals = Signals::default();
     let mut writes = OutcomeWrites::default();
 
     if let Some(Value::Object(existing)) = data.get("tool_outcome") {
         if data.get("_tool_outcome_locked") == Some(&Value::Bool(true)) {
             let outcome = outcome_from_map(data);
-            return (NormalizedOutcome { outcome, writes }, false);
+            return (NormalizedOutcome { outcome, writes }, Refusals::default());
         }
         let trust =
             if data.get("_tool_outcome_trust").and_then(Value::as_str) == Some(PROVIDER_CONTRACT) {
@@ -620,10 +636,7 @@ fn normalize_reporting_refusals(
 
     let outcome = resolve_outcome(&signals);
     writes.tool_outcome = Some(outcome.to_value());
-    (
-        NormalizedOutcome { outcome, writes },
-        signals.refused_container,
-    )
+    (NormalizedOutcome { outcome, writes }, signals.refused)
 }
 
 /// An error field is present; absent, null, `""` and `{}` are a plain field.
@@ -653,6 +666,7 @@ fn reports_failure(payload: &Value) -> bool {
 enum WrappedBody {
     Fails,
     Refused,
+    PastCeiling,
     Other,
 }
 
@@ -677,7 +691,17 @@ fn wrapped_body(output: &Map<String, Value>) -> WrappedBody {
     match text.map(|text| parse_json_container(text, Reading::Raw)) {
         Some(ContainerText::Parsed(body)) if reports_failure(&body) => WrappedBody::Fails,
         Some(ContainerText::Refused) => WrappedBody::Refused,
+        Some(ContainerText::PastCeiling) => WrappedBody::PastCeiling,
         _ => WrappedBody::Other,
+    }
+}
+
+impl WrappedBody {
+    fn refusals(&self) -> Refusals {
+        Refusals {
+            any: matches!(self, Self::Refused | Self::PastCeiling),
+            past_ceiling: *self == Self::PastCeiling,
+        }
     }
 }
 
@@ -694,7 +718,7 @@ pub fn classify_raw_tool_result(result: &Value) -> ToolOutcome {
     let object = result.as_object();
     let explicit_success =
         object.is_some_and(|output| output.get("success") == Some(&Value::Bool(true)));
-    let mut refused = false;
+    let mut refused = Refusals::default();
     if let Some(output) = object
         && !explicit_success
     {
@@ -711,12 +735,25 @@ pub fn classify_raw_tool_result(result: &Value) -> ToolOutcome {
         if let Some(provenance) = failure {
             return ToolOutcome::new(ToolOutcomeStatus::Failed, Some(provenance.into()));
         }
-        refused = body == WrappedBody::Refused;
+        refused = body.refusals();
     }
 
     let mut data = Map::new();
     data.insert("tool_output".into(), result.clone());
     let (normalized, walk_refused) = normalize_reporting_refusals(&data, None, None, Reading::Raw);
+    let unparsed = || {
+        ToolOutcome::new(
+            ToolOutcomeStatus::Failed,
+            Some("raw_result.unparsed_container".into()),
+        )
+    };
+    // Python parses the text a wrapper's body or the walk passed, so text there nested past
+    // the depth ceiling fails closed whatever any flag says: the only readings that decide
+    // without that text, `success: false`, a present error and a `structuredContent` body
+    // reporting failure, have returned above.
+    if refused.past_ceiling || walk_refused.past_ceiling {
+        return unparsed();
+    }
     let outcome = normalized.outcome;
     if outcome.status == ToolOutcomeStatus::Failed {
         return outcome;
@@ -733,11 +770,8 @@ pub fn classify_raw_tool_result(result: &Value) -> ToolOutcome {
     }
     // Text the walk could not read may hold the failure Python would find there; only an
     // explicit success flag outranks it.
-    if !explicit_success && (refused || walk_refused) {
-        return ToolOutcome::new(
-            ToolOutcomeStatus::Failed,
-            Some("raw_result.unparsed_container".into()),
-        );
+    if !explicit_success && (refused.any || walk_refused.any) {
+        return unparsed();
     }
     if outcome.status == ToolOutcomeStatus::Succeeded {
         return outcome;

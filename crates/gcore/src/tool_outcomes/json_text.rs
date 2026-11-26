@@ -36,6 +36,9 @@ pub(super) enum ContainerText {
     Plain,
     /// Bracket-leading text the port cannot read as Python reads it.
     Refused,
+    /// Bracket-leading text `serde_json` refuses for its depth and nested past
+    /// [`DEPTH_CEILING`] levels, which the port never reads, whatever the reading.
+    PastCeiling,
 }
 
 /// Whose rules refused text follows.
@@ -87,7 +90,9 @@ pub(super) fn parse_json_container(value: &Value, reading: Reading) -> Container
         Ok(parsed) => container(parsed),
         Err(error) => {
             let reason = error.to_string();
-            if reason.starts_with(DEPTH_REFUSAL) && reading == Reading::Event {
+            if reason.starts_with(DEPTH_REFUSAL) && spelled.max_depth > DEPTH_CEILING {
+                ContainerText::PastCeiling
+            } else if reason.starts_with(DEPTH_REFUSAL) && reading == Reading::Event {
                 read_past_depth(&spelled)
             } else if reason.starts_with(DEPTH_REFUSAL) || reason.starts_with(RANGE_REFUSAL) {
                 ContainerText::Refused
@@ -106,13 +111,10 @@ fn container(parsed: Value) -> ContainerText {
     }
 }
 
-/// Text `serde_json` refused for its depth: refused past [`DEPTH_CEILING`] levels,
+/// Text `serde_json` refused for its depth, nested no deeper than [`DEPTH_CEILING`]:
 /// plain when it is not JSON, otherwise its value with every container below
 /// [`KEPT_DEPTH`] read as `null`.
 fn read_past_depth(spelled: &Spelled<'_>) -> ContainerText {
-    if spelled.max_depth > DEPTH_CEILING {
-        return ContainerText::Refused;
-    }
     // A raw value is checked for its syntax without a depth limit.
     if serde_json::from_str::<&RawValue>(&spelled.text).is_err() {
         return ContainerText::Plain;
