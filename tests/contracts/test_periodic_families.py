@@ -26,7 +26,8 @@ from unittest import mock
 
 import pytest
 
-from gobby import runner_model_metadata_refresh
+from gobby import runner_lifecycle_subsystems, runner_model_metadata_refresh
+from gobby.code_index import bm25_health
 from gobby.code_index import maintenance as code_index_maintenance
 from gobby.config.app import DaemonConfig
 from gobby.llm import model_registry
@@ -63,11 +64,18 @@ CAPABILITY_PROVIDER = "claude"
 CAPABILITY_SOURCE = "synthetic-capability-source"
 CAPABILITY_FAILURE = "synthetic capability source unavailable"
 AUDIT_FAILURE = "synthetic coverage audit failure"
+FETCH_FAILURE = "synthetic registry fetch failure"
+BM25_FAILURE = "synthetic BM25 index invalid"
 SERVER_LIST_FAILURE = "synthetic server list failure"
 PROJECT_LIST_FAILURE = "synthetic project list failure"
 CODE_INDEX_INTERVAL_SECONDS = 900
 SYNTHETIC_PROJECT = "5a1f0000-0000-4000-8000-0000000000d1"
 SYNTHETIC_ROOT = "/nonexistent/synthetic-index-root"
+SYNTHETIC_DATABASE_URL = "postgresql://synthetic@127.0.0.1:1/synthetic"
+HEALTHY_BM25_VERIFICATION: dict[str, Any] = {
+    "verified_at": "2026-01-01T00:00:00+00:00",
+    "healthy": True,
+}
 
 Hub = tuple[RunDatabase, PostgresHubDatabase]
 
@@ -112,10 +120,19 @@ def owner_of(
     capability_service: object = None,
     mcp_manager: object = None,
     code_indexer: object = None,
+    bm25_verification: dict[str, Any] | None = HEALTHY_BM25_VERIFICATION,
 ) -> SimpleNamespace:
-    """The worker owner, holding each long-lived instance where the runner holds it."""
+    """The worker owner, holding each long-lived instance where the runner holds it.
+
+    ``bm25_verification`` is the runner's BM25 record; ``None`` means no check has run yet.
+    """
     active = config if config is not None else DaemonConfig()
     return SimpleNamespace(
+        startup_config=SimpleNamespace(database_url=SYNTHETIC_DATABASE_URL),
+        code_index_bm25_verification=(
+            None if bm25_verification is None else dict(bm25_verification)
+        ),
+        degraded_services=set(),
         database=database,
         config_runtime=SimpleNamespace(capture=static_runtime_capture(active)),
         bootstrap_config=SimpleNamespace(run_mode=lambda: run_mode),
@@ -198,19 +215,21 @@ def model_infos(batch: list[dict[str, Any]]) -> list[ModelInfo]:
 
 @dataclass
 class RegistryFetch:
-    """The model registry edge: one fetched batch per call, in order."""
+    """The model registry edge: one fetched batch per call, in order; ``None`` raises."""
 
-    batches: list[list[dict[str, Any]]]
+    batches: list[list[dict[str, Any]] | None]
     calls: int = 0
 
     async def __call__(self) -> list[ModelInfo]:
         batch = self.batches[self.calls]
         self.calls += 1
+        if batch is None:
+            raise RuntimeError(FETCH_FAILURE)
         return model_infos(batch)
 
 
 @contextlib.contextmanager
-def registry_fetch(batches: list[list[dict[str, Any]]]) -> Iterator[RegistryFetch]:
+def registry_fetch(batches: list[list[dict[str, Any]] | None]) -> Iterator[RegistryFetch]:
     """Fake the registry fetch where the loop module and the registry module expose it."""
     fetch = RegistryFetch(batches=batches)
     with (
@@ -218,6 +237,10 @@ def registry_fetch(batches: list[list[dict[str, Any]]]) -> Iterator[RegistryFetc
         mock.patch.object(model_registry, "fetch_models_async", fetch),
     ):
         yield fetch
+
+
+def cached_models(db: PostgresHubDatabase) -> list[str]:
+    return [row["model"] for row in db.fetchall("SELECT model FROM model_metadata ORDER BY model")]
 
 
 @dataclass
@@ -342,7 +365,9 @@ async def test_model_metadata_audit_failure_is_caught_and_the_delay_is_a_day(
 ) -> None:
     _, db = fresh_hub()
     auditor = CountingAuditor(failing=True)
-    batches = [[{"id": "synthetic-model-a", "context_length": 1000}]]
+    batches: list[list[dict[str, Any]] | None] = [
+        [{"id": "synthetic-model-a", "context_length": 1000}]
+    ]
 
     with registry_fetch(batches) as fetch:
         async with scheduled(owner_of(database=db, coverage_auditor=auditor)) as plan:
@@ -355,6 +380,34 @@ async def test_model_metadata_audit_failure_is_caught_and_the_delay_is_a_day(
     assert finished[-1]["next_delay_ms"] == (
         runner_model_metadata_refresh.MODEL_METADATA_REFRESH_INTERVAL_SECONDS * 1000
     )
+
+
+async def test_model_metadata_fetch_raise_fails_the_attempt_and_the_next_one_fetches_again(
+    fresh_hub: Callable[[], Hub],
+) -> None:
+    # The group calls the registry module's name; the loop's callee is that same function.
+    loop_callee = vars(runner_model_metadata_refresh)["fetch_models_async"]
+    assert loop_callee is model_registry.fetch_models_async
+    _, db = fresh_hub()
+    seed_model_metadata(db, [{"model": "synthetic-cached-model", "context_length": 500}])
+    auditor = CountingAuditor()
+    batches: list[list[dict[str, Any]] | None] = [
+        None,
+        [{"id": "synthetic-model-a", "context_length": 1000}],
+    ]
+
+    with registry_fetch(batches) as fetch:
+        async with scheduled(owner_of(database=db, coverage_auditor=auditor)) as plan:
+            failed = await plan.run_attempt(MODEL_METADATA, 1)
+            after_failure = (fetch.calls, auditor.audits, cached_models(db))
+            refreshed = await plan.run_attempt(MODEL_METADATA, 2)
+
+    assert after_failure == (1, 0, ["synthetic-cached-model"])
+    assert [(reply["ok"], reply["skip_rest"]) for reply in failed] == [(False, True)]
+    assert FETCH_FAILURE in failed[-1]["error"]
+    assert failed[-1]["next_delay_ms"] == loop_list_group(MODEL_METADATA)["cadence"]["next_ms"]
+    assert (fetch.calls, auditor.audits, cached_models(db)) == (2, 1, ["synthetic-model-a"])
+    assert [reply["ok"] for reply in refreshed] == [True]
 
 
 # Provider capability refresh.
@@ -482,8 +535,10 @@ async def test_node_mode_withholds_the_hub_only_family_groups(
     node_groups = await built_groups(owner("node"))
 
     assert hub_groups == set(FAMILY_GROUPS)
-    assert node_groups == set(FAMILY_GROUPS) - set(HUB_ONLY_GROUPS)
+    assert node_groups == {OAUTH_KEEPALIVE}
     assert all(loop_list_group(name)["gates"]["hub_only"] for name in HUB_ONLY_GROUPS)
+    # Code-index maintenance starts only after the BM25 startup phase, which node mode skips.
+    assert "code_index_bm25" in runner_lifecycle_subsystems.HUB_ONLY_STARTUP_PHASES
 
 
 # MCP OAuth keepalive.
@@ -678,3 +733,45 @@ async def test_code_index_gate_withholds_the_group(gate: str) -> None:
 
     assert CODE_INDEX in enabled_groups
     assert CODE_INDEX not in gated_groups
+
+
+@dataclass
+class Bm25Repair:
+    """The BM25 verify-and-repair edge: counts each check and reports one fixed health."""
+
+    healthy: bool
+    checks: list[str] = field(default_factory=list)
+
+    def __call__(self, dsn: str, *, timeout_seconds: float) -> dict[str, Any]:
+        self.checks.append(dsn)
+        index = {
+            "name": "synthetic_bm25_index",
+            "state": "healthy" if self.healthy else "invalid",
+            "error": None if self.healthy else BM25_FAILURE,
+            "repaired": False,
+        }
+        return {"healthy": self.healthy, "indexes": [index]}
+
+
+@pytest.mark.parametrize("healthy", [True, False], ids=["bm25-healthy", "bm25-unhealthy"])
+async def test_code_index_maintenance_runs_only_after_one_healthy_bm25_check(
+    healthy: bool,
+) -> None:
+    expected = await original_code_index_calls(2)
+    context = CodeIndexContext()
+    owner = owner_of(config=code_index_config(), code_indexer=context, bm25_verification=None)
+    repair = Bm25Repair(healthy=healthy)
+
+    with mock.patch.object(bm25_health, "repair_bm25_indexes", repair):
+        async with scheduled(owner) as plan:
+            first = await plan.run_attempt(CODE_INDEX, 1)
+            first_calls = list(context.calls)
+            context.calls.clear()
+            second = await plan.run_attempt(CODE_INDEX, 2)
+
+    assert repair.checks == [SYNTHETIC_DATABASE_URL]
+    assert owner.code_index_bm25_verification["healthy"] is healthy
+    assert [first_calls, list(context.calls)] == (expected if healthy else [[], []])
+    assert ("code_index_bm25" in owner.degraded_services) is not healthy
+    assert [reply["ok"] for reply in (*first, *second)] == [True, True]
+    assert second[-1]["next_delay_ms"] == CODE_INDEX_INTERVAL_SECONDS * 1000

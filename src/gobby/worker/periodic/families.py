@@ -5,7 +5,9 @@ holds, with the loop's own callees, catch sets and log lines:
 
 - model metadata refresh (``runner_model_metadata_refresh``): fetch the registry, replace the
   cache, then audit coverage. No models or a failed write ends the iteration with the cache
-  kept, so the later steps do nothing; an audit failure is caught.
+  kept, so the later steps do nothing; an audit failure is caught. The fetch has no catch, as
+  in the loop, but where its exception ends the loop's task for good, here it ends the attempt
+  ``ok: false`` with the cache kept, and the next attempt fetches again a day later.
 - provider capability refresh (``CapabilityRefreshCoordinator.run``): one ``refresh_all``.
 - MCP OAuth keepalive (``oauth_keepalive_loop``): one pass over the current MCP manager, its
   failure caught. In a worker the create-time keepalive task is not scheduled, so this step is
@@ -14,8 +16,12 @@ holds, with the loop's own callees, catch sets and log lines:
   code-index config, its failure caught; the missing-root observations carry across attempts.
 
 The gates the starters check once are checked when the groups are built: a node runner builds
-neither hub-only group, capability refresh needs its service and ``refresh_enabled``, and
-code-index maintenance needs ``code_index.enabled`` and the runner's code indexer.
+neither hub-only group nor code-index maintenance (its starter follows the hub-only BM25
+startup phase), capability refresh needs its service and ``refresh_enabled``, and code-index
+maintenance needs ``code_index.enabled`` and the runner's code indexer. The BM25 gate needs
+the database, so the first attempt checks it with the startup phase's own verify-and-repair
+when the runner holds no BM25 record yet; once the record is unhealthy no pass runs, as the
+starter then starts none.
 """
 
 from __future__ import annotations
@@ -24,9 +30,9 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from gobby import runner_model_metadata_refresh
+from gobby import runner_model_metadata_refresh, runner_startup_code_index
 from gobby.code_index import maintenance as code_index_maintenance
 from gobby.config.code_index import CodeIndexConfig
 from gobby.llm import model_registry
@@ -39,6 +45,7 @@ from gobby.worker.periodic.schedule import Immediate
 if TYPE_CHECKING:
     from gobby.code_index.community_labeler import CommunityLabeler
     from gobby.code_index.summarizer import SymbolSummarizer
+    from gobby.runner import GobbyRunner
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +111,7 @@ class _ModelMetadata:
 
     async def fetch_models(self, context: StepContext) -> None:
         refresh = _as_refresh(context.capture)
-        # Read from the registry module at call time, so the edge is the one bound there now.
+        # The loop's callee, read from the module that defines and exports it.
         models = await model_registry.fetch_models_async()
         if not models:
             logger.warning("Model metadata refresh returned no models; retaining cached metadata")
@@ -260,12 +267,26 @@ def _code_index_group(owner: object, config: Any) -> GroupDef | None:
     community_labeler = _community_labeler(owner, config.code_index)
     # Carried across attempts, as the loop carries it across iterations.
     missing_root_observations: dict[str, int] = {}
+    bm25: list[bool] = []
 
     async def capture() -> CodeIndexConfig:
         return _as_code_index_config(_active_config(owner).code_index)
 
+    async def bm25_ready() -> bool:
+        """The BM25 gate, checked once: the runner's record, else the startup phase's check."""
+        if not bm25:
+            verification = getattr(owner, "code_index_bm25_verification", None)
+            if verification is None:
+                runner = cast("GobbyRunner", owner)
+                bm25.append(await runner_startup_code_index._repair_code_index_bm25(runner, None))
+            else:
+                bm25.append(bool(verification["healthy"]))
+        return bm25[0]
+
     async def maintenance(step: StepContext) -> None:
         active = _as_code_index_config(step.capture)
+        if not await bm25_ready():
+            return
         try:
             await code_index_maintenance._run_maintenance(
                 context,
@@ -294,9 +315,11 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
     """This module's groups, bound to ``owner``'s long-lived instances."""
     config = _active_config(owner)
     built: list[GroupDef | None] = []
-    if not _node_mode(owner):
+    hub = not _node_mode(owner)
+    if hub:
         built.append(_model_metadata_group(owner))
         built.append(_capability_group(owner, config))
     built.append(_keepalive_group(owner))
-    built.append(_code_index_group(owner, config))
+    if hub:
+        built.append(_code_index_group(owner, config))
     return tuple(definition for definition in built if definition is not None)
