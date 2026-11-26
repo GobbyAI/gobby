@@ -585,12 +585,20 @@ def _update_project_json_verification(
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError) as e:
         logger.warning("Failed to read project.json for update: %s", e)
         return
+    if not isinstance(project_data, dict):
+        logger.warning("Failed to read project.json for update: not a JSON object")
+        return
 
     verification_dict = verification.to_dict()
 
-    # Merge: detected commands override, but preserve manually-added custom entries
-    existing_verification = project_data.get("verification", {})
-    existing_custom = existing_verification.get("custom", {})
+    # Merge: detected commands override, but preserve manually-added custom entries.
+    # A block or custom map that is not an object holds no entry to keep.
+    existing_verification = project_data.get("verification")
+    if not isinstance(existing_verification, dict):
+        existing_verification = {}
+    existing_custom = existing_verification.get("custom")
+    if not isinstance(existing_custom, dict):
+        existing_custom = {}
 
     # Merge custom entries: new detection wins, but keep manual entries not in detection
     merged_custom = {**existing_custom, **verification_dict.get("custom", {})}
@@ -624,6 +632,9 @@ def _update_project_json_fields_locked(project_file: Path, fields: dict[str, Any
             project_data = json.load(f)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError) as e:
         logger.warning("Failed to read project.json for field update: %s", e)
+        return
+    if not isinstance(project_data, dict):
+        logger.warning("Failed to read project.json for field update: not a JSON object")
         return
 
     nonportable_keys = NONPORTABLE_PROJECT_KEYS
