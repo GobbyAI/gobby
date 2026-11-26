@@ -109,9 +109,42 @@ fn an_unproven_bound_refuses_the_fallback_scan() {
     assert_eq!(error.raw_os_error(), Some(libc::ENOTRECOVERABLE), "{error}");
 }
 
+/// Whether this host offers the fast path: the macOS listing always.
+#[cfg(target_os = "macos")]
+fn fast_path_available() -> bool {
+    true
+}
+
+/// Whether this host offers the fast path: Linux `close_range` only where the kernel and any
+/// seccomp filter allow it, probed on a range that holds no descriptor.
+#[cfg(target_os = "linux")]
+fn fast_path_available() -> bool {
+    // SAFETY: the range holds only the highest descriptor number, which nothing has open, so the
+    // call changes no descriptor's flags.
+    let outcome = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            u32::MAX,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    outcome == 0
+}
+
+/// Whether this host offers the fast path: no other Unix has one.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn fast_path_available() -> bool {
+    false
+}
+
 /// The fast path needs no bound, so an unreadable descriptor directory still seals through it.
 #[test]
 fn an_unproven_bound_still_seals_through_the_fast_path() {
+    if !fast_path_available() {
+        eprintln!("this host refuses the fast path; the refusal test covers the unproven bound");
+        return;
+    }
     let fd = leaked_descriptor();
     let outcome = run_sealed(&fd, plan_without_descriptor_directory(), FastPath::Use);
     assert!(!outcome.expect("fast-path child"));
