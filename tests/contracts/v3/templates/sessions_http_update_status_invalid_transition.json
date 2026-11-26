@@ -6,7 +6,8 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "debt:sessions.http-update-status.invalid-transition"
+    "debt:sessions.http-update-status.invalid-transition",
+    "known_bad_candidate:sessions-update-status-invalid-transition-500"
   ],
   "ledger_key": "HTTP POST /api/sessions/update_status",
   "request": {

@@ -33,4 +33,5 @@ SESSIONS_HTTP: tuple[str, ...] = (
     "sessions_http_find_current_missing_fields.json",
     "sessions_http_find_by_terminal_context.json",
     "sessions_http_find_by_terminal_context_invalid_pid.json",
+    "sessions_http_stop_get_acknowledged.json",
 )

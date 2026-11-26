@@ -6,8 +6,9 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:b078effed9fa85ce03fc116cf710ddb8d68e8d71",
-    "debt:sessions.http-update-status.invalid-transition"
+    "head:1bb52067a46ef23bae3b5531c71bcf42dad55fc7",
+    "debt:sessions.http-update-status.invalid-transition",
+    "known_bad_candidate:sessions-update-status-invalid-transition-500"
   ],
   "ledger_key": "HTTP POST /api/sessions/update_status",
   "request": {

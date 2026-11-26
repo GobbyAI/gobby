@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:b078effed9fa85ce03fc116cf710ddb8d68e8d71"
+    "head:1bb52067a46ef23bae3b5531c71bcf42dad55fc7"
   ],
   "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
   "request": {
@@ -25,12 +25,18 @@
     }
   ],
   "response": {
-    "status": 500,
+    "status": 200,
     "headers": {
       "content-type": "application/json"
     },
     "body": {
-      "detail": "Internal server error"
+      "has_signal": true,
+      "session_id": "eafce656-5c9a-545c-935d-0d5c25380653",
+      "reason": "Synthetic stop.",
+      "source": "synthetic",
+      "signaled_at": "2026-01-01T00:00:00+00:00",
+      "acknowledged": false,
+      "acknowledged_at": null
     }
   },
   "mask": []

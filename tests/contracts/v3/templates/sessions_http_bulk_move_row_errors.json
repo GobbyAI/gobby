@@ -6,7 +6,8 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "debt:sessions.http-bulk-move.typed-row-errors"
+    "debt:sessions.http-bulk-move.typed-row-errors",
+    "known_bad_candidate:sessions-bulk-move-malformed-id-not-found"
   ],
   "ledger_key": "HTTP POST /api/sessions/bulk-move",
   "request": {

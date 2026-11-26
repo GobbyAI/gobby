@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_get_acknowledged",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1bb52067a46ef23bae3b5531c71bcf42dad55fc7"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/c9502ef6-9d22-5f8f-9d89-99286ba34ff0/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_get_acknowledged.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "has_signal": true,
+      "session_id": "c9502ef6-9d22-5f8f-9d89-99286ba34ff0",
+      "reason": "Synthetic stop.",
+      "source": "synthetic",
+      "signaled_at": "2026-01-01T00:00:00+00:00",
+      "acknowledged": true,
+      "acknowledged_at": "2026-01-01T00:00:05+00:00"
+    }
+  },
+  "mask": []
+}

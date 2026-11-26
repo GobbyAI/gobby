@@ -6,7 +6,8 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "debt:sessions.http-stop-get.ref-resolution"
+    "debt:sessions.http-stop-get.ref-resolution",
+    "known_bad_candidate:sessions-stop-prefix-ref-500"
   ],
   "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
   "request": {
