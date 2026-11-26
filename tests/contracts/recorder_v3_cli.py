@@ -41,6 +41,7 @@ from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
 from tests.contracts.recorder_v3_support import RecorderError
 from tests.e2e import conftest as e2e
+from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
 from tests.fixtures.hub_guard import HARNESS_DATABASE_PATTERN, HubGuardError, check_derived_url
 
 if TYPE_CHECKING:
@@ -202,6 +203,11 @@ def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
     os.replace(staged, path)
 
 
+def checkout_gdaemon() -> Path:
+    """The gdaemon this checkout builds, the binary a CLI that opens the hub applies schema with."""
+    return build_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
+
+
 def open_cli_sandbox(
     root: Path,
     *,
@@ -209,6 +215,7 @@ def open_cli_sandbox(
     daemon_url: str,
     credential: str,
     websocket_port: int | None = None,
+    gdaemon: Path | None = None,
 ) -> CliSandbox:
     """Seal a CLI home under ``root`` bound to ``daemon_url``, ``run`` and ``credential``.
 
@@ -217,6 +224,7 @@ def open_cli_sandbox(
     checks run before anything is written. Reopening a family's root rewrites its bootstrap.yaml
     for the daemon and database it is bound to now; the home's other files are kept. The
     websocket and UI ports are the family daemon's or free ones, never an operator default.
+    ``gdaemon`` is the binary the home's managed bin directory is to hold as its gdaemon.
     """
     port = _daemon_port(daemon_url)
     _check_run_database(run)

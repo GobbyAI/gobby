@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,8 +23,10 @@ from gobby.utils.local_token import read_local_api_token
 from tests.contracts import corpus_v3, recorder_v3, recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError
 from tests.contracts.http_corpus import CorpusError
+from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3 import RunDatabase
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
+from tests.contracts.recorder_v3_cli_fixtures import SYNTHETIC_ONLY_KEY
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.fixtures.hub_guard import harness_database_name
 
@@ -103,6 +106,25 @@ printf 'url=%s\\n' "$GOBBY_DAEMON_URL"
 printf 'at=%s\\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
 printf 'id=11111111-1111-4111-8111-111111111111 sha=0123456789abcdef0123456789abcdef01234567\\n'
 printf 'again=11111111-1111-4111-8111-111111111111\\n' >&2
+exit 0
+"""
+# Reports what the home's managed bin directory holds as its gdaemon.
+GDAEMON_PROBE = """#!/bin/sh
+g="$HOME/.gobby/bin/gdaemon"
+if [ -L "$g" ]; then printf 'gdaemon=symlink\\n'
+elif [ -x "$g" ]; then printf 'gdaemon=installed\\n'
+else printf 'gdaemon=absent\\n'; fi
+exit 0
+"""
+# Asks the CLI's own resolver where gdaemon is, as a CLI that opens the hub does.
+RESOLVE_GDAEMON = (
+    "from gobby.utils.native_bin import resolve_native_bin; print(resolve_native_bin('gdaemon'))"
+)
+# Prints paths under the checkout, its venv and the interpreter prefix, as a traceback does.
+HOST_TEXT_PROBE = """#!/bin/sh
+printf 'checkout=%s\\n' '@CHECKOUT@/src/gobby/cli/app.py'
+printf 'venv=%s\\n' '@CHECKOUT@/.venv/bin/gobby'
+printf 'interpreter=%s\\n' '@PREFIX@/lib/subprocess.py' >&2
 exit 0
 """
 # Names each argument it was given, and whether it is an existing directory.
@@ -492,6 +514,111 @@ def test_a_recorded_cli_cases_output_aliases_its_run_roots_daemon_port_ids_and_c
         ),
         "stderr": "again=@uuid:1@\n",
     }
+
+
+def _built_gdaemon(tmp_path: Path) -> Path:
+    """A stand-in for the checkout's gdaemon build, with content unique to this test."""
+    return _script(tmp_path, "built-gdaemon", f"#!/bin/sh\n# build {uuid4().hex}\nexit 0\n")
+
+
+def test_a_sandbox_installs_its_gdaemon_where_the_cli_resolves_its_native_binaries(
+    tmp_path: Path,
+) -> None:
+    built = _built_gdaemon(tmp_path)
+    sandbox = recorder_v3_cli.open_cli_sandbox(
+        tmp_path / "run",
+        run=_run_database(),
+        daemon_url=FAMILY_DAEMON_URL,
+        credential=_credential(),
+        gdaemon=built,
+    )
+    installed = sandbox.home / ".gobby" / "bin" / "gdaemon"
+    interpreter = Path(sys.executable)
+    resolved = recorder_v3_cli.run_cli(
+        ["-c", RESOLVE_GDAEMON], sandbox=sandbox, stdin=None, timeout_s=30.0, binary=interpreter
+    )
+    assert resolved.response["stdout"] == f"{installed}\n", resolved.response
+    assert not installed.is_symlink(), "the sandbox gdaemon links out of the sandbox"
+    assert installed.read_bytes() == built.read_bytes()
+    assert os.access(installed, os.X_OK)
+
+
+def test_the_recorder_installs_the_checkout_built_gdaemon_in_a_cli_cases_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built = _built_gdaemon(tmp_path)
+    builds: list[tuple[Path, str]] = []
+
+    def build(repo_root: Path, env: object, binary_name: str) -> Path:
+        builds.append((repo_root, binary_name))
+        return built
+
+    monkeypatch.setattr(recorder_v3_cli, "build_checkout_gdaemon", build)
+    _venv_entry_point(tmp_path, monkeypatch, GDAEMON_PROBE)
+    daemon = SimpleNamespace(http_url=FAMILY_DAEMON_URL, ws_port=61235, operator_token=_credential)
+    case = {"kind": "cli", "family": "cli_probe", "invocation": {"argv": ["status"], "stdin": None}}
+    with _no_http_client() as client:
+        response = recorder_v3._send(
+            "cli", case, client, daemon, operator={}, scratch=tmp_path, run=_run_database()
+        )
+    assert _lines(response["stdout"], "gdaemon=") == ["installed"], response
+    assert set(builds) == {(recorder_v3_cli.REPO_ROOT, "gdaemon")}
+    home = tmp_path.resolve() / "cli" / "cli_probe" / "home"
+    assert (home / ".gobby" / "bin" / "gdaemon").read_bytes() == built.read_bytes()
+
+
+def test_a_recorded_cli_cases_output_aliases_the_checkout_its_venv_and_the_interpreter_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe = HOST_TEXT_PROBE.replace("@CHECKOUT@", str(recorder_v3_cli.REPO_ROOT))
+    _venv_entry_point(tmp_path, monkeypatch, probe.replace("@PREFIX@", sys.base_prefix))
+    daemon = SimpleNamespace(
+        http_url=FAMILY_DAEMON_URL,
+        ws_port=61235,
+        operator_token=_credential,
+        home=tmp_path / "daemon-home",
+    )
+    case = {
+        "name": "cli_probe_host_text",
+        "kind": "cli",
+        "family": "cli_probe",
+        "credential": "none",
+        "invocation": {"argv": ["status"], "stdin": None},
+        "response": {"exit": 0, "stdout": "", "stderr": ""},
+        "mask": [],
+    }
+    observation, _window = recorder_v3._run_case(
+        _run_database(), daemon, case, operator={}, scratch=tmp_path
+    )
+    assert observation.response == {
+        "exit": 0,
+        "stdout": ("checkout=@root:checkout@/src/gobby/cli/app.py\nvenv=@root:venv@/bin/gobby\n"),
+        "stderr": "interpreter=@root:interpreter@/lib/subprocess.py\n",
+    }
+
+
+@pytest.mark.e2e
+def test_a_test_hub_cli_case_opens_the_hub_with_the_checkout_gdaemon(tmp_path: Path) -> None:
+    case = {
+        "name": "cli_probe_opens_hub",
+        "kind": "cli",
+        "family": "cli_probe",
+        "ledger_key": "CLI gobby cron list",
+        "invocation": {
+            "argv": ["cron", "list", "--json"],
+            "stdin": None,
+            "sandbox": "test_hub",
+            "cwd": "scratch",
+        },
+    }
+    startup = {SYNTHETIC_ONLY_KEY: True}
+    with (
+        recorder_v3.open_run_database() as run,
+        recorder_daemon(base_url=run.base_url, database_url=run.url, startup=startup) as daemon,
+    ):
+        response = recorder_v3_cli.send_cli_case(case, run=run, daemon=daemon, scratch=tmp_path)
+    assert "gdaemon is required" not in response["stderr"], response
+    assert response["exit"] == 0, response
 
 
 def _argv_case(argv: list[str]) -> dict[str, object]:
