@@ -127,7 +127,7 @@ def resolving_tool_proxy() -> tuple[ToolProxyService, MagicMock, MagicMock]:
 
 
 def _use_schema(proxy: ToolProxyService, schema: dict[str, Any]) -> None:
-    async def get_tool_schema(server_name: str, tool_name: str) -> dict[str, Any]:
+    async def get_tool_schema(server_name: str, tool_name: str, **_scope: object) -> dict[str, Any]:
         return {"success": True, "tool": {"inputSchema": schema}}
 
     object.__setattr__(proxy, "get_tool_schema", get_tool_schema)
@@ -149,7 +149,9 @@ async def test_required_session_id_uses_top_level_wrapper_session(
 ) -> None:
     proxy, mcp_manager = tool_proxy
 
-    async def get_tool_schema(server_name: str, requested_tool: str) -> dict[str, Any]:
+    async def get_tool_schema(
+        server_name: str, requested_tool: str, **_scope: object
+    ) -> dict[str, Any]:
         assert server_name == "gobby-sessions"
         assert requested_tool == tool_name
         return {"success": True, "tool": {"inputSchema": SESSION_ID_SCHEMA}}
@@ -272,7 +274,7 @@ async def test_arguments_session_id_stays_in_target_arguments(
 ) -> None:
     proxy, mcp_manager = tool_proxy
 
-    async def get_tool_schema(server_name: str, tool_name: str) -> dict[str, Any]:
+    async def get_tool_schema(server_name: str, tool_name: str, **_scope: object) -> dict[str, Any]:
         return {"success": True, "tool": {"inputSchema": SESSION_ID_SCHEMA}}
 
     object.__setattr__(proxy, "get_tool_schema", get_tool_schema)

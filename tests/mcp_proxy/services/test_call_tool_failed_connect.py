@@ -8,12 +8,15 @@ its circuit breaker and the proxy's argument pre-validation all run as shipped.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from gobby.mcp_proxy.lazy import CircuitState
 from gobby.mcp_proxy.manager import MCPClientManager
 from gobby.mcp_proxy.models import MCPError, MCPServerConfig
 from gobby.mcp_proxy.services.tool_proxy import ToolProxyService
+from gobby.storage.projects import GLOBAL_PROJECT_ID
 
 pytestmark = pytest.mark.unit
 
@@ -25,20 +28,41 @@ CONNECT_FAILED = f"Failed to connect to '{SERVER_NAME}'"
 
 
 class RefusingStart:
-    """Stand-in for ``MCPClientManager._connect_server`` that always fails."""
+    """Stand-in for ``MCPClientManager._connect_server`` that always fails.
 
-    def __init__(self) -> None:
+    Each definition fails with its own message, so an answer names the
+    definition that was started.
+    """
+
+    def __init__(self, failure: str = START_FAILURE) -> None:
+        self.failure = failure
         self.attempts = 0
+        self.attempts_by_project: dict[str | None, int] = {}
 
     async def __call__(self, config: MCPServerConfig) -> None:
         self.attempts += 1
-        raise MCPError(START_FAILURE)
+        self.attempts_by_project[config.project_id] = (
+            self.attempts_by_project.get(config.project_id, 0) + 1
+        )
+        raise MCPError(f"{self.failure} ({config.project_id})")
+
+
+class RecordedCalls:
+    """Stand-in for the tool-call metrics store that keeps each recorded call."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def record_call(self, **call: Any) -> None:
+        self.calls.append(call)
 
 
 def make_proxy(
     monkeypatch: pytest.MonkeyPatch,
     *,
     max_connection_retries: int,
+    start_failure: str = START_FAILURE,
+    metrics_manager: RecordedCalls | None = None,
 ) -> tuple[ToolProxyService, MCPClientManager, MCPServerConfig, RefusingStart]:
     config = MCPServerConfig(
         name=SERVER_NAME,
@@ -51,10 +75,11 @@ def make_proxy(
         server_configs=[config],
         project_id="test-project",
         max_connection_retries=max_connection_retries,
+        metrics_manager=metrics_manager,
     )
     # Retries keep their count; only the backoff sleep between them is removed.
     monkeypatch.setattr(manager._lazy_connector.retry_config, "initial_delay", 0.0)
-    start = RefusingStart()
+    start = RefusingStart(start_failure)
     monkeypatch.setattr(manager, "_connect_server", start)
     proxy = ToolProxyService(mcp_manager=manager, validate_arguments=True)
     return proxy, manager, config, start
@@ -111,3 +136,76 @@ async def test_breaker_opens_after_its_threshold_of_failed_calls(
     assert refused["success"] is False
     assert BREAKER_OPEN in refused["error"], refused["error"]
     assert start.attempts == threshold
+
+
+@pytest.mark.asyncio
+async def test_a_connect_failure_that_reads_as_an_argument_error_connects_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy, manager, config, start = make_proxy(
+        monkeypatch,
+        max_connection_retries=0,
+        start_failure="unknown option --bogus",
+    )
+
+    result = await proxy.call_tool(SERVER_NAME, TOOL_NAME, {"text": "hello"})
+
+    assert result["success"] is False
+    assert CONNECT_FAILED in result["error"], result["error"]
+    assert "unknown option --bogus" in result["error"], result["error"]
+    assert start.attempts == 1
+    assert breaker_of(manager, config) == (CircuitState.CLOSED, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_lookup_failed_to_connect_records_one_failed_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = RecordedCalls()
+    proxy, manager, config, _start = make_proxy(
+        monkeypatch, max_connection_retries=0, metrics_manager=recorded
+    )
+
+    result = await proxy.call_tool(SERVER_NAME, TOOL_NAME, {"text": "hello"})
+
+    assert result["success"] is False
+    assert CONNECT_FAILED in result["error"], result["error"]
+    assert [
+        (call["server_name"], call["tool_name"], call["success"]) for call in recorded.calls
+    ] == [(SERVER_NAME, TOOL_NAME, False)]
+    assert manager.health[config.id].consecutive_failures == 1
+
+
+@pytest.mark.asyncio
+async def test_the_lookup_and_the_dispatch_start_the_request_projects_definition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("gobby.utils.project_context.get_project_context", lambda: None)
+    request_project = "request-project"
+    definitions = [
+        MCPServerConfig(
+            name=SERVER_NAME,
+            project_id=project_id,
+            transport="stdio",
+            command="unused",
+            connect_timeout=10.0,
+        )
+        for project_id in (GLOBAL_PROJECT_ID, request_project)
+    ]
+    manager = MCPClientManager(
+        server_configs=definitions,
+        project_id="ambient-project",
+        max_connection_retries=0,
+    )
+    monkeypatch.setattr(manager._lazy_connector.retry_config, "initial_delay", 0.0)
+    start = RefusingStart()
+    monkeypatch.setattr(manager, "_connect_server", start)
+    proxy = ToolProxyService(mcp_manager=manager, validate_arguments=True)
+
+    result = await proxy.call_tool(
+        SERVER_NAME, TOOL_NAME, {"text": "hello"}, project_id=request_project
+    )
+
+    assert result["success"] is False
+    assert f"{START_FAILURE} ({request_project})" in result["error"], result["error"]
+    assert start.attempts_by_project == {request_project: 1}
