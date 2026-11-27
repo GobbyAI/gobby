@@ -37,6 +37,9 @@ mod admission_local;
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
+#[path = "callers_replay.rs"]
+mod callers_replay;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
