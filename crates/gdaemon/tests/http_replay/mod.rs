@@ -6,8 +6,8 @@
 //!
 //! Proxy self-replay is the fixture-validity gate. The observation is the recording itself, with
 //! each normalized token re-expanded to a raw value that the case's normalizers map back to the
-//! same token; `@pattern@` inside a response string becomes its rule's sample. The transport (the front door, the WS route, the CLI process) is real; the
-//! database and `pg_notify` are not observed in-process, so their observed values come from the
+//! same token; `@pattern@` inside a response string becomes its rule's sample. The transport
+//! (the front door, the WS route, the CLI process) is real; the database and `pg_notify` are not observed in-process, so their observed values come from the
 //! recording (the full-daemon leg owns those observers, a found line).
 
 mod adapters;

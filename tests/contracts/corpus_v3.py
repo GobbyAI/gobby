@@ -45,6 +45,10 @@ ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
 # The field normalizer that replaces each match of its declared regex inside a string value.
 PATTERN = "pattern"
+# The case kinds on whose response a pattern rule may stand: the only strings the Rust
+# self-replay writes a pattern rule's sample back into.
+PATTERN_KINDS = frozenset({"http", "mcp"})
+PATTERN_PLACEMENT = "a pattern rule belongs on a response string of an http or mcp case"
 MCP_TRANSPORTS = frozenset({"http", "stdio", "rest"})
 TARGETS = frozenset({"front_door", "backend"})
 GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
@@ -340,7 +344,12 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
         if not isinstance(value, str):
             raise CorpusError(f"{file_name}: waiver must be a waiver id")
     elif name == "normalizers":
-        _check_normalizers(value, file_name, allow_unordered=True)
+        _check_normalizers(
+            value,
+            file_name,
+            allow_unordered=True,
+            allow_pattern=case.get("kind") in PATTERN_KINDS,
+        )
         _check_pointer_keys(value, file_name)
     elif name == "seed":
         if not isinstance(value, list) or not all(_is_seed_step(step) for step in value):
@@ -626,13 +635,20 @@ def _frame_type(frame: str, file_name: str) -> Any:
 
 
 def _check_normalizers(
-    normalizers: Any, file_name: str, *, allow_after: bool = False, allow_unordered: bool = False
+    normalizers: Any,
+    file_name: str,
+    *,
+    allow_after: bool = False,
+    allow_unordered: bool = False,
+    allow_pattern: bool = False,
 ) -> None:
     """Validate a normalizer map: each value is a name, or ``{"name", "after"}`` for timestamp.
 
     ``after`` names a sibling column and is legal only where ``allow_after`` says so (db_delta).
     A case's own normalizers (``allow_unordered``) may also declare a response collection
     ``{"name": "unordered", "key": "<field>"}``, which normalizers_v3 sorts by that field.
+    A pattern rule stands only where ``allow_pattern`` says so: the case-level map of an http
+    or mcp case, never a db_delta column or a side-effect pointer.
     """
     if not isinstance(normalizers, dict):
         raise CorpusError(f"{file_name}: normalizers must be an object")
@@ -644,7 +660,9 @@ def _check_normalizers(
                     f"{file_name}: normalizer {spec!r} needs exactly a name and a key field"
                 )
             continue
-        _, after = _normalizer_spec(spec, file_name)
+        name, after = _normalizer_spec(spec, file_name)
+        if name == PATTERN and not allow_pattern:
+            raise CorpusError(f"{file_name}: {PATTERN_PLACEMENT}")
         if after is not None and not allow_after:
             raise CorpusError(f"{file_name}: 'after' is declared only on db_delta normalizers")
 

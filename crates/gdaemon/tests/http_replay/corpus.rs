@@ -52,6 +52,11 @@ const CHANNELS: [&str; 4] = [
     "provider_edge",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
+/// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
+/// strings the self-replay writes a pattern rule's sample back into.
+const PATTERN_KINDS: [&str; 2] = ["http", "mcp"];
+const PATTERN_PLACEMENT: &str =
+    "a pattern rule belongs on a response string of an http or mcp case";
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
 const ORIGIN_VALUES: [&str; 2] = ["python", "gdaemon"];
 
@@ -305,7 +310,11 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         }
     }
     if let Some(normalizers) = value.get("normalizers") {
-        check_normalizers(normalizers, case, false, true)?;
+        let pattern_kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| PATTERN_KINDS.contains(&kind));
+        check_normalizers(normalizers, case, false, true, pattern_kind)?;
         check_pointer_keys(normalizers, case)?;
     }
     for entry in entries(value, case, "db_delta")? {
@@ -348,7 +357,7 @@ fn check_db_delta(case: &str, entry: &Value) -> Result<(), CorpusError> {
         ));
     }
     if let Some(normalizers) = object.get("normalizers") {
-        check_normalizers(normalizers, case, true, false)?;
+        check_normalizers(normalizers, case, true, false, false)?;
     }
     let order = match object.get("order") {
         None => return Err(shape(case, format!("db_delta {table} order is required"))),
@@ -395,7 +404,7 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
         ));
     }
     if let Some(normalizers) = object.and_then(|map| map.get("normalizers")) {
-        check_normalizers(normalizers, case, false, false)?;
+        check_normalizers(normalizers, case, false, false, false)?;
         check_pointer_keys(normalizers, case)?;
     }
     Ok(())
@@ -405,11 +414,14 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
 /// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for timestamps.
 /// A case's own map (`allow_unordered`) may also declare a response collection
 /// `{"name": "unordered", "key": <field>}`, which the comparison sorts by that field.
+/// A pattern rule stands only where `allow_pattern` says so: the case-level map of an http or
+/// mcp case, never a `db_delta` column or a side-effect pointer.
 fn check_normalizers(
     normalizers: &Value,
     case: &str,
     allow_after: bool,
     allow_unordered: bool,
+    allow_pattern: bool,
 ) -> Result<(), CorpusError> {
     let map = normalizers
         .as_object()
@@ -424,7 +436,10 @@ fn check_normalizers(
             })?;
             continue;
         }
-        let (_, after) = normalizer_spec(spec, case)?;
+        let (name, after) = normalizer_spec(spec, case)?;
+        if name == PATTERN && !allow_pattern {
+            return Err(shape(case, PATTERN_PLACEMENT));
+        }
         if after.is_some() && !allow_after {
             return Err(shape(
                 case,
