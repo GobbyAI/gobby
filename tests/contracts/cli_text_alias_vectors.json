@@ -295,7 +295,7 @@
       ]
     }
   ],
-  "run_database_description": "The run_database_vectors pin the run database aliases. Each vector also names the run's database_url. The database name that URL's path names becomes @run:database@, and the user that URL names (the test hub user) becomes @run:hub_user@, wherever each stands as a whole word: no [A-Za-z0-9_] character directly before or after it in the printed text. Both passes run right after the roots, the database before the user, so a root that holds either word wins, and a later pass still judges its boundaries on the printed text. A fail vector pins a substring of the error a URL raises when it is not a PostgreSQL URL, names no database or no user, or names one word for both; the error never echoes the URL. The response_time_vectors pin the duration mask: in `Response time: <digits>ms` with no ASCII letter or digit after the ms, the digits become @elapsed@. That pass runs after the run database aliases and before the UUIDs.",
+  "run_database_description": "The run_database_vectors pin the run database aliases. Each vector also names the run's database_url. The database name that URL's path names becomes @run:database@, and the user that URL names (the test hub user) becomes @run:hub_user@, wherever each stands as a whole word: no [A-Za-z0-9_] character directly before or after it in the printed text. Both passes run right after the roots, the database before the user, so a root that holds either word wins, and a later pass still judges its boundaries on the printed text. A fail vector pins a substring of the error a URL raises when it is not a PostgreSQL URL, names no database or no user, names one that is not a word of [A-Za-z0-9_], or names one word for both; the error never echoes the URL. The URL is split as Python's urlsplit splits it: the query and fragment are not part of the database name, and the user ends at the first colon of the userinfo. The response_time_vectors pin the duration mask: in `Response time: <digits>ms` with no ASCII letter or digit after the ms, the digits become @elapsed@. That pass runs after the run database aliases and before the UUIDs.",
   "run_database_vectors": [
     {
       "id": "D01",
@@ -372,6 +372,19 @@
       ]
     },
     {
+      "id": "D06",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgres://vec_user:vec:secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab?sslmode=disable#frag",
+      "texts": [
+        "user=vec_user database=gobby_harness_4242_0123456789ab sslmode=disable\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "user=@run:hub_user@ database=@run:database@ sslmode=disable\n"
+      ]
+    },
+    {
       "id": "D90",
       "roots": {},
       "ports": {},
@@ -402,6 +415,22 @@
       "database_url": "mysql://vec_user:vec_secret@127.0.0.1:3306/gobby_harness_4242_0123456789ab",
       "expect": "fail",
       "error": "run database URL is not a PostgreSQL URL"
+    },
+    {
+      "id": "D94",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/vec-db",
+      "expect": "fail",
+      "error": "run database name is not a word of [A-Za-z0-9_]"
+    },
+    {
+      "id": "D95",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec.user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "expect": "fail",
+      "error": "run database URL's user is not a word of [A-Za-z0-9_]"
     }
   ],
   "response_time_vectors": [

@@ -4,7 +4,12 @@
 //! `tests/contracts/cli_text_alias_vectors.json`. A unit is one CLI response, its stdout then its
 //! stderr, with one set of counters and ranks. The passes run in order, and a later pass never
 //! scans text an earlier pass produced: declared run roots become `@root:<name>@` (longest first,
-//! with no `[A-Za-z0-9._-]` directly before or after), lowercase canonical UUIDs become
+//! with no `[A-Za-z0-9._-]` directly before or after), the run database's name and then its hub
+//! user, once `with_run_database` has read them from the run's database URL, become
+//! `@run:database@` and `@run:hub_user@` where each stands as a whole word (no `[A-Za-z0-9_]`
+//! directly before or after), the digits of `Response time: <digits>ms` with no ASCII letter or
+//! digit after the `ms` become the constant `@elapsed@` (the only constant mask: a duration
+//! differs on every run and carries no identity), lowercase canonical UUIDs become
 //! `@uuid:<n>@` by first appearance, runs of exactly 40 or 64 lowercase hex digits become
 //! `@sha:<n>@` by first appearance, valid `YYYY-MM-DD[T ]HH:MM:SS[.f{1,6}][Z|±HH:MM]` timestamps
 //! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), maximal runs of
@@ -44,12 +49,18 @@ impl fmt::Display for TextAliasError {
 
 impl std::error::Error for TextAliasError {}
 
-/// What one run's text may name that differs per run: its roots and its ports, by name.
+/// What one run's text may name that differs per run: its roots and its ports, by name, and its
+/// database's name and hub user once `with_run_database` has read them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunText {
     pub roots: Vec<(String, String)>,
     pub ports: Vec<(String, u16)>,
+    pub database: Option<String>,
+    pub hub_user: Option<String>,
 }
+
+/// The text before a printed duration whose digits the response time pass masks.
+const RESPONSE_TIME: &[u8] = b"Response time: ";
 
 const UUID_LENGTH: usize = 36;
 const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
@@ -144,11 +155,88 @@ pub fn run_text(roots: &Value, ports: &Value) -> Result<RunText, TextAliasError>
 }
 
 /// `run` with its database's name and its hub user, both read from `database_url`. A URL that is
-/// not a PostgreSQL URL, names no database or no user, or names one word for both is refused, and
-/// the error never echoes the URL, which may carry a password.
+/// not a PostgreSQL URL, names no database or no user, names one that is not a word of
+/// `[A-Za-z0-9_]`, or names one word for both is refused, and the error never echoes the URL,
+/// which may carry a password.
 pub fn with_run_database(run: RunText, database_url: &str) -> Result<RunText, TextAliasError> {
-    let _ = database_url;
-    Ok(run)
+    let (database, user) = split_database_url(database_url)?;
+    if database.is_empty() {
+        return Err(refused("run database URL names no database".to_owned()));
+    }
+    if user.is_empty() {
+        return Err(refused("run database URL names no user".to_owned()));
+    }
+    if !is_word(database) {
+        return Err(refused(
+            "run database name is not a word of [A-Za-z0-9_]".to_owned(),
+        ));
+    }
+    if !is_word(user) {
+        return Err(refused(
+            "run database URL's user is not a word of [A-Za-z0-9_]".to_owned(),
+        ));
+    }
+    if database == user {
+        return Err(refused(
+            "run database and hub user share one name".to_owned(),
+        ));
+    }
+    Ok(RunText {
+        database: Some(database.to_owned()),
+        hub_user: Some(user.to_owned()),
+        ..run
+    })
+}
+
+/// The database name and the user a PostgreSQL URL names, split the way Python's `urlsplit`
+/// splits them (`path` without its leading `/`, `username`); either is empty when absent.
+fn split_database_url(url: &str) -> Result<(&str, &str), TextAliasError> {
+    let not_postgres = || refused("run database URL is not a PostgreSQL URL".to_owned());
+    let (scheme, rest) = url.split_once(':').ok_or_else(not_postgres)?;
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "postgresql" | "postgres"
+    ) {
+        return Err(not_postgres());
+    }
+    let (netloc, rest) = match rest.strip_prefix("//") {
+        Some(after) => after.split_at(after.find(['/', '?', '#']).unwrap_or(after.len())),
+        None => ("", rest),
+    };
+    let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let database = path.strip_prefix('/').unwrap_or("");
+    let user = netloc.rsplit_once('@').map_or("", |(userinfo, _host)| {
+        userinfo.split(':').next().unwrap_or("")
+    });
+    Ok((database, user))
+}
+
+fn is_word(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(is_word_char)
+}
+
+fn is_word_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The end of `word` when it starts at `index` with no `[A-Za-z0-9_]` directly before or after.
+fn word_at(text: &[u8], index: usize, word: &[u8]) -> Option<usize> {
+    let end = index + word.len();
+    let found = text.get(index..end) == Some(word);
+    (found && !is_word_char(before(text, index)) && !is_word_char(at(text, end))).then_some(end)
+}
+
+/// The end of the digits of a printed `Response time: <digits>ms` that start at `index`.
+fn elapsed_at(text: &[u8], index: usize) -> Option<usize> {
+    if !text[..index].ends_with(RESPONSE_TIME) {
+        return None;
+    }
+    let mut end = index;
+    while at(text, end).is_ascii_digit() {
+        end += 1;
+    }
+    let shaped = end > index && text.get(end..end + 2) == Some(b"ms".as_slice());
+    (shaped && !at(text, end + 2).is_ascii_alphanumeric()).then_some(end)
 }
 
 /// One span of a unit's text: a byte range of the printed text that later passes still scan, a
@@ -454,6 +542,23 @@ pub fn alias_texts(texts: &[String], run: &RunText) -> Vec<String> {
                 .map(|end| (end, Piece::Alias(token.clone())))
         });
     }
+    let words = [
+        (run.database.as_deref(), "@run:database@"),
+        (run.hub_user.as_deref(), "@run:hub_user@"),
+    ];
+    for (word, alias) in words {
+        let Some(word) = word else { continue };
+        units = scan(texts, units, &mut |text, index, limit| {
+            word_at(text, index, word.as_bytes())
+                .filter(|&end| end <= limit)
+                .map(|end| (end, Piece::Alias(alias.to_owned())))
+        });
+    }
+    units = scan(texts, units, &mut |text, index, limit| {
+        elapsed_at(text, index)
+            .filter(|&end| end <= limit)
+            .map(|end| (end, Piece::Alias("@elapsed@".to_owned())))
+    });
     let mut uuids = HashMap::new();
     units = scan(texts, units, &mut |text, index, limit| {
         uuid_at(text, index)
