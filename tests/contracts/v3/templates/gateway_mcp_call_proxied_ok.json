@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_call_proxied_ok",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "tool_name": "big",
+      "arguments": {
+        "n": 100
+      },
+      "project_id": "b608a4cc-3353-5c1b-a117-ce4b37041c38"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tool_metrics",
+      "key": [
+        "id"
+      ],
+      "columns": "all",
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "total_latency_ms": "seq_rank",
+        "avg_latency_ms": "seq_rank",
+        "last_called_at": "timestamp",
+        "created_at": "timestamp",
+        "updated_at": "timestamp"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

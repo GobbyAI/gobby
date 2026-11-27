@@ -27,6 +27,10 @@ from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
 SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team", FILES_SEED_KIND})
 PRINCIPAL_KINDS = frozenset({"session", "agent_run"})
+# An agent-run principal's status that completes its run and leaves its session live.
+RUN_COMPLETED = "completed"
+# The stored status of a run that completed.
+RUN_COMPLETED_STATUS = "success"
 # A principal of this kind is one more user row, beside the machine owner, with no session.
 USER_KIND = "user"
 _LABEL = re.compile(r"[a-z][a-z0-9_]*")
@@ -84,6 +88,8 @@ class SeededCase:
     """What a case's seeds produced: its project, its checkout and its principals by label.
 
     ``projects`` holds the further projects a case seeds under an alias (``{"as": <alias>}``).
+    ``secret_value`` is the value the case's ``@secret_value@`` placeholders send, generated
+    for the run and registered before anything is sent.
     """
 
     project_id: str | None = None
@@ -92,6 +98,7 @@ class SeededCase:
     projects: Mapping[str, str] = field(default_factory=dict)
     # The further users a case seeds (principal ``kind: "user"``): label to user id.
     users: Mapping[str, str] = field(default_factory=dict)
+    secret_value: str | None = field(default=None, repr=False)
 
 
 def case_project_id(case_name: str) -> str:
@@ -368,7 +375,18 @@ def _seed_principal(
         if body.get("reverse_link", True):
             sessions.update_terminal_pickup_metadata(session.id, agent_run_id=run_id)
     status = body.get("status")
-    if status and status != "active":
+    if run_id is not None and status == RUN_COMPLETED:
+        # One UPDATE ends the run and nothing else: the product's completion would also expire
+        # the session, and a case on a finished run wants the run's refusal, not the session's.
+        with database.transaction() as connection:
+            ended = connection.execute(
+                "UPDATE agent_runs SET status = %s, completed_at = now(), updated_at = now()"
+                " WHERE id = %s RETURNING id",
+                (RUN_COMPLETED_STATUS, run_id),
+            ).fetchone()
+        if ended is None:
+            raise SeedError(f"{name}: the agent run of principal {label!r} was not completed")
+    elif status and status != "active":
         with database.transaction() as connection:
             connection.execute(
                 "UPDATE sessions SET status = %s WHERE id = %s", (status, session.id)
@@ -387,11 +405,15 @@ def _seed_principal(
 RUN_PASSWORD_PLACEHOLDER = "@test_user_password@"
 # The absolute root of the case's seeded checkout, which differs in every run.
 CHECKOUT_PLACEHOLDER = "@checkout@"
+# The case's run-generated secret value, registered before anything is sent.
+SECRET_VALUE_PLACEHOLDER = "@secret_value@"
 _PLACEHOLDER = re.compile(
     r"@(run_id|session_id|user_id):([a-z][a-z0-9_]*)@|@fail_once_key@|"
     + re.escape(RUN_PASSWORD_PLACEHOLDER)
     + "|"
     + re.escape(CHECKOUT_PLACEHOLDER)
+    + "|"
+    + re.escape(SECRET_VALUE_PLACEHOLDER)
 )
 # A path form ends where the next character could not continue its last path component.
 _PATH_END = r"(?![\w.-])"
@@ -400,20 +422,25 @@ _PATH_END = r"(?![\w.-])"
 def resolve_placeholders(
     value: Any, *, seeded: SeededCase, case_name: str, password: str | None = None
 ) -> Any:
-    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@user_id:<label>@`` and
-    ``@fail_once_key@`` in a copy.
+    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@user_id:<label>@``,
+    ``@fail_once_key@`` and ``@secret_value@`` (the case's run-generated secret value) in a
+    copy.
 
     ``password`` is the run user's password, which ``RUN_PASSWORD_PLACEHOLDER`` resolves to.
-    ``CHECKOUT_PLACEHOLDER`` resolves to the seeded checkout's root, and a case that seeds no
-    checkout is refused.
+    ``CHECKOUT_PLACEHOLDER`` resolves to the seeded checkout's root, and a case with no project
+    seed for its checkout is refused.
     """
 
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":
             return case_name
+        if match.group(0) == SECRET_VALUE_PLACEHOLDER:
+            if seeded.secret_value is None:
+                raise SeedError(f"{case_name}: @secret_value@ has no run-generated value")
+            return seeded.secret_value
         if match.group(0) == CHECKOUT_PLACEHOLDER:
             if seeded.checkout is None:
-                raise SeedError(f"{case_name}: the case seeds no checkout to send")
+                raise SeedError(f"{case_name}: @checkout@ needs a project seed for its checkout")
             return str(seeded.checkout)
         if match.group(0) == RUN_PASSWORD_PLACEHOLDER:
             if not password:

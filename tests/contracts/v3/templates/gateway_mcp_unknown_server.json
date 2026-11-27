@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_unknown_server",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-unknown",
+      "tool_name": "echo",
+      "arguments": {
+        "text": "hello"
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "bb2c3a84-6a8c-5596-9cf0-08cbb4b0b383"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "callers_browser_embeddings_status",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "intent_review:DNP-7"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}

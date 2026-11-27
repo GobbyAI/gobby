@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "gateway_server_tools_native",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP GET /api/mcp/{server_name}/tools",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/gobby-tasks/tools",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "mask": []
+}

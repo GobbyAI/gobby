@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_tools_search_session_ended_case",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP POST /api/mcp/tools/search",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/search",
+    "query": {},
+    "headers": {},
+    "body": {
+      "query": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,92 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_call_proxied_ok",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "tool_name": "big",
+      "arguments": {
+        "n": 100
+      },
+      "project_id": "b608a4cc-3353-5c1b-a117-ce4b37041c38"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "_meta": {
+        "io.modelcontextprotocol/serverInfo": {
+          "name": "corpus-stdio",
+          "version": "1.0.0"
+        }
+      },
+      "content": [
+        {
+          "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "result": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tool_metrics",
+      "key": [
+        "id"
+      ],
+      "columns": "all",
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "total_latency_ms": "seq_rank",
+        "avg_latency_ms": "seq_rank",
+        "last_called_at": "timestamp",
+        "created_at": "timestamp",
+        "updated_at": "timestamp"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "corpus-stdio",
+            "tool_name": "big",
+            "call_count": 1,
+            "success_count": 1,
+            "failure_count": 0,
+            "total_latency_ms": "@seq:1@",
+            "avg_latency_ms": "@seq:1@",
+            "last_called_at": "@ts@",
+            "created_at": "@ts@",
+            "updated_at": "@ts@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

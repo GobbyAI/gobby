@@ -164,6 +164,18 @@ def _answer(case: Mapping[str, Any]) -> Mapping[str, Any]:
     return result if isinstance(result, Mapping) else {}
 
 
+def _succeeded(case: Mapping[str, Any]) -> bool:
+    """Whether a case shows a success. A REST tool route answers a tool-level refusal with HTTP
+    200 and ``success: false``, so that body is a refusal too."""
+    if not pilot_family.succeeded(case):
+        return False
+    if case.get("kind") != "http":
+        return True
+    response = case.get("response")
+    body = response.get("body") if isinstance(response, Mapping) else None
+    return not (isinstance(body, Mapping) and body.get("success") is False)
+
+
 def _error_entries(case: Mapping[str, Any]) -> int:
     """How many open tool error records the case's db_delta adds to its session's variables."""
     added = 0
@@ -315,7 +327,7 @@ def test_every_gateway_ledger_row_has_success_and_refusal() -> None:
     owed = [*((key, {True, False}) for key in both), *((key, {True}) for key in success)]
     missing: list[str] = []
     for key, needed in owed:
-        outcomes = {pilot_family.succeeded(c) for c in front if c.get("ledger_key") == key}
+        outcomes = {_succeeded(c) for c in front if c.get("ledger_key") == key}
         if not needed <= outcomes:
             missing.append(key)
     assert not missing, f"gateway ledger rows without their success and refusal cases: {missing}"
@@ -390,8 +402,10 @@ def test_gateway_definitions_declared_and_inventory_holds(tmp_path: Path) -> Non
 
 def test_gateway_cases_pass_send_policy() -> None:
     cases = _cases()
-    policy = _policy()
+    pilot = _policy()
+    policy = pilot_policy.effective_policy(pilot, pilot_policy.load_family_policies(policy=pilot))
     tools = _known_tools(policy)
+    tools.update((str(server), str(tool)) for server, tool in policy["discovery_refusals"]["tools"])
     unknown_servers = set(policy["discovery_refusals"]["servers"])
     exceptions = policy["mcp_credentials"]["exceptions"]
     refused: list[str] = []
@@ -450,6 +464,9 @@ def test_gateway_cases_pinned() -> None:
 def test_gateway_bundled_name_scan() -> None:
     cases = _cases()
     assert pilot_family.bundled_definition_names(), "no bundled definition name was found"
+    assert any(pilot_family.is_discovery_case(case) for case in cases), (
+        "the gateway family has no tool listing or schema case"
+    )
     findings = pilot_family.bundled_name_findings(cases, (FAMILY,))
     assert not findings, f"gateway files name bundled definitions: {findings}"
 
@@ -529,15 +546,41 @@ def test_gateway_case_count_matches_enumeration() -> None:
     assert len(names) == len(expected), f"{len(names)} gateway cases, {len(expected)} enumerated"
 
 
-def _pre_dispatch_ok(case: Mapping[str, Any]) -> bool:
+def _result_texts(case: Mapping[str, Any]) -> list[str]:
+    response = case.get("response")
+    result = response.get("result") if isinstance(response, Mapping) else None
+    content = result.get("content") if isinstance(result, Mapping) else None
+    return [
+        str(item.get("text"))
+        for item in content or []
+        if isinstance(item, Mapping) and isinstance(item.get("text"), str)
+    ]
+
+
+def _pre_dispatch_reply_ok(case: Mapping[str, Any]) -> bool:
+    """REST answers a pre-dispatch failure with its error code; /mcp with an error-flagged result
+    whose text carries the same evaluation failure, and no error code."""
+    if _is_mcp(case) and case.get("kind") == "mcp":
+        answer = _answer(case)
+        texts = _result_texts(case)
+        return (
+            answer.get("isError") is True
+            and "error_code" not in answer
+            and len(texts) == 1
+            and texts[0].startswith(f"Error: {EVALUATION_FAILED}")
+        )
     answer = _answer(case)
     blocked = answer.get("error_code") == TOOL_BLOCKED
-    failed = str(answer.get("error", "")).startswith(EVALUATION_FAILED)
-    return blocked and failed and _error_entries(case) == 1 and _audit_rules(case) == [AUDIT_RULE]
+    return blocked and str(answer.get("error", "")).startswith(EVALUATION_FAILED)
+
+
+def _pre_dispatch_ok(case: Mapping[str, Any]) -> bool:
+    replied = _pre_dispatch_reply_ok(case)
+    return replied and _error_entries(case) == 1 and _audit_rules(case) == [AUDIT_RULE]
 
 
 def _after_pass_ok(case: Mapping[str, Any], tag: str) -> bool:
-    own = not pilot_family.succeeded(case) and _answer(case).get("error_code") != TOOL_BLOCKED
+    own = not _succeeded(case) and _answer(case).get("error_code") != TOOL_BLOCKED
     tags = [t for t in case.get("tags", []) if str(t).startswith(OBSERVED)]
     return own and _error_entries(case) == 1 and tags == [tag]
 

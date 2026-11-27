@@ -1,0 +1,151 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_mcp_status_session_live_case",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:live",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "total_servers": 21,
+      "connected_servers": 21,
+      "cached_tools": 325,
+      "server_health": {
+        "gobby-decisions": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-tasks": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-tasks-ops": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-plans": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-feedback": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-results": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-sessions": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-memory": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-review-learning": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-workflows": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-metrics": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-agents": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-worktrees": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-workspaces": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-clones": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-merge": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-hub": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-config": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-voice": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-skills": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        },
+        "gobby-cron": {
+          "state": "connected",
+          "health": "healthy",
+          "failures": 0
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_webhooks_agent_run_done_case",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:done",
+  "ledger_key": "HTTP GET /api/webhooks",
+  "request": {
+    "method": "GET",
+    "path": "/api/webhooks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "done",
+        "agent": "synthetic-caller",
+        "status": "completed"
+      }
+    }
+  ],
+  "mask": []
+}

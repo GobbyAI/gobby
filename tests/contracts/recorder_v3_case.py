@@ -11,7 +11,9 @@ passes through unchanged, so its recording is the landed recorder's.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -32,8 +34,12 @@ PLACEHOLDER_MARKERS = (
     recorder_v3_seeds.RUN_PASSWORD_PLACEHOLDER,
     recorder_v3_credentials.SIGN_IN_TOKEN_PLACEHOLDER,
     recorder_v3_credentials.CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER,
+    recorder_v3_seeds.SECRET_VALUE_PLACEHOLDER,
 )
 RUN_TOKEN_LENGTH = 8
+SECRET_VALUE_KIND = "secret_value"
+# Bytes of randomness in a run-generated secret value: 48 hex characters, above the minimum.
+SECRET_VALUE_BYTES = 24
 
 
 @dataclass
@@ -117,6 +123,11 @@ def prepare_case(
         password = str(getattr(daemon, "test_user_password", "") or "") or None
         if password is not None:
             registry.register(password, "test_user_password")
+    if recorder_v3_seeds.SECRET_VALUE_PLACEHOLDER in json.dumps(case):
+        # Registered before anything is sent; only the sent copy holds it, never the case.
+        secret_value = secrets.token_hex(SECRET_VALUE_BYTES)
+        registry.register(secret_value, SECRET_VALUE_KIND)
+        seeded = dataclasses.replace(seeded, secret_value=secret_value)
     sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
         copy.deepcopy(dict(case)), seeded=seeded, case_name=name, password=password
     )
@@ -141,9 +152,13 @@ def case_headers(
     *,
     context: recorder_v3_credentials.RecipeContext | None,
     landed: Any,
+    request: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
-    """The credential headers of one send: the recipe's for a pilot case, else the landed ones."""
+    """The credential headers of one send: the recipe's for a pilot case, else the landed ones.
+
+    ``request`` is the request the send carries, for a recipe that signs it.
+    """
     if context is None or credential in LANDED_CREDENTIALS:
         headers: dict[str, str] = landed()
         return headers
-    return recorder_v3_credentials.credential_headers(credential, context=context)
+    return recorder_v3_credentials.credential_headers(credential, context=context, request=request)
