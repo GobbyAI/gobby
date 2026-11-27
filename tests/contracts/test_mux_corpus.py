@@ -776,6 +776,85 @@ def _actions(deviations: list[Mapping[str, Any]]) -> set[str]:
     return {str(entry.get("action")) for entry in deviations}
 
 
+def _resolve(schema: Any, document: Mapping[str, Any]) -> Any:
+    """Follow local ``$ref`` pointers until a schema without one, or a pointer seen before."""
+    seen: set[str] = set()
+    while isinstance(schema, Mapping) and isinstance(schema.get("$ref"), str):
+        ref = str(schema["$ref"])
+        if not ref.startswith("#/") or ref in seen:
+            break
+        seen.add(ref)
+        node: Any = document
+        for part in ref[2:].split("/"):
+            node = node.get(part.replace("~1", "/").replace("~0", "~"))
+            if not isinstance(node, Mapping):
+                break
+        schema = node
+    return schema
+
+
+def _subschemas(schema: Mapping[str, Any]) -> tuple[list[Any], list[Any]]:
+    """A schema's composed branches, applied at its own path, and the schemas of its values."""
+    branches = [
+        branch
+        for key in ("allOf", "anyOf", "oneOf")
+        if isinstance(schema.get(key), list)
+        for branch in schema[key]
+    ]
+    properties = schema.get("properties")
+    values = list(properties.values()) if isinstance(properties, Mapping) else []
+    values.extend(schema.get(key) for key in ("items", "additionalProperties"))
+    return branches, values
+
+
+def _reaches_itself_through_a_value(schema: Any, document: Mapping[str, Any]) -> bool:
+    """Whether a response schema reaches itself again only after descending into a value.
+
+    Such a schema recurses as deep as the value nests, so a deep enough value takes repair past
+    the interpreter's recursion limit. A schema that reaches itself through allOf or a union alone,
+    at the same path, is the cycle repair stops at and returns.
+    """
+    root = _resolve(schema, document)
+    pending: list[tuple[Any, bool]] = [(root, False)]
+    visited: set[tuple[int, bool]] = set()
+    while pending:
+        node, descended = pending.pop()
+        if not isinstance(node, Mapping):
+            continue
+        if descended and node is root:
+            return True
+        if (id(node), descended) in visited:
+            continue
+        visited.add((id(node), descended))
+        branches, values = _subschemas(node)
+        pending.extend((_resolve(branch, document), descended) for branch in branches)
+        pending.extend((_resolve(value, document), True) for value in values)
+    return False
+
+
+def _nesting_depth(result: Mapping[str, Any]) -> int:
+    """The deepest container nesting in a call result's structured content and JSON text items."""
+    payloads: list[Any] = [result.get("structuredContent")]
+    payloads.extend(
+        _json_text(item.get("text"))
+        for item in result.get("content") or []
+        if isinstance(item, Mapping)
+    )
+    deepest = 0
+    pending: list[tuple[Any, int]] = [(payload, 1) for payload in payloads]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, Mapping):
+            children: list[Any] = list(value.values())
+        elif isinstance(value, list):
+            children = value
+        else:
+            continue
+        deepest = max(deepest, depth)
+        pending.extend((child, depth + 1) for child in children)
+    return deepest
+
+
 @pytest.mark.parametrize(
     ("mode", "policy"), [(mode, policy) for mode in VALIDATION_MODES for policy in NULL_POLICIES]
 )
@@ -834,24 +913,45 @@ def test_strict_and_off_pass_a_nonconforming_result_unchanged(mode: str, policy:
 
 
 def test_repair_falls_open_on_a_result_that_makes_repair_raise() -> None:
+    """The fall-open is driven by a value nested past the recursion limit.
+
+    The tool's schema reaches itself through an item or property, and the recorded value nests
+    deeper than the interpreter's recursion limit. Each level costs repair more than one frame, so
+    repair raises RecursionError inside output_repair whatever the caller's stack depth, in the
+    daemon as here.
+    """
     index = _repair_index()
+    nested_tools = sorted(
+        name
+        for name, output in index.tools.items()
+        if _reaches_itself_through_a_value(output.schema, index.document)
+    )
+    assert nested_tools, (
+        f"no tool in {REPAIR_SPEC.name} has a response schema that reaches itself through an item "
+        f"or property, so no recorded value can take repair past the recursion limit"
+    )
     repair_mode = [
         call
         for call in _repair_calls()
         if call.mode == output_repair.REPAIR_MODE and not call.is_error and call.tool in index.tools
     ]
     outcomes = {call.case: _offline_repair(call, index) for call in repair_mode}
+    limit = sys.getrecursionlimit()
     fell_open = sorted(
         call.case
         for call in repair_mode
-        if not _reported_deviations(call.result) and outcomes[call.case].raised is not None
+        if call.tool in nested_tools
+        and _nesting_depth(call.result) > limit
+        and not _reported_deviations(call.result)
+        and outcomes[call.case].raised == RecursionError.__name__
     )
     # A control: repair re-run on some other repair-mode result returns, so the raise belongs to
     # the fall-open result and not to every call.
     returned = sorted(case for case, outcome in outcomes.items() if outcome.raised is None)
     assert fell_open, (
-        f"no {FAMILY} call to a repair-mode instance records the unrepaired result of a tool whose "
-        f"spec schema makes repair raise"
+        f"no {FAMILY} call to a repair-mode instance of {nested_tools} records an unrepaired "
+        f"result nested deeper than the recursion limit {limit} on which repair raises "
+        f"RecursionError: {outcomes}"
     )
     assert returned, (
         f"repair raises on every recorded repair-mode result {fell_open}, so none shows a fall-open"
