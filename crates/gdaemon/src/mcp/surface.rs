@@ -257,8 +257,9 @@ async fn delete(
     owner: &OwnerKey,
     request: Request<Body>,
 ) -> Response<Body> {
+    // Tracked or not, the DELETE counts in flight until its answer is dropped.
+    let guard = table.request(session);
     let Some(token) = table.begin_delete(session, owner) else {
-        let guard = table.request(session);
         return hold(proxy::forward(state, request).await, guard);
     };
     let pending = PendingDelete {
@@ -268,7 +269,7 @@ async fn delete(
     match proxy::try_forward(state, request).await {
         Ok(response) => {
             pending.settle(DeleteAnswer::Status(response.status()));
-            response
+            hold(response, guard)
         }
         Err(error) => {
             pending.settle(DeleteAnswer::Failed);

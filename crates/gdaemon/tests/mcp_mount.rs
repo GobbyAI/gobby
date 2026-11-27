@@ -35,7 +35,9 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
 use gobby_core::schema::SchemaRunner;
-use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
+use gobby_daemon::front_door::admission::cookie::{
+    BROWSER_COOKIE_PREFIX, SessionCookieVerifier, token_hash,
+};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::cors::CorsPolicy;
 use gobby_daemon::front_door::health::BackendState;
@@ -85,8 +87,11 @@ const PROTOCOL: &str = "2025-06-18";
 
 const BREAK_GLASS: &str = "fixture-break-glass-credential";
 
-/// A class B cookie, which the compiled default declines and proxies.
-const CLASS_B_COOKIE: &str = "gobby_session=browser-testing.fixture.token";
+/// A class B cookie, which the compiled default declines and proxies: the class B prefix
+/// and a fixture token.
+fn class_b_cookie() -> String {
+    format!("gobby_session={BROWSER_COOKIE_PREFIX}fixture.token")
+}
 
 const CANCEL: &str = "/api/mcp/tools/cancel";
 
@@ -1067,6 +1072,7 @@ async fn the_native_mount_relays_every_landed_mcp_case_as_the_fallback_does() {
     let (backend, seen) = stub_backend().await;
     let home = break_glass_home();
     let key = bearer_key();
+    let class_b = class_b_cookie();
     let configure = |state: FrontDoorState| state.with_credential_home(home.path().to_owned());
     let state = configure(base_state(backend));
     let unmounted = door(Mount::Unmounted, configure(base_state(backend)));
@@ -1075,7 +1081,7 @@ async fn the_native_mount_relays_every_landed_mcp_case_as_the_fallback_does() {
     let credentials: [(&str, Vec<(&str, &str)>); 3] = [
         ("api key", vec![("authorization", key.as_str())]),
         ("break-glass", vec![("x-gobby-break-glass", BREAK_GLASS)]),
-        ("class B cookie", vec![("cookie", CLASS_B_COOKIE)]),
+        ("class B cookie", vec![("cookie", class_b.as_str())]),
     ];
     let cases = landed_cases();
     assert!(!cases.is_empty(), "the corpus holds /mcp HTTP cases");
@@ -1275,9 +1281,10 @@ async fn the_native_mount_answers_413_above_4_mib_only_for_an_api_key() {
             ),
         ));
     }
+    let class_b = class_b_cookie();
     for (credential, pairs) in [
         ("break-glass", [("x-gobby-break-glass", BREAK_GLASS)]),
-        ("class B cookie", [("cookie", CLASS_B_COOKIE)]),
+        ("class B cookie", [("cookie", class_b.as_str())]),
     ] {
         for (label, probe) in oversize_rows(&pairs) {
             relayed.push((format!("{credential} {label}"), probe));

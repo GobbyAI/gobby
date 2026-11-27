@@ -33,7 +33,9 @@ use gobby_core::family::{
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
+use gobby_daemon::front_door::admission::cookie::{
+    BROWSER_COOKIE_PREFIX, SessionCookieVerifier, token_hash,
+};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
@@ -72,7 +74,15 @@ const PEER: &str = "127.0.0.1:4000";
 
 const BREAK_GLASS: &str = "fixture-break-glass-credential";
 
-const CLASS_B_COOKIE: &str = "gobby_session=browser-testing.fixture.token";
+/// A class B cookie value: the class B prefix and a fixture token.
+fn class_b_token() -> String {
+    format!("{BROWSER_COOKIE_PREFIX}fixture.token")
+}
+
+/// A `Cookie` header value carrying [`class_b_token`].
+fn class_b_cookie() -> String {
+    format!("gobby_session={}", class_b_token())
+}
 
 /// The backend status every fixture table starts from.
 fn starting() -> BackendStatus {
@@ -419,9 +429,7 @@ fn owner_keys_bind_the_credential_not_the_user() {
             "class B cookie",
             admitted(
                 confined,
-                Some(VerifiedCredential::BrowserConfinedCookie(
-                    "browser-testing.fixture.token".into(),
-                )),
+                Some(VerifiedCredential::BrowserConfinedCookie(class_b_token())),
             ),
         ),
         (
@@ -1672,12 +1680,62 @@ fn bearer_key() -> String {
     format!("Bearer {}", api_key_format::generate())
 }
 
-/// On the native mount a relayed `initialize` from an API key or a class A cookie creates
-/// an entry owned by that credential; one from break-glass or a class B cookie creates
-/// none, and the compiled default mount creates none. Each answer is Python's, relayed.
-/// The class A session lives in a run database on the test hub.
+/// On the native mount a relayed `initialize` from an API key creates an entry owned by
+/// that key; one from break-glass or a class B cookie creates none, and the compiled
+/// default mount creates none. Each answer is Python's, relayed.
+#[tokio::test]
+async fn only_an_api_key_initialize_creates_an_entry_through_the_native_mount() {
+    let doors = Doors::new().await;
+    let key = bearer_key();
+    let class_b = class_b_cookie();
+    type Case<'a> = (&'a str, GatewayMount, Vec<(&'a str, &'a str)>);
+    let cases: [Case; 4] = [
+        (
+            "api key, native",
+            GatewayMount::Native,
+            vec![("authorization", key.as_str())],
+        ),
+        (
+            "api key, default",
+            GatewayMount::Proxy,
+            vec![("authorization", key.as_str())],
+        ),
+        (
+            "break-glass, native",
+            GatewayMount::Native,
+            vec![("x-gobby-break-glass", BREAK_GLASS)],
+        ),
+        (
+            "class B cookie, native",
+            GatewayMount::Native,
+            vec![("cookie", class_b.as_str())],
+        ),
+    ];
+    let sessions = doors.sessions();
+    let mut observed = Vec::new();
+    for (label, mount, pairs) in cases {
+        let door = doors.door_with(mount, Arc::new(FixedKey("key-1")), None);
+        let (status, _) = send(&door, request(Method::POST, &pairs, Some(&initialize()))).await;
+        let owner = sessions.entry(SESSION).map(|entry| entry.owner);
+        observed.push((label, status, doors.take_received(), owner));
+        sessions.relayed_not_found(SESSION);
+    }
+    assert_eq!(
+        observed,
+        vec![
+            ("api key, native", 200, 1, Some(api_key_owner("key-1"))),
+            ("api key, default", 200, 1, None),
+            ("break-glass, native", 200, 1, None),
+            ("class B cookie, native", 200, 1, None),
+        ]
+    );
+}
+
+/// On the native mount a relayed `initialize` from a class A cookie creates an entry owned
+/// by its cookie session, and the compiled default mount creates none. Each answer is
+/// Python's, relayed. The class A session lives in a run database on the test hub.
 #[test]
-fn only_an_api_key_or_class_a_initialize_creates_an_entry_through_the_native_mount() {
+fn a_class_a_initialize_creates_an_entry_only_through_the_native_mount() {
     // A fixed fixture value with no secret in it.
     let token = "class-a-session-fixture-".repeat(3);
     let Some(run) = class_a_database(&token) else {
@@ -1700,45 +1758,15 @@ fn only_an_api_key_or_class_a_initialize_creates_an_entry_through_the_native_mou
         .expect("a run database pool");
         let verifier = Arc::new(SessionCookieVerifier::new(Arc::new(pool)));
         let doors = Doors::new().await;
-        let key = bearer_key();
         let cookie = format!("gobby_session={token}");
-        type Case<'a> = (&'a str, GatewayMount, Vec<(&'a str, &'a str)>);
-        let cases: [Case; 6] = [
-            (
-                "api key, native",
-                GatewayMount::Native,
-                vec![("authorization", key.as_str())],
-            ),
-            (
-                "api key, default",
-                GatewayMount::Proxy,
-                vec![("authorization", key.as_str())],
-            ),
-            (
-                "class A cookie, native",
-                GatewayMount::Native,
-                vec![("cookie", cookie.as_str())],
-            ),
-            (
-                "class A cookie, default",
-                GatewayMount::Proxy,
-                vec![("cookie", cookie.as_str())],
-            ),
-            (
-                "break-glass, native",
-                GatewayMount::Native,
-                vec![("x-gobby-break-glass", BREAK_GLASS)],
-            ),
-            (
-                "class B cookie, native",
-                GatewayMount::Native,
-                vec![("cookie", CLASS_B_COOKIE)],
-            ),
-        ];
+        let pairs = [("cookie", cookie.as_str())];
         let sessions = doors.sessions();
         let mut observed = Vec::new();
-        for (label, mount, pairs) in cases {
-            let cookies = label.starts_with("class A").then(|| Arc::clone(&verifier));
+        for (label, mount) in [
+            ("class A cookie, native", GatewayMount::Native),
+            ("class A cookie, default", GatewayMount::Proxy),
+        ] {
+            let cookies = Some(Arc::clone(&verifier));
             let door = doors.door_with(mount, Arc::new(FixedKey("key-1")), cookies);
             let (status, _) = send(&door, request(Method::POST, &pairs, Some(&initialize()))).await;
             let owner = sessions.entry(SESSION).map(|entry| entry.owner);
@@ -1752,12 +1780,8 @@ fn only_an_api_key_or_class_a_initialize_creates_an_entry_through_the_native_mou
         assert_eq!(
             observed,
             vec![
-                ("api key, native", 200, 1, Some(api_key_owner("key-1"))),
-                ("api key, default", 200, 1, None),
                 ("class A cookie, native", 200, 1, Some(class_a)),
                 ("class A cookie, default", 200, 1, None),
-                ("break-glass, native", 200, 1, None),
-                ("class B cookie, native", 200, 1, None),
             ]
         );
     });
@@ -1843,6 +1867,47 @@ async fn relayed_requests_in_a_session_hold_their_entry_until_the_answer_is_drop
             Some((1, 0)),
             Some((0, 0)),
             2
+        )
+    );
+}
+
+/// Through the native mount the owner's tracked DELETE counts in flight on its entry until
+/// its answer is dropped, as every other relayed request in the session does, so idle
+/// expiry cannot drop the entry while the DELETE is open.
+#[tokio::test]
+async fn a_tracked_delete_counts_in_flight_until_its_answer_is_dropped() {
+    let doors = Doors::new().await;
+    let sessions = doors.sessions();
+    let opened = open(&sessions, SESSION, api_key_owner("key-1")).is_some();
+    let door = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
+    let key = bearer_key();
+    let pairs = [("authorization", key.as_str()), ("mcp-session-id", SESSION)];
+    let peer: SocketAddr = PEER.parse().expect("a fixture peer");
+    let in_flight = || sessions.entry(SESSION).map(|entry| entry.in_flight);
+    let mut observed = Vec::new();
+    for (label, delete) in [("refused", 403), ("ambiguous", 503)] {
+        doors.script(Script {
+            delete,
+            session_post: 200,
+        });
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            door.handle(request(Method::DELETE, &pairs, None), peer, false),
+        )
+        .await
+        .expect("the front door answers");
+        let held = (answer.status().as_u16(), in_flight());
+        drop(answer);
+        observed.push((label, held, in_flight(), doors.take_received()));
+    }
+    assert_eq!(
+        (opened, observed),
+        (
+            true,
+            vec![
+                ("refused", (403, Some(1)), Some(0), 1),
+                ("ambiguous", (503, Some(1)), Some(0), 1),
+            ]
         )
     );
 }
