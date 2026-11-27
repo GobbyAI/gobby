@@ -10,7 +10,7 @@
     "argv": [
       "cron",
       "park",
-      "cli-v5a-system"
+      "cli-v5a-park"
     ],
     "stdin": null,
     "sandbox": "test_hub"
@@ -18,6 +18,22 @@
   "seed": [
     {
       "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "enabled",
+        "is_system",
+        "next_run_at"
+      ],
+      "order": "set"
     }
   ],
   "mask": []

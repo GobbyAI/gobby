@@ -32,6 +32,20 @@
         "status"
       ],
       "order": "set"
+    },
+    {
+      "table": "step_executions",
+      "key": [
+        "execution_id",
+        "step_id"
+      ],
+      "columns": [
+        "execution_id",
+        "step_id",
+        "status",
+        "approved_by"
+      ],
+      "order": "set"
     }
   ],
   "mask": []

@@ -20,13 +20,17 @@
     {
       "table": "pipeline_executions",
       "key": [
-        "pipeline_name"
+        "id"
       ],
       "columns": [
+        "id",
         "pipeline_name",
         "project_id",
         "status"
       ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
       "order": "set"
     }
   ],

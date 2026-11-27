@@ -4,12 +4,13 @@
 --
 -- - The family project, an active session in it and that session's stored variable (the
 --   variables cases name the session; the get case reads the stored variable).
--- - A system-managed cron row of the handler kind in the family project (the list, park, wake,
---   toggle refusal and runs cases name it).
+-- - A system-managed cron row of the handler kind in the family project (the list, toggle
+--   refusal and runs cases name it; no case writes it).
 -- - A second project that holds only the cron rows the cases write, so the list case never sees
---   them: one user row each for the edit, remove, toggle and run cases, and one user row the
+--   them: one user row each for the edit, remove, toggle and run cases, one user row the
 --   refusal cases name (an edit with no change, a park of a non-system row, an unconfirmed
---   remove). The add case creates its row in this project too.
+--   remove), and two system rows: a scheduled one for the park case and a parked one (no next
+--   run) for the wake case. The add case creates its row in this project too.
 -- - A finished pipeline execution in the e2e project (the history, search and runs cases name it).
 -- - Two executions of the family's synthetic pipeline, each waiting on one approval step with a
 --   fixed token: one for the approve case, one for the reject case.
@@ -35,7 +36,9 @@ VALUES
   ('c5a00000-0000-4000-8000-000000000007', 'c5a00000-0000-4000-8000-000000000005', 'cli-v5a-remove', 'interval', 86400, 'UTC', 'handler', '{"handler": "cli-v5a-absent"}', TRUE, FALSE, '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
   ('c5a00000-0000-4000-8000-000000000008', 'c5a00000-0000-4000-8000-000000000005', 'cli-v5a-toggle', 'interval', 86400, 'UTC', 'handler', '{"handler": "cli-v5a-absent"}', TRUE, FALSE, '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
   ('c5a00000-0000-4000-8000-000000000009', 'c5a00000-0000-4000-8000-000000000005', 'cli-v5a-run', 'interval', 86400, 'UTC', 'handler', '{"handler": "cli-v5a-absent"}', TRUE, FALSE, '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
-  ('c5a00000-0000-4000-8000-00000000000a', 'c5a00000-0000-4000-8000-000000000005', 'cli-v5a-user', 'interval', 86400, 'UTC', 'handler', '{"handler": "cli-v5a-absent"}', TRUE, FALSE, '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+  ('c5a00000-0000-4000-8000-00000000000a', 'c5a00000-0000-4000-8000-000000000005', 'cli-v5a-user', 'interval', 86400, 'UTC', 'handler', '{"handler": "cli-v5a-absent"}', TRUE, FALSE, '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+  ('c5a00000-0000-4000-8000-00000000000d', 'c5a00000-0000-4000-8000-000000000005', 'cli-v5a-park', 'interval', 86400, 'UTC', 'handler', '{"handler": "cli-v5a-absent"}', TRUE, TRUE, '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+  ('c5a00000-0000-4000-8000-00000000000e', 'c5a00000-0000-4000-8000-000000000005', 'cli-v5a-wake', 'interval', 86400, 'UTC', 'handler', '{"handler": "cli-v5a-absent"}', TRUE, TRUE, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
 ON CONFLICT (id) DO NOTHING;
 INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, created_at, updated_at)
 VALUES

@@ -10,7 +10,7 @@
     "argv": [
       "cron",
       "wake",
-      "cli-v5a-system"
+      "cli-v5a-wake"
     ],
     "stdin": null,
     "sandbox": "test_hub"

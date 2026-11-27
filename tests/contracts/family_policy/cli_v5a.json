@@ -1,7 +1,5 @@
 {
   "family": "cli_v5a",
-  "cannot_record": [
-    {"item": "CLI gobby webhooks test success path", "reason": "The success path posts to a configured HTTPS endpoint, which the loopback provider edge must answer, and the harness cannot yet build it: family recording and replay start their daemons with no provider edge, a startup config value must be a scalar so no webhook endpoint list can be declared, and the response time the verb prints has no text alias. Not a cannot-record row until the port session rules; the family pin still requires the success case.", "owner": "pending the port session"}
-  ],
+  "cannot_record": [],
   "admits": []
 }

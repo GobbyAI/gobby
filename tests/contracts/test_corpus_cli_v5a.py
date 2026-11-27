@@ -6,7 +6,11 @@ a refusal case, and with a success case unless the family policy file lists its 
 one the sandbox cannot record (a row still pending a ruling is not exempt). ``cron add`` of the
 handler kind records its success. Every cron case that names a job names one the family seed
 inserts or an absent one, and the family shares one daemon, so each job a successful cron write
-changes is named by that case alone. Every case
+changes is named by that case alone. The family policy lists no success path as one it cannot
+record. ``webhooks test`` succeeds against an endpoint the family startup declares, whose host
+the loopback provider edge answers. ``pipelines approve`` and ``reject`` name approval tokens the
+seed fixes and record both the execution and its step, and every delta on pipeline executions is
+keyed on a unique column. Every case
 that lists, shows, exports or checks rule or pipeline definitions is scoped to the synthetic
 definitions the family startup declares, and that startup is synthetic-only. Every case passes
 the CLI send policy and names no bundled definition, and the family's pin module lists its case
@@ -22,6 +26,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -90,7 +95,18 @@ SEED = "cli_v5a_fixtures.sql"
 CRON_JOB_ROWS = tuple(
     f"CLI gobby cron {verb}" for verb in ("edit", "park", "remove", "run", "runs", "toggle", "wake")
 )
-CRON_WRITER_ROWS = tuple(f"CLI gobby cron {verb}" for verb in ("edit", "remove", "run", "toggle"))
+CRON_WRITER_ROWS = tuple(
+    f"CLI gobby cron {verb}" for verb in ("edit", "park", "remove", "run", "toggle", "wake")
+)
+# Success paths the pin requires outright, whatever the family policy says.
+REQUIRED_SUCCESSES = (
+    "CLI gobby pipelines approve",
+    "CLI gobby pipelines reject",
+    "CLI gobby webhooks test",
+)
+APPROVAL_ROWS = ("CLI gobby pipelines approve", "CLI gobby pipelines reject")
+WEBHOOKS_ENABLED_KEY = "hook_extensions.webhooks.enabled"
+WEBHOOK_ENDPOINTS_KEY = "hook_extensions.webhooks.endpoints"
 RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v5a_probe"
 # Rows that read definitions by a group or tag filter: the option each must pass.
 SCOPED_LISTINGS = {
@@ -169,6 +185,35 @@ def _seeded_cron_jobs() -> set[str]:
     return set(re.findall(r"'(cli-v5a-[a-z-]+)', 'interval'", text))
 
 
+def _seeded_approval_tokens() -> set[str]:
+    """The fixed approval tokens the family seed gives its waiting steps."""
+    text = (pilot_family.V3_DIR / "seeds" / SEED).read_text()
+    return set(re.findall(r"'waiting_approval', '(cli-v5a-[a-z-]+-token)'", text))
+
+
+def _deltas(case: Mapping[str, Any], table: str) -> list[Mapping[str, Any]]:
+    entries = case.get("db_delta")
+    if not isinstance(entries, list):
+        return []
+    return [e for e in entries if isinstance(e, Mapping) and e.get("table") == table]
+
+
+def _edge_hosts(case: Mapping[str, Any]) -> set[str]:
+    effects = case.get("side_effects")
+    hosts: set[str] = set()
+    for effect in effects if isinstance(effects, list) else []:
+        if isinstance(effect, Mapping) and effect.get("channel") == "provider_edge":
+            match = effect.get("match")
+            listed = match.get("hosts") if isinstance(match, Mapping) else None
+            if isinstance(listed, list):
+                hosts.update(str(host) for host in listed)
+    return hosts
+
+
+def _successes(cases: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    return [c for c in cases if c.get("ledger_key") == key and _runs(c) and _exit(c) == 0]
+
+
 def test_every_v5a_ledger_row_has_a_recorded_case() -> None:
     selected = sorted(key for key in pilot_family.ledger_keys() if SELECTOR.match(key))
     assert selected == list(ROWS), f"the V5A selector names {selected}, not the pinned rows"
@@ -242,6 +287,66 @@ def test_cron_cases_name_seeded_jobs_and_each_write_its_own_job() -> None:
             if named.get(job) != [str(case["name"])]:
                 shared.append(f"{case['name']} writes {job}, also named by {named.get(job)}")
     assert not shared, f"cron writes another case reads: {shared}"
+
+
+def test_no_v5a_success_path_is_listed_as_unrecordable() -> None:
+    cases = _cases()
+    document = pilot_policy.load_family_policies().get(FAMILY, {})
+    listed = [str(row.get("item")) for row in document.get("cannot_record", [])]
+    assert not listed, f"the {FAMILY} policy lists success paths it cannot record: {listed}"
+    missing = [key for key in REQUIRED_SUCCESSES if not _successes(cases, key)]
+    assert not missing, f"rows without a recorded success case: {missing}"
+
+
+def test_webhooks_test_succeeds_against_a_declared_endpoint_the_edge_answers() -> None:
+    cases = _cases()
+    config = pilot_family.startup(FAMILY).get("config", {}) or {}
+    assert config.get(WEBHOOKS_ENABLED_KEY) is True, f"the {FAMILY} startup leaves webhooks off"
+    endpoints = config.get(WEBHOOK_ENDPOINTS_KEY)
+    assert isinstance(endpoints, list) and endpoints, (
+        f"the {FAMILY} startup declares no {WEBHOOK_ENDPOINTS_KEY}"
+    )
+    declared = {
+        str(item.get("name")): urlsplit(str(item.get("url")))
+        for item in endpoints
+        if isinstance(item, Mapping)
+    }
+    unreached: list[str] = []
+    for case in _successes(cases, "CLI gobby webhooks test"):
+        url = declared.get(_argv(case)[2])
+        if url is None or url.scheme != "https" or url.hostname not in _edge_hosts(case):
+            unreached.append(str(case["name"]))
+    assert _successes(cases, "CLI gobby webhooks test"), "no webhooks test success is recorded"
+    assert not unreached, f"webhooks test successes not answered by the provider edge: {unreached}"
+
+
+def test_pipeline_approvals_name_seeded_tokens_and_record_execution_and_step() -> None:
+    cases = _cases()
+    tokens = _seeded_approval_tokens()
+    problems: list[str] = []
+    for key in APPROVAL_ROWS:
+        successes = _successes(cases, key)
+        if not successes:
+            problems.append(f"{key}: no success case")
+        for case in successes:
+            name = str(case["name"])
+            if _argv(case)[2] not in tokens:
+                problems.append(f"{name}: names a token the seed does not fix")
+            for table in ("pipeline_executions", "step_executions"):
+                if not _deltas(case, table):
+                    problems.append(f"{name}: no {table} delta")
+    assert not problems, f"approval cases that miss their seeded state: {problems}"
+
+
+def test_pipeline_execution_deltas_key_on_a_unique_column() -> None:
+    cases = _cases()
+    shared_keys = [
+        str(case["name"])
+        for case in cases
+        for entry in _deltas(case, "pipeline_executions")
+        if list(entry.get("key", [])) != ["id"]
+    ]
+    assert not shared_keys, f"pipeline execution deltas keyed on a shared column: {shared_keys}"
 
 
 def test_definition_reads_are_scoped_to_the_familys_synthetic_definitions() -> None:
