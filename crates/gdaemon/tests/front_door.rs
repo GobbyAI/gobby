@@ -2667,6 +2667,8 @@ async fn internal_compat_connection_nomination_is_ignored() {
     .await
     .expect("upgrade");
     assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(client);
     let capture = tokio::time::timeout(TIMEOUT, capture)
         .await
         .expect("capture")
