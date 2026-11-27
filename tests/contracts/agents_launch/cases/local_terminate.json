@@ -38,6 +38,16 @@
         ],
         "calls": [
           {
+            "collaborator": "capture",
+            "method": "persist",
+            "args": [
+              "@run@",
+              true
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
             "collaborator": "runtime",
             "method": "kill",
             "args": [
@@ -150,6 +160,16 @@
           }
         ],
         "calls": [
+          {
+            "collaborator": "capture",
+            "method": "persist",
+            "args": [
+              "@run@",
+              true
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
           {
             "collaborator": "runtime",
             "method": "kill",
@@ -275,10 +295,30 @@
         ],
         "calls": [
           {
+            "collaborator": "capture",
+            "method": "persist",
+            "args": [
+              "@run@",
+              true
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
             "collaborator": "runtime",
             "method": "kill",
             "args": [
               "@terminal@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "capture",
+            "method": "persist",
+            "args": [
+              "@run@",
+              true
             ],
             "kwargs": {},
             "outcome": "ok"

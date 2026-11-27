@@ -12,7 +12,9 @@ A recorded ``expect`` block holds:
 - ``registry``: the completion registry after the call, as ``registered`` (completion ids),
   ``results`` and ``subscribers`` (both keyed by completion id);
 - ``rows``: the rows of ``agent_runs``, ``sessions``, ``terminals``,
-  ``completion_subscribers`` and ``inter_session_messages`` after the call.
+  ``completion_subscribers`` and ``inter_session_messages`` after the call. Each
+  ``sessions`` row carries ``id``, ``parent_session_id``, ``status`` and ``agent_run_id``;
+  a child session is the row whose ``agent_run_id`` names a recorded run.
 """
 
 from __future__ import annotations

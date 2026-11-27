@@ -255,6 +255,7 @@ CAPTURE_BARRIER_CODES: dict[str, str] = {
 RETRIED_STOP_CASE = "local-stop-retried-after-interrupt"
 # Call-log method names the recorder gives the collaborators these cases count.
 KILL_METHOD = "kill"
+CAPTURE_WRITE_METHOD = "persist"
 TERMINAL_TRANSITION_METHOD = "terminalize"
 PARENT_DELIVERY_METHOD = "deliver"
 SLEEP_METHOD = "sleep"
@@ -328,7 +329,6 @@ IDLE_VERDICTS: dict[str, tuple[int, list[str]]] = {
 
 UNEMITTED_HUB_FLOW_CODE = "remote_loopback_endpoint"
 UNEMITTED_LAUNCH_REFUSAL = "pending_recovery_refusal"
-PROJECT_METADATA_PLAN = ".gobby/plans/gdaemon-projects-files-docs-family.md"
 RECOVERY_DIR = ".project-update-recovery"
 LOOPBACK_CASE = "remote-loopback-endpoint-frame"
 MIN_CASES = len(SPAWN_CASES)
@@ -470,11 +470,11 @@ def test_unemitted_pending_recovery_refusal_is_listed_as_cannot_record() -> None
     ]
 
     assert len(entries) == 1, "the pending recovery refusal has one cannot_record entry"
-    citation = str(entries[0].get("citation", ""))
-    assert citation.startswith(PROJECT_METADATA_PLAN), "the entry cites the metadata guard plan"
+    plan, _, line = str(entries[0].get("citation", "")).rpartition(":")
+    assert plan.endswith(".md") and line.isdigit(), "the entry cites a line of a plan"
     assert entries[0].get("reason"), "the entry says why Python cannot record it"
     repo = CONTRACTS_DIR.parents[1]
-    assert RECOVERY_DIR in (repo / PROJECT_METADATA_PLAN).read_text(), (
+    assert RECOVERY_DIR in (repo / plan).read_text(), (
         "the cited plan defines the recovery directory"
     )
     readers = sorted(
@@ -672,6 +672,24 @@ def test_capture_barrier_refusal_is_recorded_with_no_kill_and_no_delivery(case_i
     assert result.get("kill_outcome") is None, "a refused termination reports no kill outcome"
     assert _calls_named(expect, KILL_METHOD) == [], "the terminal is never killed"
     assert _calls_named(expect, PARENT_DELIVERY_METHOD) == [], "no parent delivery is made"
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    sorted(case_id for case_id, req in TERMINATION_CASES.items() if req.kind == "local_terminate"),
+)
+def test_local_termination_stores_the_capture_right_before_each_kill(case_id: str) -> None:
+    expect = _expect(case_id)
+
+    methods = [call.get("method") for call in expect.get("calls", [])]
+    kills = [index for index, method in enumerate(methods) if method == KILL_METHOD]
+    assert kills, "the case kills the terminal"
+    before = [methods[index - 1] if index else None for index in kills]
+    assert before == [CAPTURE_WRITE_METHOD] * len(kills), "each kill follows a capture write"
+    stored = [
+        call.get("args", [None, None])[1] for call in _calls_named(expect, CAPTURE_WRITE_METHOD)
+    ]
+    assert stored == [True] * len(kills), "each capture write before a kill stores the capture"
 
 
 def test_retried_interrupted_stop_has_one_terminal_outcome_and_one_parent_delivery() -> None:

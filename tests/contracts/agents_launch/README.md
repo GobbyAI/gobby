@@ -5,8 +5,9 @@ watching it: a local spawn through `execute_spawn`, a remote spawn through
 `spawn_remote_agent`, a call of the `spawn_agent` tool for either machine, a remote cancel
 through `remote_cancel.cancel`, local cancel and stop, the capture barrier, a remote stop and a
 node's terminate post, live output, agent capture and result payloads, `wait_for_output`, the
-remote and local idle verdicts, reported pane state and the health pass. Every case is replayed in process; none starts a process, a terminal or
-a provider CLI, and none signals a process.
+remote and local idle verdicts, reported pane state and the health pass. Every case is
+replayed in process; none starts a process, a terminal or a provider CLI, and none signals a
+process.
 
 - `manifest.json` names the schema version, the case kinds, the required case ids and the
   `cannot_record` entries: each code Python never emits, the contract that defines it and why
@@ -28,7 +29,8 @@ a provider CLI, and none signals a process.
 - `cases/remote_cancel.json`: a cancel the node reports as stopped, not stopped or not found,
   a cancel that closes the terminal, and a reply the hub cannot read.
 - `cases/local_terminate.json`: a parent-side cancel, `stop_agent_run`, and a stop interrupted
-  inside its kill and retried, each with one terminal transition and one parent delivery.
+  inside its kill and retried, each with one terminal transition and one parent delivery. The
+  call log records each capture write (`persist`) and shows it before every kill.
 - `cases/capture_barrier.json`: termination refused before the kill by a failed intent write,
   a failed capture slot write, a competing terminator's capture and a held capture lock.
 - `cases/remote_stop.json`: TERM, one grace sleep and KILL through the node, with and without

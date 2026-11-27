@@ -261,7 +261,6 @@ SUBSCRIBED_WAITS = (
 
 DEFAULT_WAIT_STEP_TIMEOUT = 600.0
 REPOST_TIMER = "retained_row_repost_timer"
-REPOST_PLAN = ".gobby/plans/agents-family.md"
 REPOST_NEEDLE = "every 5 seconds"
 MIN_CASES = len(HANDOFF_CASES)
 
@@ -394,9 +393,10 @@ def test_retained_row_repost_timer_is_listed_as_cannot_record_with_its_plan() ->
     ]
 
     assert len(entries) == 1, "the repost timer Python lacks has one cannot_record entry"
-    assert str(entries[0].get("citation", "")).startswith(REPOST_PLAN), "the entry cites its plan"
+    plan, _, line = str(entries[0].get("citation", "")).rpartition(":")
+    assert plan.endswith(".md") and line.isdigit(), "the entry cites a line of its plan"
     assert entries[0].get("reason"), "the entry says why Python cannot record it"
-    assert REPOST_NEEDLE in (REPO_ROOT / REPOST_PLAN).read_text(), "the plan defines the timer"
+    assert REPOST_NEEDLE in (REPO_ROOT / plan).read_text(), "the cited plan defines the timer"
 
 
 @pytest.mark.parametrize("case_id", sorted(HANDOFF_CASES))

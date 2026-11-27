@@ -63,7 +63,6 @@ FAMILY_KINDS = (
     "run_transition",
     "watchdog_sweep",
 )
-LIFECYCLE_KINDS = ("run_transition", "watchdog_sweep")
 
 LIFECYCLE_CASES: dict[str, Required] = {
     "transition-start-moves-a-pending-run-to-running": Required(

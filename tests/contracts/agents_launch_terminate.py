@@ -6,10 +6,12 @@ terminal. The parent session subscribes to the run's completion through a real
 ``CompletionEventRegistry`` whose wake callback logs each parent delivery as ``deliver``,
 and every terminal transition the capture policy writes is logged as ``terminalize``.
 
-- ``local_terminate`` (``input.action``): ``cancel`` runs ``terminate_agent_run`` with the
-  real ``kill_agent``; ``stop`` runs ``stop_agent_run`` as the ``stop_agent`` tool wires it;
-  ``stop_retried`` holds the first stop inside its terminal kill, detaches the in-flight
-  delivery scope as daemon shutdown does, then stops again. Its result is the two attempts.
+- ``local_terminate`` (``input.action``): each capture the policy persists is also logged as
+  ``persist`` once its write returns, so the log orders the capture write against the kill.
+  ``cancel`` runs ``terminate_agent_run`` with the real ``kill_agent``; ``stop`` runs
+  ``stop_agent_run`` as the ``stop_agent`` tool wires it; ``stop_retried`` holds the first
+  stop inside its terminal kill, detaches the in-flight delivery scope as daemon shutdown
+  does, then stops again. Its result is the two attempts.
 - ``capture_barrier`` (``input.fault``): one ``terminate_managed_runtime_async`` call whose
   capture storage fails the termination intent (``intent``) or the capture write
   (``slot``), loses the capture slot to a competing terminator (``competing``), or whose
@@ -170,6 +172,24 @@ def terminal_transitions_logged(calls: CallLog) -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def capture_writes_logged(calls: CallLog) -> Iterator[None]:
+    """Log each capture the capture policy persists as ``persist`` once its write returns.
+
+    The entry carries the run id and whether the write stored the capture, so its place
+    beside ``kill`` shows whether the pane was saved before the terminal was killed.
+    """
+    original = capture._persist_capture_sync
+
+    def logged(storage: capture.CaptureStorage, run: AgentRun, captured: str) -> AgentRun | None:
+        persisted = original(storage, run, captured)
+        calls.record("capture", "persist", (run.id, persisted is not None))
+        return persisted
+
+    with mock.patch.object(capture, "_persist_capture_sync", logged):
+        yield
+
+
 async def _stop(
     context: CaseContext, runner: AgentRunner, registry: CompletionEventRegistry
 ) -> dict[str, Any]:
@@ -220,7 +240,7 @@ async def run_local_terminate(
     runner = local_services(context, runtime)
     run = seed_local_run(context, runtime)
     registry = parent_registry(context, run.id)
-    with terminal_transitions_logged(context.calls):
+    with terminal_transitions_logged(context.calls), capture_writes_logged(context.calls):
         if action == "cancel":
             return await terminate_agent_run(
                 run=run,
