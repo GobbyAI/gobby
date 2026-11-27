@@ -96,6 +96,8 @@ class _RepairContext:
     null_policy: str
     deviations: list[dict[str, str]] = field(default_factory=list)
     truncated: int = 0
+    # (resolved schema id, path) pairs being applied on the current call stack.
+    active: set[tuple[int, str]] = field(default_factory=set)
 
     def record(self, path: str, expected: str, actual: str, action: str) -> None:
         if len(self.deviations) < MAX_DEVIATIONS:
@@ -404,6 +406,19 @@ def _repair(value: Any, schema: Any, ctx: _RepairContext, path: str) -> Any:
     schema = _deref(schema, ctx.document)
     if not schema:
         return value
+    # A schema that reaches itself through allOf or a union branch, without descending
+    # into the value, is already being applied by an outer frame at this path.
+    key = (id(schema), path)
+    if key in ctx.active:
+        return value
+    ctx.active.add(key)
+    try:
+        return _repair_resolved(value, schema, ctx, path)
+    finally:
+        ctx.active.discard(key)
+
+
+def _repair_resolved(value: Any, schema: dict[str, Any], ctx: _RepairContext, path: str) -> Any:
     all_of = schema.get("allOf")
     if isinstance(all_of, list):
         for branch in all_of:
