@@ -13,11 +13,18 @@ under the account's real home.
 The child's PATH leads with the sandbox's stub directory. Each external tool a CLI verb shells
 out to resolves there, to a stub that appends its argv to the sandbox's capture file; a case's
 ``external_argv`` side effect is the captured calls of the tools it names. A run is refused when
-any of those tools resolves anywhere else.
+any of those tools resolves anywhere else. The one native binary the home holds is the checkout's
+own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
+binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
+
+Output that names the checkout, its venv or the venv interpreter's base prefix is aliased as
+``@root:checkout@``, ``@root:venv@`` and ``@root:interpreter@``, so a recording made in one
+worktree replays in another.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shlex
@@ -41,6 +48,7 @@ from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
 from tests.contracts.recorder_v3_support import RecorderError
 from tests.e2e import conftest as e2e
+from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
 from tests.fixtures.hub_guard import HARNESS_DATABASE_PATTERN, HubGuardError, check_derived_url
 
 if TYPE_CHECKING:
@@ -49,14 +57,17 @@ if TYPE_CHECKING:
     from tests.contracts.recorder_v3_cli_fixtures import CliFilesCapture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CLI_ENTRY_POINT = REPO_ROOT / ".venv" / "bin" / "gobby"
+# The checkout's venv, aliased in CLI output wherever the entry point runs from.
+CHECKOUT_VENV = REPO_ROOT / ".venv"
+CLI_ENTRY_POINT = CHECKOUT_VENV / "bin" / "gobby"
 CLI_TIMEOUT_SECONDS = 120.0
 # The operator's daemon, websocket and UI ports; a sandbox never names one.
 OPERATOR_PORTS = frozenset({60887, 60888, 60889})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Each family's sandbox root is <scratch>/cli/<family>.
 CLI_ROOT_NAME = "cli"
-# The external tools a CLI case may reach (R4, plus the local-model services of R16), listed in
+# The external tools a CLI case may reach (the service, container, database, build and keychain
+# tools, plus the local-model services), listed in
 # cli_stubs/tools.json, which the Rust replay's sealed CLI observer reads too. Each resolves into
 # the sandbox's stub directory, whose stub writes its argv to the sandbox's capture file and
 # touches nothing else.
@@ -66,6 +77,8 @@ STUB_DIR_NAME = "stub-bin"
 # The stubs' shared capture file, under the sandbox root and outside its home.
 CAPTURE_FILE_NAME = "external-argv.jsonl"
 ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
+# Where the CLI's native binary resolver looks first, under the sandbox home.
+MANAGED_BIN_DIR = Path(".gobby") / "bin"
 
 
 class CliSandboxError(RecorderError):
@@ -202,6 +215,32 @@ def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
     os.replace(staged, path)
 
 
+def checkout_gdaemon() -> Path:
+    """The gdaemon this checkout builds, the binary a CLI that opens the hub applies schema with."""
+    return build_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
+
+
+def _install_gdaemon(home: Path, gdaemon: Path) -> None:
+    """Copy ``gdaemon`` to the home's managed bin directory through a sibling file.
+
+    A copy whose size and modification time already match the source is kept, so reopening a
+    family's home does not copy the binary again for every case.
+    """
+    bin_dir = home / MANAGED_BIN_DIR
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    installed = bin_dir / "gdaemon"
+    source = gdaemon.stat()
+    if installed.is_file() and not installed.is_symlink():
+        current = installed.stat()
+        if (current.st_size, current.st_mtime_ns) == (source.st_size, source.st_mtime_ns):
+            return
+    staged = bin_dir / ".gdaemon.staged"
+    staged.unlink(missing_ok=True)
+    shutil.copy2(gdaemon, staged)
+    staged.chmod(0o755)
+    os.replace(staged, installed)
+
+
 def open_cli_sandbox(
     root: Path,
     *,
@@ -209,6 +248,7 @@ def open_cli_sandbox(
     daemon_url: str,
     credential: str,
     websocket_port: int | None = None,
+    gdaemon: Path | None = None,
 ) -> CliSandbox:
     """Seal a CLI home under ``root`` bound to ``daemon_url``, ``run`` and ``credential``.
 
@@ -217,6 +257,7 @@ def open_cli_sandbox(
     checks run before anything is written. Reopening a family's root rewrites its bootstrap.yaml
     for the daemon and database it is bound to now; the home's other files are kept. The
     websocket and UI ports are the family daemon's or free ones, never an operator default.
+    ``gdaemon`` is the binary the home's managed bin directory is to hold as its gdaemon.
     """
     port = _daemon_port(daemon_url)
     _check_run_database(run)
@@ -232,6 +273,8 @@ def open_cli_sandbox(
     for directory in (files_home, cwd):
         directory.mkdir(parents=True, exist_ok=True)
     _write_stubs(resolved)
+    if gdaemon is not None:
+        _install_gdaemon(home, gdaemon)
     websocket = websocket_port or e2e.find_free_port()
     ui = e2e.find_free_port()
     _write_bootstrap(
@@ -262,18 +305,51 @@ def open_cli_sandbox(
 def cli_run_text(sandbox: CliSandbox) -> RunText:
     """What a CLI case's output may name that differs per run: the sandbox's roots and ports.
 
-    The roots are the sandbox root, its home and its cwd; the ports are the family daemon's and
-    the websocket and UI ports its bootstrap.yaml names.
+    The roots are the sandbox root, its home and its cwd, plus the host paths a traceback or a
+    usage line can print: the checkout, its venv and the interpreter's base prefix. The ports are
+    the family daemon's and the websocket and UI ports its bootstrap.yaml names.
     """
     ports = {
         "daemon": _daemon_port(sandbox.daemon_url),
         "websocket": sandbox.websocket_port,
         "ui": sandbox.ui_port,
     }
-    return run_text(
-        {"sandbox": str(sandbox.root), "home": str(sandbox.home), "cwd": str(sandbox.cwd)},
-        {name: port for name, port in ports.items() if port},
-    )
+    roots = {
+        "sandbox": str(sandbox.root),
+        "home": str(sandbox.home),
+        "cwd": str(sandbox.cwd),
+        "checkout": str(REPO_ROOT),
+        "venv": str(CHECKOUT_VENV),
+        "interpreter": venv_base_prefix(CHECKOUT_VENV),
+    }
+    return run_text(roots, {name: port for name, port in ports.items() if port})
+
+
+@functools.cache
+def venv_base_prefix(venv: Path) -> str:
+    """The ``sys.base_prefix`` of ``venv``'s interpreter, the one the CLI entry point runs under.
+
+    The interpreter is asked, with an empty environment, rather than read from this process,
+    because pytest may run under another interpreter. The Rust replay asks it the same way, so
+    both alias the same prefix.
+    """
+    python = venv / "bin" / "python"
+    try:
+        result = subprocess.run(
+            [str(python), "-I", "-c", "import sys; print(sys.base_prefix)"],
+            env={},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CliSandboxError(f"the venv interpreter {python}: {exc}") from exc
+    prefix = result.stdout.rstrip()
+    if result.returncode != 0 or not prefix:
+        raise CliSandboxError(f"the venv interpreter {python} reports no base prefix")
+    return prefix
 
 
 def cli_env(sandbox: CliSandbox) -> dict[str, str]:
@@ -381,6 +457,7 @@ def send_cli_case(
         daemon_url=daemon.http_url,
         credential=daemon.operator_token(),
         websocket_port=daemon.ws_port,
+        gdaemon=checkout_gdaemon(),
     )
     project_dir = getattr(daemon, "project_dir", None)
     sandbox = replace(opened, cwd=open_case_cwd(opened, case, project_dir=project_dir))

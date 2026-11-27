@@ -2,30 +2,35 @@
 
 The vectors in cli_text_alias_vectors.json are shared with the Rust port
 (``crates/gdaemon/tests/http_replay/text_alias_tests.rs``), so both normalizers alias the same
-text the same way.
+text the same way. The token vectors and the generation store's own hold tokens pin the alias of
+the token `gobby rollback hold set` prints.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from gobby.install.bin_generations import set_hold
 from tests.contracts import cli_text_aliases
 from tests.contracts.cli_text_aliases import TextAliasError
 
 pytestmark = pytest.mark.unit
 
 VECTOR_FILE = Path(__file__).resolve().parent / "cli_text_alias_vectors.json"
+# Each sample is a hold set in its own temporary generation store, so every token is fresh.
+HOLD_TOKEN_SAMPLES = 12
 U1 = "11111111-1111-4111-8111-111111111111"
 U2 = "22222222-2222-4222-8222-222222222222"
 
 
-def _vectors(expect: str) -> list[Any]:
-    vectors = json.loads(VECTOR_FILE.read_text())["vectors"]
+def _vectors(expect: str, key: str = "vectors") -> list[Any]:
+    vectors = json.loads(VECTOR_FILE.read_text())[key]
     return [
         pytest.param(vector, id=vector["id"]) for vector in vectors if vector["expect"] == expect
     ]
@@ -55,3 +60,26 @@ def test_a_cli_response_aliases_stdout_then_stderr_as_one_unit_and_keeps_its_exi
         "stdout": "created @uuid:1@ in @root:home@/files\n",
         "stderr": "warning: @uuid:2@ and @uuid:1@ on 127.0.0.1:@port:daemon@\n",
     }
+
+
+@pytest.mark.parametrize("vector", _vectors("pass", "token_vectors"))
+def test_a_token_vector_aliases_each_printed_token_by_first_appearance(
+    vector: dict[str, Any],
+) -> None:
+    run = cli_text_aliases.run_text(vector["roots"], vector["ports"])
+    assert cli_text_aliases.alias_texts(vector["texts"], run) == vector["aliased"]
+
+
+def test_every_hold_token_the_generation_store_mints_becomes_an_order_preserving_alias(
+    tmp_path: Path,
+) -> None:
+    expires = datetime.now(UTC) + timedelta(hours=1)
+    tokens = [
+        set_hold(tmp_path / f"bin-{index}", task_id="#1", session_id="probe", expires_at=expires)
+        for index in range(HOLD_TOKEN_SAMPLES)
+    ]
+    printed = "".join(f"hold token: {token}\n" for token in [*tokens, tokens[0]])
+    expected = "".join(
+        f"hold token: @token:{number}@\n" for number in [*range(1, HOLD_TOKEN_SAMPLES + 1), 1]
+    )
+    assert cli_text_aliases.alias_texts([printed], cli_text_aliases.RunText()) == [expected]

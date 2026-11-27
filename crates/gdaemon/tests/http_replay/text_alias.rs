@@ -7,9 +7,14 @@
 //! with no `[A-Za-z0-9._-]` directly before or after), lowercase canonical UUIDs become
 //! `@uuid:<n>@` by first appearance, runs of exactly 40 or 64 lowercase hex digits become
 //! `@sha:<n>@` by first appearance, valid `YYYY-MM-DD[T ]HH:MM:SS[.f{1,6}][Z|±HH:MM]` timestamps
-//! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), and declared ports
-//! become `@port:<name>@`. The UUID, SHA, timestamp and port passes match only where no ASCII
-//! letter or digit directly precedes or follows the span.
+//! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), maximal runs of
+//! exactly 43 `[A-Za-z0-9_-]` characters (the hold token `gobby rollback hold set` prints) become
+//! `@token:<n>@` by first appearance, and declared ports become `@port:<name>@`. The UUID, SHA,
+//! timestamp and port passes match only where no ASCII letter or digit directly precedes or
+//! follows the span; a token run is maximal when no `[A-Za-z0-9_-]` character touches it, or
+//! when the characters before it end a JSON string escape (`\b`, `\f`, `\n`, `\r`, `\t` or
+//! `\uXXXX`, behind an odd number of backslashes), so a token JSON output prints straight after an
+//! escape is masked too.
 //!
 //! Each pass scans left to right and never backtracks: at each position it reads the longest span
 //! of its shape, and a span whose boundary check or validation fails stays literal while the scan
@@ -43,6 +48,8 @@ pub struct RunText {
 const UUID_LENGTH: usize = 36;
 const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
 const SHA_LENGTHS: [usize; 2] = [40, 64];
+/// The length of a printed token, `secrets.token_urlsafe(32)`'s 43 characters of `[A-Za-z0-9_-]`.
+const TOKEN_LENGTH: usize = 43;
 const MAX_FRACTION_DIGITS: usize = 6;
 const MICROS: i64 = 1_000_000;
 /// Each field of `YYYY-MM-DD?HH:MM:SS`: its offset, its width, and the separators that may
@@ -236,6 +243,45 @@ fn sha_at(text: &[u8], index: usize) -> Option<usize> {
     (SHA_LENGTHS.contains(&(end - index)) && !at(text, end).is_ascii_alphanumeric()).then_some(end)
 }
 
+fn is_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+/// Whether an odd number of backslashes ends just before `index`.
+fn escaped(text: &[u8], index: usize) -> bool {
+    text[..index]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// Whether a JSON string escape (`\b \f \n \r \t` or `\uXXXX`) ends at `index`.
+fn json_escape_ends_at(text: &[u8], index: usize) -> bool {
+    let letter = index.checked_sub(1);
+    if letter.is_some_and(|at| b"bfnrt".contains(&text[at]) && escaped(text, at)) {
+        return true;
+    }
+    index.checked_sub(5).is_some_and(|at| {
+        text[at] == b'u'
+            && text[at + 1..index].iter().all(u8::is_ascii_hexdigit)
+            && escaped(text, at)
+    })
+}
+
+fn token_at(text: &[u8], index: usize) -> Option<usize> {
+    if is_token_char(before(text, index)) && !json_escape_ends_at(text, index) {
+        return None;
+    }
+    let mut end = index;
+    while is_token_char(at(text, end)) {
+        end += 1;
+    }
+    (end - index == TOKEN_LENGTH).then_some(end)
+}
+
 fn digits(text: &[u8], index: usize, count: usize) -> Option<i64> {
     let span = text.get(index..index + count)?;
     span.iter().try_fold(0_i64, |value, &byte| {
@@ -399,6 +445,10 @@ pub fn alias_texts(texts: &[String], run: &RunText) -> Vec<String> {
     units = ranked(scan(units, &mut |text, index| {
         timestamp_at(text, index).map(|(end, instant)| (end, Piece::Stamp(instant)))
     }));
+    let mut tokens = HashMap::new();
+    units = scan(units, &mut |text, index| {
+        token_at(text, index).map(|end| (end, numbered("token", &mut tokens, &text[index..end])))
+    });
     let names: HashMap<String, &str> = run
         .ports
         .iter()

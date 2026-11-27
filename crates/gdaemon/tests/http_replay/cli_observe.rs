@@ -14,9 +14,12 @@
 //! refuses it, and so is every database URL or DSN argument. A refused case starts no child and
 //! is a shape error that names the case and the reason.
 //!
-//! The child runs in R4's sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
+//! The child runs in the CLI sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
 //! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
-//! expiry kills the child's process group and comes back as a timed-out run.
+//! expiry kills the child's process group and comes back as a timed-out run. The home holds the
+//! checkout's own gdaemon at `.gobby/bin/gdaemon`, and the checkout, its venv and the interpreter
+//! prefix are aliased in the run's output as `@root:checkout@`, `@root:venv@` and
+//! `@root:interpreter@`.
 //!
 //! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
 //! either leg come from the recording, as they do for an HTTP observation.
@@ -39,7 +42,9 @@ mod cwd;
 #[path = "cli_observe/cwd_tests.rs"]
 mod cwd_tests;
 
-use super::cli_sandbox::{CliRun, invocation_timeout, run_with_timeout, stub_path};
+use super::cli_sandbox::{
+    CliRun, host_roots, install_gdaemon, invocation_timeout, run_with_timeout, stub_path,
+};
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
 };
@@ -148,6 +153,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         format!("bind_host: {host}\ndaemon_port: {port}\n"),
     )
     .map_err(DriverError::Io)?;
+    install_gdaemon(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The case's cwd fixture: the empty cwd, or a fresh git repository under the home.
     let cwd = cwd::case_cwd(case, &home, &cwd).map_err(shape)?;
     let roots = SendRoots {
@@ -166,15 +172,16 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    let run = run_text(
-        &json!({
-            "sandbox": root.to_string_lossy(),
-            "home": home.to_string_lossy(),
-            "cwd": cwd.to_string_lossy(),
-        }),
-        &json!({"daemon": port}),
-    )
-    .map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    let mut roots = json!({
+        "sandbox": root.to_string_lossy(),
+        "home": home.to_string_lossy(),
+        "cwd": cwd.to_string_lossy(),
+    });
+    for (name, path) in host_roots().map_err(|error| shape(format!("{}: {error}", case.name)))? {
+        roots[name] = Value::String(path);
+    }
+    let run = run_text(&roots, &json!({"daemon": port}))
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let mut command = Command::new(&binary);
     command
         .args(&sent.argv)
