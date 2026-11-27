@@ -2715,6 +2715,17 @@
           "quarantined": {}
         },
         "restart_recovery_pending": false
+      },
+      "rust_leg": {
+        "reason": "The Rust leg's worker keeps a completion subscriber whose wake was only persisted, with no live transport, so a later startup pass redelivers it. The full runner removes that row because it counts the persisted notification as delivered, so its recorded subscriber table is a known-bad row and the Rust leg expects the row kept.",
+        "tables": {
+          "completion_subscribers": [
+            {
+              "completion": "terminal-run",
+              "session": "web-chat"
+            }
+          ]
+        }
       }
     },
     {
@@ -2731,7 +2742,7 @@
       },
       "characterizes": {
         "path": "no_live_transport",
-        "reason": "A completion whose recipient has no live transport is only persisted: the replacement writes the notification without a wake request, sends nothing, and removes the subscriber because the persisted notification counts as delivered. This is the full runner's behaviour, kept as it is, so the case expects no send and no live-wake acknowledgement."
+        "reason": "A completion whose recipient has no live transport is only persisted: the replacement writes the notification without a wake request and sends nothing, and the worker keeps the subscriber so a later startup pass redelivers it. The full runner removes that row instead; the case expects no send and no live-wake acknowledgement, and the subscriber kept."
       },
       "settle_seconds": 1,
       "seed": {

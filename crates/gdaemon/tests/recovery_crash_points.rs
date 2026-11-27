@@ -124,8 +124,8 @@ const SYNTHETIC_AGENT: &str = "r3-probe-agent";
 const MONITOR_CONTROL: &str = "monitor-stale-pending-kill-before-startup";
 const RESUME_KEYS: [&str; 2] = ["reconciliation_pending", "daemon_stop_resume_phase"];
 /// The path a case names in `characterizes` when it pins a completion whose recipient has no live
-/// transport: the notification is persisted without a wake request, nothing is sent, and the
-/// subscriber row is removed.
+/// transport: the notification is persisted without a wake request and nothing is sent. The
+/// worker keeps the subscriber row for a later startup pass; the full runner removes it.
 const NO_LIVE_TRANSPORT: &str = "no_live_transport";
 /// A residue envelope lies at least an hour before seeding, a live one a day after it.
 const RESIDUE_BEFORE_MS: i64 = 3_600_000;
@@ -214,6 +214,16 @@ fn fails_run_lookup(case: &Value) -> bool {
 
 fn characterizes_no_live_transport(case: &Value) -> bool {
     case["characterizes"]["path"] == json!(NO_LIVE_TRANSPORT)
+}
+
+/// The end state a recorded case expects on the Rust leg: its Python recording with each table
+/// its `rust_leg` names replaced, where the worker's result differs from the full runner's.
+fn rust_leg_expected(case: &Value) -> Value {
+    let mut expected = case["expected"].clone();
+    for (table, rows) in case["rust_leg"]["tables"].as_object().into_iter().flatten() {
+        expected["tables"][table] = rows.clone();
+    }
+    expected
 }
 
 fn python_command(script: &Path, home: &Path) -> Command {
@@ -602,11 +612,16 @@ fn rust_serve() -> PathBuf {
 }
 
 /// Replays one case's recorded end state on `leg`; returns the failures, prefixed by the case.
+/// The Rust leg expects the recording with the case's `rust_leg` tables in place.
 fn replay_recorded(case: &Value, leg: Leg) -> Vec<String> {
     let label = format!("{} ({} leg)", name(case), leg.name());
     if case["expected"].is_null() {
         return vec![format!("{label}: no recorded end state")];
     }
+    let expected = match leg {
+        Leg::Python => case["expected"].clone(),
+        Leg::Rust => rust_leg_expected(case),
+    };
     match run_case(case, leg, None) {
         Err(failure) => vec![format!("{label}: {failure}")],
         Ok(run) => {
@@ -615,10 +630,11 @@ fn replay_recorded(case: &Value, leg: Leg) -> Vec<String> {
                 .into_iter()
                 .map(|failure| format!("{label}: {failure}"))
                 .collect();
-            if run.snapshot != case["expected"] {
+            if run.snapshot != expected {
                 failures.push(format!(
-                    "{label}: the end state equals the recording\n  recorded: {}\n  observed: {}",
-                    case["expected"], run.snapshot
+                    "{label}: the end state equals the recording\n  recorded: {expected}\n  \
+                     observed: {}",
+                    run.snapshot
                 ));
             }
             failures
@@ -662,9 +678,11 @@ fn replay_expect(case: &Value) -> Vec<String> {
                 let recorded = corpus
                     .iter()
                     .find(|other| name(other) == recorded_case)
-                    .map_or(&Value::Null, |other| &other["expected"]["tables"][table]);
+                    .map_or(Value::Null, |other| {
+                        rust_leg_expected(other)["tables"][table].clone()
+                    });
                 let observed = &run.snapshot["tables"][table];
-                if recorded.is_null() || recorded != observed {
+                if recorded.is_null() || &recorded != observed {
                     failures.push(format!(
                         "{label}: {table} is as {recorded_case} recorded it\n  recorded: \
                          {recorded}\n  observed: {observed}"
@@ -1260,8 +1278,10 @@ fn every_once_case_expects_a_replacement_and_a_delivery() {
 /// gives its reason and fails only its first attempt. It records no transport and expects no
 /// send, acknowledgement or live wake. It seeds a completion subscriber and no wake-requested
 /// message, and expects the replacement to reach readiness. It takes its subscriber and
-/// notification rows from one two-leg case with the same seed, whose recorded end state has each
-/// subscriber row gone and one notification for it that asks for no wake.
+/// notification rows from the Rust-leg end state of one two-leg case with the same seed. Both legs
+/// of that case expect one notification per subscriber that asks for no wake. The Python
+/// recording has each subscriber row gone, and the Rust leg, whose `rust_leg` gives its reason,
+/// expects each row kept.
 fn assert_holds_the_no_live_transport_end_state(case: &Value, cases: &[Value]) {
     let label = name(case);
     let expect = &case["expect"];
@@ -1339,41 +1359,56 @@ fn assert_holds_the_no_live_transport_end_state(case: &Value, cases: &[Value]) {
         control["seed"], case["seed"],
         "{label}: the recorded case {control_name} seeds the same rows"
     );
-    let recorded = &control["expected"]["tables"];
     assert!(
-        recorded["completion_subscribers"].is_array(),
-        "{label}: {control_name} recorded the subscriber rows"
+        control["rust_leg"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty()),
+        "{label}: {control_name} gives the reason its Rust leg differs from the recording"
     );
-    let rows = recorded["completion_subscribers"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let notifications = recorded["completion_notifications"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for subscriber in &subscribers {
-        let row = json!({"completion": subscriber["run"], "session": subscriber["session"]});
+    let recorded = control["expected"]["tables"].clone();
+    let native = rust_leg_expected(control)["tables"].clone();
+    for (leg, tables) in [(Leg::Python, &recorded), (Leg::Rust, &native)] {
+        let leg_name = leg.name();
         assert!(
-            !rows.contains(&row),
-            "{label}: {control_name} recorded the subscriber {row} gone: {rows:?}"
+            tables["completion_subscribers"].is_array(),
+            "{label}: {control_name} expects subscriber rows on the {leg_name} leg"
         );
-        let persisted: Vec<&Value> = notifications
-            .iter()
-            .filter(|notice| {
-                notice["session"] == subscriber["session"]
-                    && notice["completion"] == subscriber["run"]
-            })
-            .collect();
-        assert_eq!(
-            persisted,
-            [&json!({
-                "session": subscriber["session"],
-                "completion": subscriber["run"],
-                "wake_requested": false,
-            })],
-            "{label}: {control_name} recorded one notification for {row}, with no wake request"
-        );
+        let rows = tables["completion_subscribers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let notifications = tables["completion_notifications"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for subscriber in &subscribers {
+            let row = json!({"completion": subscriber["run"], "session": subscriber["session"]});
+            // The full runner removes the row; the worker keeps it for a later startup pass.
+            let kept = leg == Leg::Rust;
+            assert_eq!(
+                rows.contains(&row),
+                kept,
+                "{label}: on the {leg_name} leg {control_name} expects the subscriber {row} \
+                 kept: {kept}, rows {rows:?}"
+            );
+            let persisted: Vec<&Value> = notifications
+                .iter()
+                .filter(|notice| {
+                    notice["session"] == subscriber["session"]
+                        && notice["completion"] == subscriber["run"]
+                })
+                .collect();
+            assert_eq!(
+                persisted,
+                [&json!({
+                    "session": subscriber["session"],
+                    "completion": subscriber["run"],
+                    "wake_requested": false,
+                })],
+                "{label}: on the {leg_name} leg {control_name} expects one notification for \
+                 {row}, with no wake request"
+            );
+        }
     }
 }
 
