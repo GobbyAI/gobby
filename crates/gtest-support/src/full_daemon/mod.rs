@@ -570,6 +570,19 @@ impl FullDaemon {
         Ok(())
     }
 
+    /// Takes the worker a stop must reach: gdaemon's worker child while gdaemon runs, otherwise
+    /// the recorded worker while it is still the same process. gdaemon replaces a worker that
+    /// misses its handshake after readiness was recorded, and only the lookup finds the
+    /// replacement; a recorded worker that has died names nothing to stop.
+    fn take_current_worker(&mut self, daemon_running: bool) -> Option<Identity> {
+        let recorded = self.worker.take().filter(Identity::is_same_process);
+        daemon_running
+            .then(|| worker_of(self.daemon_pid))
+            .flatten()
+            .and_then(Identity::observe)
+            .or(recorded)
+    }
+
     /// The gdaemon process id.
     pub fn daemon_pid(&self) -> u32 {
         self.daemon_pid
@@ -623,12 +636,7 @@ impl FullDaemon {
         let daemon_running = self.child.is_some();
         // Read while gdaemon still runs: a worker is found through its parent, and a stopped
         // gdaemon's children are reparented where they cannot be found.
-        let worker = self.worker.take().or_else(|| {
-            daemon_running
-                .then(|| worker_of(self.daemon_pid))
-                .flatten()
-                .and_then(Identity::observe)
-        });
+        let worker = self.take_current_worker(daemon_running);
         let hosts = self.terminal_host_candidates(daemon_running);
         // The members of the run's process groups, identified while their leaders still run. A
         // member that outlives the orderly stops below is a stray; a pid that changed hands since

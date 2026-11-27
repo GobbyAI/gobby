@@ -346,6 +346,15 @@ fn boots(home: &Path) -> usize {
     json_lines(home, BOOTS).len()
 }
 
+/// How many workers booted for how many launches, for a failure that waited in vain: a count
+/// above the launches means gdaemon replaced a worker during the wait.
+fn boots_note(home: &Path, launches: usize) -> String {
+    format!(
+        "; {BOOTS} holds {} worker boot(s) for {launches} launch(es)",
+        boots(home)
+    )
+}
+
 /// A list in a fixed order, so lists compare as multisets.
 fn sorted(mut values: Vec<Value>) -> Value {
     values.sort_by_key(Value::to_string);
@@ -479,12 +488,13 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         });
         if !seen || ran_past {
             return Err(format!(
-                "the {kind} at {step} happened: no {signal} within {RECOVERY_WAIT:?}{}",
+                "the {kind} at {step} happened: no {signal} within {RECOVERY_WAIT:?}{}{}",
                 if ran_past {
                     " (the order reached readiness without it)"
                 } else {
                     ""
-                }
+                },
+                boots_note(&home, launches)
             ));
         }
     }
@@ -510,7 +520,9 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     if repeats && (rust_only(case) || leg == Leg::Rust) {
         if !wait_until(RECOVERY_WAIT, || home.join(READY).exists()) {
             return Err(format!(
-                "the order ended after the {kind} at {step}: no {READY} within {RECOVERY_WAIT:?}"
+                "the order ended after the {kind} at {step}: no {READY} within \
+                 {RECOVERY_WAIT:?}{}",
+                boots_note(&home, launches)
             ));
         }
         let ready: Value = std::fs::read_to_string(home.join(READY))
@@ -533,7 +545,8 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     if !row_stays_pending && !wait_until(RECOVERY_WAIT, || row_pending(&daemon) == Some(false)) {
         failures.push(format!(
             "the order ended: the row did not report restart_recovery_pending false within \
-             {RECOVERY_WAIT:?}"
+             {RECOVERY_WAIT:?}{}",
+            boots_note(&home, launches)
         ));
     }
     // Step 5: settle.
