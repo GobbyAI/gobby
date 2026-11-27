@@ -387,7 +387,7 @@ def _sync_attempt(
 ) -> capture.CaptureTerminationResult:
     """One synchronous capture-before-kill attempt whose kill callback is logged as ``kill``."""
 
-    def kill() -> bool:
+    def kill_terminal() -> bool:
         context.calls.record("runtime", "kill", (TERMINAL_ID,))
         return True
 
@@ -399,7 +399,7 @@ def _sync_attempt(
             action="cancel",
             session_alive=lambda: True,
             capture=lambda: LOCAL_PANE,
-            kill=kill,
+            kill=kill_terminal,
             reason="user_cancelled",
         )
 

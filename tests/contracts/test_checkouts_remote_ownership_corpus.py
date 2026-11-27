@@ -115,6 +115,19 @@ IDEMPOTENT_UNKNOWN: dict[str, dict[str, Any]] = {
 }
 """Tools whose body answers a full id naming no row as already done, with that exact result."""
 
+SEEDED_MAIN_WORKTREE: dict[str, Any] = {
+    "id": "@worktree:main@",
+    "machine_id": "@remote-machine@",
+    "project_id": "@project@",
+    "branch_name": "synthetic/main",
+    "base_branch": "main",
+    "status": "active",
+    "cleanup_after": None,
+    "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+    "merged_at": None,
+}
+"""The ``main`` worktree row as the seed writes it with no overrides, normalized."""
+
 
 def _case_id(tool: str, reference: str) -> str:
     return f"ref-{tool.replace('_', '-')}-{reference}"
@@ -238,8 +251,8 @@ def test_unknown_reference_is_answered_by_the_tool_without_a_frame(case_id: str)
     assert error_code(expect) not in REFUSED_FOR_OWNERSHIP, "the hub check admits the caller"
     if tool in IDEMPOTENT_UNKNOWN:
         assert result_of(expect) == IDEMPOTENT_UNKNOWN[tool], "the tool answers already done"
-        seeded = [row.get("id") for row in rows_of(expect, f"{tool.split('_')[-1]}s")]
-        assert seeded == ["@worktree:main@"], "the seeded row is untouched"
+        seeded = rows_of(expect, f"{tool.split('_')[-1]}s")
+        assert seeded == [SEEDED_MAIN_WORKTREE], "the seeded row is untouched"
     else:
         assert (result_of(expect) or {}).get("success") is False, "the tool finds no row"
 

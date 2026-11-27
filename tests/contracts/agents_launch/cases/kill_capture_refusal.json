@@ -4,7 +4,7 @@
       "id": "kill-agent-intent-refusal-answers-no-target-pid",
       "kind": "kill_capture_refusal",
       "provenance": "synthetic",
-      "description": "kill_agent closing the terminal of a run with no pid, whose termination intent write fails, drops the capture_persist_failed refusal and answers no_target_pid. Do not port: the Rust side answers the capture refusal with its error code and nothing cancels or signals the run until the capture barrier passes.",
+      "description": "kill_agent closing the terminal of a run with no pid, whose termination intent write fails, drops the capture_persist_failed refusal and answers no_target_pid. Do not port: the port must answer the capture refusal with its error code; nothing cancels or signals the run.",
       "tags": [
         "known_bad_candidate:kill-agent-drops-capture-refusal"
       ],
@@ -93,7 +93,7 @@
       "id": "kill-agent-slot-refusal-answers-no-target-pid",
       "kind": "kill_capture_refusal",
       "provenance": "synthetic",
-      "description": "kill_agent closing the terminal of a run with no pid, whose capture slot write fails, drops the capture_persist_failed refusal and answers no_target_pid. Do not port: the Rust side answers the capture refusal with its error code and nothing cancels or signals the run until the capture barrier passes.",
+      "description": "kill_agent closing the terminal of a run with no pid, whose capture slot write fails, drops the capture_persist_failed refusal and answers no_target_pid. Do not port: the port must answer the capture refusal with its error code; nothing cancels or signals the run.",
       "tags": [
         "known_bad_candidate:kill-agent-drops-capture-refusal"
       ],
@@ -191,7 +191,7 @@
       "id": "kill-agent-capture-conflict-answers-no-target-pid",
       "kind": "kill_capture_refusal",
       "provenance": "synthetic",
-      "description": "kill_agent closing the terminal of a run with no pid, whose capture slot a competing terminator wins, drops the capture_conflict refusal and answers no_target_pid. Do not port: the Rust side answers the capture refusal with its error code and nothing cancels or signals the run until the capture barrier passes.",
+      "description": "kill_agent closing the terminal of a run with no pid, whose capture slot a competing terminator wins, drops the capture_conflict refusal and answers no_target_pid. Do not port: the port must answer the capture refusal with its error code; nothing cancels or signals the run.",
       "tags": [
         "known_bad_candidate:kill-agent-drops-capture-refusal"
       ],
@@ -301,7 +301,7 @@
       "id": "kill-agent-lock-timeout-answers-no-target-pid",
       "kind": "kill_capture_refusal",
       "provenance": "synthetic",
-      "description": "kill_agent closing the terminal of a run with no pid, whose capture lock another terminator holds, drops the capture_lock_timeout refusal and answers no_target_pid. Do not port: the Rust side answers the capture refusal with its error code and nothing cancels or signals the run until the capture barrier passes.",
+      "description": "kill_agent closing the terminal of a run with no pid, whose capture lock another terminator holds, drops the capture_lock_timeout refusal and answers no_target_pid. Do not port: the port must answer the capture refusal with its error code; nothing cancels or signals the run.",
       "tags": [
         "known_bad_candidate:kill-agent-drops-capture-refusal"
       ],

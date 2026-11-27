@@ -329,6 +329,7 @@ IDLE_VERDICTS: dict[str, tuple[int, list[str]]] = {
 
 UNEMITTED_HUB_FLOW_CODE = "remote_loopback_endpoint"
 UNEMITTED_LAUNCH_REFUSAL = "pending_recovery_refusal"
+PROJECT_METADATA_PLAN = ".gobby/plans/gdaemon-projects-files-docs-family.md"
 RECOVERY_DIR = ".project-update-recovery"
 LOOPBACK_CASE = "remote-loopback-endpoint-frame"
 MIN_CASES = len(SPAWN_CASES)
@@ -471,12 +472,13 @@ def test_unemitted_pending_recovery_refusal_is_listed_as_cannot_record() -> None
 
     assert len(entries) == 1, "the pending recovery refusal has one cannot_record entry"
     plan, _, line = str(entries[0].get("citation", "")).rpartition(":")
-    assert plan.endswith(".md") and line.isdigit(), "the entry cites a line of a plan"
+    assert plan == PROJECT_METADATA_PLAN, "the entry cites the metadata guard plan"
+    assert line.isdigit(), "the entry cites one line of the plan"
     assert entries[0].get("reason"), "the entry says why Python cannot record it"
     repo = CONTRACTS_DIR.parents[1]
-    assert RECOVERY_DIR in (repo / plan).read_text(), (
-        "the cited plan defines the recovery directory"
-    )
+    lines = (repo / PROJECT_METADATA_PLAN).read_text().splitlines()
+    assert 1 <= int(line) <= len(lines), "the cited line exists in the plan"
+    assert RECOVERY_DIR in lines[int(line) - 1], "the cited line names the recovery directory"
     readers = sorted(
         str(path.relative_to(repo))
         for path in (repo / "src" / "gobby").rglob("*.py")

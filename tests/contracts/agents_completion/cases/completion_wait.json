@@ -529,7 +529,7 @@
       "id": "completion-wait-evicted-by-an-unsubscribed-delivery",
       "kind": "completion_wait",
       "provenance": "synthetic",
-      "description": "A waiter blocks on a run registered with no subscriber in a registry with no wake callback; deliver_and_cleanup_terminal_run notifies the result and evicts the registration before the waiter resumes, so the waiter raises CompletionResultEvictedError and loses the delivered result. Do not port: the Rust side delivers the result to every waiter the notify released, whatever the cleanup timing.",
+      "description": "A waiter blocks on a run registered with no subscriber in a registry with no wake callback; deliver_and_cleanup_terminal_run notifies the result and evicts the registration before the waiter resumes, so the waiter raises CompletionResultEvictedError and loses the delivered result. Do not port: the port must deliver the result to every waiter the notify released, whatever the cleanup timing.",
       "tags": [
         "known_bad_candidate:completion-waiter-evicted-on-delivery"
       ],

@@ -13,9 +13,9 @@ The observed output is the call's ``result``, or its ``error`` (``type`` and ``m
 when it raised or a checkout read went unavailable; the ``frames`` the double recorded; the
 ``rows`` of ``worktrees``, ``clones`` and ``sessions`` after the call; and, for a checkout
 read, the ``delivery``'s ``latched`` code. Row times are one placeholder token and UUIDs are
-ordinals or seeded role names, as the launch family normalizes them. A harness failure (an
-``AssertionError`` from a runner, or a broken seam) propagates instead of being recorded, so
-only an exception Python raised becomes a recorded ``error``.
+ordinals or seeded role names, as the launch family normalizes them. Only the exception types
+in ``PYTHON_RAISES`` become a recorded ``error``; any other exception from a runner (an
+``AssertionError``, a harness helper's own error, a broken seam) propagates instead.
 """
 
 from __future__ import annotations
@@ -30,6 +30,9 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from fastapi import HTTPException
+
+from gobby.hub.node_client import NodeCommandError
 from gobby.servers.routes import source_control_git
 from tests.contracts import agents_launch_recorder
 from tests.contracts.agents_launch_cases import seed_case
@@ -43,6 +46,11 @@ from tests.contracts.vector_support import CallLog, reset_process_globals
 RECORD_ENV = "GOBBY_CORPUS_RECORD"
 CLOCK_MODULES = ("gobby.storage.worktrees", "gobby.storage.clones")
 """Workspace stores whose ``utc_now`` reads the frozen clock."""
+
+PYTHON_RAISES: tuple[type[Exception], ...] = (HTTPException, NodeCommandError)
+"""What a runner's Python path can raise as its answer: the status route's HTTP refusal and a
+node routing code a tool does not catch. Anything else, an ``AssertionError`` or a harness
+helper's own error included, propagates instead of being recorded."""
 
 Writer = Callable[[Path, dict[str, Any]], None]
 Runner = Callable[[CallWorld, Mapping[str, Any]], Any]
@@ -67,11 +75,16 @@ def hub_schema() -> Iterator[None]:
 
 @contextlib.contextmanager
 def _frozen_status_cache(clock: FrozenClock) -> Iterator[None]:
-    """Make the status cache's ``time.time`` read ``clock``, so a primed entry never expires."""
+    """Make the status cache's ``time.time`` read ``clock`` on every call.
+
+    A primed entry expires only when the case advances the clock past its time to live.
+    """
+
+    def frozen_time() -> float:
+        return clock.now().timestamp()
+
     # The module binds the ``time`` module itself, whose ``time`` name the stand-in replaces.
-    with mock.patch.object(
-        source_control_git, "time", _StandIn(time, "time", clock.now().timestamp)
-    ):
+    with mock.patch.object(source_control_git, "time", _StandIn(time, "time", frozen_time)):
         yield
 
 
@@ -117,9 +130,7 @@ async def _observe(
     observed: dict[str, Any]
     try:
         result = await runner(world, case_input)
-    except AssertionError:
-        raise
-    except Exception as error:
+    except PYTHON_RAISES as error:
         observed = {"error": {"type": type(error).__name__, "message": str(error)}}
     else:
         if kind == "checkout_read":
