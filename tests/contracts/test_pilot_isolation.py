@@ -979,9 +979,10 @@ def test_isolated_daemon_start_waits_for_restart_recovery_so_a_seeded_pending_ro
 ) -> None:
     run_root = tmp_path / "run"
     with (
+        pilot_replay.provider_edge(tmp_path / "edge") as edge,
         recorder_v3.open_run_database() as run,
         recorder_v3_isolation.isolated_recorder_daemon(
-            run, run_root=run_root, audit_root=run_root / ".gobby-home"
+            run, run_root=run_root, audit_root=run_root / ".gobby-home", edge=edge
         ) as daemon,
     ):
         assert daemon is not None, "the launcher started no daemon"
