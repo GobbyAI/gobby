@@ -1,15 +1,19 @@
 use super::*;
 use crate::lease::NamedLock;
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
+use crate::lifecycle::services::{StartEntry, run_start_list};
+use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_channel::{
     WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV,
 };
+use crate::lifecycle::worker_handshake::WorkerSession;
 use crate::lifecycle::worker_handshake::{
     ErrorBody, INIT_PHASES, ProtocolViolation, UnknownOutcome, WorkerCallError, WorkerHandshake,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError, public_refusal_reason};
 use gobby_core::family::lifecycle::StartFailure;
 use gobby_core::schema::SchemaIdentityContract;
+use serde_json::json;
 use std::{collections::BTreeSet, sync::Mutex as StdMutex, time::Duration};
 use tokio::time::timeout;
 
@@ -679,6 +683,85 @@ fn a_recovery_start_error_is_a_crash() -> anyhow::Result<()> {
         },
         recovery_fatal(true),
     ];
+    for error in &errors {
+        assert_eq!(
+            supervisor.handle_handshake_failure(error),
+            None,
+            "{error:?} respawns"
+        );
+        assert_eq!(refused_reason(&supervisor), None, "{error:?} never refuses");
+    }
+    Ok(())
+}
+
+/// The scripted worker's replies to the start list: each entry before `failing` ran, and
+/// `failing` answers `op_failed`.
+fn start_list_failing_at(failing: usize) -> ScriptedChannel {
+    let ids = [
+        "message_processor",
+        "owner_loop_bindings",
+        "coordination_waits",
+        "http_serve",
+    ];
+    ScriptedChannel::replying(ids.iter().take(failing + 1).enumerate().map(|(index, id)| {
+        let payload = if index == failing {
+            ("error", json!({"code": "op_failed", "message": "probe"}))
+        } else {
+            ("result", json!({"entry": id, "ran": true, "result": null}))
+        };
+        Ok(json!({
+            "protocol_version": 1,
+            "generation": 7,
+            "operation_id": format!("7:{}", index + 1),
+            (payload.0): payload.1,
+        })
+        .to_string()
+        .into_bytes())
+    }))
+}
+
+/// A start list that fails before the worker's listener is bound, at `owner_loop_bindings`,
+/// `coordination_waits` or `http_serve`, or whose reply misses its deadline, takes the crash
+/// path: no sticky exit and no refused status.
+#[tokio::test(start_paused = true)]
+async fn a_start_list_failure_before_bind_is_a_crash() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let list = [
+        StartEntry::MessageProcessor,
+        StartEntry::OwnerLoopBindings,
+        StartEntry::CoordinationWaits,
+        StartEntry::HttpServe,
+    ];
+    let mut errors = Vec::new();
+    for (failing, entry) in [
+        (1, "owner_loop_bindings"),
+        (2, "coordination_waits"),
+        (3, "http_serve"),
+    ] {
+        let mut channel = start_list_failing_at(failing);
+        let mut session = WorkerSession::new(7).expect("a nonzero generation");
+        let result = run_start_list(&mut channel, &mut session, &list, &[]).await;
+        assert!(
+            matches!(
+                &result,
+                Err(WorkerStartError::Recovery {
+                    step: "start_list",
+                    cause: RecoveryFailure::StartBeforeBind { entry: failed },
+                }) if *failed == entry
+            ),
+            "failing at {entry}: {result:?}"
+        );
+        errors.extend(result.err());
+    }
+    let mut channel = start_list_failing_at(0).delayed(Duration::from_secs(301));
+    let mut session = WorkerSession::new(7).expect("a nonzero generation");
+    let result = run_start_list(&mut channel, &mut session, &list, &[]).await;
+    assert!(
+        result.is_err(),
+        "a missed deadline ends the start: {result:?}"
+    );
+    errors.extend(result.err());
     for error in &errors {
         assert_eq!(
             supervisor.handle_handshake_failure(error),

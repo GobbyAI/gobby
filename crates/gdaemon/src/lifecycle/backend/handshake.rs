@@ -127,6 +127,11 @@ impl BackendSupervisor {
                 cause: RecoveryFailure::BarrierIncomplete,
                 ..
             } => return None,
+            // A start that failed before its listener was bound is respawned.
+            WorkerStartError::Recovery {
+                cause: RecoveryFailure::StartBeforeBind { .. },
+                ..
+            } => return None,
             WorkerStartError::Recovery {
                 cause: RecoveryFailure::Fatal(failure),
                 ..
