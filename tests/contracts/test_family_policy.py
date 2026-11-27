@@ -715,13 +715,31 @@ def _two_converter_files(directory: Path, where: str) -> Mapping[str, Any]:
     if where == "routes":
         _write_family(directory, FAMILY, routes={"echo": [pair]})
         return pilot_policy.load_policy()
-    if where == "admits":
-        _write_family(directory, FAMILY, admits=[f"POST {TWO_CONVERTERS}"])
-        return _pilot_restricting("POST", TWO_CONVERTERS)
-    _write_family(directory, FAMILY)
     policy = copy.deepcopy(pilot_policy.load_policy())
+    if where == "admits":
+        # The pilot restricts the template only through a never-sent row, so no routes
+        # block anywhere holds it and the family's admits entry is its one placement.
+        _write_family(directory, FAMILY, admits=[f"POST {TWO_CONVERTERS}"])
+        policy["cannot_record"].append(
+            {"item": f"POST {TWO_CONVERTERS}", "reason": "synthetic", "owner": "synthetic"}
+        )
+        return policy
+    _write_family(directory, FAMILY)
     policy["routes"]["synthetic_two_converters"] = [pair]
     return policy
+
+
+def _routes_holding(policy: Mapping[str, Any], directory: Path, route: str) -> list[str]:
+    """The pilot and family routes blocks that hold ``route``."""
+    blocks = [("pilot", policy.get("routes", {}))]
+    for path in sorted(directory.glob("*.json")):
+        blocks.append((path.name, json.loads(path.read_text()).get("routes", {})))
+    return [
+        f"{owner}:{block}"
+        for owner, routes in blocks
+        for block, pairs in routes.items()
+        if any(pair.get("route") == route for pair in pairs)
+    ]
 
 
 @pytest.mark.parametrize("where", ["routes", "admits", "pilot"])
@@ -730,7 +748,15 @@ def test_route_template_with_two_path_converters_is_a_load_error(
 ) -> None:
     directory = tmp_path / "family_policy"
     policy = _two_converter_files(directory, where)
+    if where == "admits":
+        held = _routes_holding(policy, directory, TWO_CONVERTERS)
+        assert held == [], f"the admits-only template is also in routes blocks: {held}"
     families, refusal = _load_or_refusal(directory, policy)
     assert refusal is not None and "path converter" in refusal and TWO_CONVERTERS in refusal, (
         f"a {where} route with two path converters loaded: {sorted(families)}, refusal {refusal}"
     )
+    if where == "admits":
+        entry = f"POST {TWO_CONVERTERS}"
+        assert f"{FAMILY}.json" in refusal and entry in refusal, (
+            f"the refusal does not name the admits entry {entry} of {FAMILY}.json: {refusal}"
+        )
