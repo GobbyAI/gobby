@@ -357,6 +357,36 @@ def test_converter_route_covering_an_activation_route_is_a_load_error(
         pilot_policy.load_family_policies(directory, policy=policy)
 
 
+CONVERTER_ACTIVATION = "/api/synthetic-act/{rest:path}/stop"
+
+
+@pytest.mark.parametrize(
+    ("route", "covers"),
+    [
+        ("/api/{rest:path}/stop", True),
+        ("/api/other/{rest:path}/stop", False),
+        ("/api/{rest:path}/start", False),
+    ],
+    ids=["fixed_segments_agree", "differ_before_converter", "differ_after_converter"],
+)
+def test_path_converter_route_against_a_path_converter_activation_route(
+    tmp_path: Path, route: str, covers: bool
+) -> None:
+    policy = copy.deepcopy(pilot_policy.load_policy())
+    policy["routes"]["activation"] = [{"method": "POST", "route": CONVERTER_ACTIVATION}]
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, routes={"echo": [{"method": "POST", "route": route}]})
+    families, refusal = _load_or_refusal(directory, policy)
+    if covers:
+        assert refusal is not None and "activation" in refusal, (
+            f"{route} reaches {CONVERTER_ACTIVATION} yet loaded: {sorted(families)}"
+        )
+    else:
+        assert refusal is None and set(families) == {FAMILY}, (
+            f"{route} cannot reach {CONVERTER_ACTIVATION} yet was refused: {refusal}"
+        )
+
+
 def test_family_route_never_overrides_the_activation_rule(tmp_path: Path) -> None:
     families: dict[str, dict[str, Any]] = {
         FAMILY: {

@@ -23,7 +23,7 @@ from urllib.parse import unquote
 import httpx
 import yaml
 
-from tests.contracts import v3_pins
+from tests.contracts import pilot_family, v3_pins
 
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
@@ -191,6 +191,7 @@ def _check_admits(policy: Mapping[str, Any], admits: Any, name: str) -> None:
     routes = policy.get("routes", {})
     for entry in admits:
         method, route = _admits_pair(entry, name)
+        _check_converters(route, f"{name}: the admits entry {entry}")
         if _covers_activation(policy, route):
             raise FamilyPolicyError(
                 f"{name}: {entry} names or covers an activation route, which the pilot restricts"
@@ -215,12 +216,33 @@ def _check_rows(rows: Any, name: str) -> None:
         raise FamilyPolicyError(f"{name}: cannot_record must be a list of rows with item and owner")
 
 
-def _check_role_issuers(listed: dict[str, str], document: Mapping[str, Any], name: str) -> None:
+def _check_converters(route: str, label: str) -> None:
+    """Refuse a route template that holds more than one ``{name:path}`` converter: where one
+    path converter ends and the next begins is not decided by the path."""
+    if sum(_PATH_SEGMENT.fullmatch(part) is not None for part in route.split("/")) > 1:
+        raise FamilyPolicyError(f"{label} holds more than one path converter")
+
+
+def _owning_family(case: str, families: Iterable[str]) -> str | None:
+    """The longest of ``families`` whose name and an underscore prefix ``case`` with more
+    after them, or None when none does."""
+    owners = [
+        family
+        for family in families
+        if case.startswith(f"{family}_") and len(case) > len(family) + 1
+    ]
+    return max(owners, key=len) if owners else None
+
+
+def _check_role_issuers(
+    listed: dict[str, str], document: Mapping[str, Any], name: str, families: frozenset[str]
+) -> None:
     """Refuse a role issuers block that is not the pilot block's shape, that lists a case
     outside the file's family, or that lists a case under a second class.
 
     ``listed`` maps every case name already listed, by the pilot or an earlier family file, to
-    its class; the block's names are added to it.
+    its class; the block's names are added to it. A case belongs to the longest name among
+    ``families`` and the file's own family that prefixes it.
     """
     block = document.get("role_issuers", {})
     if not isinstance(block, Mapping) or not all(
@@ -233,10 +255,10 @@ def _check_role_issuers(listed: dict[str, str], document: Mapping[str, Any], nam
         raise FamilyPolicyError(
             f"{name}: role_issuers must map each role class prefix to a list of case names"
         )
-    own = f"{document['family']}_"
+    family = str(document["family"])
     for prefix, names in block.items():
         for case in names:
-            if not case.startswith(own) or case == own:
+            if _owning_family(case, families | {family}) != family:
                 raise FamilyPolicyError(
                     f"{name}: role issuer {case} is outside the family {document['family']}"
                 )
@@ -288,6 +310,8 @@ def _check_inventory(
             for entry in entries:
                 key = (str(entry[first]), str(entry[second]))
                 label = f"{key[0]} {key[1]}" if section == "routes" else f"{key[0]}:{key[1]}"
+                if section == "routes":
+                    _check_converters(key[1], f"{name}: the routes block {block} route {label}")
                 if section == "routes" and _covers_activation(policy, key[1]):
                     raise FamilyPolicyError(
                         f"{name}: {label} names or covers an activation route; only the pilot's"
@@ -315,6 +339,12 @@ def load_family_policies(
     """
     directory = directory if directory is not None else FAMILY_POLICY_DIR
     policy = policy if policy is not None else load_policy()
+    if manifest_families is None:
+        manifest_families = pilot_family.manifest().get("families", {})
+    names = frozenset(str(family) for family in manifest_families)
+    for block, pair in _pairs(policy):
+        route = str(pair.get("route"))
+        _check_converters(route, f"{POLICY_PATH.name}: the routes block {block} route {route}")
     seen: dict[str, set[Any]] = {
         "routes": {(str(p["method"]), str(p["route"])) for _block, p in _pairs(policy)},
         "tools": set(_tool_entries(policy)),
@@ -348,7 +378,7 @@ def load_family_policies(
         _check_rows(document["cannot_record"], name)
         _check_admits(policy, document["admits"], name)
         _check_inventory(seen, document, name, policy)
-        _check_role_issuers(listed, document, name)
+        _check_role_issuers(listed, document, name, names)
         families[family] = document
     return families
 

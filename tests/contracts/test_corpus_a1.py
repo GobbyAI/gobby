@@ -21,7 +21,7 @@ import pytest
 
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_writer
-from tests.contracts.recorder_v3_isolation import presents_grant
+from tests.contracts.recorder_v3_isolation import presents_grant, role_issuer_block
 from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
     capture_response_secrets,
@@ -340,9 +340,9 @@ def test_a1_bundled_name_scan() -> None:
 
 
 def _role_issuers() -> Mapping[str, list[str]]:
-    """The role issuer block the recorded cases are checked against."""
-    issuers: Mapping[str, list[str]] = _policy()["role_issuers"]
-    return issuers
+    """The role issuer block the recorded cases are checked against: the pilot block united
+    with every family file's block, as the recorder reads it."""
+    return role_issuer_block()
 
 
 def test_role_issuer_block_unites_the_pilot_and_family_blocks(
