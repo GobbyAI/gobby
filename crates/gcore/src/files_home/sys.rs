@@ -233,7 +233,9 @@ pub(crate) fn open_or_create_directory(parent: RawFd, name: &CStr) -> io::Result
 }
 
 /// `open_or_create_directory`, calling `before_create` after the open finds no entry and before
-/// the `mkdirat`, the window in which a concurrent caller may create the same name.
+/// the `mkdirat`, the window in which a concurrent caller may create the same name. A `mkdirat`
+/// that finds the name taken falls through to the same reopen, so a directory that caller
+/// created is opened while a symlink or non-directory planted there is still refused.
 pub(crate) fn open_or_create_directory_with(
     parent: RawFd,
     name: &CStr,
@@ -242,7 +244,10 @@ pub(crate) fn open_or_create_directory_with(
     match open_at(parent, name, DIRECTORY_FLAGS, 0) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             before_create();
-            mkdir_at(parent, name)?;
+            match mkdir_at(parent, name) {
+                Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
             open_at(parent, name, DIRECTORY_FLAGS, 0)
         }
         opened => opened,

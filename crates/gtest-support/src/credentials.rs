@@ -122,13 +122,14 @@ pub fn write_capability_signing_key(
     file.write_all(key)
 }
 
-/// Escape every non-ASCII character as `\uXXXX` UTF-16 units, as `json.dumps` does by
-/// default. Non-ASCII text only appears inside JSON strings, so this is safe on the
-/// serialized form.
+/// Escape every non-ASCII character and DEL as `\uXXXX` UTF-16 units, as `json.dumps` does
+/// by default. serde_json already escapes U+0000 to U+001F as `json.dumps` does, so DEL is
+/// the one ASCII character left to escape. Such characters only appear inside JSON strings,
+/// so this is safe on the serialized form.
 fn ascii_escaped(json: &str) -> String {
     let mut escaped = String::with_capacity(json.len());
     for character in json.chars() {
-        if character.is_ascii() {
+        if character.is_ascii() && character != '\u{7f}' {
             escaped.push(character);
         } else {
             let mut units = [0u16; 2];
