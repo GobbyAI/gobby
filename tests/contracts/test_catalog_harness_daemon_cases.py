@@ -86,6 +86,7 @@ HELD_CASES = (HELD_CASE,)
 HELD_FAKE = "llm"
 HELD_ENDPOINT = "probe"
 HELD_COMPLETIONS = "/v1/chat/completions"
+HELD_MODELS = "/v1/models"
 # A point write as the Qdrant client sends it: PUT on a collection's points.
 POINTS_WRITE = re.compile(r"/collections/[^/]+/points")
 # Routes the pilot inventory does not hold: the probe family's own routes block adds them.
@@ -353,9 +354,7 @@ def _templates() -> list[dict[str, Any]]:
             "prompt": "Synthetic held prompt.",
             "provider": f"endpoint:{HELD_ENDPOINT}",
             "model": "probe-llm",
-            # Wide enough that a fresh daemon's first case still sends the held call before the
-            # budget runs out: the held call never answers, so the case always waits it out.
-            "total_timeout_seconds": 10,
+            "total_timeout_seconds": 2,
         },
         group=HOLD_GROUP,
         # The route takes a runtime grant; the bearer alone is refused with missing_grant.
@@ -897,13 +896,16 @@ def test_a_held_model_call_answers_its_case_before_the_reply_is_released(
     assert outcome.case is not None
     # The case answered while its model call waited at the fake: the candidate timed out, and
     # the capture, drained before the boundary, holds that one call. The daemon's model listing
-    # probe, unscripted and answered 404, comes before it and is not held.
+    # probe, unscripted and answered 404, may come before it and is not held; the capture holds
+    # no other call.
     response = outcome.case.get("response") or {}
     assert response.get("status") == 500, f"the held call did not time out: {response}"
     hits = _effect(outcome.case, "provider_loopback") or []
     calls = [[hit.get("method"), hit.get("path")] for hit in hits]
     completions = [call for call in calls if call[1] == HELD_COMPLETIONS]
     assert completions == [["POST", HELD_COMPLETIONS]], f"the captured calls: {calls}"
+    others = [call for call in calls if call[1] != HELD_COMPLETIONS]
+    assert all(call == ["GET", HELD_MODELS] for call in others), f"the captured calls: {calls}"
     arrivals = [
         entry["arrival"] for entry in traffic.fake.requests() if entry["path"] == HELD_COMPLETIONS
     ]
