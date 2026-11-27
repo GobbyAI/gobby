@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+    "head:6d6ed6af71bf65ebd3b488324a6b3aa7446d08c4"
   ],
   "ledger_key": "MCP gobby-workspaces:wait_for_pane_output",
   "invocation": {
@@ -32,7 +32,7 @@
     "success": true,
     "result": {
       "matched": false,
-      "reason": "timeout",
+      "reason": "pane_lost",
       "snapshot": {
         "text": "",
         "truncated": false,
