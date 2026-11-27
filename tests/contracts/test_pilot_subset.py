@@ -29,6 +29,7 @@ from tests.contracts import (
     recorder_v3_pins,
     rules_corpus,
 )
+from tests.fixtures.bundled_references import bundled_references
 
 pytestmark = pytest.mark.unit
 
@@ -623,6 +624,15 @@ def _corpus_scan(
     monkeypatch.setattr(pilot_family, "MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(pilot_family, "bundled_definition_names", lambda: {SYNTHETIC_NAME})
     return pilot_family.bundled_name_findings([case], ["pilot-synthetic-family"])
+
+
+def test_the_family_scan_matches_what_the_shared_source_derives_from_the_bundled_files() -> None:
+    references = bundled_references()
+    scanned = pilot_family.bundled_definition_names()
+    assert scanned == set(references.excluding({"default"}).exact())
+    single_words = references.names - references.tokens
+    assert single_words, "the bundled files declare no single-word name to check"
+    assert scanned.isdisjoint(single_words)
 
 
 @CONTROL_CHARACTERS
