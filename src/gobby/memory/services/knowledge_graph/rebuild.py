@@ -28,6 +28,14 @@ DEFAULT_GRAPH_LIMIT = 500
 DEFAULT_RELATIONSHIP_LIMIT = 2000
 
 
+def reset_graph_rebuild_pause() -> None:
+    """Forget every running rebuild and background graph extraction in this process.
+
+    For test isolation only. This is a stub: no rebuild pauses the background
+    graph job yet, so there is no state for it to forget.
+    """
+
+
 class KnowledgeGraphRebuildService:
     """Coordinate knowledge graph clearing, counting, reading, and rebuilds."""
 
