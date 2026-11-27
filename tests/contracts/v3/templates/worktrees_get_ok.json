@@ -59,8 +59,7 @@
         "id"
       ],
       "normalizers": {
-        "id": "uuid_ordinal",
-        "project_id": "uuid_ordinal"
+        "id": "uuid_ordinal"
       }
     }
   ],

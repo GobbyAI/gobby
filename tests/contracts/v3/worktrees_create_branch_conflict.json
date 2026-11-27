@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+    "head:d3afa8e66cc493f65209b2b40f91b04950cb834d"
   ],
   "ledger_key": "MCP gobby-worktrees:create_worktree",
   "invocation": {
@@ -71,8 +71,7 @@
         "id"
       ],
       "normalizers": {
-        "id": "uuid_ordinal",
-        "project_id": "uuid_ordinal"
+        "id": "uuid_ordinal"
       },
       "recorded": {
         "added": [],
