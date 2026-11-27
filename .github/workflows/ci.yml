@@ -326,7 +326,8 @@ jobs:
               -c autovacuum_vacuum_threshold=500 \
               -c max_wal_size=256MB \
               -c min_wal_size=80MB \
-              -c checkpoint_timeout=1min
+              -c checkpoint_timeout=1min \
+              -c max_connections=400
 
           for _ in $(seq 1 30); do
             status="$(
@@ -570,7 +571,8 @@ jobs:
               -c autovacuum_vacuum_threshold=500 \
               -c max_wal_size=256MB \
               -c min_wal_size=80MB \
-              -c checkpoint_timeout=1min
+              -c checkpoint_timeout=1min \
+              -c max_connections=400
 
           for _ in $(seq 1 30); do
             status="$(
