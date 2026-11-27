@@ -1221,7 +1221,9 @@ PATTERN_RULES: list[dict[str, Any]] = json.loads(
 
 @pytest.mark.unit
 def test_the_loader_takes_a_pattern_normalizer(tmp_path: Path) -> None:
-    declared = {"/body/text": {"name": "pattern", "pattern": UUID_PATTERN, "sample": UUID_SAMPLE}}
+    declared = {
+        "/response/body/text": {"name": "pattern", "pattern": UUID_PATTERN, "sample": UUID_SAMPLE}
+    }
     refusal = _refusal(
         _write_corpus(tmp_path / "ok", version=3, cases=[_v3_http(normalizers=declared)])
     )
@@ -1238,7 +1240,9 @@ def test_the_loader_takes_a_pattern_normalizer(tmp_path: Path) -> None:
         for label, spec in malformed.items()
         if _refusal(
             _write_corpus(
-                tmp_path / label, version=3, cases=[_v3_http(normalizers={"/body/text": spec})]
+                tmp_path / label,
+                version=3,
+                cases=[_v3_http(normalizers={"/response/body/text": spec})],
             )
         )
         is None
@@ -1252,7 +1256,7 @@ def test_the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match(
 ) -> None:
     problems: dict[str, str] = {}
     for rule in PATTERN_RULES:
-        case = _v3_http(normalizers={"/body/text": rule["spec"]})
+        case = _v3_http(normalizers={"/response/body/text": rule["spec"]})
         text = _refusal(_write_corpus(tmp_path / rule["id"], version=3, cases=[case]))
         if rule["expect"] == "pass" and text is not None:
             problems[rule["id"]] = f"refused with {text}"

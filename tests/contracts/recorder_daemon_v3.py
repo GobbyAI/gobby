@@ -38,13 +38,14 @@ from tests.contracts.recorder_v3_agents import (
 from tests.contracts.recorder_v3_isolation import (
     isolated_daemon_env,
     prebuild_native_bin,
+    require_provider_edge,
     start_isolated_daemon,
 )
 from tests.contracts.recorder_v3_mcp_fixtures import stop_mcp_fixtures
 from tests.contracts.recorder_v3_startup import daemon_variables
 from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
-from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
+from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
 from tests.fixtures.postgres import TEST_USER_EMAIL, TEST_USER_ID, TEST_USER_NAME
 
@@ -55,6 +56,18 @@ SCHEMA_APPLY_TIMEOUT_SECONDS = 300
 LIVE_CHANNEL_CAP_SECONDS = 60.0
 POLL_INTERVAL_SECONDS = 0.5
 PROXY_NO_PROXY = "127.0.0.1,localhost,::1"
+# One day between session expiry passes, longer than any recording or replay on one daemon:
+# only the start's own pass runs, so no pass idles or expires a seeded session mid-run.
+SESSION_EXPIRY_INTERVAL_MINUTES = 24 * 60
+# One day between terminal host health pings, for the same reason: every ping reconciles host
+# inventory, which would orphan a seeded live terminal row whose host epoch is synthetic.
+TERMINAL_HOST_HEALTH_INTERVAL_SECONDS = 24 * 60 * 60
+# The daemon resolves its runtime configuration from config_store rows, not from config.yaml, so
+# the quiet intervals are rows the run database holds before the start.
+QUIET_RUN_CONFIG: dict[str, object] = {
+    "session_lifecycle.expire_check_interval_minutes": SESSION_EXPIRY_INTERVAL_MINUTES,
+    "terminal_host.health_interval_seconds": TERMINAL_HOST_HEALTH_INTERVAL_SECONDS,
+}
 
 
 class RecorderDaemonError(RuntimeError):
@@ -174,8 +187,12 @@ front_door:
 
 
 def _apply_schema(database_url: str, home: Path) -> None:
-    """Apply the checkout's gdaemon schema to the per-run database, under the isolated home."""
-    gdaemon = build_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
+    """Apply the checkout's gdaemon schema to the per-run database, under the isolated home.
+
+    The step runs the stable copy of the build output, which no other process's cargo run
+    removes while the schema applies.
+    """
+    gdaemon = stable_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
     env = {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "HOME": str(home),
@@ -217,6 +234,22 @@ def _seed_rows(database: PostgresHubDatabase, password_hash: str) -> None:
         )
 
 
+def seed_runtime_config(
+    database: PostgresHubDatabase, project_root: Path, socket_dir: Path
+) -> None:
+    """Write the e2e runtime state and the quiet run intervals as the daemon's config rows.
+
+    Both go in the e2e seed's one config patch, so the configuration revision a recorded case
+    reads is the same as without the quiet intervals.
+    """
+    e2e._seed_e2e_runtime_state(
+        database,
+        project_root,
+        terminal_host_socket_dir=socket_dir,
+        extra_values=QUIET_RUN_CONFIG,
+    )
+
+
 def worktree_override_accepted(base_url: str) -> bool:
     """Whether the hub guard accepts the base URL for the linked-worktree daemon override.
 
@@ -238,19 +271,19 @@ def recorder_daemon(
     ``base_url`` is the guarded DATABASE_URL the run derives from; ``database_url`` is the run's
     own database. The caller owns the database and drops it after this context exits. ``startup``
     is one family's startup block: its config, channel rows and secrets are written before the
-    daemon starts. ``edge`` is the provider edge the daemon's outbound HTTPS is routed through.
+    daemon starts. ``edge`` is the provider edge the daemon's outbound HTTPS is routed through;
+    without one the daemon is refused before anything is prepared.
     """
+    require_provider_edge(edge, "a recorder daemon")
     with isolated_daemon(database_url, base_url, startup, edge) as daemon:
         yield daemon
 
 
-def provider_edge_variables(edge: FakeEdge | None) -> dict[str, str]:
+def provider_edge_variables(edge: FakeEdge) -> dict[str, str]:
     """The child-map variables that route the daemon's HTTPS through the edge.
 
     The loopback addresses stay direct, and the test authority is the trust root.
     """
-    if edge is None:
-        return {}
     host, port = edge.address
     return {
         "HTTPS_PROXY": f"http://{host}:{port}",
@@ -314,8 +347,10 @@ def isolated_daemon(
 
     The run root is the e2e project directory and holds the run home, the run-owned native bin
     directory and the write-audit log. A root the caller does not pass is a fresh temporary
-    directory, removed on exit; a passed root is left for the caller.
+    directory, removed on exit; a passed root is left for the caller. A missing provider edge
+    is refused before any directory, project or process is prepared.
     """
+    present_edge = require_provider_edge(edge, "an isolated daemon")
     if not worktree_override_accepted(base_url):
         raise RecorderDaemonError("the hub guard refused the worktree daemon override")
     owned = run_root is None
@@ -336,7 +371,7 @@ def isolated_daemon(
         database = PostgresHubDatabase(database_url)
         password_hash = hash_password(password)
         _seed_rows(database, password_hash)
-        e2e._seed_e2e_runtime_state(database, root, terminal_host_socket_dir=socket_dir)
+        seed_runtime_config(database, root, socket_dir)
         ensure_local_api_key(database, E2E_MACHINE_ID, home / "bootstrap.yaml")
         # The persistent capability key exists before the start, so it is registered before the
         # first case and the daemon reads the same key rather than creating one.
@@ -356,7 +391,7 @@ def isolated_daemon(
         env = isolated_daemon_env(
             home,
             base_url=base_url,
-            edge_variables=provider_edge_variables(edge),
+            edge_variables=provider_edge_variables(present_edge),
             audit_root=audit_root,
         )
         env.update(daemon_variables(startup))
@@ -375,9 +410,7 @@ def isolated_daemon(
                 git_histories=dict((startup or {}).get("git_histories") or {}),
             )
             if startup is not None and startup.get("channels"):
-                if edge is None:
-                    raise RecorderDaemonError("a startup channel needs a provider edge")
-                _await_live_channel(daemon, edge)
+                _await_live_channel(daemon, present_edge)
             if startup is not None and startup.get(FAKE_AGENTS_KEY):
                 await_back_notice(home)
             yield daemon

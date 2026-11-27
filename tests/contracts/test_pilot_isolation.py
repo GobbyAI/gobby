@@ -399,7 +399,7 @@ def test_scan_refuses_each_bad_fixture_and_passes_corpus() -> None:
     proof = secrets.token_urlsafe(32)
     bad = {
         "agent token": "gobby-agent-v1." + secrets.token_urlsafe(24),
-        "browser token": "browser-testing." + secrets.token_hex(8),
+        "browser token": pilot_policy.BROWSER_PREFIX + secrets.token_hex(8),
         "api key": "gobby_" + secrets.token_hex(20) + "AbCdEf",
         "session cookie": "gobby_session=" + secrets.token_hex(16),
         "bearer": "Bearer " + secrets.token_hex(16),

@@ -10,7 +10,9 @@ starter would have run, stopping the daemon's process tree and then every termin
 run started, and kills any process of the run still alive after that. A starter whose own
 teardown fails closes the pipe without ``stop`` and waits for the watchdog's teardown, so the
 run keeps its backstop even if the starter is killed during or after that wait. The watchdog
-appends what its teardown could not stop to the report file the starter names.
+appends what its teardown could not stop to the report file the starter names, which every
+writer opens for append. A watchdog that never comes up abandons the start: the starter stops
+the daemon before it lets the watchdog go, and appends a failed stop to the same report.
 
 The backend runner already stops itself when its owner dies, but the native front door treats
 that exit as a crash and starts the backend again, and the run's terminal host outlives both by
@@ -58,7 +60,8 @@ def daemon_lifeline(
     The scope must end only after the caller's own teardown of the daemon and its hosts has
     run. A clean exit releases the watchdog, which then stops nothing. An exception leaving the
     scope means that teardown failed, so the watchdog runs its own before the exception goes on,
-    and appends anything it could not stop to ``report``.
+    and appends anything it could not stop to ``report``. A watchdog that is not ready fails
+    the start only once the daemon is stopped and the watchdog released.
     """
     created = psutil.Process(pid).create_time()
     command = [
@@ -82,8 +85,11 @@ def daemon_lifeline(
         )
     try:
         _await_ready(watchdog)
-    except BaseException:
-        _release(watchdog)
+    except BaseException as error:
+        try:
+            _abandon_start(pid, report, error)
+        finally:
+            _release(watchdog)
         raise
     try:
         yield
@@ -102,6 +108,22 @@ def _await_ready(watchdog: subprocess.Popen[bytes]) -> None:
     line = watchdog.stdout.readline()
     if line != READY_LINE:
         raise LifelineError(f"the daemon's watchdog exited before it was ready ({watchdog.poll()})")
+
+
+def _abandon_start(pid: int, report: Path, cause: BaseException) -> None:
+    """Stop the daemon of a start whose watchdog never came up, while the watchdog still runs.
+
+    A stop that fails is appended to ``report`` and noted on ``cause``, which goes on.
+    """
+    from tests.contracts import pilot_teardown
+
+    try:
+        pilot_teardown.stop_daemon_tree(pid)
+    except Exception as error:
+        message = f"the abandoned start's daemon {pid} did not stop: {error!r}"
+        with report.open("a") as stream:
+            print(f"daemon watchdog: {message}", file=stream, flush=True)
+        cause.add_note(message)
 
 
 def _release(watchdog: subprocess.Popen[bytes]) -> None:
