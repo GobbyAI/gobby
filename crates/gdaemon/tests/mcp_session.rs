@@ -1796,6 +1796,57 @@ async fn a_relayed_404_for_a_session_drops_its_entry_through_the_native_mount() 
     );
 }
 
+/// Through the native mount a relayed GET in a session counts as an open stream on its
+/// entry, and a relayed POST in it counts in flight, each until its answer is dropped.
+#[tokio::test]
+async fn relayed_requests_in_a_session_hold_their_entry_until_the_answer_is_dropped() {
+    let doors = Doors::new().await;
+    let sessions = doors.sessions();
+    let opened = open(&sessions, SESSION, api_key_owner("key-1")).is_some();
+    let door = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
+    let key = bearer_key();
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "probe", "arguments": {}}});
+    let pairs = [
+        ("authorization", key.as_str()),
+        ("mcp-session-id", SESSION),
+        ("mcp-protocol-version", PROTOCOL),
+    ];
+    let peer: SocketAddr = PEER.parse().expect("a fixture peer");
+    let counts = || {
+        sessions
+            .entry(SESSION)
+            .map(|entry| (entry.in_flight, entry.open_streams))
+    };
+    let answer = |request: Request<Body>| {
+        tokio::time::timeout(Duration::from_secs(30), door.handle(request, peer, false))
+    };
+    let stream = answer(request(Method::GET, &pairs, None)).await;
+    let streaming = counts();
+    drop(stream);
+    let streamed = counts();
+    let post = answer(request(Method::POST, &pairs, Some(&call))).await;
+    let posting = counts();
+    drop(post);
+    assert_eq!(
+        (
+            opened,
+            streaming,
+            streamed,
+            posting,
+            counts(),
+            doors.take_received()
+        ),
+        (
+            true,
+            Some((0, 1)),
+            Some((0, 0)),
+            Some((1, 0)),
+            Some((0, 0)),
+            2
+        )
+    );
+}
+
 /// The owner's DELETE is tracked and settles on Python's answer: a 403 reopens the entry
 /// with its state version moved twice, and a 200 removes it. Another key's DELETE is
 /// relayed untracked and leaves the entry as it was.

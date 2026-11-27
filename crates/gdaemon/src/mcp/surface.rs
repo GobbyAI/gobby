@@ -15,11 +15,17 @@
 //! a class A cookie, whose refusals the front door adjudicates. Every other request is
 //! relayed whole through the proxy, as the fallback relays it.
 //!
+//! When the family context holds a [`SessionTable`], every `/mcp` relay also keeps it: an
+//! `initialize` from an API key or a class A cookie is teed for its result, the owner's
+//! DELETE is tracked, requests in a session are counted on its entry, and a relayed 404
+//! drops the entry. The answers themselves are unchanged.
+//!
 //! A CORS preflight is decided before any claim phase. The front door answers one itself
 //! when a claim row would serve the method it asks about, so a preflight for a claimed
 //! method on `/mcp` is the front door's own answer on the native mount.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, HttpBody as _};
@@ -33,7 +39,11 @@ use gobby_core::route_family::{
 };
 use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::body::Frame;
+use serde_json::Value;
 
+use super::session::{
+    DeleteAnswer, DeleteToken, OwnerKey, PendingInitialize, SESSION_HEADER, SessionTable,
+};
 use crate::front_door::{FrontDoorState, proxy, request_path, ws};
 
 /// The `/mcp` endpoint, matched exactly as Python registers it.
@@ -143,15 +153,164 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
 
 /// Answers one claimed request that is not an upgrade: the cancel route and every caller
 /// the front door does not adjudicate are relayed, and an API key or class A cookie gets
-/// the size check before its relay.
+/// the size check before its relay. With a session table in the family context, a `/mcp`
+/// relay also keeps that table (see [`relay`]).
 async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
-    if request_path::of(&request) != MCP_PATH || !size_checked(request.extensions().get()) {
+    if request_path::of(&request) != MCP_PATH {
         return proxy::forward(state, request).await;
     }
-    match within_cap(request).await {
-        Ok(request) => proxy::forward(state, request).await,
-        Err(response) => response,
+    let request = if size_checked(request.extensions().get()) {
+        match within_cap(request).await {
+            Ok(request) => request,
+            Err(response) => return response,
+        }
+    } else {
+        request
+    };
+    match state.context.extension::<SessionTable>() {
+        Some(table) => relay(state, &table, request).await,
+        None => proxy::forward(state, request).await,
     }
+}
+
+/// Relays one `/mcp` request whole while keeping the session table:
+/// - an `initialize` from an API key or a class A cookie is teed for its result;
+/// - the owner's DELETE is tracked and settled on Python's answer;
+/// - a GET stream, or any other request in a session, is counted on its entry while its
+///   answer is open;
+/// - a 404 for a session drops its entry.
+///
+/// Every answer reaches the client unchanged.
+async fn relay(
+    state: &FrontDoorState,
+    table: &Arc<SessionTable>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let owner = OwnerKey::of(request.extensions());
+    let session = request
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let method = request.method().clone();
+    let response = match (method, session.as_deref(), owner) {
+        (Method::POST, None, Some(owner)) => initialize(state, table, owner, request).await,
+        (Method::DELETE, Some(session), Some(owner)) => {
+            delete(state, table, session, &owner, request).await
+        }
+        (Method::GET, Some(session), _) => {
+            let guard = table.stream(session);
+            hold(proxy::forward(state, request).await, guard)
+        }
+        (_, Some(session), _) => {
+            let guard = table.request(session);
+            hold(proxy::forward(state, request).await, guard)
+        }
+        _ => proxy::forward(state, request).await,
+    };
+    if let Some(session) = &session
+        && response.status() == StatusCode::NOT_FOUND
+    {
+        table.relayed_not_found(session);
+    }
+    response
+}
+
+/// Relays a POST with no session from `owner`. When its body is an `initialize` request,
+/// the backend watch is snapshotted immediately before it is forwarded, and its answer is
+/// teed for the correlated result.
+async fn initialize(
+    state: &FrontDoorState,
+    table: &Arc<SessionTable>,
+    owner: OwnerKey,
+    request: Request<Body>,
+) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let (bytes, body) = match read_capped(body).await {
+        Read::Whole { bytes, trailers } => (bytes.clone(), resend(bytes, trailers)),
+        Read::TooLarge => return too_large(),
+        Read::Broken(body) => {
+            return proxy::forward(state, Request::from_parts(parts, body)).await;
+        }
+    };
+    let request_id = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(|message| message.get("method").and_then(Value::as_str) == Some("initialize"))
+        .and_then(|message| message.get("id").cloned());
+    let Some(request_id) = request_id else {
+        return proxy::forward(state, Request::from_parts(parts, body)).await;
+    };
+    let pending = PendingInitialize {
+        request_id,
+        owner,
+        snapshot: table.snapshot(),
+    };
+    let response = proxy::forward(state, Request::from_parts(parts, body)).await;
+    table.tee_initialize(pending, response)
+}
+
+/// Relays a DELETE in `session` from `owner`, tracked when `owner` opened the session.
+async fn delete(
+    state: &FrontDoorState,
+    table: &Arc<SessionTable>,
+    session: &str,
+    owner: &OwnerKey,
+    request: Request<Body>,
+) -> Response<Body> {
+    let Some(token) = table.begin_delete(session, owner) else {
+        let guard = table.request(session);
+        return hold(proxy::forward(state, request).await, guard);
+    };
+    let pending = PendingDelete {
+        table: Arc::clone(table),
+        token: Some(token),
+    };
+    match proxy::try_forward(state, request).await {
+        Ok(response) => {
+            pending.settle(DeleteAnswer::Status(response.status()));
+            response
+        }
+        Err(error) => {
+            pending.settle(DeleteAnswer::Failed);
+            error.into_response(state)
+        }
+    }
+}
+
+/// A tracked DELETE not yet settled. Dropped unsettled, as when the client goes away
+/// before Python answers, it settles as having no answer.
+struct PendingDelete {
+    table: Arc<SessionTable>,
+    token: Option<DeleteToken>,
+}
+
+impl PendingDelete {
+    fn settle(mut self, answer: DeleteAnswer) {
+        if let Some(token) = self.token.take() {
+            self.table.settle_delete(token, answer);
+        }
+    }
+}
+
+impl Drop for PendingDelete {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.table.settle_delete(token, DeleteAnswer::Failed);
+        }
+    }
+}
+
+/// `response` unchanged, holding `guard` until its body is dropped.
+fn hold<G: Send + 'static>(response: Response<Body>, guard: Option<G>) -> Response<Body> {
+    let Some(guard) = guard else {
+        return response;
+    };
+    let (parts, body) = response.into_parts();
+    let body = body.map_frame(move |frame| {
+        let _held = &guard;
+        frame
+    });
+    Response::from_parts(parts, Body::new(body))
 }
 
 /// Whether the admission is one whose oversize body the SDK refuses before Python's own
@@ -184,25 +343,54 @@ async fn within_cap(request: Request<Body>) -> Result<Request<Body>, Response<Bo
         }
         return Ok(Request::from_parts(parts, body));
     }
+    match read_capped(body).await {
+        Read::Whole { bytes, trailers } => Ok(Request::from_parts(parts, resend(bytes, trailers))),
+        Read::TooLarge => Err(too_large()),
+        Read::Broken(body) => Ok(Request::from_parts(parts, body)),
+    }
+}
+
+/// A body read up to [`BODY_CAP`].
+enum Read {
+    /// The whole body and its trailers.
+    Whole {
+        bytes: Bytes,
+        trailers: Option<HeaderMap>,
+    },
+    /// The body passed the cap.
+    TooLarge,
+    /// The client's body broke before it ended: a body that meets the same failure, so the
+    /// relay fails as the fallback would have while streaming it.
+    Broken(Body),
+}
+
+async fn read_capped(body: Body) -> Read {
     match Limited::new(body, BODY_CAP).collect().await {
         Ok(collected) => {
             let trailers = collected.trailers().cloned();
-            let mut frames = vec![Ok::<_, axum::Error>(Frame::data(collected.to_bytes()))];
-            if let Some(trailers) = trailers {
-                frames.push(Ok(Frame::trailers(trailers)));
+            Read::Whole {
+                bytes: collected.to_bytes(),
+                trailers,
             }
-            let body = Body::new(StreamBody::new(futures_util::stream::iter(frames)));
-            Ok(Request::from_parts(parts, body))
         }
-        Err(error) if error.is::<http_body_util::LengthLimitError>() => Err(too_large()),
-        // The client's body broke before it ended. The relay meets the same failure the
-        // fallback would have met while streaming it.
+        Err(error) if error.is::<http_body_util::LengthLimitError>() => Read::TooLarge,
         Err(error) => {
             let frames = [Err::<Frame<Bytes>, _>(axum::Error::new(error))];
-            let body = Body::new(StreamBody::new(futures_util::stream::iter(frames)));
-            Ok(Request::from_parts(parts, body))
+            Read::Broken(Body::new(StreamBody::new(futures_util::stream::iter(
+                frames,
+            ))))
         }
     }
+}
+
+/// A body of `bytes` and `trailers` sent on as a stream, so its framing stays as it
+/// arrived.
+fn resend(bytes: Bytes, trailers: Option<HeaderMap>) -> Body {
+    let mut frames = vec![Ok::<_, axum::Error>(Frame::data(bytes))];
+    if let Some(trailers) = trailers {
+        frames.push(Ok(Frame::trailers(trailers)));
+    }
+    Body::new(StreamBody::new(futures_util::stream::iter(frames)))
 }
 
 /// What a request's `content-length` declares about the cap.
