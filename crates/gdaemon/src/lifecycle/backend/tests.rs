@@ -697,14 +697,21 @@ fn a_recovery_start_error_is_a_crash() -> anyhow::Result<()> {
 /// The scripted worker's replies to the start list: each entry before `failing` ran, and
 /// `failing` answers `op_failed`.
 fn start_list_failing_at(failing: usize) -> ScriptedChannel {
+    start_list_replies(Some(failing))
+}
+
+/// The scripted worker's replies to the first four start entries: each ran, except `failing`,
+/// which answers `op_failed` and ends the script.
+fn start_list_replies(failing: Option<usize>) -> ScriptedChannel {
     let ids = [
         "message_processor",
         "owner_loop_bindings",
         "coordination_waits",
         "http_serve",
     ];
-    ScriptedChannel::replying(ids.iter().take(failing + 1).enumerate().map(|(index, id)| {
-        let payload = if index == failing {
+    let count = failing.map_or(ids.len(), |failing| failing + 1);
+    ScriptedChannel::replying(ids.iter().take(count).enumerate().map(move |(index, id)| {
+        let payload = if Some(index) == failing {
             ("error", json!({"code": "op_failed", "message": "probe"}))
         } else {
             ("result", json!({"entry": id, "ran": true, "result": null}))
@@ -754,12 +761,18 @@ async fn a_start_list_failure_before_bind_is_a_crash() -> anyhow::Result<()> {
         );
         errors.extend(result.err());
     }
-    let mut channel = start_list_failing_at(0).delayed(Duration::from_secs(301));
+    let mut channel = start_list_replies(None).delayed(Duration::from_secs(301));
     let mut session = WorkerSession::new(7).expect("a nonzero generation");
     let result = run_start_list(&mut channel, &mut session, &list, &[]).await;
     assert!(
-        result.is_err(),
-        "a missed deadline ends the start: {result:?}"
+        matches!(
+            &result,
+            Err(WorkerStartError::Recovery {
+                step: "start_list",
+                cause: RecoveryFailure::Call(WorkerCallError::Unknown(_)),
+            })
+        ),
+        "a missed deadline is an unknown outcome: {result:?}"
     );
     errors.extend(result.err());
     for error in &errors {
@@ -804,6 +817,38 @@ async fn python_mode_runs_no_phase() -> anyhow::Result<()> {
         child.worker.is_none(),
         "a Python-mode child has no attachment"
     );
+    Ok(())
+}
+
+/// A Rust-mode supervisor's workers run the start list it was given, and a Python-mode
+/// supervisor's run none, whether it was given a list or keeps the compiled one.
+#[test]
+fn python_mode_runs_no_start_list() -> anyhow::Result<()> {
+    static LIST: [StartEntry; 2] = [StartEntry::MessageProcessor, StartEntry::HttpServe];
+    let home = tempfile::tempdir()?;
+    let rust = rust_mode_supervisor(&home).with_service_list(&LIST);
+    assert_eq!(
+        rust.service_list(),
+        &LIST,
+        "a Rust-mode worker runs its list"
+    );
+    for given in [None, Some(&LIST)] {
+        let home = tempfile::tempdir()?;
+        let pid_file = home.path().join("gobby.pid");
+        let claim = claim_pid_file(&pid_file, Role::Daemon)?.expect("fresh pid file is claimable");
+        let config =
+            BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sh","-c","exit 0"]"#))?;
+        let python = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+        let python = match given {
+            Some(list) => python.with_service_list(list),
+            None => python,
+        };
+        assert!(
+            python.service_list().is_empty(),
+            "a Python-mode worker runs no start list (given {given:?}): {:?}",
+            python.service_list()
+        );
+    }
     Ok(())
 }
 

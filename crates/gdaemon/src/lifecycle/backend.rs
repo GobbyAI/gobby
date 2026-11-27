@@ -12,6 +12,7 @@ use super::{
 use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
+use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::startup::progress::shared;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -143,6 +144,9 @@ pub struct BackendSupervisor {
     /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
     /// reaches it, through `recovery_driver`.
     recovery: Option<Arc<RecoveryDriver>>,
+    /// The worker start list: the compiled order unless `with_service_list` replaced it. Only a
+    /// Rust-mode supervisor reaches it, through `service_list`.
+    services: &'static [StartEntry],
 }
 
 impl BackendSupervisor {
@@ -179,6 +183,7 @@ impl BackendSupervisor {
             exit_read_hold: None,
             spawns: true,
             recovery: None,
+            services: SERVICE_START_ORDER,
         }
     }
 
@@ -186,6 +191,17 @@ impl BackendSupervisor {
     pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
         self.recovery = Some(driver);
         self
+    }
+
+    /// Replaces the compiled worker start list with `list`. Production keeps the compiled order.
+    pub fn with_service_list(mut self, list: &'static [StartEntry]) -> Self {
+        self.services = list;
+        self
+    }
+
+    /// The start list a spawned worker runs.
+    pub fn service_list(&self) -> &[StartEntry] {
+        self.services
     }
 
     /// The runner mode the worker handshake runs for.

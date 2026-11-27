@@ -114,7 +114,9 @@ pub struct StartListOutcome {
 }
 
 /// Sends each entry of `list` in order and returns what each did. `lifespan` is `http_serve`'s
-/// start list.
+/// start list. `session` numbers each call and carries the generation, as it does for the
+/// initialize phases and the recovery order. The front door's admission state is not an input:
+/// the outcome reports the bind and its instant for the caller to act on.
 pub async fn run_start_list<C: WorkerChannel>(
     channel: &mut C,
     session: &mut WorkerSession,
@@ -131,7 +133,9 @@ pub async fn run_start_list<C: WorkerChannel>(
 
 /// Runs the start list, then the recovery order of `driver`'s stored round when a driver is
 /// installed. The order's restart horizon for a respawn is the listener's bound instant. A list
-/// that ends unbound never reaches the order.
+/// that ends unbound never reaches the order. This is the whole Rust-mode start after the
+/// initialize phases, so the supervisor's handshake and the scripted-channel tests drive the
+/// same path.
 pub async fn run_worker_start<C: WorkerChannel>(
     channel: &mut C,
     session: &mut WorkerSession,
