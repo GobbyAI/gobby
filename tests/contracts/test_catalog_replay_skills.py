@@ -1,14 +1,14 @@
 """Replay target for the skills family: the HTTP and MCP row cases and the paged delivery cursor.
 
 Each named case must be recorded under its ledger row and pinned. Every one of the 20 HTTP
-routes carries the full admission matrix (section 4 of the case source). The fault cases
+routes carries the full admission matrix. The fault cases
 (companion-delete and source-fetch failures, unexpected faults, slow work) need an in-process
 fault seam and are named in test_catalog_inproc_skills.py.
 
-Deferred, with the plan commit that names them:
-- commit 13: the batch cursor (``b.``), project sync, project caller scope and soft-deleted
-  slot scenarios;
-- commit 15: the GitHub and ZIP imports, the hub-backed success and failure cases (configured
+Recorded later:
+- the batch cursor (``b.``), project sync, project caller scope and soft-deleted slot
+  scenarios;
+- the GitHub and ZIP imports, the hub-backed success and failure cases (configured
   hub search, hub install, unreachable hub), the scanner cases of POST /api/skills/scan and
   install_skill (rule hit, scanner missing, scan refusal) and the retention purge.
 """
@@ -106,7 +106,7 @@ REFUSALS = ("none", "invalid_bearer_garbage")
 # The admission classes recorded on every route: an unknown session cookie, an ordinary and a
 # revoked session cookie (a GET or a mutation by the route's method), the managed browser
 # cookie, the local loopback token, an agent token, a credentialed foreign-origin request (CORS)
-# and the preflight. The API key class waits on a minted-key credential in the recorder (K21).
+# and the preflight. The API key class waits on a minted-key credential in the recorder.
 ADMISSION_CLASSES = (
     "invalid_cookie_unknown",
     "cookie",
@@ -177,8 +177,8 @@ CURSOR = {
     ("get_skill_files", "next_after_path"): None,
     ("get_skill_files", "bad_after_path"): "after_path",
 }
-# The cursor cases deferred until the recorder can mint a delivery cursor for a recorded page
-# (K27): each needs a cursor taken from an earlier answer or forged from one.
+# The cursor cases deferred until the recorder can mint a delivery cursor for a recorded page:
+# each needs a cursor taken from an earlier answer or forged from one.
 DEFERRED_CURSOR = frozenset(
     {
         *(

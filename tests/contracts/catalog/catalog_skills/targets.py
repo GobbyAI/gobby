@@ -10,8 +10,8 @@ Two seams carry the captured collaborators a case names:
 
 - ``db_call``: every database access of the router's and the registry's storage first calls it
   with the access's name (the storage gets a database wrapper, ``_SeamDatabase``). A capture with
-  an ``error`` fails the first access, the unexpected fault of D5; a capture without one logs the
-  accesses the request path runs inline (D6).
+  an ``error`` fails the first access, the unexpected fault; a capture without one logs the
+  accesses the request path runs inline.
 - ``hub_call``: every call into the hub manager passes through it, so a hub fault needs no hub.
 
 Real collaborators are captured by their own module attribute where Python calls one: the

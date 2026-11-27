@@ -3,16 +3,16 @@
 The isolated daemon has no fault seam and src/ takes no test switch, so these cases run in
 process as call-log cases (catalog/corpus.py), with the failing collaborator captured:
 
-- D3: the companion-file delete fails after the parent's soft delete (HTTP delete, MCP
+- the companion-file delete fails after the parent's soft delete (HTTP delete, MCP
   remove_skill);
-- D4: the source fetch fails during an update (MCP update_skill);
-- D5: an unexpected fault on each surface Python answers with the raw exception text, every
+- the source fetch fails during an update (MCP update_skill);
+- an unexpected fault on each surface Python answers with the raw exception text, every
   HTTP route except import and every MCP tool;
-- D6: the slow work the request path runs inline (HTTP create, search and update);
+- the slow work the request path runs inline (HTTP create, search and update);
 - a path traversal in a companion-file read or write, which the corpus send policy refuses to
   send to the daemon (dot segments and encoded slashes), so it runs in process too.
 
-Each is Python-observed behaviour (D18), recorded as it is.
+Each is Python-observed behaviour, recorded as it is.
 """
 
 from __future__ import annotations
