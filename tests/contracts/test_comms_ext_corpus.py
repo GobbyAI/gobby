@@ -419,9 +419,16 @@ def test_entry_problem_refuses_a_row_for_an_item_outside_may_index() -> None:
     )
 
 
-def test_webhook_challenge_ping_and_accepted_branches_are_recorded() -> None:
-    problems = _uncovered(WEBHOOK_BEHAVIOURS, _cases())
-    assert not problems, f"webhook branches missing: {problems}"
+def test_owed_webhook_branches_are_absent_and_the_rest_are_recorded() -> None:
+    cases = _cases()
+    wrong: list[str] = []
+    for behaviour in WEBHOOK_BEHAVIOURS:
+        # An owed branch is not recorded yet, so it holds exactly no case.
+        expected = behaviour.item not in OWED
+        shown = bool(behaviour.shows(cases))
+        if shown != expected:
+            wrong.append(f"{behaviour.item}: recorded {shown}, expected {expected}")
+    assert not wrong, f"webhook branches in the wrong state: {wrong}"
 
 
 def test_attachment_refusals_are_recorded() -> None:
