@@ -165,6 +165,7 @@ def _runner(kind: str) -> Runner:
         "remote_cancel": agents_launch_remote.run_remote_cancel,
         "local_terminate": agents_launch_terminate.run_local_terminate,
         "capture_barrier": agents_launch_terminate.run_capture_barrier,
+        "kill_capture_refusal": agents_launch_terminate.run_kill_capture_refusal,
         "remote_stop": agents_launch_node.run_remote_stop,
         "remote_terminate": agents_launch_node.run_remote_terminate,
         "live_output": agents_launch_output.run_live_output,

@@ -33,6 +33,10 @@ process.
   call log records each capture write (`persist`) and shows it before every kill.
 - `cases/capture_barrier.json`: termination refused before the kill by a failed intent write,
   a failed capture slot write, a competing terminator's capture and a held capture lock.
+- `cases/kill_capture_refusal.json`: `kill_agent` closing the run's terminal when each of those
+  capture refusals stops the close. Python drops the refusal and answers `no_target_pid`, the
+  answer its callers treat as a stopped run; each case is tagged
+  `known_bad_candidate:kill-agent-drops-capture-refusal` and must not be ported as is.
 - `cases/remote_stop.json`: TERM, one grace sleep and KILL through the node, with and without
   the run stopping.
 - `cases/remote_terminate.json`: a node's terminate post for a provider stall and a bootstrap

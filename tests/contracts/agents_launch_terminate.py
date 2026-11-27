@@ -17,6 +17,9 @@ and every terminal transition the capture policy writes is logged as ``terminali
   (``slot``), loses the capture slot to a competing terminator (``competing``), or whose
   capture lock is already held (``lock_held``). With ``input.mode`` ``sync`` the attempt is
   one ``capture_then_kill_sync`` call whose kill callback is logged as ``kill``.
+- ``kill_capture_refusal`` (``input.fault``, the same faults): one ``kill_agent`` call that
+  closes the run's terminal through that faulty capture storage. The run has no child
+  session and no pid, so the answer shows what ``kill_agent`` does after the refused close.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest import mock
 
-from gobby.agents import capture, terminal_delivery
+from gobby.agents import capture, kill, terminal_delivery
 from gobby.agents.runner import AgentRunner
 from gobby.events.completion_registry import CompletionEventRegistry
 from gobby.mcp_proxy.tools.agent_cancellation import stop_agent_run, terminate_agent_run
@@ -324,15 +327,10 @@ async def run_capture_barrier(
     terminal = TerminalManager(context.db).get(TERMINAL_ID)
     if terminal is None:
         raise AssertionError("the seeded terminal row was not stored")
-    held: threading.Lock | None = None
-    if fault == "lock_held":
-        # Another terminator holds the terminal's capture lock for the whole attempt.
-        held = capture._capture_locks.setdefault(TERMINAL_ID, threading.Lock())
-        held.acquire()
     storage = _FaultyCaptureStorage(LocalAgentRunManager(context.db), context.calls, fault)
-    if case_input.get("mode") == "sync":
-        return _barrier_result(_sync_attempt(context, storage, run))
-    try:
+    with _capture_lock_held(fault == "lock_held"):
+        if case_input.get("mode") == "sync":
+            return _barrier_result(_sync_attempt(context, storage, run))
         with terminal_transitions_logged(context.calls):
             result = await capture.terminate_managed_runtime_async(
                 storage=storage,
@@ -343,10 +341,45 @@ async def run_capture_barrier(
                 reason="user_cancelled",
                 lock_timeout=float(case_input.get("lock_timeout", 5.0)),
             )
-    finally:
-        if held is not None:
-            held.release()
     return _barrier_result(result)
+
+
+async def run_kill_capture_refusal(
+    context: CaseContext, case_input: Mapping[str, Any]
+) -> dict[str, Any]:
+    """One ``kill_agent`` terminal close the capture barrier refuses, answered as Python does."""
+    fault = str(case_input["fault"])
+    runtime = KillRecordingRuntime(calls=context.calls, snapshot_text=LOCAL_PANE)
+    runner = local_services(context, runtime)
+    run = seed_local_run(context, runtime)
+    storage = _FaultyCaptureStorage(LocalAgentRunManager(context.db), context.calls, fault)
+    with (
+        _capture_lock_held(fault == "lock_held"),
+        terminal_transitions_logged(context.calls),
+        # kill_agent builds its capture storage from the database; hand it the faulty one.
+        mock.patch.object(kill, "LocalAgentRunManager", lambda _db: storage),
+    ):
+        return await kill.kill_agent(
+            run,
+            context.db,
+            close_terminal=True,
+            timeout=float(case_input.get("lock_timeout", 5.0)),
+            terminal_services=runner.terminal_services,
+        )
+
+
+@contextlib.contextmanager
+def _capture_lock_held(held: bool) -> Iterator[None]:
+    """With ``held``, another terminator holds the terminal's capture lock for the block."""
+    if not held:
+        yield
+        return
+    lock = capture._capture_locks.setdefault(TERMINAL_ID, threading.Lock())
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _sync_attempt(

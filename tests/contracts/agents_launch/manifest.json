@@ -18,7 +18,8 @@
     "health_pass",
     "agent_result",
     "local_idle",
-    "reported_pane"
+    "reported_pane",
+    "kill_capture_refusal"
   ],
   "required": {
     "case": [
@@ -28,6 +29,10 @@
       "capture-lock-timeout",
       "capture-slot-persist-failed",
       "health-pass-calls-remote-reconciler",
+      "kill-agent-capture-conflict-answers-no-target-pid",
+      "kill-agent-intent-refusal-answers-no-target-pid",
+      "kill-agent-lock-timeout-answers-no-target-pid",
+      "kill-agent-slot-refusal-answers-no-target-pid",
       "local-agent-capture-embedded-end-marker-round-trips",
       "local-agent-capture-health-fail-persist-whole",
       "local-agent-capture-legacy-end-marker-reads-to-end",

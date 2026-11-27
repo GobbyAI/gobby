@@ -4,8 +4,8 @@ These cases cover the refusals that send no node command, the closed bound task 
 retry and the doom loop terminate post, the synchronous capture conflict, live output
 advertised by a result read, every capture page variant and the result payload's capture
 rules, the ``wait_for_output`` argument refusal and its ordering rules, the
-reported pane quota and local idle verdicts, and the gates that decide which reported pane
-facts apply.
+reported pane quota and local idle verdicts, the gates that decide which reported pane
+facts apply, and ``kill_agent`` answering a terminal close the capture barrier refuses.
 
 They share the main family test's rules: each required case id, kind and seam is a constant
 here, every test asserts its case exists before reading it, every case runs under the
@@ -53,6 +53,7 @@ _IDLE_FACTS = (_IDLE, "_remote_pane_facts")
 _PANE = "gobby.hub.remote_pane"
 _PANE_STORE = "gobby.hub.remote_pane:RemotePaneStore"
 _CAPTURE_PARTS = (_QUERY, "_agent_capture_parts")
+_CAPTURE = "gobby.agents.capture"
 
 EDGE_KINDS = (
     "capture_barrier",
@@ -66,9 +67,10 @@ EDGE_KINDS = (
     "remote_idle",
     "local_idle",
     "reported_pane",
+    "kill_capture_refusal",
 )
-"""The case kinds the edge cases use; ``agent_result``, ``local_idle`` and ``reported_pane``
-are the ones only edge cases use."""
+"""The case kinds the edge cases use; ``agent_result``, ``local_idle``, ``reported_pane`` and
+``kill_capture_refusal`` are the ones only edge cases use."""
 
 EDGE_CASES: dict[str, Required] = {
     "remote-stop-terminal-without-run-sends-nothing": Required(
@@ -146,6 +148,18 @@ EDGE_CASES: dict[str, Required] = {
     "reported-pane-unknown-attention-kind-does-not-block-later": Required(
         "reported_pane", (_PANE, "_attention_classification")
     ),
+    "kill-agent-intent-refusal-answers-no-target-pid": Required(
+        "kill_capture_refusal", (_CAPTURE, "_async_storage_call")
+    ),
+    "kill-agent-slot-refusal-answers-no-target-pid": Required(
+        "kill_capture_refusal", (_CAPTURE, "_persist_capture_sync")
+    ),
+    "kill-agent-capture-conflict-answers-no-target-pid": Required(
+        "kill_capture_refusal", (_CAPTURE, "_async_storage_call")
+    ),
+    "kill-agent-lock-timeout-answers-no-target-pid": Required(
+        "kill_capture_refusal", (_CAPTURE, "_capture_lock")
+    ),
 }
 """The edge cases, by case id."""
 
@@ -175,6 +189,18 @@ UNSENT_CANCELS: dict[str, str] = {
     "remote-cancel-machine-not-owned": "machine_not_owned",
 }
 """Cancels refused before any node command, and the error code each records."""
+
+KILL_CAPTURE_REFUSALS: dict[str, str] = {
+    "kill-agent-intent-refusal-answers-no-target-pid": "capture_persist_failed",
+    "kill-agent-slot-refusal-answers-no-target-pid": "capture_persist_failed",
+    "kill-agent-capture-conflict-answers-no-target-pid": "capture_conflict",
+    "kill-agent-lock-timeout-answers-no-target-pid": "capture_lock_timeout",
+}
+"""``kill_agent`` closes refused by the capture barrier, and the refusal code each drops."""
+
+KILL_NO_TARGET_PID = "no_target_pid"
+KILL_DROPS_REFUSAL = "kill-agent-drops-capture-refusal"
+"""The tag marking Python's answer to a refused close as a divergence the port must not keep."""
 
 CAPTURE_REFUSAL = "invalid_arguments"
 CAPTURE_CORRUPT = "capture_corrupt"
@@ -320,6 +346,23 @@ def test_sync_capture_conflict_refuses_with_no_kill_and_no_delivery() -> None:
     methods = [call.get("method") for call in expect.get("calls", [])]
     assert "kill" not in methods, "the terminal is never killed"
     assert "deliver" not in methods, "no parent delivery is made"
+
+
+@pytest.mark.parametrize("case_id", sorted(KILL_CAPTURE_REFUSALS))
+def test_kill_agent_answers_a_capture_refusal_as_no_target_pid(case_id: str) -> None:
+    case = find_case(case_id)
+    assert case is not None, f"the corpus has no case {case_id}"
+    expect = case.get("expect", {})
+
+    result = expect.get("result") or {}
+    assert result.get("success") is False, "the refused close does not stop the run"
+    assert result.get("error_code") == KILL_NO_TARGET_PID, "the answer is the missing pid"
+    assert KILL_CAPTURE_REFUSALS[case_id] not in str(result), "the capture refusal is dropped"
+    assert calls_named(expect, "kill") == [], "the terminal is never killed"
+    statuses = [row.get("status") for row in expect.get("rows", {}).get("agent_runs", [])]
+    assert statuses == ["running"], "the run is still running"
+    tagged = [tag.split(":", 1)[-1] for tag in case.get("tags", [])]
+    assert KILL_DROPS_REFUSAL in tagged, "the dropped refusal is tagged as a divergence"
 
 
 def test_result_read_advertises_live_output_without_reading_the_pane() -> None:
