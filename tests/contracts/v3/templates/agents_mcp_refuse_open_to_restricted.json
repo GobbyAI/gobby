@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "recipient_admission:synthetic-open-recipient:synthetic-restricted-recipient"
+    "scope:recipient_admission:synthetic-open-recipient:synthetic-restricted-recipient"
   ],
   "ledger_key": "MCP gobby-agents:send_message",
   "invocation": {

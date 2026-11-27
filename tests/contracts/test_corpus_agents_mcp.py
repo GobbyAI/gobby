@@ -113,9 +113,11 @@ WAKE_VALUES: tuple[bool | None, ...] = (None, True, False)
 INBOX_ALIAS = "inbox"
 WAITING = "waiting"
 TEAM_CALLER_INVALID = "team_caller_invalid"
-# A case tag ``recipient_admission:<sender>:<recipient>`` names the definitions of its caller and
-# its one recipient; the two words below stand for the operator's own terminal as sender and for
-# a recipient whose definition does not resolve.
+# A case tag ``scope:recipient_admission:<sender>:<recipient>`` (the corpus tag vocabulary admits
+# only its listed prefixes, so the label sits under ``scope``) names the definitions of its caller
+# and its one recipient; the two words below stand for the operator's own terminal as sender and
+# for a recipient whose definition does not resolve.
+SCOPE_PREFIX = "scope"
 ADMISSION_TAG = "recipient_admission"
 OPERATOR = "operator"
 UNRESOLVED = "unresolved"
@@ -316,8 +318,8 @@ def _admission_tags(case: Mapping[str, Any]) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for tag in case.get("tags") or []:
         parts = str(tag).split(":")
-        if len(parts) == 3 and parts[0] == ADMISSION_TAG:
-            pairs.append((parts[1], parts[2]))
+        if len(parts) == 4 and parts[:2] == [SCOPE_PREFIX, ADMISSION_TAG]:
+            pairs.append((parts[2], parts[3]))
     return pairs
 
 

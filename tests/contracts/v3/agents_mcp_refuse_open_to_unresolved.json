@@ -6,8 +6,8 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:456a8adbb2c94b7d5909babef049e6a391715b88",
-    "recipient_admission:synthetic-open-recipient:unresolved"
+    "head:bf5a9585f5ef981afadca1726dc05ea2179c91cb",
+    "scope:recipient_admission:synthetic-open-recipient:unresolved"
   ],
   "ledger_key": "MCP gobby-agents:send_message",
   "invocation": {
