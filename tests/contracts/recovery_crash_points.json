@@ -1287,7 +1287,7 @@
       }
     },
     {
-      "name": "barrier-lookup-fails-once-replacement-wakes",
+      "name": "barrier-lookup-fails-once-replacement-wakes_case",
       "cp": 2,
       "legs": [
         "rust"
