@@ -146,10 +146,20 @@ async fn serve_phase(
     };
     let request = if credential == Credential::AfterAuthenticate {
         let mut request = authenticate_once(state, request, authenticated).await?;
-        // A refused admission answers a claimed request before its handler runs. An
-        // upgrade-only claim just carries it: its handler owns WebSocket admission and may
-        // hand the upgrade on to Python, whose HTTP middleware never sees a WebSocket.
-        if let Some(refusal) = admission::attach(state, &mut request).await
+        // A refused admission, or a confined caller the family's browser scope does not
+        // serve here, answers a claimed request before its handler runs. An upgrade-only
+        // claim just carries it: its handler owns WebSocket admission and may hand the
+        // upgrade on to Python, whose HTTP middleware never sees a WebSocket.
+        let refusal = match admission::attach(state, &mut request).await {
+            None => admission::scope_refusal(
+                family.browser_scope(),
+                request.method(),
+                &request_path::of(&request),
+                request.extensions(),
+            ),
+            refusal => refusal,
+        };
+        if let Some(refusal) = refusal
             && claim.kind != Kind::UpgradeOnly
         {
             return Err(refusal.into_response());

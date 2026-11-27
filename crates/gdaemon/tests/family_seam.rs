@@ -678,6 +678,22 @@ fn no_registered_family_owns_its_route_table_preflights() {
     assert_eq!(owning, Vec::<(&str, String, &str)>::new());
 }
 
+/// Only the families answering a route Python serves to a caller a class B cookie
+/// confines declare a browser scope; every other registered family refuses that caller on
+/// all of its routes. A family that serves a confined caller overrides `browser_scope` and
+/// changes this list in the same commit.
+#[test]
+fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
+    let scoped: Vec<&str> = FAMILIES
+        .iter()
+        .copied()
+        .chain(surfaces())
+        .filter(|family| family.browser_scope().is_some())
+        .map(|family| family.name())
+        .collect();
+    assert_eq!(scoped, ["health", "ws_native"]);
+}
+
 #[test]
 fn families_list_holds_no_surface() {
     let names: Vec<&str> = FAMILIES.iter().map(|family| family.name()).collect();

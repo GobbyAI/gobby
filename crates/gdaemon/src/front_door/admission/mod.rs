@@ -25,7 +25,7 @@ pub mod matrix;
 mod session_ref;
 
 use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};
-use gobby_core::admission::{Admission, Caller, Refusal};
+use gobby_core::admission::{Admission, BrowserScope, Caller, ObjectScope, Refusal};
 
 use super::FrontDoorState;
 use super::auth::ResolvedKey;
@@ -107,6 +107,32 @@ pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Opti
         None => extensions.remove::<VerifiedCredential>(),
     };
     refusal
+}
+
+/// The refusal a caller confined to one project by a class B cookie meets on a route the
+/// claiming family's `scope` does not serve it: no scope, a route the scope does not
+/// name, or one it names as `Refuse`. A `ProjectSelector` route was already held to the
+/// caller's selectors by the class B step, and an `Object` route serves only what the
+/// family's object guard admits. Every other admission meets no refusal here.
+pub fn scope_refusal(
+    scope: Option<&dyn BrowserScope>,
+    method: &Method,
+    path: &str,
+    extensions: &Extensions,
+) -> Option<Refusal> {
+    if !matches!(
+        extensions.get::<Admission>(),
+        Some(Admission::Admitted(Caller::BrowserConfined(_)))
+    ) {
+        return None;
+    }
+    match scope.and_then(|scope| scope.object_scope(method, path)) {
+        Some(ObjectScope::ProjectSelector | ObjectScope::Object { .. }) => None,
+        None | Some(ObjectScope::Refuse) => Some(Refusal::new(
+            StatusCode::FORBIDDEN,
+            Some("browser_route_forbidden"),
+        )),
+    }
 }
 
 /// The parts of a request admission reads.

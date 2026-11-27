@@ -26,6 +26,7 @@ use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
@@ -103,6 +104,20 @@ impl RouteFamily<FrontDoorState> for TableFamily {
 
     fn default_backend(&self) -> RouteBackend {
         self.backend
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&EveryRoute)
+    }
+}
+
+/// Serves every route to a confined caller under the selector checks, so these cases
+/// observe the class B decision rather than a route scope.
+struct EveryRoute;
+
+impl BrowserScope for EveryRoute {
+    fn object_scope(&self, _method: &Method, _path: &str) -> Option<ObjectScope> {
+        Some(ObjectScope::ProjectSelector)
     }
 }
 
@@ -229,6 +244,10 @@ impl RouteFamily<FrontDoorState> for ClaimFamily {
 
     fn route_claims(&self) -> &'static [RouteClaim] {
         PHASE_CLAIMS
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&EveryRoute)
     }
 
     fn serve_claim<'a>(

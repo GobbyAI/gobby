@@ -630,12 +630,12 @@ async fn an_object_list_serves_a_confined_caller_only_its_own_projects_rows() {
 }
 
 /// The routes Python serves to a confined caller today that a registered family answers
-/// natively, as (family, method, path). Python's `/api/health` route answers GET and the
-/// HEAD Starlette adds to it, and its `/ws` endpoint takes a class B upgrade. Every other
-/// registered route a confined caller reaches is one Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 3] = [
+/// natively, as (family, method, path). Python's `/api/health` route answers GET only (a
+/// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
+/// takes a class B upgrade. Every other registered route a confined caller reaches is one
+/// Python does not serve it.
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 2] = [
     ("health", "GET", "/api/health"),
-    ("health", "HEAD", "/api/health"),
     ("ws_native", "GET", "/ws"),
 ];
 

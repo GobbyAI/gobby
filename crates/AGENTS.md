@@ -166,6 +166,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   unauthenticated. The
   front door adds Python's CORS headers to the responses it makes itself and leaves
   the backend's responses untouched, so no family writes its own CORS handling.
+- Confined browser callers. A caller a class B cookie confines to one project is
+  refused with 403 `browser_route_forbidden` on every route of a family whose
+  `browser_scope` is `None` (the default), and on every route its scope does not name
+  or names as `Refuse`. `ProjectSelector` serves the route under the selector checks;
+  `Object { kind }` serves only `Scoped<T>` values from `admission::scoped_get` and
+  `scoped_list`, where another project's object reads as a 404. Every route Python
+  serves a confined caller today declares a scope when its family goes native; taking
+  one away is a product decision to raise before porting, never a silent refusal.
 - Compare. The caller always receives the proxied response, and every outcome goes
   to the compare log that `gdaemon compare-report` summarizes. GET and HEAD run both
   legs and compare them. Any other method proxies once and calls `check_proxied`

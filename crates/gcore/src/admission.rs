@@ -38,7 +38,8 @@ pub enum Admission {
     Rejected(Refusal),
 }
 
-/// A refusal, rendered as `{"error": message, "code": code}`.
+/// A refusal, rendered as `{"error": message, "code": code}`. A 404 with no code is
+/// FastAPI's not-found answer instead, rendered as `{"detail": message}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The response status.
@@ -254,33 +255,69 @@ pub enum ListScope {
 }
 
 /// The object `lookup` resolves, with the project it belongs to, admitted for the caller
-/// of `parts`. A caller that was not admitted is refused before `lookup` runs.
-pub async fn scoped_get<T, F, Fut, E>(_parts: &Parts, _lookup: F) -> Result<Scoped<T>, Refusal>
+/// of `parts`. A caller that was not admitted is refused before `lookup` runs. A confined
+/// caller is served the object only when it belongs to the caller's project: an object of
+/// another project, an unresolved object and a failed lookup all read as missing, so the
+/// answer never reveals that an object exists. Every other caller is served what the
+/// lookup resolved, a missing object reading as missing and a failed lookup as a 500.
+pub async fn scoped_get<T, F, Fut, E>(parts: &Parts, lookup: F) -> Result<Scoped<T>, Refusal>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Option<(T, String)>, E>>,
 {
-    Err(Refusal::new(
-        StatusCode::NOT_IMPLEMENTED,
-        Some("scoped_guard_pending"),
-    ))
+    let confined = guarded(parts)?;
+    match (lookup().await, confined) {
+        (Ok(Some((object, project))), Some(claim)) if project == claim => Ok(Scoped(object)),
+        (Ok(Some((object, _))), None) => Ok(Scoped(object)),
+        (Err(_), None) => Err(lookup_failed()),
+        _ => Err(Refusal::not_found()),
+    }
 }
 
 /// The rows `lookup` returns for a [`ListScope`], each with the project it belongs to,
 /// filtered for the caller of `parts`. A caller that was not admitted is refused before
-/// `lookup` runs.
-pub async fn scoped_list<T, F, Fut, E>(
-    _parts: &Parts,
-    _lookup: F,
-) -> Result<Vec<Scoped<T>>, Refusal>
+/// `lookup` runs. A confined caller's lookup is asked for the caller's project and every
+/// row of another project is dropped; every other caller's lookup is asked for every
+/// project and its rows are served as returned. A failed lookup reads as a 500.
+pub async fn scoped_list<T, F, Fut, E>(parts: &Parts, lookup: F) -> Result<Vec<Scoped<T>>, Refusal>
 where
     F: FnOnce(ListScope) -> Fut,
     Fut: Future<Output = Result<Vec<(T, String)>, E>>,
 {
-    Err(Refusal::new(
-        StatusCode::NOT_IMPLEMENTED,
-        Some("scoped_guard_pending"),
-    ))
+    let confined = guarded(parts)?;
+    let scope = confined.map_or(ListScope::All, |claim| ListScope::Project(claim.to_owned()));
+    let rows = lookup(scope).await.map_err(|_| lookup_failed())?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, project)| confined.is_none_or(|claim| project == claim))
+        .map(|(object, _)| Scoped(object))
+        .collect())
+}
+
+/// The project a confined caller of `parts` is held to, `None` for any other admitted
+/// caller, or the refusal for a caller that was not admitted: the admission's own
+/// refusal, and the login guidance for an unauthenticated caller, since an object route
+/// never serves one.
+fn guarded(parts: &Parts) -> Result<Option<&str>, Refusal> {
+    match of(parts) {
+        Admission::Rejected(refusal) => Err(refusal.clone()),
+        Admission::Unauthenticated => {
+            Err(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
+        }
+        Admission::Admitted(Caller::BrowserConfined(confinement)) => {
+            Ok(Some(confinement.project_id.as_str()))
+        }
+        Admission::Admitted(_) => Ok(None),
+    }
+}
+
+/// The answer to a failed lookup for a caller the guard does not confine.
+fn lookup_failed() -> Refusal {
+    Refusal {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: None,
+        message: Cow::Borrowed("Internal Server Error"),
+    }
 }
 
 /// What an absent admission reads as: a wiring bug, refused rather than served.
@@ -317,6 +354,12 @@ struct RefusalBody<'a> {
     code: Option<&'a str>,
 }
 
+/// FastAPI's `HTTPException` body.
+#[derive(Serialize)]
+struct DetailBody<'a> {
+    detail: &'a str,
+}
+
 impl Refusal {
     /// A refusal whose message is Python's default for `code`: the login guidance for no
     /// code and for the login codes, and "Request rejected" otherwise.
@@ -332,15 +375,32 @@ impl Refusal {
         }
     }
 
-    /// The JSON response for this refusal: compact `{"error":..,"code":..}` served as
-    /// `application/json`, the bytes Python's `JSONResponse` renders.
+    /// FastAPI's 404 for an object that is missing, or that the caller may not learn
+    /// exists: `{"detail":"Not Found"}`.
+    pub fn not_found() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: None,
+            message: Cow::Borrowed("Not Found"),
+        }
+    }
+
+    /// The JSON response for this refusal: compact `{"error":..,"code":..}`, or
+    /// `{"detail":..}` for a 404 with no code, served as `application/json`, the bytes
+    /// Python's `JSONResponse` renders.
     pub fn into_response(self) -> Response<Body> {
-        let body = RefusalBody {
-            error: &self.message,
-            code: self.code,
-        };
-        // Two string fields always serialize, so the fallback is never taken.
-        let bytes = serde_json::to_vec(&body).unwrap_or_default();
+        // String fields always serialize, so the fallback is never taken.
+        let bytes = if self.status == StatusCode::NOT_FOUND && self.code.is_none() {
+            serde_json::to_vec(&DetailBody {
+                detail: &self.message,
+            })
+        } else {
+            serde_json::to_vec(&RefusalBody {
+                error: &self.message,
+                code: self.code,
+            })
+        }
+        .unwrap_or_default();
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = self.status;
         response

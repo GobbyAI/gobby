@@ -71,6 +71,7 @@ fn crates_agents_documents_the_family_contract() {
         "recovery_complete",
         "start_rank",
         "preflight_owned",
+        "browser_scope",
         "Extensions",
         "one backend per family",
         "cut group",

@@ -30,7 +30,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response};
 use axum::routing::get;
 use bytes::Bytes;
-use gobby_core::admission::{self, Admission, AgentClaims, Caller};
+use gobby_core::admission::{self, Admission, AgentClaims, BrowserScope, Caller, ObjectScope};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
@@ -178,6 +178,16 @@ impl Recorder {
     }
 }
 
+/// Serves every route to a confined caller under the selector checks, so these cases
+/// observe the order of credentials rather than a route scope.
+struct EveryRoute;
+
+impl BrowserScope for EveryRoute {
+    fn object_scope(&self, _method: &Method, _path: &str) -> Option<ObjectScope> {
+        Some(ObjectScope::ProjectSelector)
+    }
+}
+
 impl RouteFamily<FrontDoorState> for Recorder {
     fn name(&self) -> &'static str {
         self.name
@@ -204,6 +214,10 @@ impl RouteFamily<FrontDoorState> for Recorder {
 
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Native
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&EveryRoute)
     }
 
     fn claims(&self, _parts: &Parts) -> bool {
@@ -286,6 +300,10 @@ impl RouteFamily<FrontDoorState> for ClaimRecorder {
 
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Native
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&EveryRoute)
     }
 
     fn route_claims(&self) -> &'static [RouteClaim] {
