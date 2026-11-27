@@ -220,7 +220,7 @@ def send_seed_http(
     operator: Mapping[str, str],
     context: Any = None,
     registry: Any = None,
-    edge: object = None,
+    edge: MintedValueEdge | ProviderEdgeLog | None = None,
 ) -> dict[str, str]:
     """Send one seed step, refuse a failed answer and return the header values it captures.
 
@@ -239,7 +239,8 @@ def send_seed_http(
 
     A step's ``capture_edge`` does the same for values the daemon sends ``edge`` while the step
     runs (``pilot_minted``). Its pointers are declared to the edge before the step is sent, and a
-    step that declares it is refused, unsent, when the run's edge keeps no such values.
+    step that declares it is refused, unsent, when the run's edge keeps no such values. The run's
+    edge may be any provider edge log; only one that is also a ``MintedValueEdge`` keeps them.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
@@ -340,15 +341,22 @@ def fill_captured(value: Any, captured: Mapping[str, str]) -> Any:
     return value
 
 
-def with_captured_values(case: Mapping[str, Any], captured: Mapping[str, str]) -> dict[str, Any]:
-    """A copy of ``case`` whose request headers and body carry the captured values."""
+def with_captured_headers(case: Mapping[str, Any], captured: Mapping[str, str]) -> dict[str, Any]:
+    """A copy of ``case`` whose request headers carry the captured values for their placeholders."""
     request = case.get("request")
     if not captured or not isinstance(request, Mapping):
         return dict(case)
-    filled = {**request, "headers": fill_captured(dict(request.get("headers") or {}), captured)}
-    if "body" in request:
-        filled["body"] = fill_captured(request["body"], captured)
-    return {**case, "request": filled}
+    headers = fill_captured(dict(request.get("headers") or {}), captured)
+    return {**case, "request": {**request, "headers": headers}}
+
+
+def with_captured_values(case: Mapping[str, Any], captured: Mapping[str, str]) -> dict[str, Any]:
+    """``with_captured_headers``, with the request body's placeholders filled as well."""
+    filled = with_captured_headers(case, captured)
+    request = filled.get("request")
+    if not captured or not isinstance(request, Mapping) or "body" not in request:
+        return filled
+    return {**filled, "request": {**request, "body": fill_captured(request["body"], captured)}}
 
 
 def _expects_tool_failure(step: Mapping[str, Any]) -> bool:

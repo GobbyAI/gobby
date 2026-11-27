@@ -101,11 +101,16 @@ def _client(edge: _MintingEdge, seen: list[httpx.Request]) -> httpx.Client:
     return httpx.Client(base_url="http://testserver", transport=httpx.MockTransport(answer))
 
 
-def _seed_refusal(step: Mapping[str, Any], edge: _MintingEdge | None) -> str | None:
-    """The recorder's refusal of one seed step, or None when the step is sent and captured."""
+def _seed_refusal(
+    step: Mapping[str, Any], edge: _MintingEdge | None, seen: list[httpx.Request] | None = None
+) -> str | None:
+    """The recorder's refusal of one seed step, or None when the step is sent and captured.
+
+    Every request the step sends is appended to ``seen``.
+    """
     try:
         recorder_v3.send_seed_http(
-            _client(_MintingEdge(""), []),
+            _client(_MintingEdge(""), seen if seen is not None else []),
             step,
             operator={},
             registry=SecretRegistry(),
@@ -144,9 +149,13 @@ def test_seed_step_refuses_an_edge_that_never_receives_the_declared_value(
 
 @pytest.mark.unit
 def test_seed_step_that_captures_from_the_edge_is_refused_without_an_edge() -> None:
-    refusal = _seed_refusal(MINT_STEP, None)
+    seen: list[httpx.Request] = []
+    refusal = _seed_refusal(MINT_STEP, None, seen)
     assert refusal is not None and "capture_edge" in refusal, (
         f"a seed that captures from the edge was sent with no edge: {refusal}"
+    )
+    assert [request.url.path for request in seen] == [], (
+        "a seed that captures from the edge sent its request before it was refused"
     )
 
 
@@ -306,5 +315,89 @@ def test_the_fake_edge_keeps_a_declared_value_out_of_its_log(tmp_path: Path) -> 
             "the edge kept a value for a host with no declaration"
         )
         assert value not in json.dumps(hits), "the declared value entered the edge's log"
+    finally:
+        edge.stop()
+
+
+def _proxied(edge: FakeEdge) -> httpx.Client:
+    """A client that can reach only ``edge``: it is the explicit proxy, trusted by its own CA."""
+    proxy_host, proxy_port = edge.address
+    trust = ssl.create_default_context(cafile=str(edge.ca_path()))
+    return httpx.Client(
+        proxy=f"http://{proxy_host}:{proxy_port}", verify=trust, trust_env=False, timeout=10.0
+    )
+
+
+def _token_body(value: str) -> dict[str, Any]:
+    return {"text": "pick one", "reply": {"choices": [{"token": value}]}}
+
+
+@pytest.mark.integration
+def test_the_fake_edge_keeps_the_first_value_a_body_holds_at_a_pointer(tmp_path: Path) -> None:
+    first, later = uuid4().hex, uuid4().hex
+    edge = FakeEdge(tmp_path)
+    edge.start()
+    try:
+        edge.declare_fields(HOST, [POINTER])
+        with _proxied(edge) as client:
+            client.post(f"https://{HOST}/send", json=_token_body(first))
+            client.post(f"https://{HOST}/send", json=_token_body(later))
+        assert [hit["host"] for hit in edge.hits()] == [HOST, HOST], (
+            f"the requests did not end at the loopback edge: {edge.hits()}"
+        )
+        assert edge.field_values(HOST) == {POINTER: first}, (
+            f"a later body changed the kept value: {edge.field_values(HOST)!r}"
+        )
+    finally:
+        edge.stop()
+
+
+@pytest.mark.integration
+def test_a_redeclaration_drops_the_values_the_fake_edge_kept(tmp_path: Path) -> None:
+    first, later = uuid4().hex, uuid4().hex
+    edge = FakeEdge(tmp_path)
+    edge.start()
+    try:
+        edge.declare_fields(HOST, [POINTER])
+        with _proxied(edge) as client:
+            client.post(f"https://{HOST}/send", json=_token_body(first))
+            assert edge.field_values(HOST) == {POINTER: first}, (
+                f"the edge kept {edge.field_values(HOST)!r} before the redeclaration"
+            )
+            edge.declare_fields(HOST, [POINTER])
+            dropped = edge.field_values(HOST)
+            client.post(f"https://{HOST}/send", json=_token_body(later))
+        assert dropped == {}, f"a redeclaration kept the earlier value: {dropped!r}"
+        assert edge.field_values(HOST) == {POINTER: later}, (
+            f"after a redeclaration the edge kept {edge.field_values(HOST)!r}"
+        )
+    finally:
+        edge.stop()
+
+
+@pytest.mark.integration
+def test_the_fake_edge_keeps_nothing_from_a_body_that_is_not_json(tmp_path: Path) -> None:
+    value = uuid4().hex
+    edge = FakeEdge(tmp_path)
+    edge.start()
+    try:
+        edge.declare_fields(HOST, [POINTER])
+        with _proxied(edge) as client:
+            client.post(
+                f"https://{HOST}/send",
+                content=json.dumps(_token_body(value)),
+                headers={"content-type": "text/plain"},
+            )
+            client.post(
+                f"https://{HOST}/send",
+                content=f'{{"reply": {{"choices": [{{"token": "{value}"',
+                headers={"content-type": "application/json"},
+            )
+        assert [hit["host"] for hit in edge.hits()] == [HOST, HOST], (
+            f"the requests did not end at the loopback edge: {edge.hits()}"
+        )
+        assert edge.field_values(HOST) == {}, (
+            f"the edge kept {edge.field_values(HOST)!r} from a body that is not JSON"
+        )
     finally:
         edge.stop()
