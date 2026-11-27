@@ -15,6 +15,8 @@ pub mod worker_exchange;
 
 pub mod worker_handshake;
 
+pub mod worker_ops;
+
 #[cfg(test)]
 pub(crate) mod test_channel;
 
