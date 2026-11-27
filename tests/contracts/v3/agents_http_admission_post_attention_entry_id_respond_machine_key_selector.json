@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_respond_machine_key_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/respond",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:2abc83a2-869b-57eb-9561-4e15985cf480/respond",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "2abc83a2-869b-57eb-9561-4e15985cf480"
+    },
+    "body": {
+      "attention_id": "adfbd491-0647-5c27-aa3b-11d8a929ddab",
+      "fingerprint": "f01ecd8f6f66ad3027b13f49843b72eff76a1eadcbb55863ff4a49d45d4461cc",
+      "answer": {
+        "option": 3
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_attention_entry_id_respond_machine_key_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "reason",
+        "kind",
+        "fingerprint"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

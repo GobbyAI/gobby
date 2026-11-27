@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_running_break_glass_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "group": "machine_wide",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP GET /api/agents/running",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/running",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "d9c52814-ef1b-54ee-8cdb-7d086e652dd5"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "mask": []
+}

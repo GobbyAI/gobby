@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_seen_managed_cookie",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/seen",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:487f311b-31db-5b5a-9e7c-0176eb2c9dae/seen",
+    "query": {},
+    "headers": {},
+    "body": {
+      "attention_id": "02a64fcd-8d49-513a-85e5-c7b052541060"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "agents_http_admission_post_attention_entry_id_seen_managed_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "seen_at"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

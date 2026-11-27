@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_cleanup_machine_key_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "group": "machine_wide",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP POST /api/agents/cleanup",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/cleanup",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "0b417c26-943a-5dec-a0cb-6f3778d53708"
+    },
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

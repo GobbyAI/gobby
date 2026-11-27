@@ -1,0 +1,102 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_seen_local_operator",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/seen",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:0523d579-58dc-5aa4-a25a-c0469f7af134/seen",
+    "query": {},
+    "headers": {},
+    "body": {
+      "attention_id": "1704305e-fd1e-59c1-a0f3-463174b503f7"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_attention_entry_id_seen_local_operator.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "seen",
+      "entry_id": "session:0523d579-58dc-5aa4-a25a-c0469f7af134"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "seen_at"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "entry_id": "session:0523d579-58dc-5aa4-a25a-c0469f7af134"
+            },
+            "column": "seen_at",
+            "before": null,
+            "after": "@mask@"
+          }
+        ]
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after"
+  ]
+}

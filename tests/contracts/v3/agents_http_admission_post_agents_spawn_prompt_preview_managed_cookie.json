@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_spawn_prompt_preview_managed_cookie",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP POST /api/agents/spawn/prompt-preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn/prompt-preview",
+    "query": {
+      "task_id": "9c64ba9e-b534-5ccf-8f51-5d3550caf739"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "agents_http_admission_post_agents_spawn_prompt_preview_managed_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

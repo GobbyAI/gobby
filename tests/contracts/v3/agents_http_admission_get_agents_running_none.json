@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_running_none",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "none",
+  "group": "machine_wide",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP GET /api/agents/running",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/running",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

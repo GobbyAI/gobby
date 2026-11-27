@@ -1,0 +1,102 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_respond_local_operator",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/respond",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:5708029d-0880-53d6-9872-4cef166467dd/respond",
+    "query": {},
+    "headers": {},
+    "body": {
+      "attention_id": "c0ebf51f-4817-525c-a03d-1f4cf6a65d68",
+      "fingerprint": "0243bc8931b814d0eaef320a46d93e01d2ce668849b0f68ff785a4e8a0e7f30c",
+      "answer": {
+        "option": 3
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_attention_entry_id_respond_local_operator.sql"
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "code": "invalid_option",
+        "options": [
+          1,
+          2
+        ]
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "reason",
+        "kind",
+        "fingerprint"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

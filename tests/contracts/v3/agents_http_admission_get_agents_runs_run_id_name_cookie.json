@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_runs_run_id_name_cookie",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP GET /api/agents/runs/{run_id}/name",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs/34f9932b-effe-58ae-9b97-3ce84efc6ee5/name",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_get_agents_runs_run_id_name_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "run": {
+        "run_id": "34f9932b-effe-58ae-9b97-3ce84efc6ee5",
+        "agent_name": "synthetic-runner",
+        "workflow_name": null
+      }
+    }
+  },
+  "mask": []
+}

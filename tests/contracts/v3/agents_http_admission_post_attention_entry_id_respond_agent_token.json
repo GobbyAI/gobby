@@ -1,0 +1,105 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_respond_agent_token",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/respond",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:737e0f10-8f09-576d-99d9-8d0b5c60dd57/respond",
+    "query": {},
+    "headers": {},
+    "body": {
+      "attention_id": "e0c9653a-7fb5-5766-b2da-26a74b5f311d",
+      "fingerprint": "51f9d19f6947e37b577f0660feb45835a3fada44e8c3574cb503baf3e7c04f16",
+      "answer": {
+        "option": 3
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-runner",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "agents_http_admission_post_attention_entry_id_respond_agent_token.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "reason",
+        "kind",
+        "fingerprint"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

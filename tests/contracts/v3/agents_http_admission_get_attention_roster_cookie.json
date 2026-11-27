@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_attention_roster_cookie",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "group": "machine_wide",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP GET /api/attention/roster",
+  "request": {
+    "method": "GET",
+    "path": "/api/attention/roster",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "epoch": "@uuid:1@",
+      "seq": 0,
+      "entries": []
+    }
+  },
+  "normalizers": {
+    "/response/body/epoch": "uuid_ordinal"
+  },
+  "mask": []
+}

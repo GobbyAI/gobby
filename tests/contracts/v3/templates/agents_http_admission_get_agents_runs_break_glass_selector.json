@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_runs_break_glass_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "ledger_key": "HTTP GET /api/agents/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs",
+    "query": {
+      "project_id": "1d9a88ed-69a4-5b11-94c5-4790c67d6cce"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "e455ca8b-9813-57df-8059-4d7a7abb7002"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_get_agents_runs_break_glass_selector.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_attention_roster_agent_token",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP GET /api/attention/roster",
+  "request": {
+    "method": "GET",
+    "path": "/api/attention/roster",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-runner",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "agents_http_admission_get_attention_roster_agent_token.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "mask": []
+}

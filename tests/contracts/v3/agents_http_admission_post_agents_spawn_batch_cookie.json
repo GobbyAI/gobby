@@ -1,0 +1,119 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_spawn_batch_cookie",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP POST /api/agents/spawn/batch",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn/batch",
+    "query": {},
+    "headers": {},
+    "body": {
+      "spawns": [
+        {
+          "task_id": "01f0d2bd-33b4-5528-949c-990cb0fa2431",
+          "web_chat": true,
+          "claim": false,
+          "prompt": "Synthetic prompt."
+        }
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_agents_spawn_batch_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "results": [
+        {
+          "success": true,
+          "claim": false,
+          "conversation_id": "@uuid:1@",
+          "prompt": "Synthetic prompt."
+        }
+      ],
+      "succeeded": 1,
+      "failed": 0
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "source",
+        "status",
+        "project_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "source": "claude",
+            "status": "active",
+            "project_id": "889e3492-6bbc-5c55-9f69-a89165756e66"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/results/0/conversation_id": "uuid_ordinal"
+  },
+  "mask": []
+}

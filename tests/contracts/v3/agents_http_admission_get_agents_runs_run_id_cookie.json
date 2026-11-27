@@ -1,0 +1,91 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_runs_run_id_cookie",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:0a01aaa0978ebee8f273207ef3fad536fbde66c2"
+  ],
+  "ledger_key": "HTTP GET /api/agents/runs/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs/ab82e639-ce98-5d9a-b3fe-4b083aecabe6",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_get_agents_runs_run_id_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "run": {
+        "child_status": null,
+        "wait_kind": null,
+        "blocked_on_parent": null,
+        "last_progress_at": "2100-01-01T00:00:00+00:00",
+        "progress_age_seconds": 0.0,
+        "stall_suspected": false,
+        "run_id": "ab82e639-ce98-5d9a-b3fe-4b083aecabe6",
+        "id": "ab82e639-ce98-5d9a-b3fe-4b083aecabe6",
+        "session_id": null,
+        "parent_session_id": "e73fa07b-79ff-5765-84e6-4c431049b015",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "child_session_id": null,
+        "claimed_session_id": null,
+        "workflow_name": null,
+        "agent_name": "synthetic-runner",
+        "provider": "claude",
+        "model": null,
+        "is_local": false,
+        "requested_reasoning_effort": null,
+        "effective_reasoning_effort": null,
+        "reasoning_required": false,
+        "reasoning_status": "not_requested",
+        "reasoning_message": null,
+        "status": "completed",
+        "prompt": "Synthetic prompt.",
+        "result": "Synthetic result.",
+        "error": null,
+        "tool_calls_count": 0,
+        "turns_used": 0,
+        "started_at": "2100-01-01T00:00:00+00:00",
+        "completed_at": "2100-01-01T00:05:00+00:00",
+        "created_at": "2100-01-01T00:00:00+00:00",
+        "updated_at": "2100-01-01T00:00:00+00:00",
+        "task_id": null,
+        "pid": null,
+        "terminal_id": null,
+        "worktree_id": null,
+        "clone_id": null,
+        "timeout_seconds": null,
+        "continuation_prompt": null,
+        "terminal_reason": null,
+        "resume_metadata_json": {
+          "initial_variables": {
+            "synthetic_flag": true
+          }
+        },
+        "capture_id": null,
+        "capture_revision": 0,
+        "pending_terminal_action": null,
+        "pending_terminal_reason": null,
+        "termination_requested_at": null,
+        "sandbox": null
+      }
+    }
+  },
+  "mask": []
+}
