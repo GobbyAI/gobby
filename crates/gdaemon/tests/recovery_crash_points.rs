@@ -1134,7 +1134,9 @@ fn every_lookup_failure_case_keeps_the_row_pending() {
 /// and expects the replacement to reach readiness, with nothing sent, acknowledged or persisted
 /// as a live wake by the failed attempt and a send, its acknowledgement and its live-wake variable
 /// from the replacement for at least one seeded session. A seeded completion subscriber is still
-/// present when the failed attempt's readiness op runs, and the replacement removes it.
+/// present when the failed attempt's readiness op runs, and the replacement removes it. A case
+/// that declares it characterizes the no-live-transport path is checked against what it holds
+/// instead, and only such a case is left out of the delivery check.
 #[test]
 fn every_once_case_expects_a_replacement_and_a_delivery() {
     let cases = cases();
@@ -1152,6 +1154,7 @@ fn every_once_case_expects_a_replacement_and_a_delivery() {
     let once: Vec<&Value> = cases
         .iter()
         .filter(|case| matches!(point_kind(case), "raise" | "fail_run_lookup") && is_once(case))
+        .filter(|case| !characterizes_no_live_transport(case))
         .collect();
     for kind in ["raise", "fail_run_lookup"] {
         assert!(
