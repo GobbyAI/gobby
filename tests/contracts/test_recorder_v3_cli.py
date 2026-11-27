@@ -745,10 +745,10 @@ def test_a_test_hub_cli_case_applies_schema_to_the_run_database_with_the_checkou
     assert [url for _invoked, url, _argv in logged if url and _database(url) != run_database] == []
 
 
-def _database(dsn: str) -> tuple[str | None, str | None, str | None]:
+def _database(dsn: str) -> tuple[str, str, str]:
     """The host, port and database name a connection string (URL or keywords) names."""
     parts = conninfo_to_dict(dsn)
-    return parts.get("host"), parts.get("port"), parts.get("dbname")
+    return str(parts.get("host")), str(parts.get("port")), str(parts.get("dbname"))
 
 
 def _argv_case(argv: list[str]) -> dict[str, object]:
