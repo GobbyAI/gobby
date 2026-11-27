@@ -123,13 +123,28 @@ def launcher_backend_command(config_path: Path) -> list[str]:
 
 
 def _path_bin(run_root: Path) -> Path:
-    """The run's own PATH directory: links to git, printf and this interpreter as python3."""
+    """The run's own PATH directory: links to git, printf and this interpreter as python3.
+
+    An existing directory is reused only when every entry in it is one of these links; anything
+    else was left by another start, and the directory is refused rather than silently shared.
+    """
     directory = run_root / PATH_BIN_NAME
     directory.mkdir(parents=True, exist_ok=True)
     targets = {
         name: shutil.which(name, path=os.pathsep.join(SYSTEM_PATH_DIRS)) for name in PATH_TOOLS
     }
     targets["python3"] = sys.executable
+    foreign = sorted(
+        entry.name
+        for entry in directory.iterdir()
+        if not (
+            targets.get(entry.name)
+            and entry.is_symlink()
+            and os.readlink(entry) == targets[entry.name]
+        )
+    )
+    if foreign:
+        raise PathBinReusedError(f"{directory} already holds {', '.join(foreign)}")
     for name, target in targets.items():
         link = directory / name
         if target and not link.is_symlink():

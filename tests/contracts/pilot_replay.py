@@ -672,6 +672,8 @@ class ReplayGroups:
         self.scratch = scratch
         self._daemons: dict[str, GroupDaemon] = {}
         self._edge: FakeEdge | None = None
+        # Advanced before every start, so a start that raises never hands its root to the next.
+        self._start_attempts = 0
 
     def _started_edge(self) -> FakeEdge:
         if self._edge is None:
@@ -689,7 +691,8 @@ class ReplayGroups:
         group = group_key(case, manifest)
         daemon = self._daemons.get(group)
         if daemon is None:
-            run_root = self.scratch / f"group-{len(self._daemons)}"
+            run_root = self.scratch / f"group-{self._start_attempts}"
+            self._start_attempts += 1
             daemon = GroupDaemon(group, family, manifest, run_root, edge=self._started_edge())
             self._daemons[group] = daemon
         return daemon
