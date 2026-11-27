@@ -2,6 +2,7 @@
 //! every Native dispatch passes through (docs/contracts/internal-mcp.md).
 
 pub mod dispatch;
+pub mod guards;
 pub mod routing;
 pub mod session;
 pub mod surface;
