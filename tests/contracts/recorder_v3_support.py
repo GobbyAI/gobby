@@ -231,12 +231,16 @@ def send_seed_http(
     must be in the answer; its value is registered in ``registry`` as a run-generated value and
     returned under its placeholder, so the caller substitutes it where the case names the
     placeholder and no case ever holds the value.
+
+    A step whose ``multipart`` key lists parts sends them as ``multipart/form-data`` instead of a
+    JSON body, built by ``http_corpus.request_body_arguments`` and checked by the send policy.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
     path = step["path"]
     expects_failure = _expects_tool_failure(step)
     capture: Mapping[str, str] = step.get("capture_header") or {}
+    http_corpus.check_multipart(step, f"seed {path}")
     with declared_step(client, step["method"], path, step["credential"]):
         headers = case_headers(
             str(step["credential"]),
@@ -246,7 +250,11 @@ def send_seed_http(
         if context is not None:
             headers.update(step.get("headers") or {})
         response = client.request(
-            step["method"], path, headers=headers, params=step.get("query"), json=step.get("body")
+            step["method"],
+            path,
+            headers=headers,
+            params=step.get("query"),
+            **http_corpus.request_body_arguments(step),
         )
     if expects_failure and response.status_code != 200:
         raise RecorderError(
