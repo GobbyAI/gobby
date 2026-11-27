@@ -40,6 +40,7 @@ from websockets.sync.client import connect
 
 from scripts.parity_waivers import Waiver
 from tests.contracts import (
+    b64json_placeholder,
     corpus_v3,
     http_corpus,
     pilot_large_body,
@@ -669,11 +670,11 @@ def _send(
     """Send one case of the given kind and return its raw response, redacted by kind.
 
     With a recipe ``context`` the case's declared credential sends its recipe's headers. Each
-    large-body placeholder is expanded here, just before the request leaves.
+    base64url-JSON and large-body placeholder is expanded here, just before the request leaves.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
-    case = pilot_large_body.expand(case)
+    case = pilot_large_body.expand(b64json_placeholder.expand(case))
 
     def credential() -> dict[str, str]:
         return case_headers(

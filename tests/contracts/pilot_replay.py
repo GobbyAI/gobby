@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from tests.contracts import pilot_large_body
+from tests.contracts import b64json_placeholder, pilot_large_body
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets
 
@@ -273,6 +273,8 @@ def collect_redact_normalize(
     window = Window(start=started, end=datetime.now(UTC))
     # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
     raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
+    # It also encoded the case's base64url-JSON placeholders; each declared answer is made clear.
+    raw = b64json_placeholder.contract_answer(case, raw)
     capture_response_secrets(
         daemon.registry, raw, route=_route(case), fields=response_secret_fields or ()
     )
