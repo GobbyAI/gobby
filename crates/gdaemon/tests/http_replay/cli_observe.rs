@@ -14,32 +14,42 @@
 //! refuses it, and so is every database URL or DSN argument. A refused case starts no child and
 //! is a shape error that names the case and the reason.
 //!
-//! The child runs in R4's sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
+//! The child runs in the CLI sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
 //! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
-//! expiry kills the child's process group and comes back as a timed-out run.
+//! expiry kills the child's process group and comes back as a timed-out run. The home holds the
+//! checkout's own gdaemon at `.gobby/bin/gdaemon`, and the checkout, its venv and the interpreter
+//! prefix are aliased in the run's output as `@root:checkout@`, `@root:venv@` and
+//! `@root:interpreter@`.
 //!
 //! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
 //! either leg come from the recording, as they do for an HTTP observation.
 //!
 //! The sealed run mirrors the Python recorder's sandbox layout: a temporary root holding `home`
 //! and `cwd`, with the CLI started in the case's cwd fixture (`cwd`): that empty `cwd`, or a fresh
-//! git repository under the home. A `project` fixture is refused, because a replay target has no
-//! family project. Its stdout and stderr come back with that root, its
-//! home and cwd, the daemon's port, and the ids, timestamps and SHAs they print aliased
-//! (`text_alias`), as the recorder aliases them, so the recording and the run compare equal.
+//! git repository or synthetic pack archive directory under the home. A `project` fixture is
+//! refused, because a replay target has no family project. Its stdout and stderr come back with
+//! that root, its home and cwd, an archive fixture's archive (`@root:archive@`), the daemon's
+//! port, and the ids, timestamps and SHAs they print aliased (`text_alias`), as the recorder
+//! aliases them, so the recording and the run compare equal. The child runs under
+//! `GOBBY_TEST_PROTECT=1` with no isolated-home marker, as the Python sandbox's child does, so the
+//! CLI's daemon stop never signals a process.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Value, json};
 
+#[path = "cli_observe/archive.rs"]
+mod archive;
 #[path = "cli_observe/cwd.rs"]
 mod cwd;
 #[cfg(test)]
 #[path = "cli_observe/cwd_tests.rs"]
 mod cwd_tests;
 
-use super::cli_sandbox::{CliRun, invocation_timeout, run_with_timeout, stub_path};
+use super::cli_sandbox::{
+    CliRun, host_roots, install_gdaemon, invocation_timeout, run_with_timeout, stub_path,
+};
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
 };
@@ -148,6 +158,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         format!("bind_host: {host}\ndaemon_port: {port}\n"),
     )
     .map_err(DriverError::Io)?;
+    install_gdaemon(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The case's cwd fixture: the empty cwd, or a fresh git repository under the home.
     let cwd = cwd::case_cwd(case, &home, &cwd).map_err(shape)?;
     let roots = SendRoots {
@@ -166,15 +177,19 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    let run = run_text(
-        &json!({
-            "sandbox": root.to_string_lossy(),
-            "home": home.to_string_lossy(),
-            "cwd": cwd.to_string_lossy(),
-        }),
-        &json!({"daemon": port}),
-    )
-    .map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    let mut roots = json!({
+        "sandbox": root.to_string_lossy(),
+        "home": home.to_string_lossy(),
+        "cwd": cwd.to_string_lossy(),
+    });
+    for (name, path) in host_roots().map_err(|error| shape(format!("{}: {error}", case.name)))? {
+        roots[name] = Value::String(path);
+    }
+    if let Some(archive) = cwd::archive_path(case, &cwd).map_err(shape)? {
+        roots["archive"] = Value::String(archive.to_string_lossy().into_owned());
+    }
+    let run = run_text(&roots, &json!({"daemon": port}))
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let mut command = Command::new(&binary);
     command
         .args(&sent.argv)
@@ -183,6 +198,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         .env("HOME", &home)
         .env("GOBBY_HOME", &home)
         .env("GOBBY_DAEMON_URL", url)
+        .env("GOBBY_TEST_PROTECT", "1")
         .env("PATH", path);
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(DriverError::Io)?;
     Ok(CliRun {

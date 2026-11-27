@@ -13,18 +13,28 @@ The probes are POSIX sh scripts that use shell builtins and absolute paths only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
+import sys
+import tarfile
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import httpx
+import psutil
 import pytest
 import yaml
 
+from gobby.cli import pack
+from gobby.cli import utils as cli_utils
+from gobby.cli.installers.service import get_service_status
+from gobby.cli.postgres_backup import POSTGRES_BACKUP_ARCHIVE_PREFIX
+from gobby.utils.env import E2E_ISOLATED_HOME_ENV
 from tests.contracts import (
     cli_send_policy,
     corpus_v3,
@@ -44,6 +54,7 @@ FAMILY_DAEMON_URL = "http://127.0.0.1:61234"
 HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
 FIXTURES = json.loads(recorder_v3_cli_fixtures.FIXTURES_FILE.read_text(encoding="utf-8"))
 GIT_FIXTURE = FIXTURES["git"]
+ARCHIVE_FIXTURE = FIXTURES["archive"]
 # The system definitions code may name, read from the gate's data, never spelled here.
 GATE_FILE = Path(__file__).resolve().parents[1] / "ci" / "rust_bundled_definition_gate.json"
 SYSTEM_DEFINITIONS = frozenset(
@@ -66,6 +77,13 @@ printf 'changed\\n' >> README.md
 exit 0
 """
 QUIET_PROBE = """#!/bin/sh
+exit 0
+"""
+# Reports the archive fixture's path beside the cwd, whether it is there, and where the cwd is.
+ARCHIVE_PROBE = f"""#!/bin/sh
+printf 'archive=%s\\n' "$(pwd)/{ARCHIVE_FIXTURE["file"]}"
+if [ -f '{ARCHIVE_FIXTURE["file"]}' ]; then printf 'exists=yes\\n'; else printf 'exists=no\\n'; fi
+case "$(pwd)" in "$HOME"/*) printf 'under=home\\n' ;; *) printf 'under=elsewhere\\n' ;; esac
 exit 0
 """
 
@@ -121,10 +139,14 @@ def _daemon(tmp_path: Path, project_dir: Path | None = None) -> SimpleNamespace:
     )
 
 
-def _case(name: str, *, cwd: str | None = None, side_effects: Any = None) -> dict[str, Any]:
+def _case(
+    name: str, *, cwd: str | None = None, side_effects: Any = None, archive: str | None = None
+) -> dict[str, Any]:
     invocation: dict[str, Any] = {"argv": ["status"], "stdin": None}
     if cwd is not None:
         invocation["cwd"] = cwd
+    if archive is not None:
+        invocation[cli_send_policy.ARCHIVE_KEY] = archive
     case: dict[str, Any] = {
         "name": name,
         "kind": "cli",
@@ -288,6 +310,255 @@ def test_a_cli_files_capture_records_none_of_the_sandboxs_own_writes(
     )
     assert observation.response["exit"] == 0, observation.response
     assert observation.side_effects == [[], []]
+
+
+def _sha256(path: Path) -> str:
+    """The sha256 of the file at ``path``, or of no bytes when it is no file."""
+    return hashlib.sha256(path.read_bytes() if path.is_file() else b"").hexdigest()
+
+
+def _archive_members(path: Path) -> list[str]:
+    """The member names of the gzip tar archive at ``path``, or [] when it is no file."""
+    if not path.is_file():
+        return []
+    with tarfile.open(path, "r:gz") as archive:
+        return archive.getnames()
+
+
+def _archived_manifest(path: Path) -> Any:
+    """The parsed ``gobby/manifest.json`` of the archive at ``path``, or None when it has none."""
+    if "gobby/manifest.json" not in _archive_members(path):
+        return None
+    with tarfile.open(path, "r:gz") as archive:
+        handle = archive.extractfile("gobby/manifest.json")
+        return json.loads(handle.read()) if handle is not None else None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("variant", sorted(ARCHIVE_FIXTURE["variants"]))
+def test_an_archive_cwd_is_a_fresh_directory_under_the_cli_home_holding_the_pinned_archive(
+    tmp_path: Path, variant: str
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    case = _case("cli_probe_archive_cwd", cwd="archive", archive=variant)
+    cwd = recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    expected = sandbox.home / ARCHIVE_FIXTURE["dir"] / case["name"]
+    assert cwd == expected, f"the archive cwd {cwd} is not {expected}, under the CLI home"
+    pinned = ARCHIVE_FIXTURE["variants"][variant]["sha256"]
+    assert _sha256(cwd / ARCHIVE_FIXTURE["file"]) == pinned, (
+        f"the {variant} archive is not the pinned archive"
+    )
+    (cwd / "left-over.txt").write_text("an earlier run's write\n")
+    again = recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    assert again == cwd
+    assert sorted(path.name for path in again.iterdir()) == [ARCHIVE_FIXTURE["file"]], (
+        "a reopened archive cwd holds more than its archive"
+    )
+    assert _sha256(again / ARCHIVE_FIXTURE["file"]) == pinned
+
+
+@pytest.mark.unit
+def test_the_archive_holds_a_fixed_manifest_one_synthetic_file_and_no_datastore_member(
+    tmp_path: Path,
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    case = _case("cli_probe_archive_members", cwd="archive")
+    cwd = recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    archive = cwd / ARCHIVE_FIXTURE["file"]
+    members = _archive_members(archive)
+    assert members == ["gobby/manifest.json", *sorted(ARCHIVE_FIXTURE["files"])], (
+        "the default archive does not hold its manifest and then its fixture files"
+    )
+    manifest = _archived_manifest(archive)
+    assert manifest == ARCHIVE_FIXTURE["manifest"], "the archived manifest is not the fixed one"
+    assert (manifest["created_at"], manifest["hostname"]) == (
+        "2026-01-01T00:00:00+00:00",
+        "cli-fixture-host",
+    ), "the archived manifest does not carry the fixed creation time and host"
+    datastore = [
+        name
+        for name in members
+        if name.startswith((f"{POSTGRES_BACKUP_ARCHIVE_PREFIX}/", "gobby/docker-volumes/"))
+    ]
+    assert datastore == [], f"the archive carries the datastore members {datastore}"
+
+
+@pytest.mark.unit
+def test_the_manifestless_archive_holds_only_the_fixture_files(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    case = _case("cli_probe_archive_bare", cwd="archive", archive="without_manifest")
+    cwd = recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    assert _archive_members(cwd / ARCHIVE_FIXTURE["file"]) == sorted(ARCHIVE_FIXTURE["files"])
+
+
+@pytest.mark.unit
+def test_the_recorder_runs_an_archive_cwd_case_beside_its_archive_and_aliases_its_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _venv_entry_point(tmp_path, monkeypatch, ARCHIVE_PROBE)
+    case = _case("cli_probe_archive_run", cwd="archive")
+    with _no_http_client() as client:
+        response = recorder_v3._send(
+            "cli",
+            case,
+            client,
+            _daemon(tmp_path),
+            operator={},
+            scratch=tmp_path,
+            run=_run_database(),
+        )
+    assert response["exit"] == 0, response
+    assert _lines(response["stdout"], "archive=") == ["@root:archive@"], response
+    assert _lines(response["stdout"], "exists=") == ["yes"], response
+    assert _lines(response["stdout"], "under=") == ["home"], response
+
+
+@pytest.mark.unit
+def test_a_real_unpack_in_the_sandbox_stops_and_starts_nothing_and_restores_under_its_home(
+    tmp_path: Path,
+) -> None:
+    # unpack stops a daemon only when <GOBBY_HOME>/gobby.pid names a live process, and the
+    # Docker services only when <GOBBY_HOME>/services/docker-compose.yml exists. The archive cwd
+    # refuses a home holding the pid file, the sealed home holds no services directory, and every
+    # service and container tool resolves to an argv-capturing stub. A fresh home holds none of
+    # the archive's files, so unpack asks no overwrite question and needs no --force.
+    sandbox = _sandbox(tmp_path)
+    case = _case("cli_probe_archive_unpack", cwd="archive")
+    case["invocation"]["argv"] = ["unpack", ARCHIVE_FIXTURE["file"], "--no-docker", "--no-postgres"]
+    opened = replace(
+        sandbox, cwd=recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    )
+    assert not (opened.home / "gobby.pid").exists(), "the sealed home holds a daemon pid file"
+    assert not (opened.home / "services").exists(), "the sealed home holds a services directory"
+    sent = cli_send_policy.check_cli_send(
+        case, home=opened.home, cwd=opened.cwd, database_url=opened.database_url
+    )
+    with recorder_v3_cli.external_argv_capture(
+        opened.root, recorder_v3_cli.CLI_STUB_TOOLS
+    ) as capture:
+        run = recorder_v3_cli.run_cli(
+            sent.argv, sandbox=opened, stdin="", timeout_s=recorder_v3_cli.CLI_TIMEOUT_SECONDS
+        )
+        calls = capture.drain()
+    response = run.response
+    assert response["exit"] == 0, response
+    assert "daemon" not in response["stdout"].lower(), response
+    assert "Docker services" not in response["stdout"], response
+    assert calls == [], f"unpack reached the external tools {calls}"
+    targets = {name: opened.home / name.removeprefix("gobby/") for name in ARCHIVE_FIXTURE["files"]}
+    restored = {
+        name: target.read_text(encoding="utf-8")
+        for name, target in targets.items()
+        if target.is_file()
+    }
+    assert restored == ARCHIVE_FIXTURE["files"], "unpack did not restore the fixture files"
+    assert not (opened.home / "gobby.pid").exists(), "unpack left a daemon pid file"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "variant", ["zip", ["with_manifest"], None], ids=["unlisted", "non-string", "null"]
+)
+def test_an_archive_cwd_naming_no_listed_variant_is_refused_before_it_is_built(
+    tmp_path: Path, variant: Any
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    case = _case("cli_probe_archive_variant", cwd="archive")
+    case["invocation"][cli_send_policy.ARCHIVE_KEY] = variant
+    with pytest.raises(CliSandboxError, match="archive variant"):
+        recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    built = sandbox.home / ARCHIVE_FIXTURE["dir"] / case["name"]
+    assert not built.exists(), f"a refused archive variant {variant!r} still built {built}"
+
+
+@pytest.mark.unit
+def test_an_archive_cwd_is_refused_when_the_cli_home_holds_a_daemon_pid_file(
+    tmp_path: Path,
+) -> None:
+    # unpack stops the daemon <GOBBY_HOME>/gobby.pid names and, once done, starts a detached
+    # daemon process, so the archive cwd runs only in a home with no pid file.
+    sandbox = _sandbox(tmp_path)
+    (sandbox.home / "gobby.pid").write_text(f"{os.getpid()}\n")
+    case = _case("cli_probe_archive_pid", cwd="archive")
+    with pytest.raises(CliSandboxError, match="gobby.pid"):
+        recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+
+
+@pytest.mark.unit
+def test_the_unpack_stop_path_reads_only_the_sealed_home_and_signals_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """unpack's stop path, run in-process under the CLI child's own environment.
+
+    It reads the daemon pid file only from the sealed home, and under the sealed env's test
+    protection its daemon stop returns at its first step, before it stops the UI server, reads
+    any pid file or port, sends a signal, asks the service manager or sweeps for daemons. The
+    restart half is the hazard the archive cwd's pid-file refusal guards: once a live pid file
+    marks the daemon stopped, unpack spawns a detached daemon process, which no case timeout
+    reaps. This test passes on the product as it is; no real daemon process is started.
+    """
+    sandbox = _sandbox(tmp_path)
+    env = recorder_v3_cli.cli_env(sandbox)
+    assert env["GOBBY_TEST_PROTECT"] == "1", "the CLI child runs without test protection"
+    assert E2E_ISOLATED_HOME_ENV not in env, "the CLI child's env marks an isolated e2e home"
+    for name in ("HOME", "GOBBY_HOME", "GOBBY_TEST_PROTECT"):
+        monkeypatch.setenv(name, env[name])
+    monkeypatch.delenv(E2E_ISOLATED_HOME_ENV, raising=False)
+    outside = tmp_path / "outside-home"
+    outside.mkdir()
+    child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL)
+    try:
+        (outside / "gobby.pid").write_text(f"{child.pid}\n")
+        signals: list[tuple[int, int]] = []
+        spawned: list[tuple[Any, dict[str, Any]]] = []
+        real_kill = os.kill
+
+        def kill(pid: int, sig: int) -> None:
+            if sig != 0:
+                signals.append((pid, sig))
+                return
+            real_kill(pid, sig)
+
+        def record_signal(pid: int, sig: int) -> None:
+            signals.append((pid, sig))
+
+        def record_spawn(argv: Any, **kwargs: Any) -> None:
+            spawned.append((argv, kwargs))
+
+        def record_process_signal(process: psutil.Process, *args: Any) -> None:
+            signals.append((process.pid, -1))
+
+        monkeypatch.setattr(os, "kill", kill)
+        monkeypatch.setattr(os, "killpg", record_signal)
+        for method in ("send_signal", "terminate", "kill"):
+            monkeypatch.setattr(psutil.Process, method, record_process_signal)
+        monkeypatch.setattr(subprocess, "Popen", record_spawn)
+        reached: list[str] = []
+        for helper in ("stop_ui_server", "kill_all_gobby_daemons"):
+            monkeypatch.setattr(
+                cli_utils, helper, lambda *args, _name=helper, **kwargs: reached.append(_name)
+            )
+
+        assert cli_utils.get_gobby_home() == sandbox.home
+        assert not pack._daemon_is_running(), "unpack read a pid file outside the sealed home"
+        (sandbox.home / "gobby.pid").write_text(f"{child.pid}\n")
+        assert pack._daemon_is_running(), "unpack does not read the sealed home's pid file"
+        assert cli_utils.stop_daemon(quiet=True) is True
+        assert signals == [], f"the sealed daemon stop sent the signals {signals}"
+        assert reached == [], f"the sealed daemon stop reached {reached}"
+        assert child.poll() is None, "the process the sealed pid file names was stopped"
+        assert get_service_status()["installed"] is False, (
+            "the service manager status is read from outside the sealed home"
+        )
+        pack._start_daemon()
+        assert [argv for argv, _ in spawned] == [[sys.executable, "-m", "gobby.runner"]], (
+            f"the restart half spawned {spawned}"
+        )
+        assert spawned[0][1].get("start_new_session") is True
+    finally:
+        monkeypatch.undo()
+        child.kill()
+        child.wait()
 
 
 def _named_definitions(workflows: Path) -> set[str]:

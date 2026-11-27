@@ -5,9 +5,10 @@
 //! the same rules in the same order, so a replay runs exactly the argv recording ran, and refuses
 //! what recording refuses:
 //!
-//! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox` and `cwd`, a `cwd` that
-//!   names a fixture `tests/contracts/cli_cwd_fixtures.json` lists, and a `sandbox` mode
-//!   that is a name the policy defines and, when the policy lists the case's ledger row, one that
+//! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox`, `cwd` and `archive`, a
+//!   `cwd` that names a fixture `tests/contracts/cli_cwd_fixtures.json` lists, an `archive`
+//!   (beside the `archive` cwd only) that names an archive variant that file lists, and a
+//!   `sandbox` mode that is a name the policy defines and, when the policy lists the case's ledger row, one that
 //!   row declares;
 //! - a `ledger_key`, when given, is a string, and the argv is a list of strings;
 //! - the mode's rules hold: `external_argv` (must, may or must not declare that side effect) and
@@ -64,8 +65,12 @@ pub(super) const CWD_FIXTURES_PATH: &str = concat!(
 
 const MODE_KEY: &str = "sandbox";
 const CWD_KEY: &str = "cwd";
+/// The archive variant an `archive` cwd case runs beside, one the shared fixture file lists.
+pub(super) const ARCHIVE_KEY: &str = "archive";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
-const INVOCATION_KEYS: [&str; 5] = ["argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY];
+const INVOCATION_KEYS: [&str; 6] = ["argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY, ARCHIVE_KEY];
+/// The cwd fixture an `archive` variant goes with.
+const ARCHIVE_CWD: &str = "archive";
 const POLICY_KEYS: [&str; 6] = [
     "default_mode",
     "modes",
@@ -652,6 +657,22 @@ pub(super) fn cwd_fixture_names() -> Result<Vec<String>, String> {
         .ok_or_else(|| "the cwd fixture file lists no fixture names".to_owned())
 }
 
+/// The archive variant names the shared fixture file lists, in name order.
+pub(super) fn archive_variant_names() -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(CWD_FIXTURES_PATH)
+        .map_err(|error| format!("cannot read the cwd fixture file: {error}"))?;
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("the cwd fixture file is not JSON: {error}"))?;
+    let mut names: Vec<String> = document[ARCHIVE_CWD]["variants"]
+        .as_object()
+        .ok_or_else(|| "the cwd fixture file lists no archive variants".to_owned())?
+        .keys()
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
 /// Refuse `case` (a case document) unless `policy` admits it; else the argv its child runs.
 pub(super) fn check_cli_send(
     case: &Value,
@@ -694,6 +715,19 @@ fn check_case(case: &Value, roots: &SendRoots<'_>, policy: &CliPolicy) -> Result
         {
             return Err(format!(
                 "names the cwd {cwd}, which is not a cwd fixture ({fixtures:?})"
+            ));
+        }
+    }
+    if let Some(archive) = invocation.get(ARCHIVE_KEY) {
+        let variants = archive_variant_names()?;
+        let cwd = invocation.get(CWD_KEY).unwrap_or(&Value::Null);
+        let listed = archive
+            .as_str()
+            .is_some_and(|archive| variants.iter().any(|name| name == archive));
+        if cwd.as_str() != Some(ARCHIVE_CWD) || !listed {
+            return Err(format!(
+                "names the archive variant {archive} with the cwd {cwd}; an archive variant goes \
+                 only with the {ARCHIVE_CWD:?} cwd and is one of {variants:?}"
             ));
         }
     }
