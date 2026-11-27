@@ -37,13 +37,15 @@ const TOKEN_TTL_SECONDS: i64 = 3600;
 
 /// Inserts the live and the ended session rows on the run database.
 const SESSION_SCRIPT: &str = r#"
+import os
 import sys
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 
-url, machine, project = sys.argv[1], sys.argv[2], sys.argv[3]
+url = os.environ["SEED_DATABASE_URL"]
+machine, project = sys.argv[1], sys.argv[2]
 db = PostgresHubDatabase(url)
-for session_id, status in ((sys.argv[4], "active"), (sys.argv[5], "expired")):
+for session_id, status in ((sys.argv[3], "active"), (sys.argv[4], "expired")):
     db.execute(
         """
         INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
@@ -59,20 +61,17 @@ const SEED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const SEED_PATH: &str = "";
 
 /// The e2e seed, then the session rows, then the owner-only signing key in the daemon home.
+/// The run database URL carries a password, so it reaches the session seed through its
+/// environment and never through its argument list.
 fn seed_with_sessions(context: &SeedContext<'_>) -> Result<String, String> {
     let operator_key = python_seed(context)?;
     let output = Command::new(context.python)
         .arg("-c")
         .arg(SESSION_SCRIPT)
-        .args([
-            context.database_url,
-            MACHINE_ID,
-            PROJECT_ID,
-            LIVE_SESSION_ID,
-            ENDED_SESSION_ID,
-        ])
+        .args([MACHINE_ID, PROJECT_ID, LIVE_SESSION_ID, ENDED_SESSION_ID])
         .current_dir(context.repo_root)
         .env_clear()
+        .env("SEED_DATABASE_URL", context.database_url)
         .env("PATH", SEED_PATH)
         .env("HOME", context.home)
         .env("GOBBY_HOME", context.home)
