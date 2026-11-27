@@ -225,13 +225,15 @@ def apply_pilot_startup(
     machine_id: str,
     policy: Mapping[str, Any] | None = None,
     seed_dir: Path | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     """Apply the pilot startup keys of ``entry`` before the daemon starts.
 
     Every definition, server row and sql file name is checked before any is written, so an entry
     refused by those checks writes no row. A sql file that fails as it runs is refused by its
     name, after the rows and the files listed before it are written. Startup ``sql`` names files
-    under ``seed_dir``, the corpus seed directory when omitted.
+    under ``seed_dir``, the corpus seed directory when omitted. ``families`` are the loaded
+    family policy files (read from the family policy directory when None).
     """
     from gobby.storage.definitions.agents import AgentDefinitionManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
