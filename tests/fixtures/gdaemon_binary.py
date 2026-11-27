@@ -5,20 +5,28 @@ under test. The installed ``~/.gobby/bin`` binary is never used: it can lack mig
 this checkout carries, so a schema applied from it would not describe the code under
 test. Cargo reuses the shared target cache, so an up-to-date checkout costs one cargo
 check. A failed build or a missing artifact raises CheckoutBinaryError; nothing falls
-back to an installed binary.
+back to an installed binary. Cargo runs from every process take one lock per target
+directory, and schema calls run a content-addressed copy of the build output, which no
+later cargo run removes.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import os
 import shlex
+import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 CARGO_PACKAGE = "gobby-daemon"
 CARGO_BUILD_TIMEOUT_SECONDS = 1800
+STABLE_COPY_DIR = ".test-gdaemon"
 _BUILT: dict[tuple[str, str, str], Path] = {}
+_STABLE: dict[tuple[str, str, str], Path] = {}
 
 
 class CheckoutBinaryError(RuntimeError):
@@ -40,8 +48,55 @@ def build_checkout_gdaemon(repo_root: Path, env: Mapping[str, str], binary_name:
     """
     key = (str(repo_root), str(checkout_debug_dir(repo_root, env)), binary_name)
     if key not in _BUILT:
-        _BUILT[key] = _cargo_build_gdaemon(repo_root, env, binary_name)
+        with _cargo_lock(checkout_debug_dir(repo_root, env)):
+            _BUILT[key] = _cargo_build_gdaemon(repo_root, env, binary_name)
     return _BUILT[key]
+
+
+def stable_checkout_gdaemon(repo_root: Path, env: Mapping[str, str], binary_name: str) -> Path:
+    """Return a copy of this checkout's gdaemon that later cargo runs never replace.
+
+    Every cargo run, even one with nothing to rebuild, removes and rewrites the build
+    output, so a worker that runs the build output can hit a missing file while another
+    worker's cargo run is in flight. Each worker builds under one lock per target
+    directory and, still holding it, copies the output to a path named by its content.
+    """
+    key = (str(repo_root), str(checkout_debug_dir(repo_root, env)), binary_name)
+    if key not in _STABLE:
+        debug_dir = checkout_debug_dir(repo_root, env)
+        with _cargo_lock(debug_dir):
+            artifact = _cargo_build_gdaemon(repo_root, env, binary_name)
+            _BUILT.setdefault(key, artifact)
+            _STABLE[key] = _content_addressed_copy(artifact, debug_dir / STABLE_COPY_DIR)
+    return _STABLE[key]
+
+
+@contextlib.contextmanager
+def _cargo_lock(debug_dir: Path) -> Iterator[None]:
+    """Hold the target directory's exclusive build lock for the block."""
+    lock_dir = debug_dir / STABLE_COPY_DIR
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with (lock_dir / "build.lock").open("a+b") as handle:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _content_addressed_copy(artifact: Path, copy_dir: Path) -> Path:
+    """Copy ``artifact`` once per distinct content, installing it by atomic rename."""
+    digest = hashlib.sha256()
+    with artifact.open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    target = copy_dir / digest.hexdigest()[:16] / artifact.name
+    if not target.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged = target.with_name(f".{artifact.name}.{os.getpid()}.tmp")
+        shutil.copy2(artifact, staged)
+        os.replace(staged, target)
+    return target
 
 
 def _cargo_build_gdaemon(repo_root: Path, env: Mapping[str, str], binary_name: str) -> Path:
