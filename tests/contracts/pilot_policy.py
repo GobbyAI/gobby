@@ -94,6 +94,8 @@ BOOTSTRAP_MACHINE = "machine:bootstrap"
 # converter instead spans one or more segments.
 _SEGMENT = re.compile(r"\{[a-z_]+(?::[a-z]+)?\}|\*")
 _PATH_SEGMENT = re.compile(r"\{[a-z_]+:path\}")
+# Any ``{...:path}`` converter wherever it stands, whatever its name is spelled with.
+_ANY_PATH_CONVERTER = re.compile(r"\{[^{}/]*:path\}")
 
 
 class SendRefusedError(RuntimeError):
@@ -219,10 +221,18 @@ def _check_rows(rows: Any, name: str) -> None:
 
 
 def _check_converters(route: str, label: str) -> None:
-    """Refuse a route template that holds more than one ``{name:path}`` converter: where one
-    path converter ends and the next begins is not decided by the path."""
-    if sum(_PATH_SEGMENT.fullmatch(part) is not None for part in route.split("/")) > 1:
+    """Refuse a route template that holds more than one ``{...:path}`` converter anywhere:
+    where one path converter ends and the next begins is not decided by the path. Refuse a
+    single converter unless it is a whole segment named in lowercase letters and underscores,
+    since route_matches matches no other placement."""
+    converters = _ANY_PATH_CONVERTER.findall(route)
+    if len(converters) > 1:
         raise FamilyPolicyError(f"{label} holds more than one path converter")
+    if converters and not any(_PATH_SEGMENT.fullmatch(part) for part in route.split("/")):
+        raise FamilyPolicyError(
+            f"{label} holds a path converter that is not a whole segment named in lowercase"
+            " letters and underscores"
+        )
 
 
 def _owning_family(case: str, families: Iterable[str]) -> str | None:
@@ -337,7 +347,7 @@ def load_family_policies(
     manifest's families by default); a file's own family is always one of them. A case
     belongs to the longest of them that prefixes its name, so a file lists only its own
     cases. A route template in the pilot's routes or in a file's routes or admits holds at
-    most one path converter.
+    most one path converter, and that converter is a whole segment.
     """
     directory = directory if directory is not None else FAMILY_POLICY_DIR
     policy = policy if policy is not None else load_policy()
