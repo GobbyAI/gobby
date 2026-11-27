@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "name": "cli_v5b_mcp_proxy_recommend_tools",
+  "name": "cli_v5b_mcp_proxy_recommend_tools_no_embedding_provider",
   "kind": "cli",
   "family": "cli_v5b",
   "backend": "up",

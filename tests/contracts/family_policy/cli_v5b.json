@@ -5,6 +5,11 @@
       "item": "CLI gobby mcp-proxy auth success path",
       "reason": "Signs in through a browser OAuth flow against the server's authorization endpoint; the sandbox never opens a browser and runs no authorization server, so only the refusal before the flow is recorded",
       "owner": "V5B native tests"
+    },
+    {
+      "item": "CLI gobby mcp-proxy recommend-tools success path",
+      "reason": "Every mode ranks tools through an LLM or an embedding provider, and the sandbox runs no loopback stub for either, so only the refusals are recorded: an unknown mode, and the semantic mode's daemon refusal, which the CLI prints as an empty result with exit 0",
+      "owner": "V5B native tests"
     }
   ],
   "admits": [],

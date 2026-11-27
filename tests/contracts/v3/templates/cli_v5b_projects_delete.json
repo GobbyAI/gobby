@@ -22,5 +22,21 @@
       "sql": "cli_v5b_fixtures.sql"
     }
   ],
-  "mask": []
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "deleted_at"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after"
+  ]
 }

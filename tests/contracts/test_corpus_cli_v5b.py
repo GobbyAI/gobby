@@ -4,7 +4,9 @@ Every ledger row the V5B selector names has a recorded cli_v5b case. A group row
 case and a case that names an unknown subcommand. A leaf row runs (not only its ``--help``) with
 a refusal case, and with a success case unless the family policy file lists its success path as
 one the sandbox cannot record (a row still pending a ruling is not exempt). The policy lists a
-row only when its every recorded run is refused, and never a success the pin requires.
+row only when its every recorded run is refused, and never a success the pin requires. A run that
+exits 0 while it prints a refused daemon answer counts as refused only when it carries a
+known-bad tag.
 
 The family startup is synthetic-only and declares only synthetic MCP servers, the synthetic
 fixture server among them, so every mcp-proxy case that names a server or a template names one
@@ -82,6 +84,7 @@ PENDING_OWNER = "pending"
 FAMILY_NAME_PREFIX = "cli-v5b-"
 RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v5b_probe"
 COMMS_ENABLED_KEY = "communications.enabled"
+KNOWN_BAD_TAG = "known_bad_candidate:"
 # Rows whose success writes state: the db_delta table or side-effect channel each must record.
 WRITE_EFFECTS = {
     "CLI gobby comms attach": ("db_delta", "comms_messages"),
@@ -92,6 +95,7 @@ WRITE_EFFECTS = {
     "CLI gobby mcp-proxy add-server": ("db_delta", "mcp_servers"),
     "CLI gobby mcp-proxy import-server": ("db_delta", "mcp_servers"),
     "CLI gobby mcp-proxy remove-server": ("db_delta", "mcp_servers"),
+    "CLI gobby projects delete": ("db_delta", "projects"),
     "CLI gobby projects purge": ("db_delta", "projects"),
     "CLI gobby projects rebind": ("db_delta", "project_checkouts"),
     "CLI gobby projects rename": ("db_delta", "projects"),
@@ -112,7 +116,7 @@ WRITE_TARGETS = {
     "CLI gobby projects rename": 2,
 }
 # Success paths the pin requires outright, whatever the family policy says.
-REQUIRED_SUCCESSES = tuple(sorted({*WRITE_EFFECTS, "CLI gobby projects delete"}))
+REQUIRED_SUCCESSES = tuple(sorted(WRITE_EFFECTS))
 # Rows whose argv names an MCP server or template at this index.
 SERVER_ARGUMENTS = {
     "CLI gobby mcp-proxy add-server": 2,
@@ -165,6 +169,13 @@ def _option_value(argv: list[str], names: tuple[str, ...]) -> str | None:
         if arg in names:
             return argv[index + 1]
     return None
+
+
+def _refused(case: Mapping[str, Any]) -> bool:
+    """Whether the run is refused: it exits non-zero, or it is tagged as hiding a refusal."""
+    tags = case.get("tags")
+    hidden = isinstance(tags, list) and any(str(tag).startswith(KNOWN_BAD_TAG) for tag in tags)
+    return _exit(case) != 0 or hidden
 
 
 def _successes(cases: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -256,7 +267,7 @@ def test_only_rows_whose_every_run_is_refused_are_listed_as_unrecordable() -> No
     unproven: list[str] = []
     for key in sorted(listed):
         runs = [c for c in cases if c.get("ledger_key") == key and _runs(c)]
-        if not runs or any(_exit(c) == 0 for c in runs):
+        if not runs or not all(_refused(c) for c in runs):
             unproven.append(key)
     assert not unproven, f"listed rows without only refused runs: {unproven}"
     missing = [key for key in REQUIRED_SUCCESSES if not _successes(cases, key)]
