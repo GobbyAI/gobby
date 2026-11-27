@@ -338,11 +338,11 @@ async def agent_lifecycle_monitor(*, barrier_complete: bool) -> dict[str, list[A
     """
     from gobby.worker.gate import current_owner
 
+    if not barrier_complete:
+        return {"completed": [], "errors": [[_MONITOR_STEP, _BARRIER_INCOMPLETE]]}
     monitor = current_owner().agent_lifecycle_monitor
     if not monitor:
         return {"completed": [], "errors": []}
-    if not barrier_complete:
-        return {"completed": [], "errors": [[_MONITOR_STEP, _BARRIER_INCOMPLETE]]}
     startup_errors: list[str] = []
     try:
         await monitor.cleanup_stale_pending_runs()
@@ -380,7 +380,7 @@ async def pipeline_recovery(
 
 
 class _TurnEndIdleHold:
-    """Stands in for one dispatcher's turn-end idle reconcile for the worker's life (H3, I3).
+    """Stands in for one dispatcher's turn-end idle reconcile for the worker's life.
 
     ``held`` names the child sessions of runs a complete barrier left unresolved and
     unfenced (the queued set); any other session goes to the dispatcher's own reconcile.

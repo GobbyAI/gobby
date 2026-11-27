@@ -1,4 +1,4 @@
-"""Parameter and field decoders for op registrations (R0 design 5.12).
+"""Parameter and field decoders for op registrations.
 
 Each spec decodes one JSON value. A value that does not match raises ``DecodeError``, and
 every decode failure is a ``DecodeError``, including a malformed datetime. A spec that
@@ -147,7 +147,7 @@ class DataclassFields:
             return cls(**decoded)
         except Exception as exc:
             # The constructor or __post_init__ rejected values that each field accepted. Any
-            # Exception is the client's value, not a server fault, so it is invalid_request (R53).
+            # Exception is the client's value, not a server fault, so it is invalid_request.
             raise DecodeError(f"constructor rejected the value: {exc}") from exc
 
     def _resolve(self) -> type:
@@ -158,7 +158,7 @@ class DataclassFields:
             try:
                 found: object = importlib.import_module(module_name)
             except Exception as exc:
-                # A module that fails on import is a registration fault of any class (R53).
+                # A module that fails on import is a registration fault of any class.
                 raise TypeError(f"dataclass module does not import: {module_name}: {exc}") from exc
             for part in qualname.split("."):
                 found = getattr(found, part, None)
@@ -192,7 +192,7 @@ def _annotations_of(cls: type) -> dict[str, Any]:
 
     A string annotation is evaluated as Python source, so it can raise any Exception (a
     SyntaxError, a NameError, a ZeroDivisionError). Each is a broken registration, not a client
-    value, so each is the same registration fault (R62).
+    value, so each is the same registration fault.
     """
     try:
         return typing.get_type_hints(cls)
@@ -201,7 +201,7 @@ def _annotations_of(cls: type) -> dict[str, Any]:
 
 
 def spec_for(annotation: object) -> Spec:
-    """Build the spec for a field or parameter annotation (design 5.12).
+    """Build the spec for a field or parameter annotation.
 
     Raises ``TypeError`` for an annotation outside the table.
     """

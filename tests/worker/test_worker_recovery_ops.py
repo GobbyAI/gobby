@@ -1270,6 +1270,14 @@ async def test_monitor_op_with_an_incomplete_barrier_runs_neither_half() -> None
     assert monitor.calls == []
 
 
+async def test_monitor_op_with_an_incomplete_barrier_records_the_skip_without_a_monitor() -> None:
+    runner = SimpleNamespace(agent_lifecycle_monitor=None)
+
+    reply = await _invoke(runner, "recovery.agent_lifecycle_monitor", {"barrier_complete": False})
+
+    assert _answer(reply) == {"completed": [], "errors": [[_MONITOR, _BARRIER_SKIP]]}
+
+
 def _sweepable_pending_run(
     temp_db: HubDatabase, sample_project: dict[str, Any]
 ) -> tuple[LocalAgentRunManager, str]:
