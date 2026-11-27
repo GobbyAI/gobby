@@ -3,7 +3,7 @@
   "cannot_record": [
     {
       "item": "HTTP POST /api/mcp/servers/import and MCP gobby:import_mcp_server, a github_url import that succeeds",
-      "reason": "A success reads the repository README from api.github.com, a module constant with no seam, and asks the configured LLM for the server config; the recorder reaches no real network host or provider. The local refusals and the from_project import are recorded",
+      "reason": "A success reads the repository README from a fixed public network host, a module constant with no seam, and asks the configured LLM for the server config; the recorder reaches no real network host or provider. The local refusals and the from_project import are recorded",
       "owner": "MUX-2"
     },
     {
