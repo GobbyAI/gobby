@@ -8,6 +8,7 @@ recording live in the replay and recorder modules.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from collections.abc import Mapping
@@ -102,6 +103,10 @@ _SHA_TEXT = re.compile(r"[0-9a-f]{40}")
 # The definition kinds of a pilot startup entry; each item names itself and carries its body.
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
+# The config registry's generated contract: each key's type, and the fields a list item declares.
+CONFIG_CONTRACT_PATH = (
+    Path(__file__).resolve().parents[2] / "crates/gcore/assets/config/runtime_config_contract.json"
+)
 SECRET_REFERENCE = "$secret:"
 _SECRET_NAME = re.compile(r"[a-z][a-z0-9_]*")
 _ROUTE_PARAMETER = re.compile(r"\{[^{}/]+\}")
@@ -849,11 +854,56 @@ def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> Non
         _check_startup_entry(entry, family, label)
 
 
-def _is_config_value(value: Any) -> bool:
-    """A startup config value: a scalar, or a list whose members are all strings."""
+@functools.cache
+def _registry_list_fields() -> dict[str, dict[str, Any]]:
+    """The declared fields of each config key the config registry types as a list of objects."""
+    contract = json.loads(CONFIG_CONTRACT_PATH.read_text())
+    return {
+        row["key"]: row["fields"]
+        for row in contract["exactKeys"]
+        if row.get("type") == "array" and isinstance(row.get("fields"), dict)
+    }
+
+
+def _is_config_value(key: str, value: Any) -> bool:
+    """A startup config value: a scalar, a list of strings, or a list on a fielded list key."""
     if isinstance(value, list):
-        return all(isinstance(item, str) for item in value)
+        return key in _registry_list_fields() or all(isinstance(item, str) for item in value)
     return isinstance(value, str | int | float | bool)
+
+
+def _json_typed(value: Any, declared: Any) -> bool:
+    """Whether value has the declared JSON type (or one of a declared list), with no coercion."""
+    names = declared if isinstance(declared, list) else [declared]
+    checks = {
+        "string": isinstance(value, str),
+        "boolean": isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, int | float) and not isinstance(value, bool),
+        "array": isinstance(value, list),
+        "object": isinstance(value, dict),
+        "null": value is None,
+    }
+    return any(checks.get(name, False) for name in names if isinstance(name, str))
+
+
+def _check_config_list(key: str, value: Any, where: str) -> None:
+    """A list on a fielded list key holds objects with only the declared fields, each typed."""
+    fields = _registry_list_fields().get(key)
+    if fields is None or not isinstance(value, list):
+        return
+    for index, item in enumerate(value):
+        shaped = (
+            isinstance(item, dict)
+            and set(item) <= set(fields)
+            and all(name in item for name, spec in fields.items() if "default" not in spec)
+            and all(_json_typed(item[name], fields[name]["type"]) for name in item)
+        )
+        if not shaped:
+            raise CorpusError(
+                f"{where} item {index} must be an object with the fields the config registry "
+                "declares"
+            )
 
 
 def _check_startup_entry(entry: Any, family: str, label: str) -> None:
@@ -864,11 +914,13 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
         raise CorpusError(f"{label}: startup {family!r} has unknown key {unknown[0]!r}")
     config = entry.get("config", {})
     if not isinstance(config, dict) or not all(
-        isinstance(key, str) and _is_config_value(value) for key, value in config.items()
+        isinstance(key, str) and _is_config_value(key, value) for key, value in config.items()
     ):
         raise CorpusError(
             f"{label}: startup {family!r} config maps keys to scalar values or lists of strings"
         )
+    for key, value in config.items():
+        _check_config_list(key, value, f"{label}: startup {family!r} config {key!r}")
     secrets = entry.get("secrets", [])
     if not isinstance(secrets, list):
         raise CorpusError(f"{label}: startup {family!r} secrets must be a list of names")
