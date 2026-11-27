@@ -37,9 +37,9 @@ class _RebuildStorageStub:
         self.holds: list[list[str]] = []
 
     @contextmanager
-    def hold_graph_memories(self, memory_ids: Iterable[str]) -> Iterator[None]:
+    def hold_graph_memories(self, memory_ids: Iterable[str]) -> Iterator[list[asyncio.Event]]:
         self.holds.append(list(memory_ids))
-        yield
+        yield []
 
 
 def _mock_llm_service() -> MagicMock:

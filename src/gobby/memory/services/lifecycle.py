@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any, cast
 
 from gobby.memory.dream.candidates import memory_to_candidate
@@ -275,6 +276,14 @@ class MemoryLifecycleService:
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
         """Get memories pending KG graph processing."""
         return self.storage.get_pending_graph_memories(limit=limit)
+
+    def claim_graph_memory(self, memory_id: str) -> AbstractContextManager[bool]:
+        """Claim one selected memory for a queue extraction unless a rebuild holds it."""
+        return self.storage.claim_graph_memory(memory_id)
+
+    def is_graph_pending(self, memory_id: str) -> bool:
+        """Whether a memory still waits for queue extraction."""
+        return self.storage.is_graph_pending(memory_id)
 
     def mark_graph_processed(self, memory_id: str) -> None:
         """Mark a memory as having been processed by the KG pipeline."""

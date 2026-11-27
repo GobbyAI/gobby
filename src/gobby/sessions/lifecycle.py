@@ -253,57 +253,78 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
             return 0
 
         processed = 0
-        max_deterministic_attempts = config.max_deterministic_attempts
         for memory in pending:
-            try:
-                result = await kg_service.add_to_graph(
-                    memory.content,
-                    memory_id=memory.id,
-                    project_id=memory.project_id,
-                    is_global=memory.is_global,
-                )
-            except Exception as e:
-                logger.warning("KG processing failed for memory %s: %s", memory.id, e)
-                try:
-                    await self._run_memory_db(
-                        self.memory_manager.record_graph_failure,
-                        memory.id,
-                        deterministic=False,
-                        max_attempts=max_deterministic_attempts,
-                    )
-                except Exception as record_error:
-                    logger.warning(
-                        "Failed to persist KG retry state for memory %s: %s",
-                        memory.id,
-                        record_error,
-                    )
-                continue
-
-            try:
-                if result.status in ("success", "noop_no_entities"):
-                    await self._run_memory_db(self.memory_manager.mark_graph_processed, memory.id)
+            # The batch may be stale by now. A rebuild holding the memory refuses
+            # the claim, and one that already finished it left the row completed;
+            # either way the queue leaves the memory to that rebuild. A rebuild
+            # starting after the claim waits for it.
+            with self.memory_manager.claim_graph_memory(memory.id) as claimed:
+                if not claimed or not await self._run_memory_db(
+                    self.memory_manager.is_graph_pending, memory.id
+                ):
+                    continue
+                if await self._process_graph_memory(
+                    self.memory_manager, kg_service, memory, config.max_deterministic_attempts
+                ):
                     processed += 1
-                else:
-                    deterministic = result.status == "deterministic_failure"
-                    queue_status = await self._run_memory_db(
-                        self.memory_manager.record_graph_failure,
-                        memory.id,
-                        deterministic=deterministic,
-                        max_attempts=max_deterministic_attempts,
-                    )
-                    if queue_status == "failed":
-                        logger.error(
-                            "KG processing permanently failed for memory %s after %s attempts",
-                            memory.id,
-                            max_deterministic_attempts,
-                        )
-            except Exception as e:
-                logger.warning("Failed to persist KG state for memory %s: %s", memory.id, e)
 
         if processed > 0:
             logger.debug("Processed %s memories for knowledge graph", processed)
 
         return processed
+
+    async def _process_graph_memory(
+        self,
+        memory_manager: Any,
+        kg_service: Any,
+        memory: Any,
+        max_deterministic_attempts: int,
+    ) -> bool:
+        """Extract one claimed memory and persist its queue state; True when completed."""
+        try:
+            result = await kg_service.add_to_graph(
+                memory.content,
+                memory_id=memory.id,
+                project_id=memory.project_id,
+                is_global=memory.is_global,
+            )
+        except Exception as e:
+            logger.warning("KG processing failed for memory %s: %s", memory.id, e)
+            try:
+                await self._run_memory_db(
+                    memory_manager.record_graph_failure,
+                    memory.id,
+                    deterministic=False,
+                    max_attempts=max_deterministic_attempts,
+                )
+            except Exception as record_error:
+                logger.warning(
+                    "Failed to persist KG retry state for memory %s: %s",
+                    memory.id,
+                    record_error,
+                )
+            return False
+
+        try:
+            if result.status in ("success", "noop_no_entities"):
+                await self._run_memory_db(memory_manager.mark_graph_processed, memory.id)
+                return True
+            deterministic = result.status == "deterministic_failure"
+            queue_status = await self._run_memory_db(
+                memory_manager.record_graph_failure,
+                memory.id,
+                deterministic=deterministic,
+                max_attempts=max_deterministic_attempts,
+            )
+            if queue_status == "failed":
+                logger.error(
+                    "KG processing permanently failed for memory %s after %s attempts",
+                    memory.id,
+                    max_deterministic_attempts,
+                )
+        except Exception as e:
+            logger.warning("Failed to persist KG state for memory %s: %s", memory.id, e)
+        return False
 
     async def _expire_stale_sessions(self, config: SessionLifecycleConfig) -> int:
         """Run the full session expiry pipeline, including zero-message cleanup."""

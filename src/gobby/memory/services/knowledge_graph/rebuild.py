@@ -105,8 +105,13 @@ class KnowledgeGraphRebuildService:
             all_memories = await self._run_db(self._list_memories, None, None, limit)
 
         # The hold spans marking pending through the last extraction, so the
-        # background queue never selects these memories while the rebuild runs.
-        with self.storage.hold_graph_memories(memory.id for memory in all_memories):
+        # background queue neither selects nor claims these memories while the
+        # rebuild runs. A queue extraction already in flight finishes first.
+        with self.storage.hold_graph_memories(
+            memory.id for memory in all_memories
+        ) as queue_in_flight:
+            for queue_done in queue_in_flight:
+                await queue_done.wait()
             return await self._rebuild_held_memories(
                 kg_service, all_memories, project_id, progress_callback
             )

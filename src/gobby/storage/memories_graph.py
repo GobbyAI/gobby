@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
@@ -118,24 +119,71 @@ class MemoryGraphMixin(MemoryStoreBase):
         return [row["id"] for row in rows]
 
     @contextmanager
-    def hold_graph_memories(self, memory_ids: Iterable[str]) -> Iterator[None]:
-        """Keep these memories out of the background queue's pending selection.
+    def hold_graph_memories(self, memory_ids: Iterable[str]) -> Iterator[list[asyncio.Event]]:
+        """Keep these memories away from the background queue while a rebuild runs.
 
-        A rebuild extracts its memories itself, so the queue must not extract them
-        a second time while it runs. The hold lives in this process: a restart
-        drops it and leaves the rows pending for the queue, as before.
+        A rebuild extracts its memories itself, so the queue must neither select
+        nor claim them while it runs. The hold yields one event per held memory
+        the queue was already extracting when the hold began; the holder awaits
+        them before its own extraction so the two never run at once. The hold
+        lives in this process: a restart drops it and leaves the rows pending for
+        the queue, as before.
         """
         held = [str(memory_id) for memory_id in memory_ids]
         with self._graph_holds_lock:
             self._graph_holds.update(held)
+            in_flight = [
+                self._graph_queue_claims[memory_id]
+                for memory_id in dict.fromkeys(held)
+                if memory_id in self._graph_queue_claims
+            ]
         try:
-            yield
+            yield in_flight
         finally:
             with self._graph_holds_lock:
                 self._graph_holds.subtract(held)
                 for memory_id in set(held):
                     if self._graph_holds[memory_id] <= 0:
                         del self._graph_holds[memory_id]
+
+    @contextmanager
+    def claim_graph_memory(self, memory_id: str) -> Iterator[bool]:
+        """Claim one selected memory for a queue extraction, unless a rebuild holds it.
+
+        Yields False when a rebuild took its hold after the queue selected the
+        memory; the queue then leaves the row to that rebuild. Otherwise the claim
+        lasts until the block exits, and a rebuild that holds the memory meanwhile
+        waits for it.
+        """
+        key = str(memory_id)
+        with self._graph_holds_lock:
+            if key in self._graph_holds or key in self._graph_queue_claims:
+                claim = None
+            else:
+                claim = self._graph_queue_claims[key] = asyncio.Event()
+        if claim is None:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with self._graph_holds_lock:
+                del self._graph_queue_claims[key]
+            claim.set()
+
+    def is_graph_pending(self, memory_id: str) -> bool:
+        """Whether a memory still waits for queue extraction."""
+        row = self.db.fetchone(
+            """
+            SELECT 1 FROM memories
+            WHERE id = %s
+              AND graph_processed IS FALSE
+              AND graph_status = 'pending'
+              AND deleted_at IS NULL
+            """,
+            (memory_id,),
+        )
+        return row is not None
 
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
         """Get memories pending KG graph processing that no rebuild holds."""

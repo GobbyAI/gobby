@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import threading
 from collections import Counter
@@ -21,6 +22,10 @@ class MemoryStoreBase:
         # overlapping rebuilds release only their own hold. Storage calls run on
         # the DB executor thread, so every read and write takes the lock.
         self._graph_holds: Counter[str] = Counter()
+        # Memory ids the background queue is extracting now, each with the event
+        # set once that extraction and its state write finish. Claims are taken and
+        # released on the event loop thread, under the same lock.
+        self._graph_queue_claims: dict[str, asyncio.Event] = {}
         self._graph_holds_lock = threading.Lock()
 
     def add_change_listener(self, listener: Callable[[], Any]) -> None:
