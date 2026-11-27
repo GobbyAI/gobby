@@ -36,6 +36,7 @@ import gobby.utils.spawn as spawn
 from gobby.hooks.events import HookResponse
 from gobby.storage.tool_results import ToolResultStore
 from tests.contracts import rules_corpus, rules_recorder, rules_vectors
+from tests.fixtures.bundled_references import bundled_references
 
 CONTRACTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CONTRACTS_DIR.parents[1]
@@ -476,18 +477,7 @@ def _write_corpus(
 
 
 def _bundled_definition_names() -> set[str]:
-    names: set[str] = set()
-    for path in (BUNDLED_WORKFLOWS_DIR / "rules").rglob("*.yaml"):
-        body = yaml.safe_load(path.read_text())
-        if isinstance(body, dict) and isinstance(body.get("rules"), dict):
-            names.update(body["rules"])
-    for subdir in ("agents", "pipelines"):
-        for path in (BUNDLED_WORKFLOWS_DIR / subdir).rglob("*.yaml"):
-            body = yaml.safe_load(path.read_text())
-            if isinstance(body, dict) and isinstance(body.get("name"), str):
-                names.add(body["name"])
-    names.discard("default")
-    return names
+    return set(bundled_references().excluding({"default"}).exact())
 
 
 def _dotted(path: Path) -> str:
