@@ -129,6 +129,10 @@ exit 0
 RESOLVE_GDAEMON = (
     "from gobby.utils.native_bin import resolve_native_bin; print(resolve_native_bin('gdaemon'))"
 )
+# Asks the CLI's own resolver which machine it runs as, as a CLI that reads a checkout does.
+RESOLVE_MACHINE_ID = "from gobby.utils.machine_id import get_machine_id; print(get_machine_id())"
+# The fixed synthetic machine id every sealed CLI home holds, in Python and in the Rust replay.
+SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
 # Prints paths under the checkout, its venv and the interpreter prefix, as a traceback does.
 HOST_TEXT_PROBE = """#!/bin/sh
 printf 'checkout=%s\\n' '@CHECKOUT@/src/gobby/cli/app.py'
@@ -558,6 +562,28 @@ def test_a_sandbox_installs_its_gdaemon_where_the_cli_resolves_its_native_binari
     assert not installed.is_symlink(), "the sandbox gdaemon links out of the sandbox"
     assert installed.read_bytes() == built.read_bytes()
     assert os.access(installed, os.X_OK)
+
+
+def test_the_sealed_home_holds_a_fixed_synthetic_machine_id_the_cli_resolves(
+    tmp_path: Path,
+) -> None:
+    # A home reopened over a machine id of its own is pinned back to the fixed one, so a family
+    # seed can register a project checkout for the machine every CLI case runs as.
+    _sandbox(tmp_path)
+    stray = tmp_path / "run" / "home" / "machine_id"
+    stray.write_text(str(uuid4()))
+    sandbox, _credential_value = _sandbox(tmp_path)
+    resolved = recorder_v3_cli.run_cli(
+        ["-c", RESOLVE_MACHINE_ID],
+        sandbox=sandbox,
+        stdin=None,
+        timeout_s=30.0,
+        binary=Path(sys.executable),
+    )
+    assert resolved.response["stdout"] == f"{SANDBOX_MACHINE_ID}\n", resolved.response
+    identity = sandbox.home / "machine_id"
+    assert identity.read_text().strip() == SANDBOX_MACHINE_ID
+    assert identity.stat().st_mode & 0o777 == 0o600
 
 
 def test_the_recorder_installs_the_checkout_built_gdaemon_in_a_cli_cases_home(

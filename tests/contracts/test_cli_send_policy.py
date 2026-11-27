@@ -542,3 +542,105 @@ def test_a_cwd_that_names_no_fixture_is_refused(tmp_path: Path, cwd: Any) -> Non
     assert refusal is not None and "cwd fixture" in refusal, (
         f"a cwd of {cwd!r} is not refused as an unknown cwd fixture: {refusal}"
     )
+
+
+# The archive variants an archive cwd case may name, from the same shared fixture file.
+ARCHIVE_VARIANTS = sorted(
+    json.loads(
+        (Path(__file__).resolve().parent / "cli_cwd_fixtures.json").read_text(encoding="utf-8")
+    )["archive"]["variants"]
+)
+
+
+def _archive_case(cwd: Any, archive: Any) -> dict[str, Any]:
+    """A ``status`` case whose invocation names ``cwd`` and the archive variant ``archive``."""
+    case = _case(["status"])
+    case["invocation"]["cwd"] = cwd
+    case["invocation"][cli_send_policy.ARCHIVE_KEY] = archive
+    return case
+
+
+def test_the_archive_variant_key_is_a_cli_invocation_key() -> None:
+    assert cli_send_policy.ARCHIVE_KEY in cli_send_policy.INVOCATION_KEYS, (
+        "the CLI send policy does not admit the archive variant key"
+    )
+
+
+@pytest.mark.parametrize("variant", ARCHIVE_VARIANTS)
+def test_an_archive_cwd_case_may_name_an_archive_variant_the_fixture_file_lists(
+    tmp_path: Path, variant: str
+) -> None:
+    refusal = _refusal(tmp_path, _archive_case("archive", variant))
+    assert refusal is None, f"the archive variant {variant!r} is refused: {refusal}"
+
+
+@pytest.mark.parametrize(
+    ("cwd", "archive"),
+    [
+        ("archive", "zip"),
+        ("archive", ["with_manifest"]),
+        ("archive", None),
+        ("git", "with_manifest"),
+        ("scratch", "without_manifest"),
+    ],
+    ids=["unlisted-variant", "list-variant", "null-variant", "git-cwd", "scratch-cwd"],
+)
+def test_an_archive_variant_outside_the_fixture_file_or_the_archive_cwd_is_refused(
+    tmp_path: Path, cwd: str, archive: Any
+) -> None:
+    refusal = _refusal(tmp_path, _archive_case(cwd, archive))
+    assert refusal is not None and "archive variant" in refusal, (
+        f"an archive variant of {archive!r} with the cwd {cwd!r} is not refused "
+        f"as an archive variant: {refusal}"
+    )
+
+
+# The plan file variants a plan cwd case may name, from the same shared fixture file.
+PLAN_VARIANTS = sorted(
+    json.loads(
+        (Path(__file__).resolve().parent / "cli_cwd_fixtures.json").read_text(encoding="utf-8")
+    )["plan"]["variants"]
+)
+
+
+def _plan_case(cwd: Any, plan: Any) -> dict[str, Any]:
+    """A ``status`` case whose invocation names ``cwd`` and the plan file variant ``plan``."""
+    case = _case(["status"])
+    case["invocation"]["cwd"] = cwd
+    case["invocation"][cli_send_policy.PLAN_KEY] = plan
+    return case
+
+
+def test_the_plan_variant_key_is_a_cli_invocation_key() -> None:
+    assert cli_send_policy.PLAN_KEY in cli_send_policy.INVOCATION_KEYS, (
+        "the CLI send policy does not admit the plan variant key"
+    )
+
+
+@pytest.mark.parametrize("variant", PLAN_VARIANTS)
+def test_a_plan_cwd_case_may_name_a_plan_variant_the_fixture_file_lists(
+    tmp_path: Path, variant: str
+) -> None:
+    refusal = _refusal(tmp_path, _plan_case("plan", variant))
+    assert refusal is None, f"the plan variant {variant!r} is refused: {refusal}"
+
+
+@pytest.mark.parametrize(
+    ("cwd", "plan"),
+    [
+        ("plan", "draft"),
+        ("plan", ["valid"]),
+        ("plan", None),
+        ("archive", "valid"),
+        ("scratch", "no_deliverable"),
+    ],
+    ids=["unlisted-variant", "list-variant", "null-variant", "archive-cwd", "scratch-cwd"],
+)
+def test_a_plan_variant_outside_the_fixture_file_or_the_plan_cwd_is_refused(
+    tmp_path: Path, cwd: str, plan: Any
+) -> None:
+    refusal = _refusal(tmp_path, _plan_case(cwd, plan))
+    assert refusal is not None and "plan variant" in refusal, (
+        f"a plan variant of {plan!r} with the cwd {cwd!r} is not refused "
+        f"as a plan variant: {refusal}"
+    )

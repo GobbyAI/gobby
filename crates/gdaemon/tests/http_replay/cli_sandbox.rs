@@ -16,9 +16,11 @@
 //! - The home holds one native binary, the checkout's own gdaemon build, copied to
 //!   `<home>/.gobby/bin/gdaemon` ([`install_gdaemon`]), and the checkout, its venv and the venv
 //!   interpreter's base prefix are declared roots of the run's text aliases ([`host_roots`]).
+//! - The home's `machine_id` file holds the fixed synthetic id Python's `SANDBOX_MACHINE_ID`
+//!   names ([`write_machine_id`]), so every case runs as the machine a family seed registers.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -60,6 +62,24 @@ pub(super) fn install_gdaemon(home: &Path) -> Result<(), String> {
     std::fs::copy(GDAEMON_BIN, &installed)
         .and_then(|_| std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)))
         .map_err(|error| format!("the checkout gdaemon {GDAEMON_BIN}: {error}"))
+}
+
+/// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`.
+const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
+
+/// Write [`SANDBOX_MACHINE_ID`] to `<home>/machine_id` at mode 0600, where the CLI's machine id
+/// resolver reads it.
+pub(super) fn write_machine_id(home: &Path) -> Result<(), String> {
+    let path = home.join("machine_id");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(SANDBOX_MACHINE_ID.as_bytes()))
+        .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)))
+        .map_err(|error| format!("the machine id {}: {error}", path.display()))
 }
 
 /// The host paths CLI output can name, as Python's `cli_run_text` declares them: the resolved

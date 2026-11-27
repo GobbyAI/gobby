@@ -1,0 +1,123 @@
+{
+  "schema_version": 3,
+  "name": "gateway_call_native_ok",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "gobby-tasks",
+      "tool_name": "get_task",
+      "arguments": {
+        "task_id": "#1"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-tasks/tools/create_task",
+        "credential": "agent_run:caller",
+        "body": {
+          "title": "Synthetic gateway task",
+          "task_type": "task",
+          "category": "manual"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "result": {
+        "ref": "#1",
+        "id": "@uuid:1@",
+        "seq_num": 1,
+        "title": "Synthetic gateway task",
+        "task_type": "task",
+        "category": "manual",
+        "priority": 2,
+        "path_cache": "1",
+        "description": null,
+        "validation_criteria": null,
+        "labels": [],
+        "parent_task_id": null,
+        "created_at": "@ts:1@",
+        "updated_at": "@ts:1@",
+        "state": {
+          "is_closed": false,
+          "closed_at": null,
+          "is_claimed": false,
+          "claimed_by_session_id": null,
+          "is_blocked": false,
+          "is_escalated": false
+        },
+        "dependencies": {
+          "blocked_by": [],
+          "blocking": []
+        },
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": [],
+        "attestations": []
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "workflow_audit_log",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "event_type",
+        "tool_name",
+        "rule_id",
+        "result",
+        "reason"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/result/id": "uuid_ordinal",
+    "/response/body/result/created_at": "ts_rank",
+    "/response/body/result/updated_at": "ts_rank"
+  },
+  "mask": []
+}

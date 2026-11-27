@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "callers_class_d_cookie_revoked",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "cookie_revoked:caller",
+  "ledger_key": "HTTP GET /api/mcp/bridge/tool-timeouts",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/bridge/tool-timeouts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}

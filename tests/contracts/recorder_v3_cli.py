@@ -16,10 +16,13 @@ out to resolves there, to a stub that appends its argv to the sandbox's capture 
 any of those tools resolves anywhere else. The one native binary the home holds is the checkout's
 own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
 binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
+The home's machine_id file (mode 0600) holds a fixed synthetic id, so every case runs as one
+machine for which a family seed can register a project checkout.
 
 Output that names the checkout, its venv or the venv interpreter's base prefix is aliased as
 ``@root:checkout@``, ``@root:venv@`` and ``@root:interpreter@``, so a recording made in one
-worktree replays in another.
+worktree replays in another. A case run beside the ``archive`` cwd fixture's archive names it as
+``@root:archive@``.
 """
 
 from __future__ import annotations
@@ -79,6 +82,8 @@ CAPTURE_FILE_NAME = "external-argv.jsonl"
 ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
 # Where the CLI's native binary resolver looks first, under the sandbox home.
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
+# The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too.
+SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
 
 
 class CliSandboxError(RecorderError):
@@ -204,15 +209,20 @@ def _check_run_database(run: RunDatabase) -> None:
         raise CliSandboxError(f"the CLI database URL is not the run's own database: {exc}") from exc
 
 
-def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
+def _write_private(path: Path, text: str) -> None:
     """Write ``path`` at mode 0600 through a sibling file, so no reader sees a partial file."""
     staged = path.with_name(f".{path.name}.staged")
     staged.unlink(missing_ok=True)
     descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as handle:
-        handle.write(yaml.safe_dump(dict(values), sort_keys=False))
+        handle.write(text)
     staged.chmod(0o600)
     os.replace(staged, path)
+
+
+def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
+    """Write the bootstrap ``values`` to ``path`` at mode 0600."""
+    _write_private(path, yaml.safe_dump(dict(values), sort_keys=False))
 
 
 def checkout_gdaemon() -> Path:
@@ -255,7 +265,8 @@ def open_cli_sandbox(
     Refuses a daemon URL that is not loopback or names an operator port, a database other than
     the run's own derived harness database, and a root at or under the account's real home. The
     checks run before anything is written. Reopening a family's root rewrites its bootstrap.yaml
-    for the daemon and database it is bound to now; the home's other files are kept. The
+    for the daemon and database it is bound to now and its machine_id file with
+    ``SANDBOX_MACHINE_ID``; the home's other files are kept. The
     websocket and UI ports are the family daemon's or free ones, never an operator default.
     ``gdaemon`` is the binary the home's managed bin directory is to hold as its gdaemon.
     """
@@ -275,6 +286,7 @@ def open_cli_sandbox(
     _write_stubs(resolved)
     if gdaemon is not None:
         _install_gdaemon(home, gdaemon)
+    _write_private(home / "machine_id", SANDBOX_MACHINE_ID)
     websocket = websocket_port or e2e.find_free_port()
     ui = e2e.find_free_port()
     _write_bootstrap(
@@ -302,12 +314,13 @@ def open_cli_sandbox(
     )
 
 
-def cli_run_text(sandbox: CliSandbox) -> RunText:
+def cli_run_text(sandbox: CliSandbox, *, archive: Path | None = None) -> RunText:
     """What a CLI case's output may name that differs per run: the sandbox's roots and ports.
 
     The roots are the sandbox root, its home and its cwd, plus the host paths a traceback or a
-    usage line can print: the checkout, its venv and the interpreter's base prefix. The ports are
-    the family daemon's and the websocket and UI ports its bootstrap.yaml names.
+    usage line can print: the checkout, its venv and the interpreter's base prefix, and the
+    ``archive`` cwd fixture's archive when the case runs beside one. The ports are the family
+    daemon's and the websocket and UI ports its bootstrap.yaml names.
     """
     ports = {
         "daemon": _daemon_port(sandbox.daemon_url),
@@ -322,6 +335,8 @@ def cli_run_text(sandbox: CliSandbox) -> RunText:
         "venv": str(CHECKOUT_VENV),
         "interpreter": venv_base_prefix(CHECKOUT_VENV),
     }
+    if archive is not None:
+        roots["archive"] = str(archive)
     return run_text(roots, {name: port for name, port in ports.items() if port})
 
 
@@ -440,7 +455,8 @@ def send_cli_case(
 
     The credential is the daemon's bootstrap key, minted when the run's daemon started. The
     child runs in the case's cwd fixture (``recorder_v3_cli_fixtures``): the sandbox cwd, the
-    daemon's project directory or a fresh git repository under the home. Its stdout and stderr
+    daemon's project directory, or a fresh git repository or archive directory under the home.
+    Its stdout and stderr
     come back with the sandbox's roots (that cwd among them) and ports, and the ids, timestamps
     and SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
     clocks compare equal. The CLI send policy (``cli_send_policy``) checks the case before its
@@ -448,7 +464,11 @@ def send_cli_case(
     ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts.
     A timeout notice names the case's raw argv, never the expanded one.
     """
-    from tests.contracts.recorder_v3_cli_fixtures import arm_cli_files, open_case_cwd
+    from tests.contracts.recorder_v3_cli_fixtures import (
+        archive_path,
+        arm_cli_files,
+        open_case_cwd,
+    )
 
     invocation = case["invocation"]
     opened = open_cli_sandbox(
@@ -472,4 +492,5 @@ def send_cli_case(
         timeout_s=invocation_timeout(invocation),
         shown_argv=invocation["argv"],
     )
-    return alias_cli_response(result.response, cli_run_text(sandbox))
+    run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
+    return alias_cli_response(result.response, run_roots)

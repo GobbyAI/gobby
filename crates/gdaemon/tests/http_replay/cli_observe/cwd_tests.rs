@@ -11,10 +11,14 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use super::super::cli_send_policy::{POLICY_PATH, SendRoots, check_cli_send, load_cli_policy};
+use sha2::{Digest, Sha256};
+
+use super::super::cli_send_policy::{
+    ARCHIVE_KEY, PLAN_KEY, POLICY_PATH, SendRoots, check_cli_send, load_cli_policy,
+};
 use super::super::corpus::{Case, parse_case};
 use super::super::{Transports, observe, open_window, v3_case};
-use super::cwd::{CWD_FIXTURES_PATH, git_fixture};
+use super::cwd::{CWD_FIXTURES_PATH, archive_fixture, case_cwd, git_fixture, plan_fixture};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
 const TARGET_URL: &str = "http://127.0.0.1:39119";
@@ -48,6 +52,19 @@ fn case_with_cwd(cwd: Value) -> Case {
 
 /// The policy's refusal of a `status` case whose invocation names `cwd`, or `None`.
 fn policy_refusal(cwd: Value) -> Option<String> {
+    invocation_refusal(json!({"argv": ["status"], "stdin": null, "cwd": cwd}))
+}
+
+/// The policy's refusal of a `status` case whose invocation names `cwd` and the archive
+/// variant `archive`, or `None`.
+fn archive_refusal(cwd: Value, archive: Value) -> Option<String> {
+    let mut invocation = json!({"argv": ["status"], "stdin": null, "cwd": cwd});
+    invocation[ARCHIVE_KEY] = archive;
+    invocation_refusal(invocation)
+}
+
+/// The policy's refusal of a `status` case with `invocation`, or `None`.
+fn invocation_refusal(invocation: Value) -> Option<String> {
     let dir = tempfile::tempdir().expect("sandbox");
     let (home, run_cwd) = (dir.path().join("home"), dir.path().join("cwd"));
     for directory in [&home, &run_cwd] {
@@ -57,7 +74,7 @@ fn policy_refusal(cwd: Value) -> Option<String> {
     let case = json!({
         "name": "cli_probe_case",
         "ledger_key": "CLI gobby status",
-        "invocation": {"argv": ["status"], "stdin": null, "cwd": cwd},
+        "invocation": invocation,
         "side_effects": [],
     });
     let roots = SendRoots {
@@ -217,5 +234,396 @@ async fn a_project_cwd_case_is_refused_by_a_replay_with_no_family_project() {
     assert!(
         message.contains(&case.name) && message.contains("family project"),
         "the refusal names neither the case nor the missing family project: {message:?}"
+    );
+}
+
+/// The archive fixture's spec from the shared fixture file.
+fn archive_spec() -> Value {
+    fixtures()["archive"].clone()
+}
+
+/// The lowercase hex sha256 of the file at `path`, or of no bytes when it cannot be read.
+fn sha256_hex(path: &Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    format!("{:x}", Sha256::digest(&bytes))
+}
+
+#[test]
+fn the_archive_fixture_is_a_fresh_directory_under_the_home_holding_the_pinned_archive() {
+    let spec = archive_spec();
+    let dir = spec["dir"]
+        .as_str()
+        .expect("the archive fixture names its directory");
+    let file = spec["file"]
+        .as_str()
+        .expect("the archive fixture names its file");
+    let variants = spec["variants"]
+        .as_object()
+        .expect("the archive fixture lists its variants");
+    assert!(!variants.is_empty(), "the archive fixture lists no variant");
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let home = sandbox.path().canonicalize().expect("canonical home");
+    for (variant, pins) in variants {
+        let pinned = pins["sha256"]
+            .as_str()
+            .expect("each archive variant pins its sha256");
+        let built = archive_fixture(&home, "cli_probe_archive_cwd", variant)
+            .expect("the archive fixture builds");
+        assert_eq!(
+            built,
+            home.join(dir).join("cli_probe_archive_cwd"),
+            "the archive fixture is not the case's directory under the home"
+        );
+        assert_eq!(
+            sha256_hex(&built.join(file)),
+            pinned,
+            "the {variant} archive is not the pinned archive"
+        );
+        std::fs::write(built.join("left-over.txt"), "an earlier run's write\n").expect("left over");
+        let again = archive_fixture(&home, "cli_probe_archive_cwd", variant)
+            .expect("the archive fixture rebuilds");
+        assert!(
+            !again.join("left-over.txt").exists(),
+            "a rebuilt archive fixture kept an earlier run's file"
+        );
+        assert_eq!(sha256_hex(&again.join(file)), pinned);
+    }
+}
+
+#[test]
+fn the_policy_admits_each_archive_variant_the_fixture_file_lists_with_the_archive_cwd() {
+    let spec = archive_spec();
+    let variants = spec["variants"]
+        .as_object()
+        .expect("the archive fixture lists its variants");
+    for variant in variants.keys() {
+        assert_eq!(
+            archive_refusal(json!("archive"), json!(variant)),
+            None,
+            "the policy refuses the archive variant {variant}"
+        );
+    }
+}
+
+#[test]
+fn an_archive_variant_outside_the_fixture_file_or_the_archive_cwd_is_refused() {
+    let values = [
+        (json!("archive"), json!("zip")),
+        (json!("archive"), json!(["with_manifest"])),
+        (json!("archive"), Value::Null),
+        (json!("git"), json!("with_manifest")),
+        (json!("scratch"), json!("without_manifest")),
+    ];
+    for (cwd, archive) in values {
+        let refused = archive_refusal(cwd.clone(), archive.clone()).unwrap_or_default();
+        assert!(
+            refused.contains("archive variant"),
+            "an archive variant of {archive} with the cwd {cwd} is not refused as an archive \
+             variant: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn an_archive_cwd_naming_no_listed_variant_is_refused_before_it_is_built() {
+    let dir = tempfile::tempdir().expect("sandbox");
+    let (home, scratch) = (dir.path().join("home"), dir.path().join("cwd"));
+    for directory in [&home, &scratch] {
+        std::fs::create_dir_all(directory).expect("sandbox dir");
+    }
+    let archive_dir = archive_spec()["dir"]
+        .as_str()
+        .expect("the archive fixture names its directory")
+        .to_owned();
+    for variant in [json!("zip"), json!(["with_manifest"]), Value::Null] {
+        let (mut value, _) = v3_case("cli_schema_help.json");
+        value["invocation"]["cwd"] = json!("archive");
+        value["invocation"][ARCHIVE_KEY] = variant.clone();
+        let case = parse_case(&value).expect("the archive cwd case loads");
+        let refused = case_cwd(&case, &home, &scratch).err().unwrap_or_default();
+        assert!(
+            refused.contains("archive variant"),
+            "an archive cwd naming the variant {variant} is not refused as an archive variant: \
+             {refused:?}"
+        );
+        let built = home.join(&archive_dir).join(&case.name);
+        assert!(
+            !built.exists(),
+            "a refused archive variant {variant} still built {}",
+            built.display()
+        );
+    }
+}
+
+#[test]
+fn an_archive_cwd_is_refused_when_the_sealed_home_holds_a_daemon_pid_file() {
+    // unpack stops the daemon <GOBBY_HOME>/gobby.pid names and, once done, starts a detached
+    // daemon process, so the archive cwd runs only in a home with no pid file.
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let home = sandbox.path().canonicalize().expect("canonical home");
+    std::fs::write(home.join("gobby.pid"), format!("{}\n", std::process::id())).expect("pid");
+    let refused = archive_fixture(&home, "cli_probe_archive_pid", "with_manifest")
+        .err()
+        .unwrap_or_default();
+    assert!(
+        refused.contains("gobby.pid"),
+        "an archive fixture is built in a home holding a daemon pid file: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_sealed_cli_child_runs_under_test_protection_with_no_isolated_home_marker() {
+    // Under test protection with no isolated-home marker, the CLI's daemon stop returns before
+    // it reads a pid file or port, signals a process or sweeps for daemons, as the Python
+    // sandbox's child env does.
+    let (value, _) = v3_case("cli_schema_help.json");
+    let case = parse_case(&value).expect("the cli case loads");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let transports = transports_for(probe(
+        dir.path(),
+        "gobby-env-probe",
+        concat!(
+            "printf 'protect=%s\\n' \"${GOBBY_TEST_PROTECT:-unset}\"\n",
+            "printf 'marker=%s\\n' \"${GOBBY_E2E_ISOLATED_HOME:-unset}\"\n",
+        ),
+    ));
+    let home = tempfile::tempdir().expect("home");
+    let outcome = observe(&case, home.path(), &open_window(), &transports).await;
+    assert!(
+        outcome.is_ok(),
+        "the env probe is not observed: {:?}",
+        outcome.as_ref().err().map(ToString::to_string)
+    );
+    let observed = outcome.expect("checked above");
+    assert_eq!(
+        observed.response["stdout"],
+        json!("protect=1\nmarker=unset\n"),
+        "the sealed CLI child does not run under test protection without an isolated-home marker"
+    );
+}
+
+#[tokio::test]
+async fn an_archive_cwd_case_runs_beside_its_archive_and_aliases_the_archive_path() {
+    let case = case_with_cwd(json!("archive"));
+    let file = archive_spec()["file"]
+        .as_str()
+        .expect("the archive fixture names its file")
+        .to_owned();
+    let dir = tempfile::tempdir().expect("probe dir");
+    let transports = transports_for(probe(
+        dir.path(),
+        "gobby-archive-probe",
+        &format!(
+            concat!(
+                "printf 'archive=%s\\n' \"$PWD/{file}\"\n",
+                "if [ -f '{file}' ]; then printf 'exists=yes\\n'; ",
+                "else printf 'exists=no\\n'; fi\n",
+                "case \"$PWD\" in \"$HOME\"/*) printf 'under=home\\n' ;; ",
+                "*) printf 'under=elsewhere\\n' ;; esac\n",
+            ),
+            file = file
+        ),
+    ));
+    let home = tempfile::tempdir().expect("home");
+    let outcome = observe(&case, home.path(), &open_window(), &transports).await;
+    assert!(
+        outcome.is_ok(),
+        "an archive cwd case is not observed: {:?}",
+        outcome.as_ref().err().map(ToString::to_string)
+    );
+    let observed = outcome.expect("checked above");
+    assert_eq!(
+        observed.response["stdout"],
+        json!("archive=@root:archive@\nexists=yes\nunder=home\n"),
+        "the child does not run beside its archive, or the archive path is not aliased"
+    );
+}
+
+/// The plan fixture's spec from the shared fixture file.
+fn plan_spec() -> Value {
+    fixtures()["plan"].clone()
+}
+
+/// The text of the file at `path`, or "" when it cannot be read.
+fn file_text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The policy's refusal of a `status` case whose invocation names `cwd` and the plan file
+/// variant `plan`, or `None`.
+fn plan_refusal(cwd: Value, plan: Value) -> Option<String> {
+    let mut invocation = json!({"argv": ["status"], "stdin": null, "cwd": cwd});
+    invocation[PLAN_KEY] = plan;
+    invocation_refusal(invocation)
+}
+
+#[test]
+fn the_plan_fixture_is_a_fresh_project_directory_under_the_home_holding_each_variants_plan() {
+    let spec = plan_spec();
+    let dir = spec["dir"]
+        .as_str()
+        .expect("the plan fixture names its directory");
+    let file = spec["file"]
+        .as_str()
+        .expect("the plan fixture names its plan file");
+    let files = spec["files"]
+        .as_object()
+        .expect("the plan fixture lists its files");
+    let variants = spec["variants"]
+        .as_object()
+        .expect("the plan fixture lists its variants");
+    assert!(!variants.is_empty(), "the plan fixture lists no variant");
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let home = sandbox.path().canonicalize().expect("canonical home");
+    for (variant, pins) in variants {
+        let text = pins["text"]
+            .as_str()
+            .expect("each plan variant gives its text");
+        let built =
+            plan_fixture(&home, "cli_probe_plan_cwd", variant).expect("the plan fixture builds");
+        assert_eq!(
+            built,
+            home.join(dir).join("cli_probe_plan_cwd"),
+            "the plan fixture is not the case's directory under the home"
+        );
+        for (name, expected) in files {
+            assert_eq!(
+                Value::String(file_text(&built.join(name))),
+                *expected,
+                "the {variant} plan fixture does not hold the fixture file {name}"
+            );
+        }
+        assert_eq!(
+            file_text(&built.join(file)),
+            text,
+            "the plan fixture does not hold the {variant} plan file"
+        );
+        std::fs::write(built.join("left-over.txt"), "an earlier run's write\n").expect("left over");
+        let again =
+            plan_fixture(&home, "cli_probe_plan_cwd", variant).expect("the plan fixture rebuilds");
+        assert!(
+            !again.join("left-over.txt").exists(),
+            "a rebuilt plan fixture kept an earlier run's file"
+        );
+        assert_eq!(file_text(&again.join(file)), text);
+    }
+}
+
+#[test]
+fn a_plan_fixture_naming_no_listed_variant_is_refused_before_it_is_built() {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let home = sandbox.path().canonicalize().expect("canonical home");
+    let refused = plan_fixture(&home, "cli_probe_plan_variant", "draft")
+        .err()
+        .unwrap_or_default();
+    assert!(
+        refused.contains("plan variant"),
+        "a plan fixture of an unlisted variant is not refused as a plan variant: {refused:?}"
+    );
+    let dir = plan_spec()["dir"]
+        .as_str()
+        .expect("the plan fixture names its directory")
+        .to_owned();
+    let built = home.join(dir).join("cli_probe_plan_variant");
+    assert!(
+        !built.exists(),
+        "a refused plan variant still built {}",
+        built.display()
+    );
+}
+
+#[test]
+fn a_plan_cwd_naming_a_variant_that_is_not_a_name_is_refused() {
+    let dir = tempfile::tempdir().expect("sandbox");
+    let (home, scratch) = (dir.path().join("home"), dir.path().join("cwd"));
+    for directory in [&home, &scratch] {
+        std::fs::create_dir_all(directory).expect("sandbox dir");
+    }
+    for variant in [json!(["valid"]), Value::Null] {
+        let (mut value, _) = v3_case("cli_schema_help.json");
+        value["invocation"]["cwd"] = json!("plan");
+        value["invocation"][PLAN_KEY] = variant.clone();
+        let case = parse_case(&value).expect("the plan cwd case loads");
+        let refused = case_cwd(&case, &home, &scratch).err().unwrap_or_default();
+        assert!(
+            refused.contains("plan variant"),
+            "a plan cwd naming the variant {variant} is not refused as a plan variant: \
+             {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn the_policy_admits_each_plan_variant_the_fixture_file_lists_with_the_plan_cwd() {
+    let spec = plan_spec();
+    let variants = spec["variants"]
+        .as_object()
+        .expect("the plan fixture lists its variants");
+    for variant in variants.keys() {
+        assert_eq!(
+            plan_refusal(json!("plan"), json!(variant)),
+            None,
+            "the policy refuses the plan variant {variant}"
+        );
+    }
+}
+
+#[test]
+fn a_plan_variant_outside_the_fixture_file_or_the_plan_cwd_is_refused() {
+    let values = [
+        (json!("plan"), json!("draft")),
+        (json!("plan"), json!(["valid"])),
+        (json!("plan"), Value::Null),
+        (json!("archive"), json!("valid")),
+        (json!("scratch"), json!("no_deliverable")),
+    ];
+    for (cwd, plan) in values {
+        let refused = plan_refusal(cwd.clone(), plan.clone()).unwrap_or_default();
+        assert!(
+            refused.contains("plan variant"),
+            "a plan variant of {plan} with the cwd {cwd} is not refused as a plan variant: \
+             {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_plan_cwd_case_runs_beside_its_plan_file_in_its_own_project() {
+    let case = case_with_cwd(json!("plan"));
+    let file = plan_spec()["file"]
+        .as_str()
+        .expect("the plan fixture names its plan file")
+        .to_owned();
+    let dir = tempfile::tempdir().expect("probe dir");
+    let transports = transports_for(probe(
+        dir.path(),
+        "gobby-plan-probe",
+        &format!(
+            concat!(
+                "printf 'plan=%s\\n' \"$PWD/{file}\"\n",
+                "if [ -f '{file}' ]; then printf 'exists=yes\\n'; ",
+                "else printf 'exists=no\\n'; fi\n",
+                "if [ -f .gobby/project.json ]; then printf 'project=yes\\n'; ",
+                "else printf 'project=no\\n'; fi\n",
+                "case \"$PWD\" in \"$HOME\"/*) printf 'under=home\\n' ;; ",
+                "*) printf 'under=elsewhere\\n' ;; esac\n",
+            ),
+            file = file
+        ),
+    ));
+    let home = tempfile::tempdir().expect("home");
+    let outcome = observe(&case, home.path(), &open_window(), &transports).await;
+    assert!(
+        outcome.is_ok(),
+        "a plan cwd case is not observed: {:?}",
+        outcome.as_ref().err().map(ToString::to_string)
+    );
+    let observed = outcome.expect("checked above");
+    assert_eq!(
+        observed.response["stdout"],
+        json!(format!(
+            "plan=@root:cwd@/{file}\nexists=yes\nproject=yes\nunder=home\n"
+        )),
+        "the child does not run beside its plan file in its own project"
     );
 }

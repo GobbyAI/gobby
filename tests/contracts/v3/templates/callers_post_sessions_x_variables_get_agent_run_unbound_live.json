@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_sessions_x_variables_get_agent_run_unbound_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run_unbound:live",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/variables/get",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/2008b606-5475-5cb5-bf6b-03e0f65e95c0/variables/get",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic_var"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "live",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "mask": []
+}

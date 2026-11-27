@@ -3,7 +3,8 @@
 The vectors in cli_text_alias_vectors.json are shared with the Rust port
 (``crates/gdaemon/tests/http_replay/text_alias_tests.rs``), so both normalizers alias the same
 text the same way. The token vectors and the generation store's own hold tokens pin the alias of
-the token `gobby rollback hold set` prints.
+the token `gobby rollback hold set` prints. The token boundary vectors pin that a run beside a span
+an earlier pass aliased is bounded by the printed text, not by the literal fragment left over.
 """
 
 from __future__ import annotations
@@ -64,6 +65,14 @@ def test_a_cli_response_aliases_stdout_then_stderr_as_one_unit_and_keeps_its_exi
 
 @pytest.mark.parametrize("vector", _vectors("pass", "token_vectors"))
 def test_a_token_vector_aliases_each_printed_token_by_first_appearance(
+    vector: dict[str, Any],
+) -> None:
+    run = cli_text_aliases.run_text(vector["roots"], vector["ports"])
+    assert cli_text_aliases.alias_texts(vector["texts"], run) == vector["aliased"]
+
+
+@pytest.mark.parametrize("vector", _vectors("pass", "token_boundary_vectors"))
+def test_a_token_run_beside_an_earlier_alias_is_bounded_by_the_printed_text(
     vector: dict[str, Any],
 ) -> None:
     run = cli_text_aliases.run_text(vector["roots"], vector["ports"])

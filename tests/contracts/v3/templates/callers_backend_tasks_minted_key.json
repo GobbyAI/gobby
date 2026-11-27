@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_tasks_minted_key",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "machine:minted",
+  "target": "backend",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}
