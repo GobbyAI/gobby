@@ -1,0 +1,313 @@
+"""Send-time signed headers: a family file declares them, and the sender and the Rust self-replay
+produce them from the shared vectors.
+
+Every family file and every header name here is synthetic. Requests are built ``httpx.Request``
+objects or are sent into a counting transport, so nothing opens a socket; the keys are generated
+in the test or derived from a vector label.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import secrets
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from tests.contracts import pilot_policy, pilot_signing
+from tests.contracts.pilot_policy import FamilyPolicyError, SendRefusedError
+from tests.contracts.pilot_send import PolicyTransport
+
+pytestmark = pytest.mark.unit
+
+ORIGIN = "http://127.0.0.1:47303"
+FAMILY = "synthetic_alpha"
+OTHER = "synthetic_beta"
+SIGNED_ROUTE = {"method": "POST", "route": "/api/synthetic-alpha/echo"}
+UNSIGNED_ROUTE = {"method": "POST", "route": "/api/synthetic-alpha/plain"}
+BODY = b'{"type":"synthetic_event","text":"a signed send"}'
+TIMESTAMP = 1700000000
+# An expected header value that stands for the vector's daemon_value.
+DAEMON_VALUE = "@daemon_value@"
+VECTORS = json.loads(Path(pilot_signing.VECTORS_PATH).read_text())["vectors"]
+DECLARATIONS: dict[str, dict[str, Any]] = {
+    "alpha_hmac": {
+        "route": "POST /api/synthetic-alpha/echo",
+        "secret": "synthetic_alpha_hmac_secret",
+        "kind": "hmac_sha256",
+        "header": "X-Synthetic-Signature",
+        "timestamp_header": "X-Synthetic-Request-Timestamp",
+        "signs": "v0:{timestamp}:{body}",
+        "value": "v0={signature}",
+        "encoding": "hex",
+    },
+    "alpha_ed25519": {
+        "route": "POST /api/synthetic-alpha/echo",
+        "secret": "synthetic_alpha_ed25519_public_key",
+        "kind": "ed25519",
+        "header": "X-Synthetic-Signature-Ed25519",
+        "timestamp_header": "X-Synthetic-Signature-Timestamp",
+        "signs": "{timestamp}{body}",
+        "value": "{signature}",
+        "encoding": "hex",
+    },
+    "alpha_token": {
+        "route": "POST /api/synthetic-alpha/echo",
+        "secret": "synthetic_alpha_token",
+        "kind": "static_token",
+        "header": "X-Synthetic-Secret-Token",
+    },
+}
+SIGNED_NAMES = {
+    "X-Synthetic-Signature",
+    "X-Synthetic-Request-Timestamp",
+    "X-Synthetic-Signature-Ed25519",
+    "X-Synthetic-Signature-Timestamp",
+    "X-Synthetic-Secret-Token",
+}
+
+
+class _Counting(httpx.BaseTransport):
+    """Answers every request it receives and counts it; it stands in for the socket."""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return httpx.Response(200, json={})
+
+
+def _document(family: str, **extra: Any) -> dict[str, Any]:
+    return {"family": family, "cannot_record": [], "admits": [], **extra}
+
+
+def _write_family(directory: Path, family: str, **extra: Any) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{family}.json").write_text(json.dumps(_document(family, **extra)))
+
+
+def _families() -> dict[str, dict[str, Any]]:
+    """The two synthetic families as the loader would return them: alpha declares the signers."""
+    return {
+        FAMILY: _document(
+            FAMILY,
+            routes={"echo": [SIGNED_ROUTE, UNSIGNED_ROUTE]},
+            signed_headers=copy.deepcopy(DECLARATIONS),
+        ),
+        OTHER: _document(OTHER, routes={"echo": [{"method": "POST", "route": "/api/beta/echo"}]}),
+    }
+
+
+def _load_error(directory: Path) -> str | None:
+    try:
+        pilot_policy.load_family_policies(directory)
+    except FamilyPolicyError as error:
+        return str(error)
+    return None
+
+
+def _case(name: str, route: Mapping[str, str], family: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "kind": "http",
+        "family": family,
+        "credential": "operator",
+        "request": {"method": route["method"], "path": route["route"], "query": {}, "headers": {}},
+    }
+
+
+def _send(
+    tmp_path: Path, case: Mapping[str, Any], headers: Mapping[str, str]
+) -> tuple[int, str | None]:
+    """Send ``case`` with the operator bearer plus ``headers``; return what reached the transport
+    and the refusal."""
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    operator = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    counting = _Counting()
+    transport = PolicyTransport(
+        counting, case=case, run_root=home.parent, origin=ORIGIN, families=_families()
+    )
+    request = case["request"]
+    sent = {"Authorization": f"Bearer {operator}", "Content-Type": "application/json", **headers}
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        try:
+            client.request(
+                request["method"], f"{ORIGIN}{request['path']}", headers=sent, content=BODY
+            )
+        except SendRefusedError as error:
+            return len(counting.requests), str(error)
+    return len(counting.requests), None
+
+
+def _verifies(public_hex: str, signature_hex: str, message: bytes) -> bool:
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_hex)).verify(
+            bytes.fromhex(signature_hex), message
+        )
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+@pytest.mark.parametrize("vector", VECTORS, ids=[vector["name"] for vector in VECTORS])
+def test_each_shared_vector_produces_its_headers(vector: Mapping[str, Any]) -> None:
+    declaration = vector["declaration"]
+    key = pilot_signing.vector_key(declaration["kind"], vector["label"])
+
+    expected = {
+        name: vector["daemon_value"] if value == DAEMON_VALUE else value
+        for name, value in vector["headers"].items()
+    }
+
+    headers = pilot_signing.signed_headers(
+        declaration, key, body=vector["body"].encode(), timestamp=vector["timestamp"]
+    )
+
+    assert headers == expected, f"{vector['name']} produced the headers {headers}"
+    assert key.daemon_value == vector["daemon_value"], (
+        f"{vector['name']}: the daemon is given {key.daemon_value!r}, not the vector's half"
+    )
+
+
+def test_each_run_generates_fresh_keys_and_hands_the_daemon_its_half() -> None:
+    first = pilot_signing.generate_keys(DECLARATIONS)
+    second = pilot_signing.generate_keys(DECLARATIONS)
+
+    assert set(first) == set(DECLARATIONS), f"a run generated keys for {sorted(first)}"
+    assert all(first[name] != second[name] for name in DECLARATIONS), (
+        "two runs generated the same key for a declaration"
+    )
+    given = pilot_signing.daemon_secrets(DECLARATIONS, first)
+    assert set(given) == {block["secret"] for block in DECLARATIONS.values()}, (
+        f"the daemon is given the secrets {sorted(given)}"
+    )
+    for name in ("alpha_hmac", "alpha_token"):
+        assert given[DECLARATIONS[name]["secret"]] == first[name].signing.decode(), (
+            f"{name}: the daemon's secret differs from the harness's key"
+        )
+    ed25519 = first["alpha_ed25519"]
+    public = given[DECLARATIONS["alpha_ed25519"]["secret"]]
+    assert ed25519.signing.hex() not in public, "the daemon is given the private seed"
+    signed = pilot_signing.signed_headers(
+        DECLARATIONS["alpha_ed25519"], ed25519, body=BODY, timestamp=TIMESTAMP
+    )
+    signature = signed["X-Synthetic-Signature-Ed25519"]
+    assert _verifies(public, signature, str(TIMESTAMP).encode() + BODY), (
+        "the daemon's public key does not verify the harness's signature"
+    )
+
+
+def test_send_time_headers_sign_the_wire_body_of_the_declared_route_only() -> None:
+    families = _families()
+    keys = pilot_signing.generate_keys(DECLARATIONS)
+    case = _case(f"{FAMILY}_signed", SIGNED_ROUTE, FAMILY)
+    held = copy.deepcopy(case)
+
+    def headers_for(owner: Mapping[str, Any], route: Mapping[str, str]) -> dict[str, str]:
+        return pilot_signing.send_time_headers(
+            families,
+            owner,
+            method=route["method"],
+            path=route["route"],
+            body=BODY,
+            timestamp=TIMESTAMP,
+            keys=keys,
+        )
+
+    signed = headers_for(case, SIGNED_ROUTE)
+
+    assert set(signed) == SIGNED_NAMES, f"the declared route was signed with {sorted(signed)}"
+    expected: dict[str, str] = {}
+    for name, declaration in DECLARATIONS.items():
+        expected.update(
+            pilot_signing.signed_headers(declaration, keys[name], body=BODY, timestamp=TIMESTAMP)
+        )
+    assert signed == expected, "the send-time headers differ from each declaration's signature"
+    assert headers_for(case, UNSIGNED_ROUTE) == {}, "an undeclared route was signed"
+    other = _case(f"{OTHER}_unsigned", SIGNED_ROUTE, OTHER)
+    assert headers_for(other, SIGNED_ROUTE) == {}, "another family's case was signed"
+    assert case == held, "signing changed the case"
+    written = json.dumps(case)
+    leaked = [n for n, k in keys.items() if k.signing.hex() in written or k.daemon_value in written]
+    assert leaked == [], f"the case holds the key of {leaked}"
+
+
+def test_a_family_file_declaring_signed_headers_loads(tmp_path: Path) -> None:
+    directory = tmp_path / "family_policy"
+    _write_family(
+        directory,
+        FAMILY,
+        routes={"echo": [SIGNED_ROUTE]},
+        signed_headers=copy.deepcopy(DECLARATIONS),
+    )
+
+    error = _load_error(directory)
+
+    assert error is None, f"the loader refused a family file declaring signed headers: {error}"
+    loaded = pilot_policy.load_family_policies(directory)
+    assert loaded[FAMILY]["signed_headers"] == DECLARATIONS, "the loader changed the declarations"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"kind": "rot13"}, "unknown signing kind"),
+        ({"header": ""}, "names no header"),
+        ({"secret": ""}, "names no daemon secret"),
+        ({"route": "POST /api/synthetic-alpha/missing"}, "signs a route outside the inventory"),
+    ],
+    ids=["unknown_kind", "no_header", "no_daemon_secret", "route_outside_inventory"],
+)
+def test_a_malformed_signed_header_declaration_is_refused(
+    tmp_path: Path, change: Mapping[str, str], message: str
+) -> None:
+    directory = tmp_path / "family_policy"
+    declaration = {**DECLARATIONS["alpha_hmac"], **change}
+    _write_family(
+        directory,
+        FAMILY,
+        routes={"echo": [SIGNED_ROUTE]},
+        signed_headers={"alpha_hmac": declaration},
+    )
+
+    error = _load_error(directory)
+
+    assert error is not None and message in error, (
+        f"the malformed declaration was refused with {error!r}, not {message!r}"
+    )
+
+
+def test_check_send_admits_a_declared_signed_header_for_the_declaring_family_only(
+    tmp_path: Path,
+) -> None:
+    # The policy admits header names; whether a signature is valid is the daemon's answer.
+    signed = dict.fromkeys(sorted(SIGNED_NAMES), "synthetic-signed-value")
+
+    own = _case(f"{FAMILY}_signed", SIGNED_ROUTE, FAMILY)
+    reached, refusal = _send(tmp_path / "own", own, signed)
+
+    assert (reached, refusal) == (1, None), f"the declared signed headers were refused: {refusal}"
+    other = _case(f"{OTHER}_signed", {"method": "POST", "route": "/api/beta/echo"}, OTHER)
+    reached, refusal = _send(tmp_path / "other", other, signed)
+    assert reached == 0 and refusal is not None and "not a listed override" in refusal, (
+        f"another family's case sent the signed headers: {refusal}"
+    )
+    plain = _case(f"{FAMILY}_plain", UNSIGNED_ROUTE, FAMILY)
+    reached, refusal = _send(tmp_path / "plain", plain, signed)
+    assert reached == 0 and refusal is not None and "not a listed override" in refusal, (
+        f"an undeclared route sent the signed headers: {refusal}"
+    )
+    extra = {**signed, "X-Synthetic-Undeclared": "synthetic"}
+    reached, refusal = _send(tmp_path / "extra", own, extra)
+    assert reached == 0 and refusal is not None and "X-Synthetic-Undeclared" in refusal, (
+        f"an undeclared header was sent beside the declared ones: {refusal}"
+    )

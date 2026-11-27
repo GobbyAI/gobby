@@ -1,0 +1,75 @@
+{
+  "description": "Shared send-time signed header vectors. Each key is a fixed test key derived from its label: the SHA-256 digest of key_prefix + label. An hmac_sha256 or static_token key is that digest's lowercase hex text; an ed25519 key is the digest as the private seed, and the daemon is given the raw public key in hex. A signature covers the signs template with {timestamp} as decimal text and {body} as the exact wire bytes. An expected header value of @daemon_value@ stands for the vector's daemon_value, so a key sent as itself is written once. The Python sender and the Rust self-replay must both produce these headers.",
+  "key_prefix": "pilot signed header vector key:",
+  "vectors": [
+    {
+      "name": "hmac_sha256_hex_with_timestamp",
+      "label": "synthetic hmac hex",
+      "declaration": {
+        "kind": "hmac_sha256",
+        "header": "X-Synthetic-Signature",
+        "timestamp_header": "X-Synthetic-Request-Timestamp",
+        "signs": "v0:{timestamp}:{body}",
+        "value": "v0={signature}",
+        "encoding": "hex"
+      },
+      "timestamp": 1700000000,
+      "body": "{\"type\":\"synthetic_event\",\"text\":\"signed vector body\"}",
+      "headers": {
+        "X-Synthetic-Signature": "v0=029635b744bc9042863dec5263a55600b275dd80583a5906da109b0fa35f6293",
+        "X-Synthetic-Request-Timestamp": "1700000000"
+      },
+      "daemon_value": "d2a61846f42417d1e7435f146d96896cfdec16aef42c84ed0fbfd6201332f7a4"
+    },
+    {
+      "name": "hmac_sha256_base64_body_only",
+      "label": "synthetic hmac base64",
+      "declaration": {
+        "kind": "hmac_sha256",
+        "header": "X-Synthetic-Body-Signature",
+        "signs": "{body}",
+        "value": "{signature}",
+        "encoding": "base64"
+      },
+      "timestamp": 1700000000,
+      "body": "{\"type\":\"synthetic_event\",\"text\":\"signed vector body\"}",
+      "headers": {
+        "X-Synthetic-Body-Signature": "jjCgq7PJP8ONEP20kQ73w4diPSwX5H/t3ulcrMnJIgs="
+      },
+      "daemon_value": "953264ef2403037b0ca26d3ee8b9bb4970fc1f74468ddc0f7739cea51321d2eb"
+    },
+    {
+      "name": "ed25519_hex_with_timestamp",
+      "label": "synthetic ed25519 hex",
+      "declaration": {
+        "kind": "ed25519",
+        "header": "X-Synthetic-Signature-Ed25519",
+        "timestamp_header": "X-Synthetic-Signature-Timestamp",
+        "signs": "{timestamp}{body}",
+        "value": "{signature}",
+        "encoding": "hex"
+      },
+      "timestamp": 1700000000,
+      "body": "{\"type\":\"synthetic_event\",\"text\":\"signed vector body\"}",
+      "headers": {
+        "X-Synthetic-Signature-Ed25519": "2e5dcf8a0beaf89cab73493097a5ad64c8b1acd064081be3efbabd8f3395c955a95932dca918a0e274a16f0ff0767db2692b7eb6c295069388e003eb700ca90a",
+        "X-Synthetic-Signature-Timestamp": "1700000000"
+      },
+      "daemon_value": "08488cd7bc94671d61ce3b697fe128c57d9530ee4f3d818db32c05cdd28bee1f"
+    },
+    {
+      "name": "static_token",
+      "label": "synthetic static token",
+      "declaration": {
+        "kind": "static_token",
+        "header": "X-Synthetic-Secret-Token"
+      },
+      "timestamp": 1700000000,
+      "body": "{\"type\":\"synthetic_event\",\"text\":\"signed vector body\"}",
+      "headers": {
+        "X-Synthetic-Secret-Token": "@daemon_value@"
+      },
+      "daemon_value": "61ef78c56d4a891488174d96f55f47bbe27278ac22f7fefdc28f48a8e5a26e09"
+    }
+  ]
+}
