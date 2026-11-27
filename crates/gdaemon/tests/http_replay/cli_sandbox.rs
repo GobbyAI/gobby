@@ -110,15 +110,25 @@ impl std::fmt::Display for HostRootError {
 }
 
 impl HostRootError {
-    /// This error as the replay's error for the case named `case`.
+    /// This error as the replay's error for the case named `case`: a missing interpreter is the
+    /// replay's typed missing CLI error naming the interpreter, any other failure a shape error.
     pub(super) fn into_driver_error(self, case: &str) -> DriverError {
-        shape(format!("{case}: {self}"))
+        match self {
+            Self::MissingInterpreter { path } => DriverError::MissingCli { path },
+            Self::Unresolved(_) => shape(format!("{case}: {self}")),
+        }
     }
 }
 
 /// The venv interpreter `python`'s `sys.base_prefix`, as it reports it in isolated mode with an
-/// empty environment.
+/// empty environment. An interpreter path that names no file is
+/// [`HostRootError::MissingInterpreter`].
 pub(super) fn interpreter_prefix(python: &Path) -> Result<String, HostRootError> {
+    if !python.exists() {
+        return Err(HostRootError::MissingInterpreter {
+            path: python.to_path_buf(),
+        });
+    }
     let output = Command::new(python)
         .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
         .env_clear()
