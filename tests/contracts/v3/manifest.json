@@ -1104,7 +1104,19 @@
     "sessions_mcp_hold_claims.json",
     "sessions_mcp_hold_claims_blank_reason.json",
     "sessions_mcp_release_hold.json",
-    "sessions_mcp_release_hold_no_caller.json"
+    "sessions_mcp_release_hold_no_caller.json",
+    "sessions_mcp_get_handoff_nothing_pending.json",
+    "sessions_mcp_get_handoff_operator.json",
+    "sessions_mcp_get_handoff_two_selectors.json",
+    "sessions_mcp_feedback.json",
+    "sessions_mcp_feedback_operator.json",
+    "sessions_mcp_cross_project_sessions.json",
+    "sessions_mcp_cross_project_unknown_parameter.json",
+    "sessions_mcp_release_composer_own.json",
+    "sessions_mcp_release_composer_unknown.json",
+    "sessions_mcp_release_composer_no_terminal.json",
+    "sessions_mcp_restore_transcript_unknown.json",
+    "sessions_mcp_restore_transcript_no_archive.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},

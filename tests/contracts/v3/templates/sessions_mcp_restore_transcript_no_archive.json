@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_restore_transcript_no_archive",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:restore_session_transcript",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "restore_session_transcript",
+    "arguments": {
+      "session_id": "952ca73e-1cda-5485-b224-7fddd1bccdb1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "synthetic/transcript.jsonl": "{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic question.\"}}\n{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000002\", \"parentUuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:05.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic follow-up.\"}}\n"
+      }
+    },
+    {
+      "sql": "sessions_mcp_restore_transcript_no_archive.sql"
+    }
+  ],
+  "mask": []
+}

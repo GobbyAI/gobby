@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_cross_project_sessions",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:4ff63c55e052bcaeffb6df942b8a080144c92191"
+  ],
+  "ledger_key": "MCP gobby-hub:list_cross_project_sessions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_cross_project_sessions",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_cross_project_sessions.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "count": 2,
+      "sessions": [
+        {
+          "id": "f0660020-8fa4-521e-8e15-7780241496cf",
+          "project_id": "50caa475-21b6-5328-98a2-3f29f5c55cbb",
+          "source": "claude",
+          "status": "expired",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "created_at": "2100-01-02T00:00:00+00:00",
+          "updated_at": "2100-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "117940a9-823b-530e-a838-3e6cad30e911",
+          "project_id": "50caa475-21b6-5328-98a2-3f29f5c55cbb",
+          "source": "claude",
+          "status": "expired",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "created_at": "2100-01-01T00:00:00+00:00",
+          "updated_at": "2100-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

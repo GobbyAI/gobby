@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_cross_project_unknown_parameter",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4ff63c55e052bcaeffb6df942b8a080144c92191"
+  ],
+  "ledger_key": "MCP gobby-hub:list_cross_project_sessions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_cross_project_sessions",
+    "arguments": {
+      "synthetic_flag": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_flag'. Valid parameters: ['limit']\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_flag'. Valid parameters: ['limit']"
+    ],
+    "server_name": "gobby-hub",
+    "tool_name": "list_cross_project_sessions",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "default": 20
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

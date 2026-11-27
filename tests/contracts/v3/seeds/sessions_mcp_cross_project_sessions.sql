@@ -1,0 +1,5 @@
+-- Two expired sessions in the case's project, on a daemon of its own; distinct created_at values fix the newest-first order.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity)
+SELECT '117940a9-823b-530e-a838-3e6cad30e911', 'sessions_mcp_cross_project_sessions/subject', '21000000-0000-4000-8000-000000000002', 'claude', '50caa475-21b6-5328-98a2-3f29f5c55cbb', 'expired', 1, TRUE, '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00';
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity)
+SELECT 'f0660020-8fa4-521e-8e15-7780241496cf', 'sessions_mcp_cross_project_sessions/second', '21000000-0000-4000-8000-000000000002', 'claude', '50caa475-21b6-5328-98a2-3f29f5c55cbb', 'expired', 2, TRUE, '2100-01-02T00:00:00+00:00', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00';

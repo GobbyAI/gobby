@@ -37,6 +37,22 @@
       "owner": "sessions_lifecycle vector family"
     },
     {
+      "item": "The successful answer of the transcript restore tool",
+      "reason": "A restore decompresses the archive under the run home's session_transcripts directory, which only the background transcript processing writes, and no seed kind writes there; recorded: the unresolvable-session refusal and the no-archive refusal",
+      "owner": "SES-3A native tests (sessions plan leaf 3.10)",
+      "rows": [
+        "MCP gobby-sessions:restore_session_transcript"
+      ]
+    },
+    {
+      "item": "The successful answer of the composer release tool",
+      "reason": "A release needs a live terminal row bound to the target session and the daemon's bound composer ledger, and a daemon case seeds no terminal; recorded: the self_release, session_not_found and no_live_terminal refusals",
+      "owner": "terminal family native tests",
+      "rows": [
+        "MCP gobby-sessions:release_composer"
+      ]
+    },
+    {
       "item": "The injected faults of the sessions and hub tools",
       "reason": "The v3 fault placeholder keys only the gateway fixture MCP server, so no daemon case can make a gobby-sessions or gobby-hub tool's storage or transcript call fail once",
       "owner": "SES-1 native tests",

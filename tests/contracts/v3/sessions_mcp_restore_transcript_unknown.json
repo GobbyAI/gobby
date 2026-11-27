@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_restore_transcript_unknown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4ff63c55e052bcaeffb6df942b8a080144c92191"
+  ],
+  "ledger_key": "MCP gobby-sessions:restore_session_transcript",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "restore_session_transcript",
+    "arguments": {
+      "session_id": "5e55ea11-0000-4000-8000-00000000dead"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "error": "Could not resolve session: 5e55ea11-0000-4000-8000-00000000dead",
+    "success": false
+  },
+  "mask": []
+}
