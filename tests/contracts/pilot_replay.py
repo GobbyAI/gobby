@@ -21,7 +21,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from tests.contracts import pilot_large_body, pilot_policy
+from tests.contracts import b64json_placeholder, pilot_large_body, pilot_policy
 from tests.contracts.comms.fake_edge import FakeEdge as FakeEdge
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.recorder_v3_redact import (
@@ -289,6 +289,8 @@ def collect_redact_normalize(
     capture_grant_files(daemon.registry, daemon.run_home, leaves=_grant_file_leaves())
     # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
     raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
+    # It also encoded the case's base64url-JSON placeholders; each declared answer is made clear.
+    raw = b64json_placeholder.contract_answer(case, raw)
     capture_response_secrets(
         daemon.registry, raw, route=_route(case), fields=response_secret_fields or ()
     )

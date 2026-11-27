@@ -11,30 +11,286 @@
 //! The answer values a case names under `b64json_answers` are contracted back to the clear form
 //! only when both replays can hold that form (every string valid Unicode: a lone surrogate escape,
 //! which `serde_json` cannot hold, is kept as answered) and re-encoding it gives back the same
-//! bytes. The Python recorder and replay (`tests/contracts/b64json_placeholder.py`) expand and contract identically, by the
-//! shared vectors in `tests/contracts/b64json_vectors.json`. The module names no route, tool or
-//! skill.
+//! bytes. The encoded part of an answer is its longest trailing run of base64url characters and
+//! the prefix is the text before it, so a prefix must be empty or end outside that alphabet. The
+//! Python recorder and replay (`tests/contracts/b64json_placeholder.py`) expand and contract
+//! identically, by the shared vectors in `tests/contracts/b64json_vectors.json`. The module names
+//! no route, tool or skill.
 
-use serde_json::Value;
+use std::fmt::Write as _;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Map, Value};
+
+/// The key of a placeholder whose value is the clear form (Python `CLEAR_KEY`).
+pub(super) const CLEAR_KEY: &str = "@b64json";
+/// The key of a placeholder whose value is literal text to encode (Python `RAW_KEY`).
+pub(super) const RAW_KEY: &str = "@b64json_raw";
 /// The optional key of a placeholder whose value is written before the encoded part.
 pub(super) const PREFIX_KEY: &str = "prefix";
 /// The case key that names the answer pointers to contract (Python `ANSWERS_KEY`).
 pub(super) const ANSWERS_KEY: &str = "b64json_answers";
+/// The comparison-document root every answer pointer lies under (Python `ANSWER_ROOT`).
+const ANSWER_ROOT: &str = "/response";
 
 /// A placeholder that cannot be encoded byte-exact in both replays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PlaceholderError(pub(super) String);
 
+fn refused(detail: impl Into<String>) -> PlaceholderError {
+    PlaceholderError(detail.into())
+}
+
+fn is_base64url(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+/// Why both replays cannot hold `value` byte-exact, or `None` when they can. A Rust string is
+/// always valid Unicode; a number must be an integer in `i64` or `u64`.
+fn holdable(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(number) if number.is_f64() => {
+            Some(format!("the number {number} has no byte-exact form"))
+        }
+        Value::Array(items) => items.iter().find_map(holdable),
+        Value::Object(map) => map.values().find_map(holdable),
+        _ => None,
+    }
+}
+
+fn write_text(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// `value` written as Python's `json.dumps(value, sort_keys=True, separators=(",", ":"))`.
+fn write_canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        Value::Number(number) => {
+            let _ = write!(out, "{number}");
+        }
+        Value::String(text) => write_text(text, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_text(key, out);
+                out.push(':');
+                write_canonical(&map[key], out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn encoded_clear(clear: &Map<String, Value>) -> String {
+    let mut text = String::new();
+    write_canonical(&Value::Object(clear.clone()), &mut text);
+    URL_SAFE_NO_PAD.encode(text.as_bytes())
+}
+
+fn prefix_of(placeholder: &Map<String, Value>) -> Result<&str, PlaceholderError> {
+    let prefix = match placeholder.get(PREFIX_KEY) {
+        None => "",
+        Some(Value::String(prefix)) => prefix.as_str(),
+        Some(_) => return Err(refused("a placeholder prefix must be text")),
+    };
+    if prefix.chars().next_back().is_some_and(is_base64url) {
+        return Err(refused(format!(
+            "the prefix {prefix:?} must end outside the base64url alphabet"
+        )));
+    }
+    Ok(prefix)
+}
+
+fn encoded(placeholder: &Map<String, Value>) -> Result<String, PlaceholderError> {
+    let prefix = prefix_of(placeholder)?;
+    if let Some(raw) = placeholder.get(RAW_KEY) {
+        let Value::String(raw) = raw else {
+            return Err(refused("a raw placeholder must be text"));
+        };
+        let body = URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        return Ok(format!("{prefix}{body}"));
+    }
+    let Some(Value::Object(clear)) = placeholder.get(CLEAR_KEY) else {
+        return Err(refused("the clear form must be an object"));
+    };
+    if let Some(problem) = holdable(&Value::Object(clear.clone())) {
+        return Err(refused(problem));
+    }
+    Ok(format!("{prefix}{}", encoded_clear(clear)))
+}
+
+fn is_placeholder(map: &Map<String, Value>) -> bool {
+    let marker = map.contains_key(CLEAR_KEY) != map.contains_key(RAW_KEY);
+    let extra = map
+        .keys()
+        .any(|key| key != CLEAR_KEY && key != RAW_KEY && key != PREFIX_KEY);
+    marker && !extra
+}
+
 /// `value` with every placeholder replaced by its encoded text.
 pub(super) fn expand(value: Value) -> Result<Value, PlaceholderError> {
-    Ok(value)
+    Ok(match value {
+        Value::Object(map) if is_placeholder(&map) => Value::String(encoded(&map)?),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| Ok((key, expand(item)?)))
+                .collect::<Result<_, PlaceholderError>>()?,
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(expand)
+                .collect::<Result<_, PlaceholderError>>()?,
+        ),
+        other => other,
+    })
+}
+
+/// The placeholder `text` is the canonical encoding of, or `None` when it is no such value.
+fn clear_form(text: &str) -> Option<Value> {
+    let split = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_base64url(*c))
+        .map_or(0, |(index, c)| index + c.len_utf8());
+    let (prefix, body) = text.split_at(split);
+    if body.is_empty() || body.len() % 4 == 1 {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(body).ok()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    let Ok(Value::Object(clear)) = serde_json::from_str::<Value>(&decoded) else {
+        return None;
+    };
+    if holdable(&Value::Object(clear.clone())).is_some() || encoded_clear(&clear) != body {
+        return None;
+    }
+    let mut placeholder = Map::new();
+    placeholder.insert(CLEAR_KEY.to_owned(), Value::Object(clear));
+    if !prefix.is_empty() {
+        placeholder.insert(PREFIX_KEY.to_owned(), Value::String(prefix.to_owned()));
+    }
+    Some(Value::Object(placeholder))
+}
+
+fn array_index(token: &str) -> Option<usize> {
+    let digits = !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit());
+    (digits && (token == "0" || !token.starts_with('0')))
+        .then(|| token.parse().ok())
+        .flatten()
+}
+
+fn contract_at(node: &mut Value, tokens: &[String]) {
+    let Some((token, rest)) = tokens.split_first() else {
+        if let Value::String(text) = node
+            && let Some(found) = clear_form(text)
+        {
+            *node = found;
+        }
+        return;
+    };
+    match node {
+        Value::Object(map) if token == "*" => {
+            map.values_mut().for_each(|item| contract_at(item, rest));
+        }
+        Value::Object(map) => {
+            if let Some(item) = map.get_mut(token) {
+                contract_at(item, rest);
+            }
+        }
+        Value::Array(items) if token == "*" => {
+            items.iter_mut().for_each(|item| contract_at(item, rest));
+        }
+        Value::Array(items) => {
+            if let Some(item) = array_index(token).and_then(|index| items.get_mut(index)) {
+                contract_at(item, rest);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tokens(pointer: &str) -> Vec<String> {
+    pointer
+        .split('/')
+        .skip(1)
+        .map(|token| token.replace("~1", "/").replace("~0", "~"))
+        .collect()
 }
 
 /// `document` with each canonical encoded value at `pointers` made its clear form again.
-pub(super) fn contract(document: Value, pointers: &[String]) -> Value {
-    let _ = pointers;
+pub(super) fn contract(mut document: Value, pointers: &[String]) -> Value {
+    for pointer in pointers {
+        contract_at(&mut document, &tokens(pointer));
+    }
     document
+}
+
+/// A case's `b64json_answers` declaration: empty when absent, an error when malformed (Python
+/// `answers_problem`).
+pub(super) fn declared_answers(case: &Value) -> Result<Vec<String>, String> {
+    let Some(declared) = case.get(ANSWERS_KEY) else {
+        return Ok(Vec::new());
+    };
+    let malformed = || format!("{ANSWERS_KEY} must be a non-empty list of JSON pointers");
+    let items = declared
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(malformed)?;
+    items
+        .iter()
+        .map(|item| {
+            let pointer = item.as_str().ok_or_else(malformed)?;
+            let inside = pointer == ANSWER_ROOT
+                || pointer
+                    .strip_prefix(ANSWER_ROOT)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if inside {
+                Ok(pointer.to_owned())
+            } else {
+                Err(format!(
+                    "{ANSWERS_KEY} pointer {pointer:?} must point into {ANSWER_ROOT}"
+                ))
+            }
+        })
+        .collect()
 }
 
 /// A case's request and the recording its stub answers, each with every placeholder expanded.

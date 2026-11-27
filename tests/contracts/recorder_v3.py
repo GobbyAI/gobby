@@ -40,6 +40,7 @@ from websockets.sync.client import connect
 
 from scripts.parity_waivers import Waiver
 from tests.contracts import (
+    b64json_placeholder,
     corpus_v3,
     http_corpus,
     pilot_large_body,
@@ -723,11 +724,12 @@ def _send(
     With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
     case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
     and arms its ``cli_files`` captures just before its child starts.
-    Each large-body placeholder is expanded here, just before the request leaves.
+    Each base64url-JSON and large-body placeholder is expanded here, just before the request
+    leaves.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
-    case = pilot_large_body.expand(case)
+    case = pilot_large_body.expand(b64json_placeholder.expand(case))
 
     def credential() -> dict[str, str]:
         return case_headers(

@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from tests.contracts.b64json_placeholder import ANSWERS_KEY, answers_problem
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     harness_startup_problem,
@@ -142,6 +143,7 @@ V3_KEY_ORDER = (
     "side_effects",
     "cors_headers",
     "normalizers",
+    ANSWERS_KEY,
     "mask",
     "waiver",
     "native_response",
@@ -334,6 +336,8 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
     for name in ("seed", "db_delta", "side_effects", "normalizers", "waiver"):
         if name in case:
             _check_optional(case, name, file_name)
+    if ANSWERS_KEY in case and (problem := answers_problem(case[ANSWERS_KEY])) is not None:
+        raise CorpusError(f"{file_name}: {problem}")
     for entry in case.get("db_delta", []):
         _check_db_delta(entry, file_name)
     for effect in case.get("side_effects", []):

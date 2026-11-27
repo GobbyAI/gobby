@@ -278,7 +278,8 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         mask,
         waiver,
         native_response: value.get("native_response").cloned(),
-        b64json_answers: Vec::new(),
+        b64json_answers: super::b64_json::declared_answers(value)
+            .map_err(|detail| shape(&name, detail))?,
         name,
     })
 }
