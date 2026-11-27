@@ -15,6 +15,7 @@ use gobby_core::family::IDENTITY_ENTRY_HEADERS;
 use gobby_core::postgres_pool::Pool;
 
 use super::admission::browser::class_b_candidate;
+use super::admission::cookie::bearer_token;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -128,9 +129,11 @@ impl AuthState {
     /// Resolves the request's API key and stamps the identity and proof headers, after
     /// removing any a client sent.
     ///
-    /// Any other bearer, an agent token, the scheme alone or a credential that does not
-    /// parse as an API key, goes on with no identity and no proof, so Python, or native
-    /// admission, answers it as Python does.
+    /// Only a visible-ASCII bearer with a space before a parsable API key is resolved. Any
+    /// other value Python reads as a bearer (an agent token, the scheme alone, a credential
+    /// that does not parse as an API key, one after a tab or other whitespace, or one with a
+    /// byte outside visible ASCII) goes on with no identity and no proof, so Python, or
+    /// native admission, answers it as Python does.
     ///
     /// A class B candidate skips bearer resolution: Python reads the class B cookie before
     /// it looks at Authorization, so only the stamped headers are stripped, and
@@ -148,10 +151,16 @@ impl AuthState {
         let Some(authorization) = headers.get("authorization") else {
             return Ok(());
         };
-        let authorization = authorization.to_str().map_err(|_| missing_auth())?;
-        let Some((scheme, bearer)) = authorization.split_once(' ') else {
-            // The bearer scheme alone is Python's to answer; any other bare word is refused.
-            return if authorization.eq_ignore_ascii_case("bearer") {
+        // Python names the bearer scheme by splitting the latin-1 value on any whitespace.
+        let python_bearer = bearer_token(headers).is_some();
+        let Some((scheme, bearer)) = authorization
+            .to_str()
+            .ok()
+            .and_then(|authorization| authorization.split_once(' '))
+        else {
+            // A value outside visible ASCII, or one with no space: a bearer (the scheme
+            // alone, or a token after a tab) is Python's to answer; anything else is refused.
+            return if python_bearer {
                 Ok(())
             } else {
                 Err(missing_auth())

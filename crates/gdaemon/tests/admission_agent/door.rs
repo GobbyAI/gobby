@@ -667,8 +667,9 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
 
 /// Python's answers to bearers the front door cannot parse, recorded from Python's own
 /// `AuthMiddleware` and `AuthService` with no front-door proof; the fixture names the
-/// capture command. Each row is a role (`public`, `proxied` or `native`), the request,
-/// and the exact status, content-type and body Python answered.
+/// capture command. Each row is a role (`public`, `proxied`, `native`, or `machines` for
+/// the nodes tests), the request, and the exact status, content-type and body Python
+/// answered. A recorded Authorization is latin-1: each character is one byte on the wire.
 const UNPARSABLE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/unparsable_bearer.json"
@@ -729,8 +730,7 @@ async fn proof_recording_backend() -> (SocketAddr, SeenProof) {
                     let headers = request.headers();
                     let authorization = headers
                         .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned);
+                        .map(|value| value.as_bytes().iter().copied().map(char::from).collect());
                     let stamped = authenticated_headers()
                         .filter(|name| headers.contains_key(*name))
                         .map(str::to_owned)
@@ -753,6 +753,21 @@ async fn proof_recording_backend() -> (SocketAddr, SeenProof) {
         }
     });
     (addr, seen)
+}
+
+/// `request`, with the recorded latin-1 `authorization` sent as its exact bytes.
+fn recorded_request(row: &Recorded, pairs: &[(&str, &str)]) -> Request<Body> {
+    let bytes: Vec<u8> = row
+        .authorization
+        .chars()
+        .map(|c| u8::try_from(c).expect("a latin-1 recorded authorization"))
+        .collect();
+    let mut request = request(row.method.clone(), &row.path, pairs);
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_bytes(&bytes).expect("a recorded authorization value"),
+    );
+    request
 }
 
 /// The status, content-type and exact body a loopback client saw.
@@ -802,14 +817,12 @@ async fn a_bearer_the_front_door_cannot_parse_reaches_python_unchanged_off_nativ
     let door = agent_door(backend, &families, &home, &authority);
     let mut observed = Vec::new();
     let mut expected = Vec::new();
-    for row in recorded().iter().filter(|row| row.role != "native") {
-        let label = format!("{} {} {}", row.authorization, row.method, row.path);
+    let off_native = |row: &&Recorded| row.role == "public" || row.role == "proxied";
+    for row in recorded().iter().filter(off_native) {
+        let label = format!("{:?} {} {}", row.authorization, row.method, row.path);
         // A client's own proof header is removed, and none is written for this bearer.
-        let pairs = [
-            ("authorization", row.authorization.as_str()),
-            ("x-gobby-front-door", "client-forged"),
-        ];
-        let answer = send_raw(&door, request(row.method.clone(), &row.path, &pairs)).await;
+        let pairs = [("x-gobby-front-door", "client-forged")];
+        let answer = send_raw(&door, recorded_request(row, &pairs)).await;
         let forwarded = std::mem::take(&mut *seen.lock().expect("backend record"));
         observed.push((label.clone(), answer, families.take_served(), forwarded));
         expected.push((
@@ -825,8 +838,8 @@ async fn a_bearer_the_front_door_cannot_parse_reaches_python_unchanged_off_nativ
     }
     assert_eq!(
         observed.len(),
-        6,
-        "three bearers on a public and a proxied path"
+        14,
+        "seven bearers on a public and a proxied path"
     );
     assert_eq!(observed, expected);
 }
@@ -841,9 +854,8 @@ async fn a_bearer_the_front_door_cannot_parse_gets_pythons_recorded_answer_on_a_
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for row in recorded().iter().filter(|row| row.role == "native") {
-        let label = format!("{} {} {}", row.authorization, row.method, row.path);
-        let pairs = [("authorization", row.authorization.as_str())];
-        let answer = send_raw(&door, request(row.method.clone(), &row.path, &pairs)).await;
+        let label = format!("{:?} {} {}", row.authorization, row.method, row.path);
+        let answer = send_raw(&door, recorded_request(row, &[])).await;
         let forwarded = std::mem::take(&mut *seen.lock().expect("backend record"));
         observed.push((label.clone(), answer, families.take_served(), forwarded));
         expected.push((
@@ -853,6 +865,6 @@ async fn a_bearer_the_front_door_cannot_parse_gets_pythons_recorded_answer_on_a_
             Vec::<(String, Option<String>, Vec<String>)>::new(),
         ));
     }
-    assert_eq!(observed.len(), 3, "three bearers on a claimed native path");
+    assert_eq!(observed.len(), 7, "seven bearers on a claimed native path");
     assert_eq!(observed, expected);
 }

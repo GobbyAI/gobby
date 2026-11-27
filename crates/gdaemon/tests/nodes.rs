@@ -752,6 +752,32 @@ async fn machines_api_unsupported_methods_use_error_contract() -> Result<()> {
     .await
 }
 
+/// Python's recorded answer to `Bearer {key}` sent with `method` to a machines fallback,
+/// from Python's own `AuthMiddleware` and `AuthService` with no front-door proof; the
+/// fixture names the capture command.
+fn recorded_malformed_key_refusal(key: &str, method: &str) -> serde_json::Value {
+    let document: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/unparsable_bearer.json"
+    )))
+    .expect("the recorded fixture");
+    let authorization = format!("Bearer {key}");
+    let row = document["rows"]
+        .as_array()
+        .expect("recorded rows")
+        .iter()
+        .find(|row| {
+            row["role"] == "machines"
+                && row["authorization"] == authorization.as_str()
+                && row["method"] == method
+        })
+        .unwrap_or_else(|| panic!("a recorded machines row for {method}"));
+    assert_eq!(row["status"], 401, "{method}");
+    assert_eq!(row["content_type"], "application/json", "{method}");
+    serde_json::from_str(row["body"].as_str().expect("a recorded body"))
+        .expect("a recorded JSON body")
+}
+
 #[tokio::test]
 async fn machines_api_fallbacks_reject_invalid_keys() -> Result<()> {
     channel_database(async |db| {
@@ -807,14 +833,9 @@ async fn machines_api_fallbacks_reject_invalid_keys() -> Result<()> {
                         assert_eq!(headers["content-type"], "application/json", "{context}");
                         let body: serde_json::Value = serde_json::from_slice(&body)?;
                         // A key that does not parse is no API key to the front door, so
-                        // native admission reads it as Python does: an invalid token.
+                        // native admission answers it with Python's recorded refusal.
                         let expected = if key_case == "malformed" {
-                            serde_json::json!({
-                                "error": "Authentication required. CLI clients need an API key \
-                                          in bootstrap.yaml and gdaemon (run 'gobby auth \
-                                          login'). Browsers: log in.",
-                                "code": "invalid_token",
-                            })
+                            recorded_malformed_key_refusal(key, method)
                         } else {
                             serde_json::json!({
                                 "code": "missing_auth",

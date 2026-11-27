@@ -34,6 +34,7 @@ use gobby_daemon::serve::{bind, companion_addr, plaintext_allowed};
 use gobby_daemon::startup::StartForm;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Frame, Incoming};
+use hyper::header::HeaderValue;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -376,17 +377,29 @@ async fn unparsable_keys_skip_resolver_and_are_forwarded_while_revoked_keys_refu
         identity: None,
     });
     let front_door = authenticated_front_door(refused_addr().await, resolver.clone());
-    // A bearer that is not a parsable API key is left for the backend to answer, so each
-    // reaches the forwarding step and gets its typed 503 for the refused backend.
-    for key in [
-        "gobby_invalid",
-        "gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hQ",
-        "unknown-token",
-        "",
+    // A bearer that is not a space-separated parsable API key is left for the backend to
+    // answer, so each reaches the forwarding step and gets its typed 503 for the refused
+    // backend. That includes a byte outside visible ASCII and a key after a tab or a
+    // no-break space, which Python's whitespace split reads as a bearer.
+    let tab_key = format!("Bearer\t{TEST_API_KEY}").into_bytes();
+    let no_break_key = [b"Bearer\xa0".as_slice(), TEST_API_KEY.as_bytes()].concat();
+    for authorization in [
+        b"Bearer gobby_invalid".as_slice(),
+        b"Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hQ",
+        b"Bearer unknown-token",
+        b"Bearer ",
+        b"Bearer caf\xe9",
+        b"Bearer\tunknown-token",
+        &tab_key,
+        &no_break_key,
     ] {
+        let key = String::from_utf8_lossy(authorization);
         let request = Request::builder()
             .uri("/api/mcp/servers")
-            .header("authorization", format!("Bearer {key}"))
+            .header(
+                "authorization",
+                HeaderValue::from_bytes(authorization).expect("an authorization value"),
+            )
             .body(Body::empty())
             .expect("request");
         let response = front_door
