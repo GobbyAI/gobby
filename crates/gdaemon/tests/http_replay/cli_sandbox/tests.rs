@@ -4,7 +4,8 @@
 //! only shell builtins and the stubs themselves; the hung probe runs `sleep` from the system
 //! directories, as a grandchild of the observer, so its kill proves the whole group is killed.
 //! The gdaemon probe compares the sealed home's managed gdaemon with the checkout's own build, and
-//! the host-path probe prints paths under the checkout, its venv and the interpreter prefix.
+//! the host-path probe prints paths under the checkout, its venv and the interpreter prefix. The
+//! machine id probe asks the venv interpreter which machine the CLI runs as.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -125,6 +126,33 @@ fn the_sealed_home_holds_the_checkout_gdaemon_where_the_cli_resolves_it() {
         run.response["stdout"],
         json!("gdaemon=checkout\n"),
         "the sealed home's managed bin directory does not hold the checkout gdaemon: {}",
+        run.response
+    );
+}
+
+/// The fixed synthetic machine id every sealed CLI home holds, as the Python sandbox's.
+const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
+
+#[test]
+fn the_sealed_home_holds_the_fixed_synthetic_machine_id_the_cli_resolves() {
+    // The id is compared inside the probe, because the run's text aliases rewrite any id the
+    // probe prints.
+    let python = checkout_root().join(".venv/bin/python");
+    let body = format!(
+        "id=$('{}' -c 'from gobby.utils.machine_id import get_machine_id; \
+         print(get_machine_id())')\n\
+         if [ \"$id\" = '{SANDBOX_MACHINE_ID}' ]; then printf 'machine_id=fixed\\n'\n\
+         else printf 'machine_id=other\\n'; fi\n",
+        python.to_string_lossy()
+    );
+    let dir = tempfile::tempdir().expect("probe dir");
+    let case = case_with(json!({"argv": ["schema", "--help"]}));
+    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+
+    assert_eq!(
+        run.response["stdout"],
+        json!("machine_id=fixed\n"),
+        "the sealed home does not hold the fixed synthetic machine id the CLI resolves: {}",
         run.response
     );
 }
