@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_cross_project_tasks_refused",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-hub:list_cross_project_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_cross_project_tasks",
+    "arguments": {
+      "limit": -1
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "LIMIT must not be negative"
+  },
+  "mask": []
+}

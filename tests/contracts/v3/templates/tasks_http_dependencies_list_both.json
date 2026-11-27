@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_list_both",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/dependencies",
+  "tags": ["set_recorded:no-tie-break"],
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e1901/dependencies",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "de430985-2bdf-5fe3-95c5-e390df1482e6"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_dependencies_list_both.sql"}
+  ],
+  "normalizers": {
+    "/response/body/blockers": {"name": "unordered", "key": "title"},
+    "/response/body/blocking": {"name": "unordered", "key": "title"}
+  },
+  "mask": []
+}

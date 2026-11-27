@@ -24,13 +24,21 @@ use time::format_description::well_known::Rfc3339;
 
 /// One closed-set normalizer. `set` is a per-table ordering declaration, not a field normalizer,
 /// so it is refused here (see `db_delta`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Normalizer {
+    /// Every match of the regex inside a string value becomes `@pattern@`; the rest is kept.
+    Pattern(String),
     Bytes,
     NoOp,
     UuidOrdinal,
     Monotonic,
     Timestamp,
+    /// A timestamp inside the window, replaced by its dense rank in the unit (`@ts:<n>@`).
+    TsRank,
+    /// A number or decimal text, replaced by its dense rank in the unit (`@seq:<n>@`).
+    SeqRank,
+    /// A non-UUID string, numbered by first appearance in the unit (`@alias:<n>@`).
+    Alias,
 }
 
 /// The run window that a `timestamp` value must lie within.
@@ -74,8 +82,21 @@ pub enum NormalizeError {
     MonotonicInDocument { pointer: String },
     /// A sequence unit's item is neither an object nor an array.
     NotAnObject { pointer: String },
+    /// A seq_rank value is neither a number nor finite decimal text at this pointer.
+    NotNumber { pointer: String },
+    /// An alias value is not a string at this pointer.
+    AliasNotString { pointer: String },
+    /// An alias value is a UUID, which only uuid_ordinal may number.
+    AliasUuid { pointer: String },
     /// A side-effect entry's recorded value is not a list of captures.
     NotAList { pointer: String },
+    /// A pattern value is not a string at this pointer.
+    PatternNotString { pointer: String },
+    /// A pattern's regex matches nothing inside the string at this pointer.
+    PatternNoMatch { pointer: String },
+    /// A pattern's regex does not compile, matches the empty string, or lacks a sample it matches
+    /// in full.
+    BadPattern { pattern: String, detail: String },
 }
 
 impl fmt::Display for NormalizeError {
@@ -127,7 +148,23 @@ impl fmt::Display for NormalizeError {
                 )
             }
             NormalizeError::NotAnObject { pointer } => write!(f, "{pointer} must be an object"),
+            NormalizeError::NotNumber { pointer } => {
+                write!(f, "seq_rank at {pointer}: the value is not a number")
+            }
+            NormalizeError::AliasNotString { pointer } => {
+                write!(f, "alias needs a string at {pointer}")
+            }
+            NormalizeError::AliasUuid { pointer } => write!(f, "alias refuses a UUID at {pointer}"),
             NormalizeError::NotAList { pointer } => write!(f, "{pointer} must be a list"),
+            NormalizeError::PatternNotString { pointer } => {
+                write!(f, "pattern needs a string at {pointer}")
+            }
+            NormalizeError::PatternNoMatch { pointer } => {
+                write!(f, "pattern matches nothing in the string at {pointer}")
+            }
+            NormalizeError::BadPattern { pattern, detail } => {
+                write!(f, "normalizer pattern {pattern:?} {detail}")
+            }
         }
     }
 }
@@ -142,6 +179,9 @@ pub fn parse_name(name: &str) -> Result<Normalizer, NormalizeError> {
         "timestamp" => Ok(Normalizer::Timestamp),
         "bytes" => Ok(Normalizer::Bytes),
         "none" => Ok(Normalizer::NoOp),
+        "ts_rank" => Ok(Normalizer::TsRank),
+        "seq_rank" => Ok(Normalizer::SeqRank),
+        "alias" => Ok(Normalizer::Alias),
         "set" => Err(NormalizeError::PerTableSet),
         other => Err(NormalizeError::UnknownName(other.to_owned())),
     }
@@ -170,21 +210,16 @@ pub fn normalize_document(
             (
                 pointer.clone(),
                 Spec {
-                    normalizer: *normalizer,
+                    normalizer: normalizer.clone(),
                     after: None,
                 },
             )
         })
         .collect();
     let mut out = document.clone();
-    apply_rules(
-        &mut out,
-        &specs,
-        &mut Ordinals::default(),
-        false,
-        window,
-        "",
-    )?;
+    let mut ordinals = Ordinals::default();
+    apply_rules(&mut out, &specs, &mut ordinals, false, window, "")?;
+    ordinals.write_ranks(std::slice::from_mut(&mut out));
     corpus_v2::apply_masks(&mut out, mask);
     Ok(out)
 }
@@ -278,9 +313,11 @@ pub fn normalize_items(
         if !matches!(item, Value::Object(_) | Value::Array(_)) {
             return Err(NormalizeError::NotAnObject { pointer: prefix });
         }
+        ordinals.item = index;
         monotonic = apply_rules(item, rules, &mut ordinals, sequence, window, &prefix)?;
     }
     check_monotonic(&mut out, &monotonic, where_)?;
+    ordinals.write_ranks(&mut out);
     Ok(out)
 }
 
@@ -317,8 +354,16 @@ fn apply_rules(
             .ok_or_else(|| NormalizeError::NoMatch {
                 pointer: where_.clone(),
             })?;
-        match spec.normalizer {
+        match &spec.normalizer {
             Normalizer::Bytes | Normalizer::NoOp => {}
+            Normalizer::Pattern(pattern) => {
+                let Value::String(text) = value else {
+                    return Err(NormalizeError::PatternNotString { pointer: where_ });
+                };
+                let replaced = replace_pattern(pattern, text)?
+                    .ok_or(NormalizeError::PatternNoMatch { pointer: where_ })?;
+                writes.push((pointer.clone(), json!(replaced)));
+            }
             Normalizer::Monotonic => {
                 if !sequence {
                     return Err(NormalizeError::MonotonicInDocument { pointer: where_ });
@@ -332,7 +377,23 @@ fn apply_rules(
                 }
                 _ => return Err(NormalizeError::NotUuid { pointer: where_ }),
             },
-            Normalizer::Timestamp => {
+            Normalizer::SeqRank => {
+                let key = decimal_key(value).ok_or_else(|| NormalizeError::NotNumber {
+                    pointer: where_.clone(),
+                })?;
+                ordinals.seq.push((ordinals.item, pointer.clone(), key));
+            }
+            Normalizer::Alias => match value {
+                Value::String(text) if is_uuid(&text.to_lowercase()) => {
+                    return Err(NormalizeError::AliasUuid { pointer: where_ });
+                }
+                Value::String(text) => {
+                    let number = ordinals.alias(text);
+                    writes.push((pointer.clone(), json!(format!("@alias:{number}@"))));
+                }
+                _ => return Err(NormalizeError::AliasNotString { pointer: where_ }),
+            },
+            Normalizer::Timestamp | Normalizer::TsRank => {
                 let parsed = timestamp_at(value, &where_, window)?;
                 if let Some(after) = &spec.after {
                     let sibling =
@@ -345,7 +406,11 @@ fn apply_rules(
                         return Err(NormalizeError::AfterViolated { pointer: where_ });
                     }
                 }
-                writes.push((pointer.clone(), json!("@ts@")));
+                if spec.normalizer == Normalizer::TsRank {
+                    ordinals.ts.push((ordinals.item, pointer.clone(), parsed));
+                } else {
+                    writes.push((pointer.clone(), json!("@ts@")));
+                }
             }
         }
     }
@@ -445,15 +510,103 @@ fn is_uuid(text: &str) -> bool {
         })
 }
 
-/// First-appearance numbering of UUIDs within one normalization unit.
+/// First-appearance numbering of UUIDs and aliases within one normalization unit, and the values
+/// its rank rules collect: (item index, pointer, ordering key), written once the unit validates.
 #[derive(Default)]
-struct Ordinals(BTreeMap<String, usize>);
+struct Ordinals {
+    uuids: BTreeMap<String, usize>,
+    aliases: BTreeMap<String, usize>,
+    item: usize,
+    ts: Vec<(usize, String, OffsetDateTime)>,
+    seq: Vec<(usize, String, DecimalKey)>,
+}
 
 impl Ordinals {
     fn number(&mut self, text: &str) -> usize {
-        let next = self.0.len() + 1;
-        *self.0.entry(text.to_owned()).or_insert(next)
+        let next = self.uuids.len() + 1;
+        *self.uuids.entry(text.to_owned()).or_insert(next)
     }
+
+    fn alias(&mut self, text: &str) -> usize {
+        let next = self.aliases.len() + 1;
+        *self.aliases.entry(text.to_owned()).or_insert(next)
+    }
+
+    /// Replace every ranked value of the unit by its dense rank (Python `write_ranks`).
+    fn write_ranks(&mut self, nodes: &mut [Value]) {
+        fn write<K: Ord + Clone>(nodes: &mut [Value], entries: &[(usize, String, K)], tag: &str) {
+            let mut keys: Vec<K> = entries.iter().map(|(_, _, key)| key.clone()).collect();
+            keys.sort();
+            keys.dedup();
+            for (item, pointer, key) in entries {
+                let rank = keys.binary_search(key).map_or(0, |index| index + 1);
+                if let Some(slot) = nodes
+                    .get_mut(*item)
+                    .and_then(|node| node.pointer_mut(pointer))
+                {
+                    *slot = json!(format!("@{tag}:{rank}@"));
+                }
+            }
+        }
+        write(nodes, &self.ts, "ts");
+        write(nodes, &self.seq, "seq");
+        self.ts.clear();
+        self.seq.clear();
+    }
+}
+
+/// A finite decimal as an exactly ordered key: sign, integer digits and fraction digits, with
+/// leading and trailing zeros stripped (Python orders `Decimal` values).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecimalKey {
+    negative: bool,
+    integer: String,
+    fraction: String,
+}
+
+impl Ord for DecimalKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let magnitude =
+            |key: &DecimalKey| (key.integer.len(), key.integer.clone(), key.fraction.clone());
+        match (self.negative, other.negative) {
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, false) => magnitude(self).cmp(&magnitude(other)),
+            (true, true) => magnitude(other).cmp(&magnitude(self)),
+        }
+    }
+}
+
+impl PartialOrd for DecimalKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The ordering key of a seq_rank value: a JSON number or decimal text (`-?digits[.digits]`).
+fn decimal_key(value: &Value) -> Option<DecimalKey> {
+    let text = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_owned(),
+        _ => return None,
+    };
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(&text)),
+    };
+    let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    if (integer.is_empty() && fraction.is_empty()) || !digits(integer) || !digits(fraction) {
+        return None;
+    }
+    let integer = integer.trim_start_matches('0').to_owned();
+    let fraction = fraction.trim_end_matches('0').to_owned();
+    let zero = integer.is_empty() && fraction.is_empty();
+    Some(DecimalKey {
+        negative: negative && !zero,
+        integer,
+        fraction,
+    })
 }
 
 /// A field normalizer with its optional `after` sibling (`_spec` of `normalizers_v3.py`).
@@ -485,6 +638,12 @@ pub fn parse_order(text: &str) -> Result<Order, NormalizeError> {
 /// timestamp. `allow_after` is true for db_delta columns and false for documents and captures.
 pub fn parse_spec(spec: &Value, allow_after: bool) -> Result<Spec, NormalizeError> {
     let refused = || NormalizeError::BadSpec(spec.to_string());
+    if let Some(pattern) = parse_pattern(spec) {
+        return Ok(Spec {
+            normalizer: Normalizer::Pattern(pattern?),
+            after: None,
+        });
+    }
     let (name, after) = match spec {
         Value::String(name) => (name.as_str(), None),
         Value::Object(map) if map.keys().all(|key| key == "name" || key == "after") => {
@@ -502,10 +661,125 @@ pub fn parse_spec(spec: &Value, allow_after: bool) -> Result<Spec, NormalizeErro
         _ => return Err(refused()),
     };
     let normalizer = parse_name(name).map_err(|_| refused())?;
-    if after.is_some() && (!allow_after || normalizer != Normalizer::Timestamp) {
+    let takes_after = matches!(normalizer, Normalizer::Timestamp | Normalizer::TsRank);
+    if after.is_some() && (!allow_after || !takes_after) {
         return Err(refused());
     }
     Ok(Spec { normalizer, after })
+}
+
+/// The name of the in-string rule `{"name": "pattern", "pattern": <regex>, "sample": <text>}`
+/// (Python `normalizers_v3.PATTERN`), and the token each match becomes.
+pub const PATTERN: &str = "pattern";
+pub const PATTERN_TOKEN: &str = "@pattern@";
+
+/// The texts a pattern is searched in, from every offset, for an empty match. The sample is
+/// searched alone and inside surrounding text as well (Python `normalizers_v3.ZERO_WIDTH_PROBES`).
+const ZERO_WIDTH_PROBES: [&str; 7] = ["", " ", "a", "0", "_", "-", "a b-c_0.1:/\n"];
+
+/// The regex of a `pattern` rule, or `None` when `spec` is not one. A spec named `pattern` must be
+/// exactly `{"name": "pattern", "pattern": <regex>, "sample": <text>}`. Its regex must compile,
+/// must match its sample in full, and must not match the empty string at any offset of the
+/// zero-width probes (Python `normalizers_v3.pattern_of`).
+pub fn parse_pattern(spec: &Value) -> Option<Result<String, NormalizeError>> {
+    let map = spec.as_object()?;
+    if map.get("name").and_then(Value::as_str) != Some(PATTERN) {
+        return None;
+    }
+    let Some(pattern) = map
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|pattern| {
+            !pattern.is_empty()
+                && map
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "name" | "pattern" | "sample"))
+        })
+    else {
+        return Some(Err(NormalizeError::BadSpec(spec.to_string())));
+    };
+    let bad = |detail: String| NormalizeError::BadPattern {
+        pattern: pattern.to_owned(),
+        detail,
+    };
+    let Some(sample) = map.get("sample").and_then(Value::as_str) else {
+        return Some(Err(bad(
+            "needs a sample string that it matches in full".to_owned()
+        )));
+    };
+    Some(check_pattern(pattern, sample).map(|()| pattern.to_owned()))
+}
+
+/// The checks of a declared pattern beyond its shape: it compiles, it finds no empty match from
+/// any offset of a probe, and it matches `sample` in full.
+fn check_pattern(pattern: &str, sample: &str) -> Result<(), NormalizeError> {
+    let bad = |detail: String| NormalizeError::BadPattern {
+        pattern: pattern.to_owned(),
+        detail,
+    };
+    let compiled = compile_pattern(pattern)?;
+    let framed = [format!(" {sample} "), format!("a{sample}a")];
+    let probes = ZERO_WIDTH_PROBES
+        .into_iter()
+        .chain([sample])
+        .chain(framed.iter().map(String::as_str));
+    for probe in probes {
+        let offsets = probe
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain([probe.len()]);
+        for offset in offsets {
+            let found = compiled
+                .find_from_pos(probe, offset)
+                .map_err(|_| bad("failed while matching".to_owned()))?;
+            if found.is_some_and(|found| found.start() == found.end()) {
+                return Err(bad("matches the empty string".to_owned()));
+            }
+        }
+    }
+    let whole = fancy_regex::Regex::new(&format!(r"\A(?:{pattern})\z"))
+        .map_err(|_| bad("does not compile".to_owned()))?;
+    if !whole
+        .is_match(sample)
+        .map_err(|_| bad("failed while matching".to_owned()))?
+    {
+        return Err(bad(format!("does not match its sample {sample:?} in full")));
+    }
+    Ok(())
+}
+
+fn compile_pattern(pattern: &str) -> Result<fancy_regex::Regex, NormalizeError> {
+    let bad = |detail: &str| NormalizeError::BadPattern {
+        pattern: pattern.to_owned(),
+        detail: detail.to_owned(),
+    };
+    let compiled = fancy_regex::Regex::new(pattern).map_err(|_| bad("does not compile"))?;
+    let whole = fancy_regex::Regex::new(&format!("^(?:{pattern})$"))
+        .map_err(|_| bad("does not compile"))?;
+    if whole.is_match("").map_err(|_| bad("does not compile"))? {
+        return Err(bad("matches the empty string"));
+    }
+    Ok(compiled)
+}
+
+/// `text` with every match of `pattern` replaced by the fixed token, or `None` when nothing matched.
+fn replace_pattern(pattern: &str, text: &str) -> Result<Option<String>, NormalizeError> {
+    let compiled = compile_pattern(pattern)?;
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut matched = false;
+    for found in compiled.find_iter(text) {
+        let found = found.map_err(|_| NormalizeError::BadPattern {
+            pattern: pattern.to_owned(),
+            detail: "failed while matching".to_owned(),
+        })?;
+        out.push_str(&text[last..found.start()]);
+        out.push_str(PATTERN_TOKEN);
+        last = found.end();
+        matched = true;
+    }
+    out.push_str(&text[last..]);
+    Ok(matched.then_some(out))
 }
 
 /// Normalize one db_delta table's images (Python `normalize_images`): one unit, in the order

@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_find_file_overlaps_not_found",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "ledger_key": "MCP gobby-tasks-ops:find_file_overlaps",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "find_file_overlaps",
+    "arguments": {"task_ids": ["#9090", "#9091"]}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}}
+  ],
+  "mask": []
+}

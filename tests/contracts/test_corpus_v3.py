@@ -13,57 +13,15 @@ from typing import Any
 import pytest
 
 from scripts.parity_waivers import DIFF, PASSED, WAIVED, Waiver
-from tests.contracts import corpus_v3, http_corpus, recorder_v3
+from tests.contracts import corpus_v3, http_corpus, recorder_v3, v3_pins
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError, classify_replay
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 
 V2_CASE_COUNT = 17
-# The schema 3 case files in manifest order. Adding or dropping a case changes this pin in the same
-# change, as V2_CASE_COUNT does for schema 2, so a case cannot leave the corpus silently.
-V3_CASE_FILES = (
-    "config_values_patch.json",
-    "mcp_http_gobby_list_tools.json",
-    "mcp_stdio_gobby_list_tools.json",
-    "ws_terminal_list.json",
-    "cli_schema_help.json",
-    "comms_channels_list.json",
-    "comms_channel_create.json",
-    "comms_channel_update.json",
-    "comms_channel_status.json",
-    "comms_send.json",
-    "comms_send_missing_channel.json",
-    "comms_messages.json",
-    "comms_attachment.json",
-    "comms_webhook_verify.json",
-    "comms_webhook_receive.json",
-    "comms_channel_delete.json",
-    "comms_mcp_add_channel.json",
-    "comms_mcp_attach_conversation.json",
-    "comms_mcp_compose_status_report.json",
-    "comms_mcp_detach_conversation.json",
-    "comms_mcp_get_messages.json",
-    "comms_mcp_link_identity.json",
-    "comms_mcp_list_channels.json",
-    "comms_mcp_list_conversation_attachments.json",
-    "comms_mcp_list_identities.json",
-    "comms_mcp_remove_channel.json",
-    "comms_mcp_resolve_operator_conversation.json",
-    "comms_mcp_send_attachment.json",
-    "comms_mcp_send_message.json",
-    "comms_mcp_send_operator_attachment.json",
-    "comms_mcp_send_operator_message.json",
-    "comms_mcp_send_proactive_message.json",
-    "comms_mcp_set_channel_project.json",
-    "comms_mcp_unlink_identity.json",
-    "voice_status.json",
-    "voice_status_want_tts.json",
-    "voice_transcribe_missing_file.json",
-    "voice_mcp_add_vocab.json",
-    "voice_mcp_list_vocab.json",
-    "voice_mcp_remove_vocab.json",
-    "voice_mcp_clear_vocab.json",
-)
+# The schema 3 case files in manifest order, from the pin package. Adding or dropping a case
+# changes a pin in the same change, as V2_CASE_COUNT does for schema 2.
+V3_CASE_FILES = v3_pins.ALL
 FAMILIES: dict[str, dict[str, str]] = {"probe": {"parity": "proxy", "origin": "python"}}
 # The frozen v3 key order, pinned here independently of the loader.
 V3_CASE_ORDER = (
@@ -73,6 +31,10 @@ V3_CASE_ORDER = (
     "family",
     "backend",
     "credential",
+    "target",
+    "daemon",
+    "group",
+    "tags",
     "ledger_key",
     "request",
     "invocation",
@@ -239,6 +201,9 @@ VALID_CASES: list[dict[str, Any]] = [
     _cli(),
 ]
 V3_CASES = corpus_v3.load_cases(corpus_v3.V3_DIR)
+# A shared family's cases replay on their group daemons, so the one-daemon self-replay skips them.
+V3_SHARED = set(corpus_v3.load_manifest(corpus_v3.V3_DIR).get("shared_families", []))
+V3_OWN_CASES = [case for case in V3_CASES if case["family"] not in V3_SHARED]
 
 
 @pytest.mark.unit
@@ -370,6 +335,48 @@ def test_v3_requires_its_required_keys(tmp_path: Path) -> None:
     root = _write_corpus(tmp_path, version=3, cases=[case])
     with pytest.raises(CorpusError, match="missing required key 'mask'"):
         corpus_v3.load_cases(root)
+
+
+def _seed_case_refusal(root: Path, http_step: Mapping[str, Any]) -> str | None:
+    """The loader's refusal of a case seeded by ``http_step``, or None when the case loads."""
+    case = _v3_http(seed=[{"http": dict(http_step)}])
+    try:
+        corpus_v3.load_cases(_write_corpus(root, version=3, cases=[case]))
+    except CorpusError as error:
+        return str(error)
+    return None
+
+
+EXPECTING_SEED = {
+    "method": "POST",
+    "path": "/api/mcp/synthetic-fixture/tools/fail_first",
+    "credential": "none",
+    "body": {"key": "synthetic-key"},
+    "expect": "tool_failure",
+}
+
+
+@pytest.mark.unit
+def test_an_http_seed_step_may_expect_a_tool_failure_on_the_rest_tool_route(
+    tmp_path: Path,
+) -> None:
+    accepted = _seed_case_refusal(tmp_path / "accepted", EXPECTING_SEED)
+    assert accepted is None, f"a seed step that expects a tool failure is refused: {accepted}"
+    other = _seed_case_refusal(tmp_path / "other", {**EXPECTING_SEED, "expect": "tool_success"})
+    assert other is not None and "expect" in other, (
+        f"a seed step's expect value other than tool_failure is not refused: {other}"
+    )
+
+
+@pytest.mark.unit
+def test_an_http_seed_step_off_the_rest_tool_route_cannot_expect_a_tool_failure(
+    tmp_path: Path,
+) -> None:
+    step = {**EXPECTING_SEED, "path": "/api/comms/send"}
+    refusal = _seed_case_refusal(tmp_path, step)
+    assert refusal is not None and "expect" in refusal, (
+        f"an expected tool failure off the REST tool route is not refused: {refusal}"
+    )
 
 
 @pytest.mark.unit
@@ -741,7 +748,7 @@ def test_v3_manifest_lists_its_cases_once() -> None:
 @pytest.mark.unit
 def test_v3_directory_holds_the_pinned_cases_and_one_vector() -> None:
     files = {path.name for path in corpus_v3.V3_DIR.glob("*.json")}
-    assert files == {*V3_CASE_FILES, "manifest.json", "grant_encoding.json"}
+    assert files == {*V3_CASE_FILES, "manifest.json", *corpus_v3.V3_NON_CASE_FILES}
 
 
 @pytest.mark.unit
@@ -785,7 +792,7 @@ def v3_replay_edge() -> Iterator[tuple[FakeEdge, Path]]:
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("case", V3_CASES, ids=lambda case: case["name"])
+@pytest.mark.parametrize("case", V3_OWN_CASES, ids=lambda case: case["name"])
 def test_v3_proxy_self_replay(case: dict[str, Any], v3_replay_edge: tuple[FakeEdge, Path]) -> None:
     """Replay one schema 3 case in its own run database and daemon.
 
@@ -1028,6 +1035,23 @@ def test_provider_edge_channel_requires_a_hosts_list(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_files_home_write_names_a_known_root_and_a_glob(tmp_path: Path) -> None:
+    def effect(match: dict[str, Any]) -> dict[str, Any]:
+        return _v3_http(side_effects=[{"channel": "files_home_write", "match": match}])
+
+    for root in ("files", "backups", "runtime"):
+        listed = effect({"root": root, "glob": "**/*.json"})
+        refusal = _refusal(_write_corpus(tmp_path / root, version=3, cases=[listed]))
+        assert refusal is None, f"the loader refused the {root} capture root: {refusal}"
+    unknown = _refusal(
+        _write_corpus(tmp_path / "unknown", version=3, cases=[effect({"root": "..", "glob": "*"})])
+    )
+    assert unknown is not None and "root" in unknown, "an unknown capture root is accepted"
+    bare = _refusal(_write_corpus(tmp_path / "bare", version=3, cases=[effect({"root": "files"})]))
+    assert bare is not None and "glob" in bare, "a files_home_write capture without a glob loads"
+
+
+@pytest.mark.unit
 def test_startup_block_rejects_undeclared_families_and_unknown_keys(tmp_path: Path) -> None:
     valid = {"communications": COMMUNICATIONS_STARTUP}
     assert corpus_v3.load_cases(_startup_corpus(tmp_path / "valid", valid)) == []
@@ -1065,3 +1089,177 @@ def test_mcp_jsonrpc_transports_still_require_an_envelope(tmp_path: Path) -> Non
     bare = {**_mcp(), "response": []}
     with pytest.raises(CorpusError, match="wrong shape"):
         corpus_v3.load_cases(_write_corpus(tmp_path / "bare", version=3, cases=[bare]))
+
+
+def _with_config(value: Any) -> dict[str, Any]:
+    config = {**COMMUNICATIONS_STARTUP["config"], "communications.synthetic_list": value}
+    return {"communications": {**COMMUNICATIONS_STARTUP, "config": config}}
+
+
+@pytest.mark.unit
+def test_startup_config_value_may_be_a_list_of_strings(tmp_path: Path) -> None:
+    listed = _with_config(["corpus-stdio/one", "corpus-stdio/two"])
+    refusal = _refusal(_startup_corpus(tmp_path / "listed", listed))
+    assert refusal is None, f"the loader refused a list of strings as a config value: {refusal}"
+    empty = _refusal(_startup_corpus(tmp_path / "empty", _with_config([])))
+    assert empty is None, f"the loader refused an empty list as a config value: {empty}"
+    others = {
+        "numbers": [1, 2],
+        "null_member": ["corpus-stdio/one", None],
+        "nested_list": [["nested"]],
+        "mapping": {"nested": "map"},
+    }
+    admitted = [
+        label
+        for label, value in others.items()
+        if _refusal(_startup_corpus(tmp_path / label, _with_config(value))) is None
+    ]
+    assert admitted == [], f"the loader admitted these config value shapes: {admitted}"
+
+
+def _any_method(method: str, key: str = "HTTP * /probe/stream") -> dict[str, Any]:
+    request: dict[str, Any] = {
+        "method": method,
+        "path": "/probe/stream",
+        "query": {},
+        "headers": {},
+        "body": None,
+    }
+    return _v3_http(name=f"probe_any_{method.lower()}", ledger_key=key, request=request)
+
+
+@pytest.mark.unit
+def test_an_any_method_ledger_key_admits_every_request_method(tmp_path: Path) -> None:
+    refused = {
+        method: _refusal(_write_corpus(tmp_path / method, version=3, cases=[_any_method(method)]))
+        for method in ("GET", "POST", "DELETE")
+    }
+    assert refused == dict.fromkeys(refused), f"an any-method key refused a method: {refused}"
+    exact = _refusal(
+        _write_corpus(
+            tmp_path / "exact", version=3, cases=[_any_method("GET", "HTTP POST /probe/stream")]
+        )
+    )
+    assert exact is not None and "method" in exact, f"a POST key admitted a GET: {exact}"
+    for label, key in (("doubled", "HTTP ** /probe/stream"), ("mixed", "HTTP G* /probe/stream")):
+        text = _refusal(_write_corpus(tmp_path / label, version=3, cases=[_any_method("GET", key)]))
+        assert text is not None, f"the {label} method key {key!r} was admitted"
+    other = _any_method("GET", "HTTP * /probe/other")
+    text = _refusal(_write_corpus(tmp_path / "path", version=3, cases=[other]))
+    assert text is not None and "route" in text, f"an any-method key ignored the path: {text}"
+
+
+def _captured_seed(capture: Any) -> dict[str, Any]:
+    step = {
+        "method": "POST",
+        "path": "/probe/stream",
+        "credential": "none",
+        "body": {"open": True},
+        "capture_header": capture,
+    }
+    return _v3_http(name="probe_capture", seed=[{"http": step}])
+
+
+@pytest.mark.unit
+def test_a_seed_step_captures_a_header_into_a_placeholder(tmp_path: Path) -> None:
+    malformed = {
+        "not_a_mapping": ["Probe-Session"],
+        "empty": {},
+        "bare_value": {"Probe-Session": "probe_session"},
+        "upper_placeholder": {"Probe-Session": "@Probe@"},
+        "non_string": {"Probe-Session": 7},
+        "shared_placeholder": {"Probe-Session": "@probe@", "Probe-Other": "@probe@"},
+    }
+    admitted = [
+        label
+        for label, capture in malformed.items()
+        if _refusal(_write_corpus(tmp_path / label, version=3, cases=[_captured_seed(capture)]))
+        is None
+    ]
+    assert admitted == [], f"the loader admitted these capture_header shapes: {admitted}"
+    good = _captured_seed({"Probe-Session": "@probe_session@"})
+    refusal = _refusal(_write_corpus(tmp_path / "good", version=3, cases=[good]))
+    assert refusal is None, f"the loader refused a capture_header: {refusal}"
+
+
+def _two_captures(first: str, second: str) -> dict[str, Any]:
+    def step(header: str, placeholder: str) -> dict[str, Any]:
+        return {
+            "http": {
+                "method": "POST",
+                "path": "/probe/stream",
+                "credential": "none",
+                "body": {"open": True},
+                "capture_header": {header: placeholder},
+            }
+        }
+
+    return _v3_http(
+        name="probe_two_steps",
+        seed=[step("Probe-Session", first), step("Probe-Other", second)],
+    )
+
+
+@pytest.mark.unit
+def test_a_later_seed_step_cannot_capture_into_a_bound_placeholder(tmp_path: Path) -> None:
+    distinct = _two_captures("@probe_first@", "@probe_second@")
+    refusal = _refusal(_write_corpus(tmp_path / "distinct", version=3, cases=[distinct]))
+    assert refusal is None, f"the loader refused two distinct captures: {refusal}"
+    rebound = _two_captures("@probe_first@", "@probe_first@")
+    text = _refusal(_write_corpus(tmp_path / "rebound", version=3, cases=[rebound]))
+    assert text is not None and "capture_header" in text, (
+        f"the loader admitted a placeholder that an earlier seed step bound: {text}"
+    )
+
+
+UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+UUID_SAMPLE = "00000000-0000-4000-8000-000000000001"
+PATTERN_RULES: list[dict[str, Any]] = json.loads(
+    (Path(__file__).parent / "pattern_normalizer_vectors.json").read_text()
+)["rules"]
+
+
+@pytest.mark.unit
+def test_the_loader_takes_a_pattern_normalizer(tmp_path: Path) -> None:
+    declared = {
+        "/response/body/text": {"name": "pattern", "pattern": UUID_PATTERN, "sample": UUID_SAMPLE}
+    }
+    refusal = _refusal(
+        _write_corpus(tmp_path / "ok", version=3, cases=[_v3_http(normalizers=declared)])
+    )
+    assert refusal is None, f"the loader refused a pattern normalizer: {refusal}"
+    malformed = {
+        "no_pattern": {"name": "pattern"},
+        "bare_name": "pattern",
+        "extra_key": {"name": "pattern", "pattern": UUID_PATTERN, "after": "x"},
+        "does_not_compile": {"name": "pattern", "pattern": "[0-9"},
+        "matches_empty": {"name": "pattern", "pattern": "a*"},
+    }
+    admitted = [
+        label
+        for label, spec in malformed.items()
+        if _refusal(
+            _write_corpus(
+                tmp_path / label,
+                version=3,
+                cases=[_v3_http(normalizers={"/response/body/text": spec})],
+            )
+        )
+        is None
+    ]
+    assert admitted == [], f"the loader admitted these pattern normalizer shapes: {admitted}"
+
+
+@pytest.mark.unit
+def test_the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match(
+    tmp_path: Path,
+) -> None:
+    problems: dict[str, str] = {}
+    for rule in PATTERN_RULES:
+        case = _v3_http(normalizers={"/response/body/text": rule["spec"]})
+        text = _refusal(_write_corpus(tmp_path / rule["id"], version=3, cases=[case]))
+        if rule["expect"] == "pass" and text is not None:
+            problems[rule["id"]] = f"refused with {text}"
+        elif rule["expect"] == "fail" and (text is None or rule["error"] not in text):
+            problems[rule["id"]] = f"refused with {text}" if text else "admitted"
+    assert problems == {}, f"the loader does not hold these pattern declarations: {problems}"

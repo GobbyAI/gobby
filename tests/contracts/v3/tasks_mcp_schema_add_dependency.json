@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_add_dependency",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "add_dependency",
+      "project_id": "fc231df1-123a-553b-a9a8-e8c95873ce25"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"add_dependency\",\n    \"description\": \"Add a dependency between tasks. Creates a blocking relationship where depends_on must complete before task_id.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"The dependent task (blocked by depends_on): #N, N (seq_num), path (1.2.3), or UUID\"\n        },\n        \"depends_on\": {\n          \"type\": \"string\",\n          \"description\": \"The blocker task (must complete first): #N, N (seq_num), path (1.2.3), or UUID\"\n        },\n        \"dep_type\": {\n          \"type\": \"string\",\n          \"description\": \"Dependency type: \\\"blocks\\\" (default), \\\"discovered-from\\\", or \\\"related\\\"\",\n          \"default\": \"blocks\",\n          \"enum\": [\n            \"blocks\",\n            \"discovered-from\",\n            \"related\"\n          ]\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"depends_on\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "add_dependency",
+          "description": "Add a dependency between tasks. Creates a blocking relationship where depends_on must complete before task_id.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "The dependent task (blocked by depends_on): #N, N (seq_num), path (1.2.3), or UUID"
+              },
+              "depends_on": {
+                "type": "string",
+                "description": "The blocker task (must complete first): #N, N (seq_num), path (1.2.3), or UUID"
+              },
+              "dep_type": {
+                "type": "string",
+                "description": "Dependency type: \"blocks\" (default), \"discovered-from\", or \"related\"",
+                "default": "blocks",
+                "enum": [
+                  "blocks",
+                  "discovered-from",
+                  "related"
+                ]
+              }
+            },
+            "required": [
+              "task_id",
+              "depends_on"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

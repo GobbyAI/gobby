@@ -1,0 +1,127 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_delete_leaf",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d461b1f5fa62ebd1cb0cefac8aabab9dc38b010a"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0101",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "56587e69-a42f-5643-9e1d-b5cff0743c31"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_delete_leaf.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": true,
+      "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0101"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "parent_task_id",
+        "path_cache",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0101",
+            "project_id": "56587e69-a42f-5643-9e1d-b5cff0743c31",
+            "seq_num": 1,
+            "parent_task_id": null,
+            "path_cache": "1",
+            "state_bucket": "open"
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "2ad7fb03-8a6e-4b12-93e5-7a9b1c3d0101",
+            "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0101",
+            "author": "synthetic-author",
+            "author_type": "session",
+            "body": "Synthetic comment on the leaf."
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_deleted",
+          "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0101",
+          "timestamp": "@ts:1@",
+          "task": {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0101",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

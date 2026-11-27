@@ -128,19 +128,62 @@ pub fn percent_encode(text: &str) -> String {
         .collect()
 }
 
-/// The request target: the path, then the percent-encoded query in key order.
+/// The wire text of one scalar query value, as the harness HTTP client writes it: a string as
+/// written, a number as written, `true` and `false` as the words, and null as an empty value.
+/// A number the Python sender writes differently is refused, naming the key: a float whose
+/// Python text has an exponent, and an integer outside 64 bits, which serde_json reads as a float.
+fn query_scalar_text(key: &str, value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => {
+            if number.is_f64() && number.as_f64().is_some_and(python_writes_exponent) {
+                panic!(
+                    "query value for {key} is a number the Python sender writes differently: \
+                     {number} needs an exponent in Python's float text, or is an integer outside \
+                     64 bits"
+                )
+            }
+            number.to_string()
+        }
+        Value::Bool(flag) => flag.to_string(),
+        Value::Null => String::new(),
+        Value::Array(_) | Value::Object(_) => {
+            panic!("query value for {key} is not a scalar or a list of scalars")
+        }
+    }
+}
+
+/// Whether Python's shortest float text for `float` uses an exponent: it does when the decimal
+/// exponent of the shortest round-trip digits is below -4 or at least 16 (zero is `0e0`).
+fn python_writes_exponent(float: f64) -> bool {
+    let scientific = format!("{float:e}");
+    let exponent: i32 = scientific
+        .split_once('e')
+        .and_then(|(_, exponent)| exponent.parse().ok())
+        .expect("LowerExp text carries an exponent");
+    !(-4..16).contains(&exponent)
+}
+
+/// The request target: the path, then the percent-encoded query in key order. A list value
+/// sends one pair per item under the same key, and an empty list sends no pair.
 pub fn request_target(request: &Value) -> String {
     let path = request["path"].as_str().expect("request path");
     let query = request["query"].as_object().expect("request query");
-    if query.is_empty() {
-        return path.to_owned();
-    }
     let pairs: Vec<String> = query
         .iter()
-        .map(|(key, value)| {
-            let value = value.as_str().expect("query values are strings");
-            format!("{}={}", percent_encode(key), percent_encode(value))
+        .flat_map(|(key, value)| {
+            let items = match value {
+                Value::Array(items) => items.iter().collect(),
+                scalar => vec![scalar],
+            };
+            items.into_iter().map(move |item| {
+                let text = query_scalar_text(key, item);
+                format!("{}={}", percent_encode(key), percent_encode(&text))
+            })
         })
         .collect();
+    if pairs.is_empty() {
+        return path.to_owned();
+    }
     format!("{path}?{}", pairs.join("&"))
 }

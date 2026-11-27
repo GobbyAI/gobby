@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comments_list_empty",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e1501/comments",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "e4d6274a-2f63-5e9d-b125-285bec5c90d4"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comments_list_empty.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "comments": [],
+      "count": 0,
+      "total": 0
+    }
+  },
+  "mask": []
+}

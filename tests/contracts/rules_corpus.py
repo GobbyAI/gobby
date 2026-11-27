@@ -456,14 +456,22 @@ def find_definition_references(paths: Iterable[Path]) -> list[str]:
 
 def find_bundled_name_mentions(paths: Iterable[Path], names: Iterable[str]) -> list[str]:
     """Return one finding per file that names a bundled definition as a whole token."""
+    return find_bundled_name_mentions_in_texts(
+        ((Path(path).name, Path(path).read_text()) for path in paths), names
+    )
+
+
+def find_bundled_name_mentions_in_texts(
+    texts: Iterable[tuple[str, str]], names: Iterable[str]
+) -> list[str]:
+    """Return one finding per labelled text that names a bundled definition as a whole token."""
     patterns = [
         (name, re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(name) + r"(?![A-Za-z0-9_-])"))
         for name in names
     ]
     findings: list[str] = []
-    for path in paths:
-        text = Path(path).read_text()
+    for label, text in texts:
         for name, pattern in patterns:
             if pattern.search(text):
-                findings.append(f"{Path(path).name} names {name!r}")
+                findings.append(f"{label} names {name!r}")
     return findings

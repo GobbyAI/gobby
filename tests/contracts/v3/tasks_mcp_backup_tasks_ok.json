@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_backup_tasks_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:backer",
+  "tags": [
+    "head:e4e8a5544010ff5bb65b0f625cd015f724c138b8"
+  ],
+  "ledger_key": "MCP gobby-tasks:backup_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "backup_tasks",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "backer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_backup_tasks_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "backed_up": 1
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "root": "backups",
+        "glob": "*/tasks.jsonl"
+      },
+      "recorded": [
+        {
+          "change": "created",
+          "path": "46ef0e51-d0e5-530d-a3cb-099eaf48ea83/tasks.jsonl"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

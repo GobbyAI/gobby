@@ -1,0 +1,94 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_close_task_closure_blocked",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:closer",
+  "tags": [
+    "head:70755e9091efaa8c47d3db3c89d4e7df6a513f3c"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "#1",
+      "reason": "done"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "closer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_close_task_closure_blocked.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5d61",
+    "preview": false,
+    "can_close": false,
+    "closed": false,
+    "blocking_reasons": [
+      "synthetic-close-needs-implementation"
+    ],
+    "policy_revision": "@alias:1@",
+    "snapshot_revision": "@alias:2@",
+    "commit_shas": [],
+    "candidate_commit_sha": null,
+    "error": "closure_policy",
+    "message": "synthetic-close-needs-implementation"
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/policy_revision": "alias",
+    "/response/snapshot_revision": "alias"
+  },
+  "mask": []
+}

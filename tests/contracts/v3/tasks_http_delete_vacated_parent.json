@@ -1,0 +1,121 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_delete_vacated_parent",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d461b1f5fa62ebd1cb0cefac8aabab9dc38b010a"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0602",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "8068fdba-d0f0-5383-a7c9-091998cd6a88"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_delete_vacated_parent.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": true,
+      "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0602"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "parent_task_id",
+        "path_cache",
+        "closed_reason",
+        "closed_in_session_id",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0602",
+            "project_id": "8068fdba-d0f0-5383-a7c9-091998cd6a88",
+            "seq_num": 2,
+            "parent_task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0601",
+            "path_cache": "1.2",
+            "closed_reason": null,
+            "closed_in_session_id": null,
+            "state_bucket": "open"
+          }
+        ],
+        "changed": [
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0601"
+            },
+            "column": "closed_reason",
+            "before": null,
+            "after": "done"
+          },
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0601"
+            },
+            "column": "state_bucket",
+            "before": "open",
+            "after": "closed"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_deleted",
+          "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0602",
+          "timestamp": "@ts:1@",
+          "task": {
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0602",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

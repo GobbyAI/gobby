@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_list_browser",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000003501/dependencies",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "07690fce-45a6-5c6e-85d0-5f9824d674d9"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller"}},
+    {"sql": "tasks_http_dependencies_list_browser.sql"}
+  ],
+  "mask": []
+}

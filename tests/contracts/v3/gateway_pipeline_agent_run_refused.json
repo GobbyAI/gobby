@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "gateway_pipeline_agent_run_refused",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP POST /api/pipelines/run",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/run",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-big-step",
+      "project_id": "f534d460-fe0e-5df0-91ed-f8eadc9f1998",
+      "background": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "mask": []
+}

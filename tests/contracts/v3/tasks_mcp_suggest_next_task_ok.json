@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_suggest_next_task_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:5d1d8fd166dce6df75d6d8c84ac66bc26eef7ce2"
+  ],
+  "ledger_key": "MCP gobby-tasks:suggest_next_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "suggest_next_task",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_suggest_next_task_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "suggestion": {
+        "ref": "#2",
+        "title": "Synthetic high priority task",
+        "state": {
+          "name": "open",
+          "hold_state": null,
+          "follow_up_at": null,
+          "owner_session_id": null,
+          "is_claimed": false,
+          "is_closed": false,
+          "is_escalated": false,
+          "is_blocked": false,
+          "closed_at": null,
+          "closed_reason": null,
+          "closed_in_session_id": null,
+          "closed_commit_sha": null,
+          "escalated_at": null,
+          "escalation_reason": null,
+          "assigned_agent": null,
+          "implementation_domain": null,
+          "additional_skills": null
+        },
+        "priority": 1,
+        "task_type": "task",
+        "parent_task_id": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "seq_num": 2,
+        "path_cache": "2",
+        "claimed_by_session_id": null,
+        "category": "code",
+        "closed_at": null,
+        "closed_in_session_id": null,
+        "review_fail_count": 0,
+        "review_epoch": 1,
+        "merge_in_progress": false,
+        "blocked_by_merge": false,
+        "escalated_at": null,
+        "is_escalated": false,
+        "start_date": null,
+        "due_date": null,
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": null,
+        "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5cf2"
+      },
+      "score": 365,
+      "reason": "Selected because: high priority, actionable leaf task, has category (code)",
+      "alternatives": [
+        {
+          "ref": "#1",
+          "title": "Synthetic low priority task",
+          "score": 145
+        }
+      ],
+      "recommended_skills": [
+        "gobby:references/tasks/overview.md",
+        "gobby:references/plan/expansion.md",
+        "gobby:references/source-control/overview.md"
+      ]
+    }
+  },
+  "mask": []
+}

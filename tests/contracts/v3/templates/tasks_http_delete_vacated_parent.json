@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_delete_vacated_parent",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0602",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "8068fdba-d0f0-5383-a7c9-091998cd6a88"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_delete_vacated_parent.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "parent_task_id", "path_cache", "closed_reason", "closed_in_session_id", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {"/timestamp": "ts_rank"}
+    }
+  ],
+  "mask": []
+}

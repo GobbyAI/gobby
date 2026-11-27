@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_with_parent",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "77201e33-2b8a-5d6a-a947-e45ea9ab4548"},
+    "body": {
+      "title": "Synthetic attached child task",
+      "parent_task_id": "f7a4c8e0-5d3b-4e9f-a0b2-4d6e8f0a0301",
+      "project_id": "77201e33-2b8a-5d6a-a947-e45ea9ab4548"
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_create_with_parent.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "path_cache", "parent_task_id", "state_bucket"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task_id": "uuid_ordinal",
+        "/task/id": "uuid_ordinal",
+        "/task/created_at": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

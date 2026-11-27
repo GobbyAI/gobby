@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_set_artifact_under_protection",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:guarded",
+  "ledger_key": "MCP gobby-tasks-ops:set_artifact",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "set_artifact",
+    "arguments": {"task_id": "#1", "field": "plan_file_path", "value": "docs/plans/synthetic-plan.md"}
+  },
+  "seed": [
+    {"project": {"policy": {"foreign_claims": true, "labels": ["synthetic-protected-label"], "subtree_roots": ["#1"]}}},
+    {"principal": {"kind": "session", "label": "guarded", "agent": "synthetic-protected"}},
+    {"sql": "tasks_ops_set_artifact_under_protection.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_artifacts",
+      "key": ["task_id"],
+      "columns": ["task_id", "plan_file_path", "worktree_path", "worktree_id", "base_commit_sha"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

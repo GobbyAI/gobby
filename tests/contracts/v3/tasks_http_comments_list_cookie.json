@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comments_list_cookie",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:9e0bd2342acac86ef0410f337aa0c47484eb83c5"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000000201/comments",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "f194012e-ae59-52bf-8bf9-022a7c063613"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comments_list_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "comments": [
+        {
+          "id": "c0c0e513-4a1b-4c2d-8e3f-000000000201",
+          "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000000201",
+          "parent_comment_id": null,
+          "author": "synthetic-author",
+          "author_type": "session",
+          "body": "Synthetic comment read through a cookie.",
+          "created_at": "2026-01-02T00:00:00Z",
+          "updated_at": "2026-01-02T00:00:00Z"
+        }
+      ],
+      "count": 1,
+      "total": 1
+    }
+  },
+  "mask": []
+}

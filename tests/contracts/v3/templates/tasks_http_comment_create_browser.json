@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_create_browser",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000003901/comments",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "d45625aa-bccb-579b-9cd3-8065bff6b233"},
+    "body": {"body": "Synthetic comment behind a browser cookie.", "author": "synthetic-author"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller"}},
+    {"sql": "tasks_http_comment_create_browser.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": ["id"],
+      "columns": ["id", "task_id", "parent_comment_id", "author", "author_type", "body"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

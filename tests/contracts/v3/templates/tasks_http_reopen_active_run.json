@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_reopen_active_run",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/reopen",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4c91/reopen",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "b09f4934-a0c3-5036-a298-65c561575ee2"},
+    "body": {"reason": "synthetic reopen"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "agent_run", "label": "runner", "agent": "synthetic-worker"}},
+    {"sql": "tasks_http_reopen_active_run.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "closed_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

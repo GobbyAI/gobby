@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_browser_confinement_session_mismatch",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:34fc1ad5c62d29fff2e2a0374fc284d7e32c0529"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "08ad7711-dbcd-5c28-8e17-2a50d44bfdb7"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "c0c0e514-4a1b-4c2d-8e3f-000000005001"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Browser session mismatch"
+    }
+  },
+  "mask": []
+}
