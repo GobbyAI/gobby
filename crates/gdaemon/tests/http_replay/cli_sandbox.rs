@@ -14,8 +14,9 @@
 //!   number, else [`CLI_TIMEOUT_SECONDS`]). On expiry the whole group is killed, and the run is a
 //!   [`CliRun`] whose `timed_out` is true and whose stderr ends with the notice Python writes,
 //!   naming the case's raw argv.
-//! - The home holds one native binary, the checkout's own gdaemon build, copied to
-//!   `<home>/.gobby/bin/gdaemon` ([`install_gdaemon`]), and the checkout, its venv and the venv
+//! - The home holds one native binary, the checkout's own gdaemon build, hard-linked to
+//!   `<home>/.gobby/bin/gdaemon` from one read-only copy that every case home shares
+//!   ([`install_gdaemon`]), and the checkout, its venv and the venv
 //!   interpreter's base prefix are declared roots of the run's text aliases ([`host_roots`]).
 //!   A checkout with no venv interpreter is a [`HostRootError::MissingInterpreter`] naming the
 //!   path and `uv sync --frozen`, which the replay reports as its typed missing CLI error.
@@ -57,16 +58,58 @@ const GDAEMON_BIN: &str = env!("CARGO_BIN_EXE_gdaemon");
 /// The checkout root, before it is resolved.
 const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-/// Copy the checkout's gdaemon to `<home>/.gobby/bin/gdaemon`, where the CLI's native binary
-/// resolver looks first, so a verb that opens the hub applies schema with the code under test.
-/// The copy is a file of its own, never a link.
+/// The directory under the system temp directory that holds one shared gdaemon copy per build.
+const SHARED_GDAEMON_DIR: &str = "gobby-cli-sandbox-gdaemon";
+
+/// Hard-link the shared copy of the checkout's gdaemon ([`shared_gdaemon`]) to
+/// `<home>/.gobby/bin/gdaemon`, where the CLI's native binary resolver looks first, so a verb
+/// that opens the hub applies schema with the code under test. Every case home links the same
+/// read-only file, so no case copies the binary again.
 pub(super) fn install_gdaemon(home: &Path) -> Result<(), String> {
+    let shared = shared_gdaemon()?;
     let bin = home.join(".gobby/bin");
     std::fs::create_dir_all(&bin).map_err(|error| format!("the managed bin directory: {error}"))?;
-    let installed = bin.join("gdaemon");
-    std::fs::copy(GDAEMON_BIN, &installed)
-        .and_then(|_| std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)))
-        .map_err(|error| format!("the checkout gdaemon {GDAEMON_BIN}: {error}"))
+    std::fs::hard_link(shared, bin.join("gdaemon"))
+        .map_err(|error| format!("the shared gdaemon {}: {error}", shared.display()))
+}
+
+/// The one copy of the checkout's gdaemon every case home links, made once per build: a
+/// read-only file named by the build's SHA-256 under [`SHARED_GDAEMON_DIR`] in the system temp
+/// directory, the filesystem the case sandboxes live on. A copy is staged under a unique name
+/// and published without replacing an existing one, so concurrent test processes all link the
+/// same file. This process hashes the build once.
+fn shared_gdaemon() -> Result<&'static Path, String> {
+    static SHARED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            publish_shared_gdaemon()
+                .map_err(|error| format!("the shared copy of {GDAEMON_BIN}: {error}"))
+        })
+        .as_deref()
+        .map_err(Clone::clone)
+}
+
+fn publish_shared_gdaemon() -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(GDAEMON_BIN)?, &mut hasher)?;
+    let dir = std::env::temp_dir().join(SHARED_GDAEMON_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let shared = dir.join(format!("gdaemon-{:x}", hasher.finalize()));
+    if shared.is_file() {
+        return Ok(shared);
+    }
+    let staged = tempfile::Builder::new()
+        .prefix(".gdaemon-staged-")
+        .tempfile_in(&dir)?;
+    std::fs::copy(GDAEMON_BIN, staged.path())?;
+    std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o555))?;
+    match staged.persist_noclobber(&shared) {
+        Ok(_) => Ok(shared),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(shared),
+        Err(error) => Err(error.error),
+    }
 }
 
 /// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`.
