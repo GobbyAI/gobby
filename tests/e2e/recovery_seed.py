@@ -456,6 +456,34 @@ def _live_wake_labels(db: Any, case: dict[str, Any]) -> list[str]:
     return labels
 
 
+def _notification_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
+    """The completion notifications persisted to the seeded sessions, by session and run label,
+    and whether each payload asks for a live wake."""
+    by_run = {run_id: label for label, run_id in _run_ids(case).items()}
+    rows: list[dict[str, Any]] = []
+    for label in sorted(_session_labels(case)):
+        found = db.fetchall(
+            """
+            SELECT m.metadata_json FROM inter_session_messages m
+            JOIN sessions s ON s.id = m.to_session
+            WHERE s.external_id = %s AND m.message_type = 'completion_notification'
+            """,
+            (_external_id(case, label),),
+        )
+        for row in found:
+            metadata = row["metadata_json"] or {}
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            rows.append(
+                {
+                    "session": label,
+                    "completion": by_run.get(str(metadata.get("run_id")), "unseeded"),
+                    "wake_requested": metadata.get("wake_requested") is True,
+                }
+            )
+    return sorted(rows, key=lambda row: (row["session"], row["completion"]))
+
+
 def _status_rows(db: Any, case: dict[str, Any], table: str, seed_key: str) -> list[dict[str, Any]]:
     """Each seeded row of ``table`` by label: present, its status, and whether it holds an error."""
     columns = "status, error" if table == "memory_dream_runs" else "status"
@@ -515,6 +543,8 @@ def snapshot(db: Any, home: Path, case: dict[str, Any]) -> dict[str, Any]:
         tables["inter_session_messages"] = _message_rows(db, case)
     if "completion_subscribers" in case["tables"]:
         tables["completion_subscribers"] = _subscriber_labels(db, case)
+    if "completion_notifications" in case["tables"]:
+        tables["completion_notifications"] = _notification_rows(db, case)
     if "feedback_review_runs" in case["tables"]:
         tables["feedback_review_runs"] = _status_rows(
             db, case, "feedback_review_runs", "feedback_runs"

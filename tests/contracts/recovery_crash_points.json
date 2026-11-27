@@ -2638,6 +2638,147 @@
           "inter_session_messages"
         ]
       }
+    },
+    {
+      "name": "completion-no-live-transport-notification-persisted",
+      "cp": 3,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "none",
+        "step": null
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "terminal-run",
+            "status": "success",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "envelopes": [],
+        "sessions": [
+          {
+            "label": "web-chat",
+            "status": "idle",
+            "session_type": "web_chat",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "subscribers": [
+          {
+            "run": "terminal-run",
+            "session": "web-chat"
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "completion_subscribers",
+        "completion_notifications"
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "terminal-run",
+              "present": true,
+              "status": "success",
+              "terminal_reason": null,
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": false,
+              "reconciliation_pending": false
+            }
+          ],
+          "completion_subscribers": [],
+          "completion_notifications": [
+            {
+              "session": "web-chat",
+              "completion": "terminal-run",
+              "wake_requested": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "barrier-drain-raises-once-no-live-transport-persists",
+      "cp": 3,
+      "legs": [
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "raise",
+        "step": "hook_inbox_drain",
+        "once": true
+      },
+      "characterizes": {
+        "path": "no_live_transport",
+        "reason": "A completion whose recipient has no live transport is only persisted: the replacement writes the notification without a wake request, sends nothing, and removes the subscriber because the persisted notification counts as delivered. This is the full runner's behaviour, kept as it is, so the case expects no send and no live-wake acknowledgement."
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "terminal-run",
+            "status": "success",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "envelopes": [],
+        "sessions": [
+          {
+            "label": "web-chat",
+            "status": "idle",
+            "session_type": "web_chat",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "subscribers": [
+          {
+            "run": "terminal-run",
+            "session": "web-chat"
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "completion_subscribers",
+        "completion_notifications"
+      ],
+      "expect": {
+        "row_pending": false,
+        "replaced": true,
+        "unchanged": [
+          "agent_runs"
+        ],
+        "as_recorded": {
+          "completion_subscribers": "completion-no-live-transport-notification-persisted",
+          "completion_notifications": "completion-no-live-transport-notification-persisted"
+        }
+      }
     }
   ]
 }

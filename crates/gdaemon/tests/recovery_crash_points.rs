@@ -113,8 +113,9 @@ const OWNED_LATER: [OwnedLater; 5] = [
         owner: "R5",
     },
 ];
-/// The checkpoint-3 cases the plan lists: those the corpus records plus those owned later.
-const CHECKPOINT_3_CASES: usize = 26;
+/// The checkpoint-3 cases the plan lists, with the no-live-transport case and its recorded
+/// control: those the corpus records plus those owned later.
+const CHECKPOINT_3_CASES: usize = 28;
 /// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
 /// pending timeout has passed for a run created two hours before seeding.
 const SWEEPABLE_AGE_MINUTES: u64 = 120;
@@ -122,6 +123,10 @@ const SYNTHETIC_AGENT: &str = "r3-probe-agent";
 /// The two-leg case whose recorded Python end state shows the monitor sweeping that stale run.
 const MONITOR_CONTROL: &str = "monitor-stale-pending-kill-before-startup";
 const RESUME_KEYS: [&str; 2] = ["reconciliation_pending", "daemon_stop_resume_phase"];
+/// The path a case names in `characterizes` when it pins a completion whose recipient has no live
+/// transport: the notification is persisted without a wake request, nothing is sent, and the
+/// subscriber row is removed.
+const NO_LIVE_TRANSPORT: &str = "no_live_transport";
 /// A residue envelope lies at least an hour before seeding, a live one a day after it.
 const RESIDUE_BEFORE_MS: i64 = 3_600_000;
 const LIVE_AFTER_MS: i64 = 86_400_000;
@@ -205,6 +210,10 @@ fn raises_in_barrier(case: &Value) -> bool {
 
 fn fails_run_lookup(case: &Value) -> bool {
     point_kind(case) == "fail_run_lookup"
+}
+
+fn characterizes_no_live_transport(case: &Value) -> bool {
+    case["characterizes"]["path"] == json!(NO_LIVE_TRANSPORT)
 }
 
 fn python_command(script: &Path, home: &Path) -> Command {
@@ -1129,6 +1138,17 @@ fn every_lookup_failure_case_keeps_the_row_pending() {
 #[test]
 fn every_once_case_expects_a_replacement_and_a_delivery() {
     let cases = cases();
+    let characterizing: Vec<&Value> = cases
+        .iter()
+        .filter(|case| characterizes_no_live_transport(case))
+        .collect();
+    assert!(
+        !characterizing.is_empty(),
+        "the corpus characterizes the {NO_LIVE_TRANSPORT} path"
+    );
+    for case in characterizing {
+        assert_holds_the_no_live_transport_end_state(case, &cases);
+    }
     let once: Vec<&Value> = cases
         .iter()
         .filter(|case| matches!(point_kind(case), "raise" | "fail_run_lookup") && is_once(case))
@@ -1230,6 +1250,127 @@ fn every_once_case_expects_a_replacement_and_a_delivery() {
                 "{label}: the subscriber {row} is gone at the end"
             );
         }
+    }
+}
+
+/// What a case that characterizes the no-live-transport path holds in place of a delivery. It
+/// gives its reason and fails only its first attempt. It records no transport and expects no
+/// send, acknowledgement or live wake. It seeds a completion subscriber and no wake-requested
+/// message, and expects the replacement to reach readiness. It takes its subscriber and
+/// notification rows from one two-leg case with the same seed, whose recorded end state has each
+/// subscriber row gone and one notification for it that asks for no wake.
+fn assert_holds_the_no_live_transport_end_state(case: &Value, cases: &[Value]) {
+    let label = name(case);
+    let expect = &case["expect"];
+    assert!(
+        case["characterizes"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty()),
+        "{label} gives the reason it characterizes the {NO_LIVE_TRANSPORT} path"
+    );
+    assert!(
+        matches!(point_kind(case), "raise" | "fail_run_lookup") && is_once(case),
+        "{label} fails only its first attempt"
+    );
+    assert!(
+        case["transport"].is_null(),
+        "{label} records no transport: {}",
+        case["transport"]
+    );
+    for seam in ["transport", "acks", "live_wake"] {
+        assert!(
+            expect[seam].is_null(),
+            "{label} expects no {seam}: {}",
+            expect[seam]
+        );
+    }
+    assert_eq!(
+        expect["replaced"],
+        json!(true),
+        "{label} expects a replacement"
+    );
+    assert_eq!(
+        expect["row_pending"],
+        json!(false),
+        "{label} expects readiness"
+    );
+    let messages = case["seed"]["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message["wake_requested"] == json!(true)),
+        "{label} seeds no wake-requested message: {messages:?}"
+    );
+    let subscribers = case["seed"]["subscribers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !subscribers.is_empty(),
+        "{label} seeds a completion subscriber"
+    );
+    let control_name = expect["as_recorded"]["completion_subscribers"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(
+        expect["as_recorded"]["completion_notifications"],
+        json!(control_name),
+        "{label} takes its subscriber and notification rows from one recorded case"
+    );
+    let control = cases
+        .iter()
+        .find(|other| name(other) == control_name)
+        .unwrap_or_else(|| panic!("{label} names a recorded case: {control_name:?}"));
+    assert!(
+        has_leg(control, Leg::Python) && has_leg(control, Leg::Rust),
+        "{label}: the recorded case {control_name} has both legs"
+    );
+    assert!(
+        control["transport"].is_null(),
+        "{label}: the recorded case {control_name} records no transport"
+    );
+    assert_eq!(
+        control["seed"], case["seed"],
+        "{label}: the recorded case {control_name} seeds the same rows"
+    );
+    let recorded = &control["expected"]["tables"];
+    assert!(
+        recorded["completion_subscribers"].is_array(),
+        "{label}: {control_name} recorded the subscriber rows"
+    );
+    let rows = recorded["completion_subscribers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let notifications = recorded["completion_notifications"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for subscriber in &subscribers {
+        let row = json!({"completion": subscriber["run"], "session": subscriber["session"]});
+        assert!(
+            !rows.contains(&row),
+            "{label}: {control_name} recorded the subscriber {row} gone: {rows:?}"
+        );
+        let persisted: Vec<&Value> = notifications
+            .iter()
+            .filter(|notice| {
+                notice["session"] == subscriber["session"]
+                    && notice["completion"] == subscriber["run"]
+            })
+            .collect();
+        assert_eq!(
+            persisted,
+            [&json!({
+                "session": subscriber["session"],
+                "completion": subscriber["run"],
+                "wake_requested": false,
+            })],
+            "{label}: {control_name} recorded one notification for {row}, with no wake request"
+        );
     }
 }
 
