@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_help",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby cron",
+  "invocation": {
+    "argv": [
+      "cron",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby cron [OPTIONS] COMMAND [ARGS]...\n\n  Manage cron jobs.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  add     Add a new cron job.\n  edit    Edit a cron job's configuration.\n  list    List cron jobs.\n  park    Pause scheduling for a system-managed cron job.\n  remove  Remove a cron job.\n  run     Trigger immediate execution of a cron job.\n  runs    Show run history for a cron job.\n  toggle  Toggle a cron job enabled/disabled.\n  wake    Resume scheduling for a parked system-managed cron job.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

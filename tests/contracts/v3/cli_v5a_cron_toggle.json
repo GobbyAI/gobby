@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_toggle",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby cron toggle",
+  "invocation": {
+    "argv": [
+      "cron",
+      "toggle",
+      "cli-v5a-toggle"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Job @uuid:1@ (cli-v5a-toggle) is now disabled\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "description",
+        "schedule_type",
+        "interval_seconds",
+        "timezone",
+        "action_type",
+        "action_config",
+        "enabled",
+        "is_system"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "name": "cli-v5a-toggle"
+            },
+            "column": "enabled",
+            "before": true,
+            "after": false
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

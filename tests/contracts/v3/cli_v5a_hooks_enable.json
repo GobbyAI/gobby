@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_enable",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby hooks enable",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "enable"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Hooks re-enabled for this project.\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": ".gobby/project.json"
+      },
+      "recorded": [
+        {
+          "change": "modified",
+          "path": ".gobby/project.json"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

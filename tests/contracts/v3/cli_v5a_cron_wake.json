@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_wake",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby cron wake",
+  "invocation": {
+    "argv": [
+      "cron",
+      "wake",
+      "cli-v5a-wake"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Woke system cron job @uuid:1@ (cli-v5a-wake)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "enabled",
+        "is_system",
+        "next_run_at"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "name": "cli-v5a-wake"
+            },
+            "column": "next_run_at",
+            "before": null,
+            "after": "2099-01-01T00:00:00+00:00"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

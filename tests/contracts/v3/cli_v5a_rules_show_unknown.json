@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_show_unknown",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby rules show",
+  "invocation": {
+    "argv": [
+      "rules",
+      "show",
+      "cli-v5a-absent-rule"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Rule not found: cli-v5a-absent-rule\n"
+  },
+  "mask": []
+}

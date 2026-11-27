@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby rules",
+  "invocation": {
+    "argv": [
+      "rules",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby rules [OPTIONS] COMMAND [ARGS]...\nTry 'gobby rules --help' for help.\n\nError: No such command 'no-such-subcommand'.\n"
+  },
+  "mask": []
+}

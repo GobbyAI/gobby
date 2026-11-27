@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_approve",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby pipelines approve",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "approve",
+      "cli-v5a-approve-token"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "✓ Pipeline approved\n  Execution ID: @uuid:1@\n  Status: completed\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "pipeline_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "pipeline_name",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "c5a00000-0000-4000-8000-00000000000b"
+            },
+            "column": "status",
+            "before": "waiting_approval",
+            "after": "completed"
+          }
+        ]
+      }
+    },
+    {
+      "table": "step_executions",
+      "key": [
+        "execution_id",
+        "step_id"
+      ],
+      "columns": [
+        "execution_id",
+        "step_id",
+        "status",
+        "approved_by"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "execution_id": "c5a00000-0000-4000-8000-00000000000b",
+              "step_id": "skipped"
+            },
+            "column": "approved_by",
+            "before": null,
+            "after": "operator"
+          },
+          {
+            "key": {
+              "execution_id": "c5a00000-0000-4000-8000-00000000000b",
+              "step_id": "skipped"
+            },
+            "column": "status",
+            "before": "waiting_approval",
+            "after": "skipped"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

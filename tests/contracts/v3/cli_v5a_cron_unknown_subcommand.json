@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby cron",
+  "invocation": {
+    "argv": [
+      "cron",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby cron [OPTIONS] COMMAND [ARGS]...\nTry 'gobby cron --help' for help.\n\nError: No such command 'no-such-subcommand'.\n"
+  },
+  "mask": []
+}

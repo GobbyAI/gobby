@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_list",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby hooks list",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "list"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Supported Hook Event Types:\n\n  session_start\n    Fired when a new session starts\n  session_end\n    Fired when a session ends\n  setup\n  before_agent\n    Fired before agent turn starts\n  after_agent\n    Fired after agent turn completes\n  stop\n    Fired when agent attempts to stop (can block)\n  interrupt\n  user_prompt_expansion\n  before_tool\n    Fired before a tool is executed (can block)\n  after_tool\n    Fired after a tool completes\n  before_tool_selection\n    Fired before tool selection\n  post_tool_batch\n  before_model\n    Fired before model call\n  after_model\n    Fired after model call\n  pre_model_switch\n  post_model_switch\n  pre_compact\n    Fired before session context is compacted\n  post_compact\n  subagent_start\n  subagent_stop\n  permission_request\n  permission_denied\n  notification\n    Notification event from CLI\n  message_display\n  directory_added\n  stop_failure\n  task_created\n  task_completed\n  teammate_idle\n  instructions_loaded\n  config_change\n  cwd_changed\n  file_changed\n  worktree_create\n  worktree_remove\n  elicitation\n  elicitation_result\n",
+    "stderr": ""
+  },
+  "mask": []
+}

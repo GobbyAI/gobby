@@ -11,7 +11,7 @@
       "rules",
       "audit",
       "-s",
-      "cli-v5a-absent-session"
+      "c5a00000-0000-4000-8000-0000000000ad"
     ],
     "stdin": null,
     "sandbox": "test_hub"

@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_audit",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby rules audit",
+  "invocation": {
+    "argv": [
+      "rules",
+      "audit",
+      "-s",
+      "c5a00000-0000-4000-8000-0000000000ad"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "No audit entries found.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

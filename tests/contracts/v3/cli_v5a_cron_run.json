@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_run",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby cron run",
+  "invocation": {
+    "argv": [
+      "cron",
+      "run",
+      "cli-v5a-run"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Triggered run @uuid:1@ for job @uuid:2@\n",
+    "stderr": ""
+  },
+  "mask": []
+}

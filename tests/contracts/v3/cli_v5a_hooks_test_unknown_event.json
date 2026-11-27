@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_test_unknown_event",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby hooks test",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "test",
+      "no-such-event"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: {\"code\":\"hook_machine_mismatch\"}\nFailed to execute test hook\n"
+  },
+  "mask": []
+}

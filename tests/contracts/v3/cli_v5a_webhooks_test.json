@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_webhooks_test",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby webhooks test",
+  "invocation": {
+    "argv": [
+      "webhooks",
+      "test",
+      "cli-v5a-webhook"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Webhook 'cli-v5a-webhook' test successful!\n  Status: 200\n  Response time: @elapsed@ms\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "cli-v5a-webhook.example"
+        ]
+      },
+      "recorded": [
+        {
+          "host": "cli-v5a-webhook.example",
+          "method": "POST",
+          "path": "/hook",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

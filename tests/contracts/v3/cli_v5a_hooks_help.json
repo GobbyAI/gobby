@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_help",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby hooks",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby hooks [OPTIONS] COMMAND [ARGS]...\n\n  Manage hook system configuration and testing.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  disable  Disable hooks for the current project.\n  enable   Re-enable hooks for the current project.\n  list     List supported hook event types.\n  run      Run verification commands for a git hook stage.\n  status   Show current hooks configuration from project.json.\n  test     Test a hook by sending a test event to the daemon.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

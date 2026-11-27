@@ -1,5 +1,16 @@
 {
   "family": "cli_v5a",
-  "cannot_record": [],
+  "cannot_record": [
+    {
+      "item": "CLI gobby hooks test success path",
+      "reason": "Python never reaches it: the CLI's test envelope names no machine_id, so the hook route always refuses it with 403 hook_machine_mismatch",
+      "owner": "V5A native tests"
+    },
+    {
+      "item": "CLI gobby webhooks list success path",
+      "reason": "Python never reaches it: the CLI sends POST to /api/webhooks, which serves GET only, so the daemon always answers 405",
+      "owner": "V5A native tests"
+    }
+  ],
   "admits": []
 }

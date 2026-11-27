@@ -6,12 +6,21 @@
   "backend": "up",
   "credential": "none",
   "ledger_key": "CLI gobby pipelines list",
+  "seed": [
+    {
+      "http": {
+        "method": "GET",
+        "path": "/api/pipelines/definitions",
+        "credential": "operator"
+      }
+    }
+  ],
   "invocation": {
     "argv": [
       "pipelines",
       "list",
       "--tag",
-      "cli-v5a"
+      "synthetic"
     ],
     "stdin": null,
     "cwd": "project"

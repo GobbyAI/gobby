@@ -5,6 +5,9 @@
   "family": "cli_v5a",
   "backend": "up",
   "credential": "none",
+  "tags": [
+    "known_bad_candidate:cli-hooks-test-envelope-names-no-machine"
+  ],
   "ledger_key": "CLI gobby hooks test",
   "invocation": {
     "argv": [

@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_variables_set",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby variables set",
+  "invocation": {
+    "argv": [
+      "variables",
+      "set",
+      "cli_v5a_written",
+      "true",
+      "--session",
+      "c5a00000-0000-4000-8000-000000000002"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Set cli_v5a_written = True\n  Session: @uuid:1@\n",
+    "stderr": ""
+  },
+  "mask": []
+}

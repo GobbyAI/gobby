@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_list_unknown_project",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby cron list",
+  "invocation": {
+    "argv": [
+      "cron",
+      "list",
+      "-p",
+      "cli-v5a-absent-project"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Project not found: cli-v5a-absent-project\n"
+  },
+  "mask": []
+}

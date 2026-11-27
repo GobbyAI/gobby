@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_runs_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby pipelines runs",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "runs",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby pipelines runs [OPTIONS] COMMAND [ARGS]...\nTry 'gobby pipelines runs --help' for help.\n\nError: No such command 'no-such-subcommand'.\n"
+  },
+  "mask": []
+}

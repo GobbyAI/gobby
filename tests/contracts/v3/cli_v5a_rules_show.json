@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_show",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby rules show",
+  "invocation": {
+    "argv": [
+      "rules",
+      "show",
+      "cli-v5a-rule"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Name: cli-v5a-rule\nEvent: stop\nGroup: cli-v5a\nEnabled: True\nPriority: 100\nSource: installed\nWhen: False\nTags: synthetic\nEffects: [\n  {\n    \"reason\": \"cli-v5a\",\n    \"type\": \"block\"\n  }\n]\n",
+    "stderr": ""
+  },
+  "mask": []
+}

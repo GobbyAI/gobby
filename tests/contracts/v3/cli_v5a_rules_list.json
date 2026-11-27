@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_list",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby rules list",
+  "invocation": {
+    "argv": [
+      "rules",
+      "list",
+      "-g",
+      "cli-v5a"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "  on   cli-v5a-rule [cli-v5a]  (stop)\n",
+    "stderr": ""
+  },
+  "mask": []
+}

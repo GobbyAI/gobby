@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_check",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby pipelines check",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "check",
+      "cli-v5a-pipeline"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "VALID\n  Pipeline: cli-v5a-pipeline\n\n  info  PIPELINE_TYPE: 'cli-v5a-pipeline' is a pipeline workflow — step checks skipped\n",
+    "stderr": ""
+  },
+  "mask": []
+}

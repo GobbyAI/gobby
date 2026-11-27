@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_enable",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby rules enable",
+  "invocation": {
+    "argv": [
+      "rules",
+      "enable",
+      "cli-v5a-enable-target"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Enabled rule: cli-v5a-enable-target\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "rule_definitions",
+      "key": [
+        "name",
+        "project_id"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "enabled",
+        "source",
+        "definition_json"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "name": "cli-v5a-enable-target",
+              "project_id": null
+            },
+            "column": "enabled",
+            "before": false,
+            "after": true
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

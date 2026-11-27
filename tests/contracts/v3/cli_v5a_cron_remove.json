@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_remove",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby cron remove",
+  "invocation": {
+    "argv": [
+      "cron",
+      "remove",
+      "cli-v5a-remove",
+      "--yes"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Removed cron job: cli-v5a-remove\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "description",
+        "schedule_type",
+        "interval_seconds",
+        "timezone",
+        "action_type",
+        "action_config",
+        "enabled",
+        "is_system"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "name": "cli-v5a-remove",
+            "project_id": "c5a00000-0000-4000-8000-000000000005",
+            "description": null,
+            "schedule_type": "interval",
+            "interval_seconds": 86400,
+            "timezone": "UTC",
+            "action_type": "handler",
+            "action_config": {
+              "handler": "cli-v5a-absent"
+            },
+            "enabled": true,
+            "is_system": false
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

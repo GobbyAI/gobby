@@ -5,6 +5,9 @@
   "family": "cli_v5a",
   "backend": "up",
   "credential": "none",
+  "tags": [
+    "known_bad_candidate:cli-webhooks-list-posts-to-a-get-route"
+  ],
   "ledger_key": "CLI gobby webhooks list",
   "invocation": {
     "argv": [

@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_disable_not_a_project",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby hooks disable",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "disable"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Run 'gobby init' first to initialize this project.\n",
+    "stderr": "No .gobby/project.json found in current directory.\n"
+  },
+  "mask": []
+}

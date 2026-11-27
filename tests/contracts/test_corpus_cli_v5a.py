@@ -7,8 +7,9 @@ one the sandbox cannot record (a row still pending a ruling is not exempt). ``cr
 handler kind records its success. Every cron case that names a job names one the family seed
 inserts or an absent one, and the family shares one daemon, so each job a successful cron write
 changes is named by that case alone. Each cron write that changes its job row in place records
-that row, park and wake included. The family policy lists no success path as one it cannot
-record. ``webhooks test`` succeeds against an endpoint the family startup declares, whose host
+that row, park and wake included. The family policy lists a success path as one it cannot
+record only for a leaf whose every run Python refuses, with the run tagged as a known-bad
+candidate, and never for a success the pin requires. ``webhooks test`` succeeds against an endpoint the family startup declares, whose host
 the loopback provider edge answers. ``pipelines approve`` and ``reject`` name approval tokens the
 seed fixes and record both the execution and its step, and every delta on pipeline executions is
 keyed on a unique column. Every case
@@ -33,6 +34,7 @@ import pytest
 
 from tests.contracts import pilot_family, pilot_policy
 from tests.contracts.cli_send_policy import check_cli_send
+from tests.contracts.recorder_v3_startup import SYNTHETIC_TAG
 
 pytestmark = pytest.mark.unit
 
@@ -90,6 +92,7 @@ LEAF_ROWS = (
 )
 ROWS = tuple(sorted((*GROUP_ROWS, *LEAF_ROWS)))
 SUCCESS_SUFFIX = " success path"
+KNOWN_BAD_PREFIX = "known_bad_candidate:"
 PENDING_OWNER = "pending"
 SEED = "cli_v5a_fixtures.sql"
 # Cron rows whose argument names one job, and the rows whose success writes that job.
@@ -162,9 +165,13 @@ def _option_value(argv: list[str], names: tuple[str, ...]) -> str | None:
 
 
 def _startup_values(kind: str, field: str) -> set[str]:
-    """The values of ``field`` across the family startup's synthetic ``kind`` definitions."""
+    """The values of ``field`` across the family startup's synthetic ``kind`` definitions.
+
+    The startup applier stamps each definition row it creates with the synthetic tag, and the
+    tag filter reads that row column, so the synthetic tag is one of every row's tags.
+    """
     definitions = pilot_family.startup(FAMILY).get("definitions", {}) or {}
-    values: set[str] = set()
+    values: set[str] = {SYNTHETIC_TAG} if field == "tags" else set()
     for item in definitions.get(kind, []) or []:
         value = item.get("definition", {}).get(field)
         if isinstance(value, str):
@@ -317,11 +324,22 @@ def test_cron_row_writes_record_the_job_row_they_change() -> None:
     assert not unrecorded, f"cron writes whose golden misses the row they change: {unrecorded}"
 
 
-def test_no_v5a_success_path_is_listed_as_unrecordable() -> None:
+def test_only_python_flaws_are_listed_as_unrecordable_successes() -> None:
     cases = _cases()
     document = pilot_policy.load_family_policies().get(FAMILY, {})
-    listed = [str(row.get("item")) for row in document.get("cannot_record", [])]
-    assert not listed, f"the {FAMILY} policy lists success paths it cannot record: {listed}"
+    rows = document.get("cannot_record", [])
+    listed = {str(row.get("item")).removesuffix(SUCCESS_SUFFIX) for row in rows}
+    required = sorted(listed & set(REQUIRED_SUCCESSES))
+    assert not required, f"the {FAMILY} policy lists required success paths: {required}"
+    unproven: list[str] = []
+    for key in sorted(listed):
+        runs = [c for c in cases if c.get("ledger_key") == key and _runs(c)]
+        flagged = [
+            c for c in runs if any(str(t).startswith(KNOWN_BAD_PREFIX) for t in c.get("tags", []))
+        ]
+        if key not in LEAF_ROWS or not flagged or any(_exit(c) == 0 for c in runs):
+            unproven.append(key)
+    assert not unproven, f"listed rows without a refused run tagged as a Python flaw: {unproven}"
     missing = [key for key in REQUIRED_SUCCESSES if not _successes(cases, key)]
     assert not missing, f"rows without a recorded success case: {missing}"
 

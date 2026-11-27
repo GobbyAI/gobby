@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_runs_list",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby pipelines runs list",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "runs",
+      "list",
+      "--name",
+      "cli-v5a-seeded"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Status: completed: 1\n\n  ✓ @uuid:1@ cli-v5a-seeded (completed) - @ts:1@\n\nShowing 1–1 of 1.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

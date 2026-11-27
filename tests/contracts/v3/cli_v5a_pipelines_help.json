@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_help",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b"
+  ],
+  "ledger_key": "CLI gobby pipelines",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby pipelines [OPTIONS] COMMAND [ARGS]...\n\n  Manage Gobby pipelines.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve  Approve a pipeline execution waiting for approval.\n  check    Validate a pipeline definition without executing it.\n  history  Show execution history for a pipeline.\n  import   Import an external pipeline definition and convert to Gobby...\n  list     List available pipeline definitions.\n  reject   Reject a pipeline execution waiting for approval.\n  run      Run a pipeline by name.\n  runs     Manage pipeline run instances.\n  search   Search pipeline executions by text.\n  show     Show pipeline definition details.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

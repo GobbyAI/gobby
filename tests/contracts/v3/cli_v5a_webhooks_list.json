@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_webhooks_list",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ef97a6c84f7583d9d631409d5709c1525b085d6b",
+    "known_bad_candidate:cli-webhooks-list-posts-to-a-get-route"
+  ],
+  "ledger_key": "CLI gobby webhooks list",
+  "invocation": {
+    "argv": [
+      "webhooks",
+      "list"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: {\"detail\":\"Method Not Allowed\"}\nFailed to list webhooks\n"
+  },
+  "mask": []
+}
