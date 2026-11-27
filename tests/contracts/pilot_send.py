@@ -12,13 +12,20 @@ import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
 from tests.contracts import pilot_policy, pilot_signing
 
 LOOPBACK = "127.0.0.1"
+SIGNER_SECRET_KIND = "signer_key"
+
+
+class SecretSink(Protocol):
+    """Where a run's secrets are registered, so every form of each is redacted on write."""
+
+    def register(self, value: str | bytes, kind: str) -> None: ...
 
 
 class PolicyTransport(httpx.BaseTransport):
@@ -159,6 +166,29 @@ class ClientPool:
             client.close()
         self._clients.clear()
         self._inner.close()
+
+
+def run_pool(
+    daemon: Any,
+    origin: str,
+    registry: SecretSink,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> ClientPool:
+    """The pool a case sends through on ``origin``, signing with the daemon's run keys.
+
+    Both halves of every key are registered first: the daemon's half, and the signing half the
+    harness keeps (an ed25519 private seed differs from the public key the daemon holds), so
+    neither can reach a recording unredacted.
+    """
+    keys: Mapping[str, pilot_signing.SignerKey] = getattr(daemon, "signer_keys", None) or {}
+    for key in keys.values():
+        registry.register(key.daemon_value, SIGNER_SECRET_KIND)
+        registry.register(key.signing, SIGNER_SECRET_KIND)
+    return ClientPool(
+        origin, run_root=daemon.home.parent, transport=transport, families=families, keys=keys
+    )
 
 
 def transport_of(client: httpx.Client) -> PolicyTransport:

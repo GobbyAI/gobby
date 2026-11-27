@@ -8,6 +8,7 @@ in the test or derived from a vector label.
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -22,9 +23,10 @@ import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from tests.contracts import pilot_policy, pilot_signing, recorder_v3
+from tests.contracts import pilot_policy, pilot_send, pilot_signing, recorder_daemon_v3, recorder_v3
 from tests.contracts.pilot_policy import FamilyPolicyError, SendRefusedError
 from tests.contracts.pilot_send import PolicyTransport
+from tests.contracts.recorder_v3_redact import SecretRegistry
 
 pytestmark = pytest.mark.unit
 
@@ -384,6 +386,73 @@ def test_check_send_still_refuses_an_undeclared_x_forwarded_for_on_a_non_backend
         f"an undeclared x-forwarded-for on a non-backend case was not refused as before: "
         f"{misreported}"
     )
+
+
+@pytest.mark.parametrize("form", sorted(set(pilot_policy.FORM_HEADERS.values())))
+def test_a_signed_header_declaration_naming_a_credential_form_header_is_refused(
+    tmp_path: Path, form: str
+) -> None:
+    # The policy admits a credential form header only for the credential that forges it, so a
+    # declared signed name must not admit it on every case of the family.
+    declaration = {**DECLARATIONS["alpha_token"], "header": form}
+    _write_family(
+        tmp_path,
+        FAMILY,
+        routes={"echo": [SIGNED_ROUTE]},
+        signed_headers={"alpha_token": declaration},
+    )
+
+    error = _load_error(tmp_path)
+
+    assert error is not None and "the signed header alpha_token sets a header" in error, (
+        f"the loader admitted a signed header declaration setting {form}: {error!r}"
+    )
+
+
+def test_the_run_pool_signs_with_the_daemon_keys_and_registers_both_halves(
+    tmp_path: Path,
+) -> None:
+    run_root = tmp_path / "run"
+    home = run_root / ".gobby-home"
+    home.mkdir(parents=True)
+    operator = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    keys = pilot_signing.generate_keys(DECLARATIONS)
+    daemon = recorder_daemon_v3.RecorderDaemon(
+        http_url=ORIGIN, ws_port=0, home=home, project_dir=run_root, pid=0, signer_keys=keys
+    )
+    registry = SecretRegistry()
+    counting = _Counting()
+    case = _case(f"{FAMILY}_signed", SIGNED_ROUTE, FAMILY)
+
+    pool = pilot_send.run_pool(daemon, ORIGIN, registry, transport=counting, families=_families())
+    try:
+        pool.client(case).post(
+            SIGNED_ROUTE["route"],
+            headers={"Authorization": f"Bearer {operator}", "Content-Type": "application/json"},
+            content=BODY,
+        )
+    finally:
+        pool.close()
+
+    assert len(counting.requests) == 1, f"{len(counting.requests)} requests reached the transport"
+    missing = sorted(name for name in SIGNED_NAMES if name not in counting.requests[0].headers)
+    assert missing == [], f"the run pool's request left without the signed headers {missing}"
+    seed = keys["alpha_ed25519"].signing
+    forms = {
+        "daemon_value": keys["alpha_ed25519"].daemon_value,
+        "seed_hex": seed.hex(),
+        "seed_base64": base64.b64encode(seed).decode(),
+        "hmac_key": keys["alpha_hmac"].daemon_value,
+        "token": keys["alpha_token"].signing.decode(),
+    }
+    unredacted = sorted(
+        label
+        for label, text in forms.items()
+        if text in registry.redact(f"leaked {text} here")
+        or pilot_send.SIGNER_SECRET_KIND not in registry.remaining_hits(text)
+    )
+    assert unredacted == [], f"the run registry does not hold these key forms: {unredacted}"
 
 
 @pytest.mark.parametrize(

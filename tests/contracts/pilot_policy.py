@@ -255,13 +255,16 @@ def _check_role_issuers(listed: dict[str, str], document: Mapping[str, Any], nam
 
 
 def _reserved_header(header: str) -> bool:
-    """Whether the send policy classifies ``header`` itself, so no signer may set it."""
+    """Whether the send policy classifies ``header`` itself, so no signer may set it. That covers
+    the headers it admits only under a condition of its own (the forwarded-for header on a
+    backend case, a forged credential form), which a declared signed name would admit on any."""
     lower = header.lower()
     return (
         lower in CLIENT_HEADERS
         or lower in CREDENTIAL_HEADERS
         or lower in SELECTOR_HEADERS
-        or lower == "content-type"
+        or lower in FORM_HEADERS.values()
+        or lower in {"content-type", "x-forwarded-for"}
         or lower.startswith(SIGNED_PREFIX)
     )
 

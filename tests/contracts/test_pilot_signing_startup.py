@@ -21,7 +21,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
 from tests.contracts import recorder_daemon_v3
-from tests.contracts.pilot_send import ClientPool
+from tests.contracts.pilot_send import run_pool
+from tests.contracts.recorder_v3_redact import SecretRegistry
 
 pytestmark = pytest.mark.integration
 
@@ -84,7 +85,8 @@ def _families() -> dict[str, dict[str, Any]]:
 
 
 def _signed_send(run_root: Path, keys: Any) -> httpx.Request:
-    """Send one case of the synthetic family through a run pool holding ``keys``."""
+    """Send one case of the synthetic family through the pool the recorder builds for an isolated
+    daemon holding ``keys``, so the keys travel the recorder's own path to the sender."""
     home = run_root / ".gobby-home"
     home.mkdir(parents=True)
     operator = "gobby_" + secrets.token_hex(24)
@@ -97,9 +99,10 @@ def _signed_send(run_root: Path, keys: Any) -> httpx.Request:
         "request": {"method": "POST", "path": ROUTE, "query": {}, "headers": {}},
     }
     counting = _Counting()
-    pool = ClientPool(
-        ORIGIN, run_root=run_root, transport=counting, families=_families(), keys=keys
+    daemon = recorder_daemon_v3.RecorderDaemon(
+        http_url=ORIGIN, ws_port=0, home=home, project_dir=run_root, pid=0, signer_keys=keys
     )
+    pool = run_pool(daemon, ORIGIN, SecretRegistry(), transport=counting, families=_families())
     try:
         pool.client(case).post(
             ROUTE,
