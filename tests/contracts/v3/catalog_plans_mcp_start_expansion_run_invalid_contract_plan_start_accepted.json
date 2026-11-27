@@ -1,13 +1,13 @@
 {
   "schema_version": 3,
-  "name": "catalog_plans_mcp_start_expansion_run_contract_plan_invalid",
+  "name": "catalog_plans_mcp_start_expansion_run_invalid_contract_plan_start_accepted",
   "kind": "mcp",
   "family": "catalog_plans",
   "backend": "up",
   "credential": "session:caller",
   "daemon": "own",
   "tags": [
-    "head:14e69fe862c2d4cf8c7237cca56307e1777482c6"
+    "head:cb856580a89c7a7d51d904291d2174c7b87d66fb"
   ],
   "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
   "invocation": {
@@ -16,7 +16,7 @@
     "tool": "start_expansion_run",
     "arguments": {
       "task_id": "#1",
-      "project": "06d3955f-57b2-5a87-b6a7-4d7cd9ba9653"
+      "project": "5e9be233-3e68-5efe-bc45-921fed22f339"
     }
   },
   "seed": [
@@ -38,7 +38,7 @@
       }
     },
     {
-      "sql": "catalog_plans_mcp_start_expansion_run_contract_plan_invalid.sql"
+      "sql": "catalog_plans_mcp_start_expansion_run_invalid_contract_plan_start_accepted.sql"
     }
   ],
   "response": {
@@ -50,8 +50,8 @@
       "run": {
         "run_id": "@uuid:1@",
         "id": "@uuid:1@",
-        "parent_task_id": "478c636c-64d4-5d39-8e72-a188d8b9c176",
-        "project_id": "06d3955f-57b2-5a87-b6a7-4d7cd9ba9653",
+        "parent_task_id": "9fb630bb-522f-5464-b18c-c8db2fa1c1c7",
+        "project_id": "5e9be233-3e68-5efe-bc45-921fed22f339",
         "triggering_session_id": "@uuid:2@",
         "status": "pending",
         "input_source": "plan",

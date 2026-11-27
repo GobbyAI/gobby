@@ -46,20 +46,24 @@ OUTCOMES: dict[str, tuple[str, ...]] = {
         "two_plans_on_one_ancestor",
         "organizational_child_rebinds_root",
         "explicit_plan_file_selects_ancestor",
-        "contract_plan_completes",
-        "contract_plan_compiled_only",
-        "contract_plan_invalid",
+        # The daemon answers a start before its background compile runs, and the recorder
+        # snapshots at that answer, so these record the accepted start of a valid, a
+        # compile-only and an invalid contract plan. The compile outcome and the stub
+        # manifest the compile writes are in-process cases (a cannot_record row says so).
+        "contract_plan_start_accepted",
+        "contract_plan_compile_only_start_accepted",
+        "invalid_contract_plan_start_accepted",
         "conflicting_plan_file",
         "conflicting_plan_reset_output",
         "reuses_active_run",
         "force_new_second_run",
         "stale_run_failed_first",
-        "stub_manifest_written",
         "untrusted_text_in_task",
         # Python's expansion path has no symlink refusal and no pending-recovery reader,
-        # so these record Python accepting the plan and compiling through.
+        # so these record Python accepting the start over a symlinked plan file and over
+        # a pending recovery marker.
         "symlinked_plan_file_accepted",
-        "pending_recovery_compiles",
+        "pending_recovery_marker_start_accepted",
     ),
     "resume_expansion_run": (
         "not_found",
@@ -99,13 +103,29 @@ NAMED_CASES = tuple(
 RUN_ROW_CASES = tuple(
     f"{PREFIX}{case}"
     for case in (
-        "start_expansion_run_contract_plan_completes",
-        "start_expansion_run_contract_plan_compiled_only",
+        "start_expansion_run_contract_plan_start_accepted",
+        "start_expansion_run_contract_plan_compile_only_start_accepted",
         "start_expansion_run_force_new_second_run",
         "start_expansion_run_stale_run_failed_first",
         "cancel_expansion_run_active_unscheduled_run",
     )
 )
+STALE_RUN_CASE = f"{PREFIX}start_expansion_run_stale_run_failed_first"
+# The cases named for an accepted start: each answers a new running run.
+START_ACCEPTED_CASES = tuple(
+    name for name in NAMED_CASES if name.endswith(("_start_accepted", "_file_accepted"))
+)
+
+
+@pytest.mark.parametrize("name", START_ACCEPTED_CASES)
+def test_start_accepted_case_answers_a_running_run(name: str) -> None:
+    case = _recorded().get(name)
+    assert case is not None, f"{name} is not a recorded {FAMILY} case"
+    response = case.get("response", {})
+    result = response.get("result", {})
+    assert response.get("success") is True, f"{name} does not answer success"
+    assert result.get("status") == "running", f"{name} answers {result.get('status')!r}"
+    assert not result.get("reused"), f"{name} reuses a run instead of starting one"
 
 
 def _recorded() -> dict[str, dict[str, Any]]:
@@ -155,6 +175,40 @@ def test_run_writing_case_records_its_run_row(name: str) -> None:
     recorded = tables[0].get("recorded", {})
     changed = [rows for key, rows in recorded.items() if rows]
     assert changed, f"{name} records no {RUN_TABLE} row change"
+
+
+def test_stale_run_case_fails_the_stale_row_and_reuses_the_fresh_one() -> None:
+    """The stale-run start fails the stale row and answers with the fresh running row.
+
+    Every run id in this case is a seed constant, so the case records them raw: a
+    uuid_ordinal counter is per unit, and ordinals would erase the link between the
+    answer's run id and the failed row's key that this test reads.
+    """
+    name = STALE_RUN_CASE
+    case = _recorded().get(name)
+    assert case is not None, f"{name} is not a recorded {FAMILY} case"
+    result = case.get("response", {}).get("result", {})
+    tables = [delta for delta in case.get("db_delta", []) if delta.get("table") == RUN_TABLE]
+    assert len(tables) == 1, f"{name} records no single {RUN_TABLE} delta"
+    recorded = tables[0].get("recorded", {})
+    assert not recorded.get("added") and not recorded.get("removed"), (
+        f"{name} adds or removes a run row instead of reusing the fresh one"
+    )
+    flips = {
+        (str(change["key"]["id"]), change["column"]): (change["before"], change["after"])
+        for change in recorded.get("changed", [])
+    }
+    failed = {key for key, column in flips if column == "status"}
+    assert len(failed) == 1, f"{name} changes the status of {sorted(failed)}, not one row"
+    stale = failed.pop()
+    assert flips[(stale, "status")] == ("running", "failed"), f"{name}: {flips}"
+    assert flips.get((stale, "error"), (None, None))[1], f"{name} records no stale error"
+    assert result.get("reused") is True and result.get("status") == "running", (
+        f"{name} does not answer with a reused running run"
+    )
+    assert result.get("run_id") not in (None, stale), (
+        f"{name} answers with the stale run, not the fresh one"
+    )
 
 
 def test_policy_lists_every_expansion_tool() -> None:

@@ -1,14 +1,11 @@
 {
   "schema_version": 3,
-  "name": "catalog_plans_mcp_start_expansion_run_contract_plan_compiled_only",
+  "name": "catalog_plans_mcp_start_expansion_run_contract_plan_compile_only_start_accepted",
   "kind": "mcp",
   "family": "catalog_plans",
   "backend": "up",
   "credential": "session:caller",
   "daemon": "own",
-  "tags": [
-    "head:14e69fe862c2d4cf8c7237cca56307e1777482c6"
-  ],
   "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
   "invocation": {
     "transport": "rest",
@@ -16,7 +13,7 @@
     "tool": "start_expansion_run",
     "arguments": {
       "task_id": "#1",
-      "project": "2ca05ec6-2482-5740-ac00-b864f6b9148d",
+      "project": "5ca8e85a-3fd8-51d9-b666-11aea21eab85",
       "auto_apply": false
     }
   },
@@ -39,48 +36,9 @@
       }
     },
     {
-      "sql": "catalog_plans_mcp_start_expansion_run_contract_plan_compiled_only.sql"
+      "sql": "catalog_plans_mcp_start_expansion_run_contract_plan_compile_only_start_accepted.sql"
     }
   ],
-  "response": {
-    "success": true,
-    "result": {
-      "run_id": "@uuid:1@",
-      "status": "running",
-      "reused": false,
-      "run": {
-        "run_id": "@uuid:1@",
-        "id": "@uuid:1@",
-        "parent_task_id": "1f425955-82cd-51bb-8e84-1edb36934d91",
-        "project_id": "2ca05ec6-2482-5740-ac00-b864f6b9148d",
-        "triggering_session_id": "@uuid:2@",
-        "status": "pending",
-        "input_source": "plan",
-        "plan_file": ".gobby/plans/task-1-synthetic.md",
-        "provider": null,
-        "model": null,
-        "options": {
-          "auto_apply": false
-        },
-        "compiled_spec": null,
-        "qa_result": null,
-        "task_id_map": null,
-        "created_task_ids": null,
-        "error": null,
-        "logs": null,
-        "checkpoints": null,
-        "started_at": "@mask@",
-        "completed_at": "@mask@",
-        "created_at": "@mask@",
-        "updated_at": "@mask@",
-        "compiled_summary": {
-          "phase_count": 0,
-          "task_count": 0,
-          "dependency_count": 0
-        }
-      }
-    }
-  },
   "db_delta": [
     {
       "table": "expansion_runs",
@@ -100,23 +58,7 @@
         "parent_task_id": "uuid_ordinal",
         "triggering_session_id": "uuid_ordinal"
       },
-      "order": "set",
-      "recorded": {
-        "added": [
-          {
-            "id": "@uuid:1@",
-            "parent_task_id": "@uuid:2@",
-            "input_source": "plan",
-            "plan_file": ".gobby/plans/task-1-synthetic.md",
-            "options_json": {
-              "auto_apply": false
-            },
-            "triggering_session_id": "@uuid:3@"
-          }
-        ],
-        "removed": [],
-        "changed": []
-      }
+      "order": "set"
     }
   ],
   "side_effects": [],
