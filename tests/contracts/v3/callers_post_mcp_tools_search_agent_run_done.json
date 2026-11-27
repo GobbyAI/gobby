@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_tools_search_agent_run_done",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:done",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/search",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/search",
+    "query": {},
+    "headers": {},
+    "body": {
+      "query": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "done",
+        "agent": "synthetic-caller",
+        "status": "completed"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "run_inactive"
+    }
+  },
+  "mask": []
+}

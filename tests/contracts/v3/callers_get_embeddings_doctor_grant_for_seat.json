@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_embeddings_doctor_grant_for_seat",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "endpoint": "https://api.openai.com/v1",
+      "model": "qwen3-embedding:0.6b-q8_0",
+      "dim": 1024
+    }
+  },
+  "mask": []
+}
