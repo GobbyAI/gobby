@@ -12,7 +12,8 @@ file the daemon writes
 during a case has its declared secret leaves registered before the answer is written or
 compared, and a case that captures the run home's runtime directory records that file as its
 path and presence only. A family recording and a family replay pass one provider edge to every
-group daemon and every case.
+group daemon and every case, and every recorder entry point that starts a daemon refuses a
+missing edge before it opens a run database or prepares a daemon.
 
 No daemon starts here: a scripted transport stands in for the run's daemon, and the family
 driver runs on fakes that keep what they were given. Every comparison that touches a
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import copy
 import hmac
+import inspect
 import json
 import os
 import secrets
@@ -1067,3 +1069,125 @@ def test_recorder_daemon_without_a_provider_edge_is_refused(
     assert refusal is not None, "a recorder daemon without a provider edge is not refused"
     nothing = started == [] and launched == []
     assert nothing, "a refused recorder daemon reached the launcher or started a process"
+
+
+def _counted_launcher(monkeypatch: pytest.MonkeyPatch, started: list[str]) -> None:
+    """Replace the isolated daemon launcher with one that records each start it is asked for."""
+    from tests.contracts import recorder_daemon_v3
+
+    @contextmanager
+    def fake_launch(*args: Any, **options: Any) -> Iterator[Any]:
+        started.append("daemon")
+        yield SimpleNamespace(pid=0, home=Path("unused"), operator_headers=dict)
+
+    monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon", fake_launch)
+
+
+@EDGE_OMISSIONS
+def test_plain_recorder_daemon_without_a_provider_edge_reaches_no_launcher(
+    monkeypatch: pytest.MonkeyPatch, omission: dict[str, Any]
+) -> None:
+    from tests.contracts import recorder_daemon_v3
+
+    started: list[str] = []
+    _counted_launcher(monkeypatch, started)
+    refusal: str | None = None
+    try:
+        with recorder_daemon_v3.recorder_daemon(base_url="", database_url="", **omission):
+            pass
+    except Exception as error:
+        refusal = _edge_refusal(error)
+    assert refusal is not None, "the plain recorder daemon without a provider edge is not refused"
+    assert started == [], "a refused plain recorder daemon reached the launcher"
+
+
+def test_isolated_daemon_without_a_provider_edge_prepares_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts import recorder_daemon_v3
+
+    prepared: list[str] = []
+
+    def counted(step: str) -> Callable[..., Any]:
+        def record(*args: Any, **options: Any) -> Any:
+            prepared.append(step)
+            raise OSError(f"{step} is not run by this test")
+
+        return record
+
+    monkeypatch.setattr(recorder_daemon_v3, "worktree_override_accepted", lambda base_url: True)
+    monkeypatch.setattr("tests.e2e.conftest.create_host_socket_dir", counted("socket dir"))
+    monkeypatch.setattr("tests.e2e.conftest.build_e2e_project", counted("project"))
+    monkeypatch.setattr(recorder_daemon_v3, "start_isolated_daemon", counted("launch"))
+    monkeypatch.setattr("tests.contracts.pilot_teardown.stop_run_hosts", counted("teardown"))
+    monkeypatch.setattr(subprocess, "Popen", counted("process"))
+    refusal: str | None = None
+    try:
+        with recorder_daemon_v3.isolated_daemon("", "", None, None, run_root=tmp_path / "run"):
+            pass
+    except Exception as error:
+        refusal = _edge_refusal(error)
+    assert refusal is not None, "the isolated daemon without a provider edge is not refused"
+    assert prepared == [], f"a refused isolated daemon prepared or started: {prepared}"
+
+
+@EDGE_OMISSIONS
+def test_replay_group_daemon_without_a_provider_edge_opens_no_run_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, omission: dict[str, Any]
+) -> None:
+    databases: list[str] = []
+    started: list[str] = []
+    _counted_launcher(monkeypatch, started)
+
+    @contextmanager
+    def counted_database() -> Iterator[Any]:
+        databases.append("opened")
+        yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
+
+    monkeypatch.setattr(recorder_v3, "open_run_database", counted_database)
+    monkeypatch.setattr(pilot_replay, "_seed_registry", lambda registry, daemon, run: None)
+    refusal: str | None = None
+    try:
+        pilot_replay.GroupDaemon(FAMILY, FAMILY, MANIFEST, tmp_path / "group", **omission).close()
+    except Exception as error:
+        refusal = _edge_refusal(error)
+    assert refusal is not None, "a replay group daemon without a provider edge is not refused"
+    nothing = databases == [] and started == []
+    assert nothing, "a refused replay group daemon opened a run database or started a daemon"
+
+
+def test_own_run_recording_takes_no_default_provider_edge() -> None:
+    parameter = inspect.signature(recorder_v3.record_in_own_run).parameters["edge"]
+    required = parameter.default is inspect.Parameter.empty
+    assert required, "a recording in its own run still defaults its provider edge"
+
+
+def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+    recorded: list[str] = []
+    _counted_launcher(monkeypatch, started)
+
+    @contextmanager
+    def fake_database() -> Iterator[Any]:
+        yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
+
+    def fake_record(
+        run: object, daemon: object, template: Mapping[str, Any], **options: Any
+    ) -> Any:
+        recorded.append(str(template["name"]))
+        return dict(template)
+
+    monkeypatch.setattr(recorder_v3, "open_run_database", fake_database)
+    monkeypatch.setattr(recorder_v3, "record_template", fake_record)
+    refusal: str | None = None
+    try:
+        recorder_v3.record_in_own_run(
+            _probe_templates()[0], scratch=tmp_path / "scratch", edge=None
+        )
+    except Exception as error:
+        refusal = _edge_refusal(error)
+    assert refusal is not None, "a recording in its own run without a provider edge is not refused"
+    nothing = started == [] and recorded == []
+    assert nothing, "a refused recording in its own run started a daemon or recorded its case"
