@@ -52,9 +52,11 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 
 from gobby.config.app import DaemonConfig
 from gobby.config.bootstrap import load_bootstrap
+from gobby.config.bootstrap_io import read_bootstrap_yaml, update_bootstrap_yaml
 from gobby.runner_init.storage import bootstrap_overlaid_config
 from gobby.runtime_grants.signed_request import (
     SIGNED_MAC_HEADER,
@@ -1246,6 +1248,32 @@ def test_a_start_whose_ports_stay_taken_is_launched_at_most_three_times(
     assert served is None, "a start whose every launch exited yielded a daemon"
 
 
+def test_a_relaunch_binds_its_fresh_ports_and_reads_only_its_own_error_log(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "run"
+    home = root / recorder_v3_isolation.HOME_NAME
+    recorder_daemon_v3._write_home(home, database_url="postgresql://synthetic@127.0.0.1:1/run")
+    bootstrap = home / "bootstrap.yaml"
+    update_bootstrap_yaml(bootstrap, lambda data: data.update(api_key_id="synthetic-key"))
+    recorder_daemon_v3.prepare_launch(root, home, PICKED_PORT_PAIRS[0], launch=1)
+    error_log = recorder_v3_isolation.launcher_capture_files(root)[1]
+    error_log.write_text(ADDRESS_IN_USE_ERROR_LOG)
+    http_port, ws_port = PICKED_PORT_PAIRS[1]
+    config_path = recorder_daemon_v3.prepare_launch(root, home, (http_port, ws_port), launch=2)
+    config = yaml.safe_load(config_path.read_text())
+    written = (config.get("daemon_port"), config.get("websocket", {}).get("port"))
+    assert written == (http_port, ws_port), f"the relaunch config names ports {written}"
+    booted = read_bootstrap_yaml(bootstrap)
+    bound = (booted.get("daemon_port"), booted.get("websocket_port"))
+    assert bound == (http_port, ws_port), f"the relaunch bootstrap names ports {bound}"
+    assert booted.get("api_key_id") == "synthetic-key", "the relaunch lost the bootstrap key"
+    live = error_log.read_text() if error_log.exists() else ""
+    assert "Address already in use" not in live, "the relaunch reads the last launch's error log"
+    kept = error_log.with_name("daemon_error.attempt-1.log")
+    assert kept.read_text() == ADDRESS_IN_USE_ERROR_LOG, "the last launch's error log was lost"
+
+
 # A missing provider edge is refused before anything starts.
 
 EDGE_OMISSIONS = pytest.mark.parametrize(
@@ -1474,12 +1502,9 @@ def _resolved_isolated_daemon_config(database: PostgresHubDatabase, tmp_path: Pa
     project_root.mkdir()
     socket_dir = tmp_path / "sockets"
     socket_dir.mkdir()
-    config_path = recorder_daemon_v3._write_home(
-        project_root / ".gobby-home",
-        database_url=UNUSED_DATABASE_URL,
-        http_port=47331,
-        ws_port=47431,
-    )
+    home = project_root / ".gobby-home"
+    recorder_daemon_v3._write_home(home, database_url=UNUSED_DATABASE_URL)
+    config_path = recorder_daemon_v3.prepare_launch(project_root, home, (47331, 47431), launch=1)
     recorder_daemon_v3.seed_runtime_config(database, project_root, socket_dir)
     repository = ConfigRepository(database)
     stored = repository.read()
