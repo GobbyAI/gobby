@@ -178,8 +178,209 @@ async def wake_replay_open(*, held_session_ids: tuple[str, ...]) -> None:
     await coordinator.open()
 
 
+def feedback_orphan_mark() -> int:
+    """Mark orphaned feedback runs interrupted and register their cron handlers.
+
+    Inert unless construction kept both the service and the cron executor on the runner;
+    otherwise construction already marked and registered, or could not.
+    """
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    service = getattr(runner, "feedback_review_service", None)
+    executor = getattr(runner, "feedback_cron_executor", None)
+    if service is None or executor is None:
+        return 0
+    from gobby.feedback.cron import register_feedback_review_cron
+    from gobby.runner_init import cron
+
+    return cron.recover_feedback_cron(
+        runner,
+        service=service,
+        cron_executor=executor,
+        config=service.config,
+        register=register_feedback_review_cron,
+    )
+
+
+def memory_dream_reconcile() -> list[str]:
+    """Reconcile orphaned memory dream runs; return the interrupted ids."""
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    manager = runner.memory_manager
+    if manager is None:
+        return []
+    from gobby.runner_init import orchestration
+
+    return orchestration.reconcile_orphaned_memory_dream_runs(runner, manager)
+
+
+async def worktree_delete_recovery() -> None:
+    """Start the worktree delete recovery off the readiness path."""
+    from gobby import runner_lifecycle_subsystems
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    runner._worktree_recovery_task = asyncio.create_task(
+        runner_lifecycle_subsystems._recover_deleting_worktrees_after_start(runner),
+        name="worktree-delete-recovery",
+    )
+
+
+async def agent_run_reconciliation(
+    *, run_ids: tuple[str, ...] | None, excluded_run_ids: tuple[str, ...]
+) -> int:
+    """Reconcile active agent runs after restart, or only the given fenced subset.
+
+    With ``run_ids`` None this is the startup pass, which leaves the excluded runs out.
+    With ids it reconciles only those fenced runs and clears the fence of each one it
+    resolved; an empty list reconciles nothing.
+    """
+    from gobby import runner_lifecycle_reconcile
+    from gobby.runner_lifecycle_agents import _run_db
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    agent_runner = getattr(runner, "agent_runner", None)
+    if agent_runner is None:
+        return 0
+    if run_ids is None:
+        reconciled: int = await runner_lifecycle_reconcile._reconcile_agent_runs_after_restart(
+            runner, excluded_run_ids=frozenset(excluded_run_ids)
+        )
+        if reconciled > 0:
+            logger.info("Reconciled %d active agent run(s) after daemon restart", reconciled)
+        return reconciled
+    resolved_run_ids: set[str] = set()
+    reconciled = await runner_lifecycle_reconcile._reconcile_agent_runs_after_restart(
+        runner,
+        include_fenced=True,
+        resolved_run_ids=resolved_run_ids,
+        run_ids=frozenset(run_ids),
+    )
+    for run_id in dict.fromkeys(run_ids):
+        if run_id not in resolved_run_ids:
+            continue
+        await _run_db(
+            runner,
+            agent_runner.run_storage.merge_resume_metadata,
+            run_id,
+            {"reconciliation_pending": False, "reconciliation_blocked_reason": None},
+        )
+    return reconciled
+
+
+async def fenced_run_ids() -> list[str]:
+    """List this machine's reconciliation-fenced agent run ids."""
+    from gobby.runner_lifecycle_agents import _RUN_REPLAY_PAGE_SIZE, _run_db
+    from gobby.utils.machine_id import require_machine_id
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    agent_runner = getattr(runner, "agent_runner", None)
+    if agent_runner is None:
+        return []
+    pending = await _run_db(
+        runner,
+        agent_runner.run_storage.list_reconciliation_pending,
+        machine_id=require_machine_id(),
+        limit=_RUN_REPLAY_PAGE_SIZE,
+    )
+    return [str(run.id) for run in pending or ()]
+
+
+async def sandbox_reaping() -> int:
+    """Reap orphaned sandbox runner processes; return how many were reaped."""
+    from gobby import runner_lifecycle_agents
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    try:
+        reaped: int = await runner_lifecycle_agents._reap_orphaned_srt_runners_on_startup(runner)
+    except Exception:
+        logger.exception("SRT sandbox runner cleanup failed during startup")
+        return 0
+    return reaped
+
+
+async def completion_subscriber_recovery(*, held_session_ids: tuple[str, ...]) -> int:
+    """Recover agent completion subscribers, holding the queued children first."""
+    from gobby import runner_lifecycle_agents
+    from gobby.worker.gate import current_owner
+
+    runner = current_owner()
+    if held_session_ids:
+        _hold_turn_end_idle(runner, frozenset(held_session_ids))
+    try:
+        recovered: int = (
+            await runner_lifecycle_agents._recover_agent_completion_subscribers_on_startup(runner)
+        )
+    except Exception:
+        logger.exception("Agent completion subscriber recovery failed during startup")
+        return 0
+    if recovered > 0:
+        logger.info("Recovered %d agent completion subscriber notification(s)", recovered)
+    return recovered
+
+
+_MONITOR_STEP = "Agent lifecycle monitor"
+_PIPELINE_STEP = "Pipeline recovery"
+_BARRIER_INCOMPLETE = "skipped: the hook replay barrier is incomplete"
+
+
+async def agent_lifecycle_monitor(*, barrier_complete: bool) -> dict[str, list[Any]]:
+    """Run the lifecycle monitor's startup half without starting its loop.
+
+    After an incomplete barrier neither half runs. Otherwise the stale pending cleanup
+    and then the termination reconcile each run under their own guard; no loop task is
+    created and the monitor is not marked running.
+    """
+    from gobby.worker.gate import current_owner
+
+    if not barrier_complete:
+        return {"completed": [], "errors": [[_MONITOR_STEP, _BARRIER_INCOMPLETE]]}
+    monitor = current_owner().agent_lifecycle_monitor
+    if not monitor:
+        return {"completed": [], "errors": []}
+    startup_errors: list[str] = []
+    try:
+        await monitor.cleanup_stale_pending_runs()
+    except Exception as exc:
+        startup_errors.append(f"cleanup failed: {exc}")
+        logger.exception("Agent stale pending cleanup failed during startup")
+    try:
+        await monitor.reconcile_pending_terminations()
+    except Exception:
+        logger.warning("Startup termination reconciliation failed", exc_info=True)
+    if startup_errors:
+        return {"completed": [], "errors": [[_MONITOR_STEP, "; ".join(startup_errors)]]}
+    return {"completed": [_MONITOR_STEP], "errors": []}
+
+
+async def pipeline_recovery(
+    *, barrier_complete: bool, held_session_ids: tuple[str, ...]
+) -> dict[str, list[Any]]:
+    """Recover interrupted pipelines after a complete barrier; return the tracker records."""
+    from gobby import runner_lifecycle_subsystems
+    from gobby.runner_lifecycle_startup import StartupTracker
+    from gobby.worker.gate import current_owner
+
+    if not barrier_complete:
+        return {"completed": [], "errors": [[_PIPELINE_STEP, _BARRIER_INCOMPLETE]]}
+    runner = current_owner()
+    if held_session_ids:
+        _hold_turn_end_idle(runner, frozenset(held_session_ids))
+    tracker = StartupTracker()
+    await runner_lifecycle_subsystems._recover_pipelines(runner, tracker)
+    return {
+        "completed": list(tracker.steps_completed),
+        "errors": [[error["subsystem"], error["error"]] for error in tracker.errors],
+    }
+
+
 class _TurnEndIdleHold:
-    """Stands in for one dispatcher's turn-end idle reconcile for the worker's life (H3, I3).
+    """Stands in for one dispatcher's turn-end idle reconcile for the worker's life.
 
     ``held`` names the child sessions of runs a complete barrier left unresolved and
     unfenced (the queued set); any other session goes to the dispatcher's own reconcile.
