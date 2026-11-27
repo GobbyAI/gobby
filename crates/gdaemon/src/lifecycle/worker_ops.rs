@@ -115,10 +115,15 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         let op = op.to_owned();
         let sequence = lend(move |channel: &mut C, session| -> LendFuture<'_> {
             Box::pin(async move {
-                // The stop check, the begin and the frame's write share one poll, with no
-                // await between them.
+                // The stop and deadline checks, the begin and the frame's write share one
+                // poll, with no await between them.
                 if stop.is_set() {
                     return Err(local_refusal(STOP_BEGUN));
+                }
+                // A deadline that passed in the queue abandons the call even when its caller
+                // has not been polled since.
+                if Instant::now() >= deadline {
+                    phase.abandon();
                 }
                 if !phase.begin() {
                     return Err(local_refusal(CALLER_GONE));
@@ -145,8 +150,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             Err(ExchangeError::Refused(body)) => Err(match body.code.as_str() {
                 "unknown_command" => OpError::UnknownCommand,
                 "not_ready" => OpError::NotServing,
-                // Only an abandoned call is refused this way, and its caller no longer reads
-                // the reply; the arm keeps the mapping total.
+                // A call abandoned in the queue, by its deadline or its caller.
                 CALLER_GONE => OpError::Deadline,
                 _ => OpError::Channel,
             }),
@@ -158,8 +162,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
 /// The local refusal code of a call dispatched after its generation's stop. It never reaches
 /// the wire.
 const STOP_BEGUN: &str = "local_stop_begun";
-/// The local refusal code of a call dispatched after its caller went away. It never reaches
-/// the wire.
+/// The local refusal code of a call dispatched after its deadline passed or its caller went
+/// away. It never reaches the wire.
 const CALLER_GONE: &str = "local_caller_gone";
 
 /// A refusal raised before any frame is written; the exchange keeps refusals non-retiring.
