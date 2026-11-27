@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.contracts.catalog import recorder
-from tests.contracts.catalog.catalog_cron import targets
+from tests.contracts.catalog.catalog_cron import lifecycle_targets, targets
 from tests.contracts.recorder_v3_redact import SecretRegistry
 
 FAMILY = "catalog_cron"
@@ -34,11 +34,15 @@ def test_record_catalog_cron(request: pytest.FixtureRequest) -> None:
         **targets.schedule_targets(),
         **targets.service_targets(db),
         **targets.route_targets(db),
+        **lifecycle_targets.lifecycle_targets(db),
     }
     written = recorder.record_family(FAMILY, registry=SecretRegistry(), targets=every_target)
-    assert {path.name for path in written} == {"routes.json", "schedules.json", "services.json"}, (
-        written
-    )
+    assert {path.name for path in written} == {
+        "lifecycle.json",
+        "routes.json",
+        "schedules.json",
+        "services.json",
+    }, written
     scratch = os.environ.get(SCRATCH_ENV)
     if scratch:
         check = recorder.forward_reverse_check(

@@ -9,8 +9,9 @@ in order, each with the JSON-safe arguments its double saw. The op names are:
 - ``readiness``: the spawn readiness check; ``resolve_agent``: the named definition lookup;
 - ``register_session``: the cron session registered beneath the system session;
 - ``spawn_agent``: the agent spawn, with its JSON-safe keyword arguments;
-- ``load_pipeline``, ``create_execution``, ``execute_pipeline``, ``update_step_execution`` and
-  ``close_child_session``: the pipeline loader, execution store and executor calls;
+- ``load_pipeline``, ``create_execution``, ``execute_pipeline``, ``update_step_execution``,
+  ``update_execution_status`` and ``close_child_session``: the pipeline loader, execution store
+  and executor calls;
 - ``handler``: the registered handler call;
 - ``subprocess``, ``terminate`` and ``kill``: the shell child's spawn and the signals sent to it.
 

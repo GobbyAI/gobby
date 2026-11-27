@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from tests.contracts.catalog import corpus, recorder
-from tests.contracts.catalog.catalog_cron import targets
+from tests.contracts.catalog.catalog_cron import lifecycle_targets, targets
 from tests.contracts.recorder_v3_redact import SecretRegistry
 
 pytestmark = pytest.mark.unit
@@ -159,6 +159,7 @@ def test_forward_and_reverse_recordings_agree(
             **targets.schedule_targets(),
             **targets.service_targets(db),
             **targets.route_targets(db),
+            **lifecycle_targets.lifecycle_targets(db),
         },
     )
     assert named <= set(check.files), f"the recordings hold {check.files}"
