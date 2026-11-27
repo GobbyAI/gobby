@@ -247,8 +247,12 @@ def apply_pilot_startup(
     for kind in definitions:
         if kind not in DEFINITION_KINDS:
             raise StartupError(f"unknown definition kind {kind!r}")
+    base = policy if policy is not None else pilot_policy.load_policy()
+    if families is None:
+        families = pilot_policy.load_family_policies(policy=base)
+    # A startup entry carries no family, so every family's daemon-side entries count.
     problems = check_daemon_side_calls(
-        definitions, policy=policy if policy is not None else pilot_policy.load_policy()
+        definitions, policy=pilot_policy.effective_policy(base, families)
     )
     if problems:
         raise StartupError(problems[0])

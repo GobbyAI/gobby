@@ -115,7 +115,9 @@ class FamilyPolicyError(ValueError):
 
 
 FAMILY_REQUIRED_KEYS = frozenset({"family", "cannot_record", "admits"})
-FAMILY_OPTIONAL_KEYS = frozenset({"routes", "tools", "role_issuers", "signed_headers"})
+FAMILY_OPTIONAL_KEYS = frozenset(
+    {"routes", "tools", "role_issuers", "signed_headers", "daemon_side", "pipelines"}
+)
 SIGNING_KINDS = ("hmac_sha256", "ed25519", "static_token")
 SIGNING_ENCODINGS = ("hex", "base64")
 # Every signed header declaration names these; a signing kind other than the static token also
@@ -396,6 +398,8 @@ def load_family_policies(
 ) -> dict[str, dict[str, Any]]:
     """Every ``<family>.json`` in ``directory`` (the family policy directory by default),
     validated against the pilot policy and keyed by family."""
+    from tests.contracts.pilot_family_calls import check_family_calls
+
     directory = directory if directory is not None else FAMILY_POLICY_DIR
     policy = policy if policy is not None else load_policy()
     seen: dict[str, set[Any]] = {
@@ -436,6 +440,7 @@ def load_family_policies(
         _check_inventory(seen, document, name, policy)
         _check_role_issuers(listed, document, name)
         _check_signed_headers(seen, document, name)
+        check_family_calls(seen, document, name, policy)
         families[family] = document
     return families
 
@@ -444,8 +449,10 @@ def effective_policy(
     policy: Mapping[str, Any], families: Mapping[str, Mapping[str, Any]]
 ) -> Mapping[str, Any]:
     """The pilot policy with every family's routes and tools blocks merged in, under their
-    family-prefixed names; the pilot policy itself is left as it is."""
-    if not any(document.get("routes") or document.get("tools") for document in families.values()):
+    family-prefixed names, and every family's daemon-side entries after the pilot's; the pilot
+    policy itself is left as it is. A family's pipeline names stay with that family."""
+    sections = ("routes", "tools", "daemon_side")
+    if not any(document.get(key) for document in families.values() for key in sections):
         return policy
     merged = dict(policy)
     for section in ("routes", "tools"):
@@ -453,6 +460,9 @@ def effective_policy(
         for document in families.values():
             blocks.update(_family_blocks(document, section))
         merged[section] = blocks
+    merged["daemon_side"] = [*policy.get("daemon_side", [])] + [
+        entry for document in families.values() for entry in document.get("daemon_side", [])
+    ]
     return merged
 
 
@@ -768,12 +778,20 @@ def _check_mcp(
             raise _refuse(case, "/mcp refuses the session selector headers")
 
 
-def _check_pipeline(body: Any, case: Mapping[str, Any], policy: Mapping[str, Any]) -> None:
+def _check_pipeline(
+    body: Any,
+    case: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    families: Mapping[str, Mapping[str, Any]],
+) -> None:
     from tests.contracts.recorder_v3_seeds import case_project_id
 
     if not isinstance(body, Mapping) or not set(body) <= PIPELINE_BODY_KEYS:
         raise _refuse(case, "the pipeline run body holds an unlisted key")
-    if body.get("name") not in policy.get("pipelines", []):
+    # A family's pipeline names are admitted for a case of that family only.
+    family = families.get(str(case.get("family"))) if case.get("family") is not None else None
+    listed = [*policy.get("pipelines", []), *(family or {}).get("pipelines", [])]
+    if body.get("name") not in listed:
         raise _refuse(case, "the pipeline run names no listed pipeline")
     if body.get("project_id") != case_project_id(str(case.get("name"))):
         raise _refuse(case, "the pipeline run names another project")
@@ -859,7 +877,7 @@ def check_send(
     if route == "/mcp" and method == "POST" and not isinstance(body, Mapping):
         raise _refuse(case, "a /mcp body that is not one JSON-RPC object is refused")
     if (method, path) == PIPELINE_RUN_ROUTE:
-        _check_pipeline(body, case, policy)
+        _check_pipeline(body, case, policy, families)
     if route == SERVER_LISTING_ROUTE:
         server = path.split("/")[3]
         servers = {server_name for server_name, _tool in _tool_entries(policy)}
