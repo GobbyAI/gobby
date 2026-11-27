@@ -39,7 +39,7 @@ from tests.contracts.recorder_v3_isolation import (
 from tests.contracts.recorder_v3_startup import apply_family_startup, daemon_variables
 from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
-from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
+from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
 from tests.fixtures.postgres import TEST_USER_EMAIL, TEST_USER_ID, TEST_USER_NAME
 
@@ -50,6 +50,9 @@ SCHEMA_APPLY_TIMEOUT_SECONDS = 300
 LIVE_CHANNEL_CAP_SECONDS = 60.0
 POLL_INTERVAL_SECONDS = 0.5
 PROXY_NO_PROXY = "127.0.0.1,localhost,::1"
+# One day between session expiry passes, longer than any recording or replay on one daemon:
+# only the start's own pass runs, so no pass idles or expires a seeded session mid-run.
+SESSION_EXPIRY_INTERVAL_MINUTES = 24 * 60
 
 
 class RecorderDaemonError(RuntimeError):
@@ -130,6 +133,7 @@ session_lifecycle:
   idle_timeout_minutes: 60
   max_sessions_per_machine: 10
   cleanup_interval_minutes: 5
+  expire_check_interval_minutes: {SESSION_EXPIRY_INTERVAL_MINUTES}
 
 gobby-tasks:
   expansion:
@@ -169,8 +173,12 @@ front_door:
 
 
 def _apply_schema(database_url: str, home: Path) -> None:
-    """Apply the checkout's gdaemon schema to the per-run database, under the isolated home."""
-    gdaemon = build_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
+    """Apply the checkout's gdaemon schema to the per-run database, under the isolated home.
+
+    The step runs the stable copy of the build output, which no other process's cargo run
+    removes while the schema applies.
+    """
+    gdaemon = stable_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
     env = {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "HOME": str(home),
