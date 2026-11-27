@@ -58,8 +58,11 @@ async def _reconcile_agent_runs_after_restart(
     run_ids: frozenset[str] | None = None,
     excluded_run_ids: frozenset[str] = frozenset(),
 ) -> int:
-    """Reconnect startup runs, or only the captured periodic recovery subset."""
-    del excluded_run_ids
+    """Reconnect startup runs, or only the captured periodic recovery subset.
+
+    ``excluded_run_ids`` names runs this pass leaves untouched, before any read of their
+    terminal and before any write; the managed-credential half still runs.
+    """
     credential_manager = getattr(runner, "managed_credential_manager", None)
     if credential_manager is not None and run_ids is None:
         try:
@@ -78,9 +81,13 @@ async def _reconcile_agent_runs_after_restart(
         include_fenced=include_fenced,
         resolved_run_ids=resolved_run_ids,
         run_ids=run_ids,
+        excluded_run_ids=excluded_run_ids,
     )
     reconciled += await _recover_agent_runs_after_restart(
-        runner, include_fenced=include_fenced, run_ids=run_ids
+        runner,
+        include_fenced=include_fenced,
+        run_ids=run_ids,
+        excluded_run_ids=excluded_run_ids,
     )
     active_runs = await _run_db(
         runner,
@@ -94,7 +101,7 @@ async def _reconcile_agent_runs_after_restart(
     missing_runs: list[Any] = []
     unsupported_runs: list[tuple[Any, Terminal]] = []
     for run in active_runs:
-        if run_ids is not None and str(run.id) not in run_ids:
+        if (run_ids is not None and str(run.id) not in run_ids) or str(run.id) in excluded_run_ids:
             continue
         terminal_id = getattr(run, "terminal_id", None)
         if not terminal_id:
@@ -402,6 +409,7 @@ async def _resolve_provisional_daemon_resumes(
     include_fenced: bool = False,
     resolved_run_ids: set[str] | None = None,
     run_ids: frozenset[str] | None = None,
+    excluded_run_ids: frozenset[str] = frozenset(),
 ) -> int:
     """Resolve every durable resume phase before normal run classification."""
     if runner.agent_runner is None:
@@ -419,7 +427,7 @@ async def _resolve_provisional_daemon_resumes(
 
     resolved = 0
     for run in provisional:
-        if run_ids is not None and str(run.id) not in run_ids:
+        if (run_ids is not None and str(run.id) not in run_ids) or str(run.id) in excluded_run_ids:
             continue
         if not include_fenced and is_reconciliation_pending(run):
             continue
