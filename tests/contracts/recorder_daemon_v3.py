@@ -354,7 +354,9 @@ def isolated_daemon(
             audit_root=audit_root,
         )
         env.update(daemon_variables(startup))
-        with start_isolated_daemon(root, (config_path, http_port, ws_port), env=env) as instance:
+        with start_isolated_daemon(
+            root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
+        ) as instance:
             assert instance is not None
             daemon = RecorderDaemon(
                 http_url=instance.http_url,

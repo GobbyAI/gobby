@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from psycopg import sql
 
 from tests.contracts import pilot_teardown
+from tests.contracts.pilot_lifeline import daemon_lifeline
 from tests.fixtures.build_timeout import outside_test_timeout
 
 if TYPE_CHECKING:
@@ -313,9 +314,17 @@ def await_startup_notice(
 
 @contextmanager
 def start_isolated_daemon(
-    project_dir: Path, config: tuple[Path, int, int], *, env: Mapping[str, str]
+    project_dir: Path,
+    config: tuple[Path, int, int],
+    *,
+    env: Mapping[str, str],
+    host_socket_dir: Path | None = None,
 ) -> Iterator[e2e.DaemonInstance | None]:
-    """Start one daemon with exactly ``env`` and stop its process tree on exit."""
+    """Start one daemon with exactly ``env`` and stop its process tree on exit.
+
+    A watchdog holds the daemon from its spawn until the teardown is done, so the daemon, and
+    the terminal hosts serving ``host_socket_dir``, stop even when this process is killed.
+    """
     from tests.e2e import conftest as e2e
 
     config_path, http_port, ws_port = config
@@ -334,7 +343,11 @@ def start_isolated_daemon(
             env=child,
             **popen_options(),
         )
+    lifeline = ExitStack()
     try:
+        lifeline.enter_context(
+            daemon_lifeline(process.pid, run_root=project_dir, socket_dir=host_socket_dir)
+        )
         instance = e2e.DaemonInstance(
             process=process,
             pid=process.pid,
@@ -356,8 +369,11 @@ def start_isolated_daemon(
         await_startup_notice(log_file, process=process)
         yield instance
     finally:
-        if process.poll() is None:
-            pilot_teardown.stop_daemon_tree(process.pid)
+        with lifeline:
+            if process.poll() is None:
+                pilot_teardown.stop_daemon_tree(process.pid)
+            if host_socket_dir is not None:
+                pilot_teardown.stop_run_hosts(host_socket_dir, project_dir)
 
 
 @contextmanager

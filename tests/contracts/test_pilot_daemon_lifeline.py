@@ -40,6 +40,7 @@ from tests.contracts import pilot_replay, recorder_v3, recorder_v3_isolation
 from tests.e2e import conftest as e2e
 
 scratch = Path(sys.argv[1])
+parent = os.getppid()
 made = e2e.create_host_socket_dir
 
 def recorded_socket_dir(*args, **kwargs):
@@ -60,7 +61,8 @@ with pilot_replay.provider_edge(scratch / "edge") as edge:
         run, run_root=run_root, audit_root=home, edge=edge
     ) as daemon:
         (scratch / {DAEMON_FILE!r}).write_text(json.dumps({{"pid": daemon.pid}}))
-        while True:
+        # A test cut off before its kill leaves no starter behind: it ends with its parent.
+        while os.getppid() == parent:
             time.sleep(1)
 """
 
