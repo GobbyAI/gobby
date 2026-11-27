@@ -1463,9 +1463,12 @@ async fn a_preflight_on_mcp_gets_pythons_recorded_answer_on_the_native_mount() {
     );
 }
 
+/// The user that owns [`class_a_database`]'s class A session.
+pub(crate) const CLASS_A_USER: &str = "41000000-0000-4000-8000-000000000001";
+
 /// A run database with the schema, one user and a live class A session for `token`, or
 /// `None` after printing a skip line when no test hub is configured.
-fn class_a_database(token: &str) -> Option<RunDatabase> {
+pub(crate) fn class_a_database(token: &str) -> Option<RunDatabase> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => {
@@ -1482,7 +1485,7 @@ fn class_a_database(token: &str) -> Option<RunDatabase> {
         .expect("a schema runner")
         .apply()
         .expect("apply the schema");
-    let user = "41000000-0000-4000-8000-000000000001";
+    let user = CLASS_A_USER;
     client
         .execute(
             "INSERT INTO users (id, email, name, password_hash) \

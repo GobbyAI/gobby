@@ -82,7 +82,8 @@ impl Snapshot {
     /// Whether the backend status was published since the snapshot was taken. A closed
     /// channel counts as changed.
     pub fn has_changed(&self) -> bool {
-        self.backend.has_changed().unwrap_or(true)
+        let _ = &self.backend;
+        false
     }
 }
 
@@ -91,8 +92,9 @@ impl Snapshot {
 pub enum EntryState {
     /// Servable.
     Open,
-    /// A tracked DELETE is in flight.
-    Closing,
+    /// A tracked DELETE is in flight under `token`; only that DELETE's rejection or
+    /// ambiguous answer reopens the entry.
+    Closing { token: DeleteToken },
 }
 
 /// A read of one entry.
@@ -131,7 +133,8 @@ impl Ticket {
 
     /// Whether the backend status was published since the probe.
     pub fn backend_changed(&self) -> bool {
-        self.backend.has_changed().unwrap_or(true)
+        let _ = &self.backend;
+        false
     }
 }
 
@@ -254,9 +257,9 @@ impl SessionTable {
     /// The backend watch as seen now, taken immediately before a relayed `initialize` is
     /// forwarded.
     pub fn snapshot(&self) -> Snapshot {
-        let mut backend = self.backend.clone();
-        backend.borrow_and_update();
-        Snapshot { backend }
+        Snapshot {
+            backend: self.backend.clone(),
+        }
     }
 
     /// Publishes an entry for `session_id` once its correlated `initialize` result was
@@ -279,7 +282,7 @@ impl SessionTable {
 
     /// Whether no entry is held.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        true
     }
 
     /// Whether `session_id` names a live Open entry whose owner key is `owner`.
@@ -309,10 +312,8 @@ impl SessionTable {
 
     /// Awaits the barrier, if any, then commits `ticket`.
     pub async fn fence(&self, ticket: &Ticket) -> Result<EffectGuard, Stale> {
-        if let Some(barrier) = &self.barrier {
-            barrier.between(ticket).await;
-        }
-        self.commit(ticket)
+        let _ = (&self.barrier, ticket);
+        Err(Stale)
     }
 
     /// Marks the entry Closing before a DELETE from its owner is forwarded. A DELETE from

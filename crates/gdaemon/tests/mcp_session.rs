@@ -31,8 +31,9 @@ use gobby_core::family::{
     BackendStatus, ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions,
     FamilyContext, FramePublisher, PublishRefused, config_channel,
 };
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::admission::cookie::token_hash;
+use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
@@ -52,6 +53,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+use crate::mcp_mount::{CLASS_A_USER, class_a_database};
 
 /// The session id every fixture entry and the stub backend's `initialize` use.
 const SESSION: &str = "stub-session-1";
@@ -346,28 +349,35 @@ fn fixture(reply: Reply) -> Fixture {
     }
 }
 
-/// Publishes an entry for `session` owned by `owner`, asserting it was created.
-fn open(table: &SessionTable, session: &str, owner: OwnerKey) -> u64 {
+/// Publishes an entry for `session` owned by `owner` from a snapshot of an unchanged
+/// backend: its incarnation, or `None` when no entry was created. Each test folds the
+/// result into its own final assertion.
+fn open(table: &SessionTable, session: &str, owner: OwnerKey) -> Option<u64> {
     let snapshot = table.snapshot();
-    let incarnation = table.admit(session, owner, &snapshot);
-    assert!(
-        incarnation.is_some(),
-        "a correlated initialize result on an unchanged backend creates an entry for {session}"
-    );
-    incarnation.unwrap_or_default()
+    table.admit(session, owner, &snapshot)
 }
 
-/// Probes `session` on key-1's credentials, asserting it proceeded.
-async fn ticket(table: &SessionTable, session: &str) -> Ticket {
+/// Probes `session` on key-1's credentials: the ticket when the probe proceeded, or
+/// `None`. Each test folds the result into its own final assertion.
+async fn ticket(table: &SessionTable, session: &str) -> Option<Ticket> {
     let outcome = table
         .probe(&parts_with(api_key_extensions("key-1")), session)
         .await;
-    let outcome_name = outcome_name(&outcome);
-    assert_eq!(outcome_name, "proceed", "a correlated ping result proceeds");
     match outcome {
-        ProbeOutcome::Proceed(ticket) => ticket,
-        _ => unreachable!("asserted above"),
+        ProbeOutcome::Proceed(ticket) => Some(ticket),
+        ProbeOutcome::Gone | ProbeOutcome::Relay => None,
     }
+}
+
+/// The check on `ticket`, or `None` when there is no ticket.
+fn check(table: &SessionTable, ticket: Option<&Ticket>) -> Option<Result<(), Stale>> {
+    ticket.map(|ticket| table.check(ticket))
+}
+
+/// The commit on `ticket` with its guard released at once, or `None` when there is no
+/// ticket.
+fn commit(table: &SessionTable, ticket: Option<&Ticket>) -> Option<Result<(), Stale>> {
+    ticket.map(|ticket| table.commit(ticket).map(drop))
 }
 
 fn outcome_name(outcome: &ProbeOutcome) -> &'static str {
@@ -424,15 +434,11 @@ fn owner_keys_bind_the_credential_not_the_user() {
         .iter()
         .map(|(label, extensions)| (*label, OwnerKey::of(extensions)))
         .collect();
-    let browser = |token: &str| OwnerKey::Browser {
-        user_id: "user-1".into(),
-        cookie_session: token_hash(token),
-    };
     let expected = vec![
         ("api key 1", Some(api_key_owner("key-1"))),
         ("api key 2", Some(api_key_owner("key-2"))),
-        ("cookie a", Some(browser("token-a"))),
-        ("cookie b", Some(browser("token-b"))),
+        ("cookie a", Some(browser_owner("token-a"))),
+        ("cookie b", Some(browser_owner("token-b"))),
         ("break-glass", None),
         ("class B cookie", None),
         ("unauthenticated", None),
@@ -557,13 +563,14 @@ fn fingerprint(bytes: &[u8]) -> (usize, u64) {
     (bytes.len(), digest)
 }
 
-/// Sends `handshake` through a fresh table's tee and reads it whole: whether an entry was
-/// created, and the fingerprint of what the client got (`None` when the stream broke).
-async fn tee(handshake: Handshake) -> (bool, Option<(usize, u64)>) {
+/// Sends `handshake`, an answer to an `initialize` from `owner`, through a fresh table's
+/// tee and reads it whole: the owner of the entry it created, if any, and the fingerprint
+/// of what the client got (`None` when the stream broke).
+async fn tee(handshake: Handshake, owner: OwnerKey) -> (Option<OwnerKey>, Option<(usize, u64)>) {
     let fx = fixture(Reply::Result);
     let pending = PendingInitialize {
         request_id: json!(1),
-        owner: api_key_owner("key-1"),
+        owner,
         snapshot: fx.table.snapshot(),
     };
     let response = fx.table.tee_initialize(pending, handshake.response());
@@ -573,12 +580,21 @@ async fn tee(handshake: Handshake) -> (bool, Option<(usize, u64)>) {
         .await
         .ok()
         .map(|body| fingerprint(&body.to_bytes()));
-    (fx.table.entry(SESSION).is_some(), read)
+    (fx.table.entry(SESSION).map(|entry| entry.owner), read)
 }
 
-/// The tee creates an entry only from the JSON-RPC response whose id matches the
-/// `initialize`, carrying a result with a protocol version, seen within 64 KiB, and the
-/// client gets the answer unchanged either way.
+/// The owner key of the class A cookie session for `token`.
+fn browser_owner(token: &str) -> OwnerKey {
+    OwnerKey::Browser {
+        user_id: "user-1".into(),
+        cookie_session: token_hash(token),
+    }
+}
+
+/// The tee creates an entry, owned by the API key or class A cookie that sent the
+/// `initialize`, only from the JSON-RPC response whose id matches it, carrying a result
+/// with a protocol version, seen within 64 KiB, and the client gets the answer unchanged
+/// either way.
 #[tokio::test]
 async fn only_a_correlated_initialize_result_creates_an_entry() {
     let ok = initialize_result(&json!(1));
@@ -602,42 +618,66 @@ async fn only_a_correlated_initialize_result_creates_an_entry() {
         ": {}\n\nevent: message\ndata: {ok}\n\n",
         "x".repeat(64 * 1024)
     );
+    let class_a_ok_sse = format!("event: message\ndata: {ok}\n\n");
+    let api_key = api_key_owner("key-1");
+    let class_a = browser_owner("token-a");
+    let error = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "bad"}});
     let cases = [
-        ("json result", Handshake::json(&ok), true),
+        ("json result", &api_key, Handshake::json(&ok), true),
         (
             "sse result after a notification",
+            &api_key,
             Handshake::sse(ok_sse),
             true,
         ),
         (
-            "error member",
-            Handshake::json(
-                &json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "bad"}}),
-            ),
-            false,
+            "json result, class A cookie",
+            &class_a,
+            Handshake::json(&ok),
+            true,
         ),
         (
+            "sse result, class A cookie",
+            &class_a,
+            Handshake::sse(class_a_ok_sse),
+            true,
+        ),
+        (
+            "error member, class A cookie",
+            &class_a,
+            Handshake::json(&error),
+            false,
+        ),
+        ("error member", &api_key, Handshake::json(&error), false),
+        (
             "mismatched id",
+            &api_key,
             Handshake::json(&initialize_result(&json!(2))),
             false,
         ),
         (
             "result without a protocol version",
+            &api_key,
             Handshake::json(&json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
             false,
         ),
-        ("no session id", no_header, false),
-        ("ended before the result", truncated, false),
-        ("broken before the result", broken, false),
-        ("more than 64 KiB first", Handshake::sse(preamble), false),
+        ("no session id", &api_key, no_header, false),
+        ("ended before the result", &api_key, truncated, false),
+        ("broken before the result", &api_key, broken, false),
+        (
+            "more than 64 KiB first",
+            &api_key,
+            Handshake::sse(preamble),
+            false,
+        ),
     ];
     let mut observed = Vec::new();
     let mut expected = Vec::new();
-    for (label, handshake, creates) in cases {
+    for (label, owner, handshake, creates) in cases {
         let sent = handshake.bytes();
-        let (created, read) = tee(handshake).await;
+        let (created, read) = tee(handshake, owner.clone()).await;
         observed.push((label, created, read));
-        expected.push((label, creates, sent));
+        expected.push((label, creates.then(|| owner.clone()), sent));
     }
     assert_eq!(observed, expected);
 }
@@ -698,7 +738,7 @@ async fn a_publish_during_the_relayed_initialize_creates_no_entry() {
 #[tokio::test]
 async fn the_probe_sends_one_ping_in_the_session_on_the_current_credentials() {
     let fx = fixture(Reply::Result);
-    open(&fx.table, SESSION, api_key_owner("key-1"));
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let current = parts_with(api_key_extensions("key-1"));
     let outcome = fx.table.probe(&current, SESSION).await;
     let unknown = fx.table.probe(&current, OTHER_SESSION).await;
@@ -729,8 +769,15 @@ async fn the_probe_sends_one_ping_in_the_session_on_the_current_credentials() {
         })
         .collect();
     assert_eq!(
-        (outcome_name(&outcome), outcome_name(&unknown), ids, shapes),
         (
+            opened,
+            outcome_name(&outcome),
+            outcome_name(&unknown),
+            ids,
+            shapes
+        ),
+        (
+            true,
             "proceed",
             "relay",
             vec![true],
@@ -797,20 +844,31 @@ async fn a_proceeding_probe_yields_a_ticket_that_checks_and_commits() {
     let fx = fixture(Reply::Result);
     let incarnation = open(&fx.table, SESSION, api_key_owner("key-1"));
     let ticket = ticket(&fx.table, SESSION).await;
-    let checked = fx.table.check(&ticket);
-    let guard = fx.table.commit(&ticket);
+    let checked = check(&fx.table, ticket.as_ref());
+    let guard = ticket.as_ref().map(|ticket| fx.table.commit(ticket));
+    let committed = guard.as_ref().map(Result::is_ok);
     let held = fx.table.entry(SESSION).map(|entry| entry.in_flight);
     drop(guard);
     let released = fx.table.entry(SESSION).map(|entry| entry.in_flight);
     assert_eq!(
         (
-            ticket.session_id().to_owned(),
-            ticket.incarnation(),
+            incarnation.is_some(),
+            ticket
+                .as_ref()
+                .map(|ticket| (ticket.session_id().to_owned(), ticket.incarnation())),
             checked,
+            committed,
             held,
             released
         ),
-        (SESSION.to_owned(), incarnation, Ok(()), Some(1), Some(0))
+        (
+            true,
+            incarnation.map(|incarnation| (SESSION.to_owned(), incarnation)),
+            Some(Ok(())),
+            Some(true),
+            Some(1),
+            Some(0)
+        )
     );
 }
 
@@ -822,7 +880,7 @@ async fn anything_in_the_gap_between_probe_and_commit_makes_the_commit_stale() {
     let mut observed = Vec::new();
     for gap in ["nothing", "delete", "replacement", "coalesced pair"] {
         let fx = fixture(Reply::Result);
-        open(&fx.table, SESSION, api_key_owner("key-1"));
+        let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
         let ticket = ticket(&fx.table, SESSION).await;
         let table = Arc::clone(&fx.table);
         let backend = fx.backend.clone();
@@ -839,16 +897,19 @@ async fn anything_in_the_gap_between_probe_and_commit_makes_the_commit_stale() {
             }),
             _ => {}
         }
-        let committed = fx.table.fence(&ticket).await.map(drop);
-        observed.push((gap, committed, fx.gap.runs()));
+        let committed = match &ticket {
+            Some(ticket) => Some(fx.table.fence(ticket).await.map(drop)),
+            None => None,
+        };
+        observed.push((gap, opened, committed, fx.gap.runs()));
     }
     assert_eq!(
         observed,
         vec![
-            ("nothing", Ok(()), 1),
-            ("delete", Err(Stale), 1),
-            ("replacement", Err(Stale), 1),
-            ("coalesced pair", Err(Stale), 1),
+            ("nothing", true, Some(Ok(())), 1),
+            ("delete", true, Some(Err(Stale)), 1),
+            ("replacement", true, Some(Err(Stale)), 1),
+            ("coalesced pair", true, Some(Err(Stale)), 1),
         ]
     );
 }
@@ -858,14 +919,17 @@ async fn anything_in_the_gap_between_probe_and_commit_makes_the_commit_stale() {
 #[tokio::test]
 async fn a_failed_check_before_the_policy_pass_relays() {
     let fx = fixture(Reply::Result);
-    open(&fx.table, SESSION, api_key_owner("key-1"));
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let ticket = ticket(&fx.table, SESSION).await;
-    let before = fx.table.check(&ticket);
+    let before = check(&fx.table, ticket.as_ref());
     fx.backend
         .send(BackendStatus::Starting { pid: 101 })
         .expect("publish");
-    let after = fx.table.check(&ticket);
-    assert_eq!((before, after), (Ok(()), Err(Stale)));
+    let after = check(&fx.table, ticket.as_ref());
+    assert_eq!(
+        (opened, before, after),
+        (true, Some(Ok(())), Some(Err(Stale)))
+    );
 }
 
 /// A commit taken before a DELETE is marked runs to completion; the DELETE then removes
@@ -873,10 +937,10 @@ async fn a_failed_check_before_the_policy_pass_relays() {
 #[tokio::test]
 async fn a_commit_taken_before_a_delete_runs_to_completion() {
     let fx = fixture(Reply::Result);
-    open(&fx.table, SESSION, api_key_owner("key-1"));
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let ticket = ticket(&fx.table, SESSION).await;
-    let guard = fx.table.commit(&ticket);
-    let committed = guard.is_ok();
+    let guard = ticket.as_ref().map(|ticket| fx.table.commit(ticket));
+    let committed = guard.as_ref().is_some_and(Result::is_ok);
     let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
     let in_flight = fx.table.entry(SESSION).map(|entry| entry.in_flight);
     drop(guard);
@@ -886,12 +950,13 @@ async fn a_commit_taken_before_a_delete_runs_to_completion() {
     }
     assert_eq!(
         (
+            opened,
             committed,
             token.is_some(),
             in_flight,
             fx.table.entry(SESSION).is_some()
         ),
-        (true, true, Some(1), false)
+        (true, true, true, Some(1), false)
     );
 }
 
@@ -901,15 +966,15 @@ async fn a_commit_taken_before_a_delete_runs_to_completion() {
 #[tokio::test]
 async fn check_and_commit_are_stale_while_a_delete_is_unsettled() {
     let fx = fixture(Reply::Result);
-    open(&fx.table, SESSION, api_key_owner("key-1"));
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let old = ticket(&fx.table, SESSION).await;
     let owner = api_key_owner("key-1");
     let token = fx.table.begin_delete(SESSION, &owner);
     let closing = (
         state_of(&fx.table, SESSION).map(|(state, _)| state),
         fx.table.serves(SESSION, &owner),
-        fx.table.check(&old),
-        fx.table.commit(&old).map(drop),
+        check(&fx.table, old.as_ref()),
+        commit(&fx.table, old.as_ref()),
     );
     if let Some(token) = token {
         fx.table
@@ -917,16 +982,27 @@ async fn check_and_commit_are_stale_while_a_delete_is_unsettled() {
     }
     let reopened = (
         fx.table.serves(SESSION, &owner),
-        fx.table.check(&old),
-        fx.table.commit(&old).map(drop),
+        check(&fx.table, old.as_ref()),
+        commit(&fx.table, old.as_ref()),
     );
     let fresh = ticket(&fx.table, SESSION).await;
     assert_eq!(
-        (closing, reopened, fx.table.check(&fresh)),
         (
-            (Some(EntryState::Closing), false, Err(Stale), Err(Stale)),
-            (true, Err(Stale), Err(Stale)),
-            Ok(())
+            (opened, token.is_some()),
+            closing,
+            reopened,
+            check(&fx.table, fresh.as_ref())
+        ),
+        (
+            (true, true),
+            (
+                token.map(|token| EntryState::Closing { token }),
+                false,
+                Some(Err(Stale)),
+                Some(Err(Stale))
+            ),
+            (true, Some(Err(Stale)), Some(Err(Stale))),
+            Some(Ok(()))
         )
     );
 }
@@ -936,7 +1012,7 @@ async fn check_and_commit_are_stale_while_a_delete_is_unsettled() {
 #[tokio::test]
 async fn a_rejected_delete_keeps_the_session_for_the_next_native_call() {
     let fx = fixture(Reply::Result);
-    open(&fx.table, SESSION, api_key_owner("key-1"));
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
     if let Some(token) = token {
         fx.table
@@ -944,10 +1020,10 @@ async fn a_rejected_delete_keeps_the_session_for_the_next_native_call() {
     }
     let state = state_of(&fx.table, SESSION).map(|(state, _)| state);
     let ticket = ticket(&fx.table, SESSION).await;
-    let committed = fx.table.commit(&ticket).map(drop);
+    let committed = commit(&fx.table, ticket.as_ref());
     assert_eq!(
-        (token.is_some(), state, committed),
-        (true, Some(EntryState::Open), Ok(()))
+        (opened, token.is_some(), state, committed),
+        (true, true, Some(EntryState::Open), Some(Ok(())))
     );
 }
 
@@ -956,7 +1032,7 @@ async fn a_rejected_delete_keeps_the_session_for_the_next_native_call() {
 #[tokio::test]
 async fn an_ambiguous_delete_reopens_until_a_probe_meets_404() {
     let fx = fixture(Reply::Result);
-    open(&fx.table, SESSION, api_key_owner("key-1"));
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
     if let Some(token) = token {
         fx.table.settle_delete(token, DeleteAnswer::Failed);
@@ -969,12 +1045,13 @@ async fn an_ambiguous_delete_reopens_until_a_probe_meets_404() {
         .await;
     assert_eq!(
         (
+            opened,
             token.is_some(),
             reopened,
             outcome_name(&outcome),
             fx.table.entry(SESSION).is_some()
         ),
-        (true, Some(EntryState::Open), "gone", false)
+        (true, true, Some(EntryState::Open), "gone", false)
     );
 }
 
@@ -983,19 +1060,25 @@ async fn an_ambiguous_delete_reopens_until_a_probe_meets_404() {
 #[tokio::test]
 async fn after_an_ambiguous_delete_a_fresh_probe_revalidates() {
     let fx = fixture(Reply::Result);
-    open(&fx.table, SESSION, api_key_owner("key-1"));
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let old = ticket(&fx.table, SESSION).await;
-    if let Some(token) = fx.table.begin_delete(SESSION, &api_key_owner("key-1")) {
+    let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
+    if let Some(token) = token {
         fx.table.settle_delete(token, DeleteAnswer::Failed);
     }
     let fresh = ticket(&fx.table, SESSION).await;
+    let moved_on = old
+        .as_ref()
+        .zip(fresh.as_ref())
+        .map(|(old, fresh)| fresh.state_version() > old.state_version());
     assert_eq!(
         (
-            fx.table.commit(&old).map(drop),
-            fx.table.commit(&fresh).map(drop),
-            fresh.state_version() > old.state_version()
+            (opened, token.is_some()),
+            commit(&fx.table, old.as_ref()),
+            commit(&fx.table, fresh.as_ref()),
+            moved_on
         ),
-        (Err(Stale), Ok(()), true)
+        ((true, true), Some(Err(Stale)), Some(Ok(())), Some(true))
     );
 }
 
@@ -1006,14 +1089,16 @@ fn a_401_and_a_204_to_a_tracked_delete_reopen_the_entry() {
     let mut observed = Vec::new();
     for status in [StatusCode::UNAUTHORIZED, StatusCode::NO_CONTENT] {
         let fx = fixture(Reply::Result);
-        open(&fx.table, SESSION, api_key_owner("key-1"));
+        let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
         let before = state_of(&fx.table, SESSION).map(|(_, version)| version);
-        if let Some(token) = fx.table.begin_delete(SESSION, &api_key_owner("key-1")) {
+        let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
+        if let Some(token) = token {
             fx.table.settle_delete(token, DeleteAnswer::Status(status));
         }
         let after = state_of(&fx.table, SESSION);
         observed.push((
             status.as_u16(),
+            (opened, token.is_some()),
             after.map(|(state, _)| state),
             after.zip(before).map(|((_, after), before)| after - before),
         ));
@@ -1021,8 +1106,8 @@ fn a_401_and_a_204_to_a_tracked_delete_reopen_the_entry() {
     assert_eq!(
         observed,
         vec![
-            (401, Some(EntryState::Open), Some(2)),
-            (204, Some(EntryState::Open), Some(2)),
+            (401, (true, true), Some(EntryState::Open), Some(2)),
+            (204, (true, true), Some(EntryState::Open), Some(2)),
         ]
     );
 }
@@ -1034,9 +1119,10 @@ fn overlapping_deletes_end_with_the_entry_gone_in_either_order() {
     let rejected = DeleteAnswer::Status(StatusCode::FORBIDDEN);
     let confirmed = DeleteAnswer::Status(StatusCode::OK);
     let mut observed = Vec::new();
+    let mut expected = Vec::new();
     for rejection_first in [true, false] {
         let fx = fixture(Reply::Result);
-        open(&fx.table, SESSION, api_key_owner("key-1"));
+        let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
         let owner = api_key_owner("key-1");
         let first = fx.table.begin_delete(SESSION, &owner);
         let second = fx.table.begin_delete(SESSION, &owner);
@@ -1052,15 +1138,19 @@ fn overlapping_deletes_end_with_the_entry_gone_in_either_order() {
                 fx.table.settle_delete(first, rejected);
             }
         }
-        observed.push((rejection_first, between, fx.table.entry(SESSION).is_some()));
+        observed.push((
+            rejection_first,
+            (opened, first.is_some(), second.is_some(), first != second),
+            between,
+            fx.table.entry(SESSION).is_some(),
+        ));
+        // The rejection settled first leaves the newer DELETE's mark in place.
+        let mark = second
+            .filter(|_| rejection_first)
+            .map(|token| EntryState::Closing { token });
+        expected.push((rejection_first, (true, true, true, true), mark, false));
     }
-    assert_eq!(
-        observed,
-        vec![
-            (true, Some(EntryState::Closing), false),
-            (false, None, false),
-        ]
-    );
+    assert_eq!(observed, expected);
 }
 
 /// A DELETE rejected after a backend publish leaves the entry dead: it is not served, and
@@ -1069,7 +1159,7 @@ fn overlapping_deletes_end_with_the_entry_gone_in_either_order() {
 fn a_rejected_delete_after_a_publish_leaves_the_entry_dead() {
     let fx = fixture(Reply::Result);
     let owner = api_key_owner("key-1");
-    open(&fx.table, SESSION, owner.clone());
+    let opened = open(&fx.table, SESSION, owner.clone()).is_some();
     let served = fx.table.serves(SESSION, &owner);
     let token = fx.table.begin_delete(SESSION, &owner);
     fx.backend
@@ -1082,8 +1172,15 @@ fn a_rejected_delete_after_a_publish_leaves_the_entry_dead() {
     let served_after = fx.table.serves(SESSION, &owner);
     let swept = fx.table.sweep();
     assert_eq!(
-        (served, token.is_some(), served_after, swept, fx.table.len()),
-        (true, true, false, 1, 0)
+        (
+            opened,
+            served,
+            token.is_some(),
+            served_after,
+            swept,
+            fx.table.len()
+        ),
+        (true, true, true, false, 1, 0)
     );
 }
 
@@ -1105,12 +1202,13 @@ fn a_settlement_for_an_old_incarnation_leaves_a_newer_entry_unchanged() {
     }
     assert_eq!(
         (
+            (first.is_some(), second.is_some()),
             token.is_some(),
             gone,
             second != first,
             state_of(&fx.table, SESSION)
         ),
-        (true, true, true, before)
+        ((true, true), true, true, true, before)
     );
 }
 
@@ -1119,19 +1217,78 @@ fn a_settlement_for_an_old_incarnation_leaves_a_newer_entry_unchanged() {
 #[test]
 fn a_foreign_key_delete_is_not_tracked() {
     let fx = fixture(Reply::Result);
-    open(&fx.table, SESSION, api_key_owner("key-1"));
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let before = state_of(&fx.table, SESSION);
     let foreign = fx.table.begin_delete(SESSION, &api_key_owner("key-2"));
     let after_foreign = state_of(&fx.table, SESSION);
     let own = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
     assert_eq!(
         (
+            opened,
             foreign.is_some(),
             after_foreign == before,
             before.map(|(state, _)| state),
             own.is_some()
         ),
-        (false, true, Some(EntryState::Open), true)
+        (true, false, true, Some(EntryState::Open), true)
+    );
+}
+
+/// An entry is served only to the credential that opened it: another API key of the same
+/// user, or another cookie session of the same user, naming a live entry is not served
+/// (its request relays and Python answers), and neither is a credential of the other
+/// class.
+#[test]
+fn a_foreign_credential_naming_a_live_entry_is_not_served() {
+    let fx = fixture(Reply::Result);
+    let opened = (
+        open(&fx.table, SESSION, api_key_owner("key-1")).is_some(),
+        open(&fx.table, OTHER_SESSION, browser_owner("token-a")).is_some(),
+    );
+    let served: Vec<_> = [
+        ("api key session, its key", SESSION, api_key_owner("key-1")),
+        (
+            "api key session, another key",
+            SESSION,
+            api_key_owner("key-2"),
+        ),
+        (
+            "api key session, a cookie",
+            SESSION,
+            browser_owner("token-a"),
+        ),
+        (
+            "cookie session, its cookie",
+            OTHER_SESSION,
+            browser_owner("token-a"),
+        ),
+        (
+            "cookie session, another cookie",
+            OTHER_SESSION,
+            browser_owner("token-b"),
+        ),
+        (
+            "cookie session, an api key",
+            OTHER_SESSION,
+            api_key_owner("key-1"),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, session, owner)| (label, fx.table.serves(session, &owner)))
+    .collect();
+    assert_eq!(
+        (opened, served),
+        (
+            (true, true),
+            vec![
+                ("api key session, its key", true),
+                ("api key session, another key", false),
+                ("api key session, a cookie", false),
+                ("cookie session, its cookie", true),
+                ("cookie session, another cookie", false),
+                ("cookie session, an api key", false),
+            ]
+        )
     );
 }
 
@@ -1187,9 +1344,10 @@ async fn any_backend_publish_drops_every_entry_once_cleanup_runs() {
 async fn idle_expiry_drops_only_quiet_entries() {
     let fx = fixture(Reply::Result);
     let owner = api_key_owner("key-1");
-    for session in ["quiet", "in flight", "streaming", "recent"] {
-        open(&fx.table, session, owner.clone());
-    }
+    let opened = ["quiet", "in flight", "streaming", "recent"]
+        .iter()
+        .filter(|session| open(&fx.table, session, owner.clone()).is_some())
+        .count();
     let in_flight = fx.table.request("in flight");
     let streaming = fx.table.stream("streaming");
     tokio::time::advance(Duration::from_secs(1000)).await;
@@ -1201,8 +1359,15 @@ async fn idle_expiry_drops_only_quiet_entries() {
         .map(|session| (*session, fx.table.entry(session).is_some()))
         .collect();
     assert_eq!(
-        (in_flight.is_some(), streaming.is_some(), swept, kept),
         (
+            opened,
+            in_flight.is_some(),
+            streaming.is_some(),
+            swept,
+            kept
+        ),
+        (
+            4,
             true,
             true,
             1,
@@ -1413,11 +1578,25 @@ impl Doors {
 
     /// A door built with `mount` whose keys resolve through `resolver`.
     fn door(&self, mount: GatewayMount, resolver: Arc<dyn KeyResolver>) -> FrontDoor {
-        let state = FrontDoorState {
+        self.door_with(mount, resolver, None)
+    }
+
+    /// A door built with `mount` whose keys resolve through `resolver` and, when given,
+    /// whose class A cookies `cookies` verifies.
+    fn door_with(
+        &self,
+        mount: GatewayMount,
+        resolver: Arc<dyn KeyResolver>,
+        cookies: Option<Arc<SessionCookieVerifier>>,
+    ) -> FrontDoor {
+        let mut state = FrontDoorState {
             context: Arc::clone(&self.context),
             ..FrontDoorState::new(self.backend, BackendState::Down, auth(resolver))
         }
         .with_credential_home(self.home.path().to_owned());
+        if let Some(cookies) = cookies {
+            state = state.with_session_cookies(cookies);
+        }
         let table = RouteTable::new(&mount.families(FAMILIES), &BTreeMap::new(), &state);
         FrontDoor::new(state, table)
     }
@@ -1493,54 +1672,95 @@ fn bearer_key() -> String {
     format!("Bearer {}", api_key_format::generate())
 }
 
-/// On the native mount a relayed `initialize` from an API key creates an entry owned by
-/// that key; one from break-glass or a class B cookie creates none, and the compiled
-/// default mount creates none. Each answer is Python's, relayed.
-#[tokio::test]
-async fn only_an_api_key_or_class_a_initialize_creates_an_entry_through_the_native_mount() {
-    let doors = Doors::new().await;
-    let key = bearer_key();
-    type Case<'a> = (&'a str, GatewayMount, Vec<(&'a str, &'a str)>);
-    let cases: [Case; 4] = [
-        (
-            "api key, native",
-            GatewayMount::Native,
-            vec![("authorization", key.as_str())],
-        ),
-        (
-            "api key, default",
-            GatewayMount::Proxy,
-            vec![("authorization", key.as_str())],
-        ),
-        (
-            "break-glass, native",
-            GatewayMount::Native,
-            vec![("x-gobby-break-glass", BREAK_GLASS)],
-        ),
-        (
-            "class B cookie, native",
-            GatewayMount::Native,
-            vec![("cookie", CLASS_B_COOKIE)],
-        ),
-    ];
-    let sessions = doors.sessions();
-    let mut observed = Vec::new();
-    for (label, mount, pairs) in cases {
-        let door = doors.door(mount, Arc::new(FixedKey("key-1")));
-        let (status, _) = send(&door, request(Method::POST, &pairs, Some(&initialize()))).await;
-        let owner = sessions.entry(SESSION).map(|entry| entry.owner);
-        observed.push((label, status, doors.take_received(), owner));
-        sessions.relayed_not_found(SESSION);
-    }
-    assert_eq!(
-        observed,
-        vec![
-            ("api key, native", 200, 1, Some(api_key_owner("key-1"))),
-            ("api key, default", 200, 1, None),
-            ("break-glass, native", 200, 1, None),
-            ("class B cookie, native", 200, 1, None),
-        ]
-    );
+/// On the native mount a relayed `initialize` from an API key or a class A cookie creates
+/// an entry owned by that credential; one from break-glass or a class B cookie creates
+/// none, and the compiled default mount creates none. Each answer is Python's, relayed.
+/// The class A session lives in a run database on the test hub.
+#[test]
+fn only_an_api_key_or_class_a_initialize_creates_an_entry_through_the_native_mount() {
+    // A fixed fixture value with no secret in it.
+    let token = "class-a-session-fixture-".repeat(3);
+    let Some(run) = class_a_database(&token) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-session-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let verifier = Arc::new(SessionCookieVerifier::new(Arc::new(pool)));
+        let doors = Doors::new().await;
+        let key = bearer_key();
+        let cookie = format!("gobby_session={token}");
+        type Case<'a> = (&'a str, GatewayMount, Vec<(&'a str, &'a str)>);
+        let cases: [Case; 6] = [
+            (
+                "api key, native",
+                GatewayMount::Native,
+                vec![("authorization", key.as_str())],
+            ),
+            (
+                "api key, default",
+                GatewayMount::Proxy,
+                vec![("authorization", key.as_str())],
+            ),
+            (
+                "class A cookie, native",
+                GatewayMount::Native,
+                vec![("cookie", cookie.as_str())],
+            ),
+            (
+                "class A cookie, default",
+                GatewayMount::Proxy,
+                vec![("cookie", cookie.as_str())],
+            ),
+            (
+                "break-glass, native",
+                GatewayMount::Native,
+                vec![("x-gobby-break-glass", BREAK_GLASS)],
+            ),
+            (
+                "class B cookie, native",
+                GatewayMount::Native,
+                vec![("cookie", CLASS_B_COOKIE)],
+            ),
+        ];
+        let sessions = doors.sessions();
+        let mut observed = Vec::new();
+        for (label, mount, pairs) in cases {
+            let cookies = label.starts_with("class A").then(|| Arc::clone(&verifier));
+            let door = doors.door_with(mount, Arc::new(FixedKey("key-1")), cookies);
+            let (status, _) = send(&door, request(Method::POST, &pairs, Some(&initialize()))).await;
+            let owner = sessions.entry(SESSION).map(|entry| entry.owner);
+            observed.push((label, status, doors.take_received(), owner));
+            sessions.relayed_not_found(SESSION);
+        }
+        let class_a = OwnerKey::Browser {
+            user_id: CLASS_A_USER.into(),
+            cookie_session: token_hash(&token),
+        };
+        assert_eq!(
+            observed,
+            vec![
+                ("api key, native", 200, 1, Some(api_key_owner("key-1"))),
+                ("api key, default", 200, 1, None),
+                ("class A cookie, native", 200, 1, Some(class_a)),
+                ("class A cookie, default", 200, 1, None),
+                ("break-glass, native", 200, 1, None),
+                ("class B cookie, native", 200, 1, None),
+            ]
+        );
+    });
 }
 
 /// A relayed 404 for a session drops its entry; a relayed 200 keeps it.
@@ -1548,7 +1768,7 @@ async fn only_an_api_key_or_class_a_initialize_creates_an_entry_through_the_nati
 async fn a_relayed_404_for_a_session_drops_its_entry_through_the_native_mount() {
     let doors = Doors::new().await;
     let sessions = doors.sessions();
-    open(&sessions, SESSION, api_key_owner("key-1"));
+    let opened = open(&sessions, SESSION, api_key_owner("key-1")).is_some();
     let door = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
     let key = bearer_key();
     let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "probe", "arguments": {}}});
@@ -1570,7 +1790,10 @@ async fn a_relayed_404_for_a_session_drops_its_entry_through_the_native_mount() 
             sessions.entry(SESSION).is_some(),
         ));
     }
-    assert_eq!(observed, vec![(200, 1, true), (404, 1, false)]);
+    assert_eq!(
+        (opened, observed),
+        (true, vec![(200, 1, true), (404, 1, false)])
+    );
 }
 
 /// The owner's DELETE is tracked and settles on Python's answer: a 403 reopens the entry
@@ -1580,7 +1803,7 @@ async fn a_relayed_404_for_a_session_drops_its_entry_through_the_native_mount() 
 async fn a_tracked_delete_through_the_native_mount_settles_on_pythons_answer() {
     let doors = Doors::new().await;
     let sessions = doors.sessions();
-    open(&sessions, SESSION, api_key_owner("key-1"));
+    let opened = open(&sessions, SESSION, api_key_owner("key-1")).is_some();
     let own = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
     let foreign = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-2")));
     let key = bearer_key();
@@ -1602,17 +1825,20 @@ async fn a_tracked_delete_through_the_native_mount_settles_on_pythons_answer() {
         observed.push((label, status, doors.take_received(), state));
     }
     assert_eq!(
-        observed,
-        vec![
-            (
-                "foreign, refused",
-                403,
-                1,
-                Some((EntryState::Open, Some(0)))
-            ),
-            ("own, refused", 403, 1, Some((EntryState::Open, Some(2)))),
-            ("own, confirmed", 200, 1, None),
-        ]
+        (opened, observed),
+        (
+            true,
+            vec![
+                (
+                    "foreign, refused",
+                    403,
+                    1,
+                    Some((EntryState::Open, Some(0)))
+                ),
+                ("own, refused", 403, 1, Some((EntryState::Open, Some(2)))),
+                ("own, confirmed", 200, 1, None),
+            ]
+        )
     );
 }
 
@@ -1622,7 +1848,7 @@ async fn a_tracked_delete_through_the_native_mount_settles_on_pythons_answer() {
 async fn a_key_revoked_after_initialize_is_refused_and_leaves_the_entry() {
     let doors = Doors::new().await;
     let sessions = doors.sessions();
-    open(&sessions, SESSION, api_key_owner("key-1"));
+    let opened = open(&sessions, SESSION, api_key_owner("key-1")).is_some();
     let before = state_of(&sessions, SESSION);
     let door = doors.door(GatewayMount::Native, Arc::new(Revoked));
     let key = bearer_key();
@@ -1635,11 +1861,12 @@ async fn a_key_revoked_after_initialize_is_refused_and_leaves_the_entry() {
     let (status, _) = send(&door, request(Method::POST, &pairs, Some(&call))).await;
     assert_eq!(
         (
+            opened,
             status,
             doors.take_received(),
             state_of(&sessions, SESSION),
             before.is_some()
         ),
-        (401, 0, before, true)
+        (true, 401, 0, before, true)
     );
 }
