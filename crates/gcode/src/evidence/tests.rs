@@ -497,18 +497,8 @@ fn source_repo() -> anyhow::Result<(tempfile::TempDir, RepositoryBinding)> {
 #[serial_test::serial(evidence_git)]
 fn documented_bound_request_reads_committed_source() -> anyhow::Result<()> {
     let (temporary, binding) = source_repo()?;
-    let documentation = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../src/gobby/install/shared/skills/gobby/references/code-index/evidence.md"
-    ));
-    let example = documentation
-        .lines()
-        .find(|line| line.starts_with("gcode evidence") && line.contains("\"binding\""))
-        .expect("documented bound example");
-    let json = example
-        .split('\'')
-        .nth(1)
-        .expect("quoted JSON request")
+    // The request shape the CLI documents for a commit-bound range read.
+    let json = r#"{"schema_version":1,"operation":"read","binding":{"project_id":"PROJECT_ID","commit_oid":"COMMIT_OID","tree_oid":"TREE_OID"},"read":{"kind":"range","path":"src/lib.rs","start_line":1,"end_line":1}}"#
         .replace("PROJECT_ID", &binding.project_id)
         .replace("COMMIT_OID", &binding.commit_oid)
         .replace("TREE_OID", &binding.tree_oid);

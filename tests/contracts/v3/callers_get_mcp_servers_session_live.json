@@ -1,0 +1,193 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_mcp_servers_session_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:live",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/servers",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "servers": [
+        {
+          "name": "gobby-decisions",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-tasks",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-tasks-ops",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-plans",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-feedback",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-results",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-sessions",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-memory",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-review-learning",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-workflows",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-metrics",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-agents",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-worktrees",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-workspaces",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-clones",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-merge",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-hub",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-config",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-voice",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-skills",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-cron",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        }
+      ],
+      "templates": [],
+      "total": 21,
+      "connected": 21
+    }
+  },
+  "mask": []
+}

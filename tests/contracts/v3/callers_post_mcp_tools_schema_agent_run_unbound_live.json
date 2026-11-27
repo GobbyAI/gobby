@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_tools_schema_agent_run_unbound_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run_unbound:live",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/schema",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/schema",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "gobby-tasks",
+      "tool_name": "list_tasks"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "identity_mismatch"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "callers_files_home_put_browser",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP PUT /api/files/user-md",
+  "request": {
+    "method": "PUT",
+    "path": "/api/files/user-md",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Synthetic profile."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}
