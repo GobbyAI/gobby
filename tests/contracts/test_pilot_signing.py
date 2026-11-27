@@ -317,6 +317,75 @@ def test_a_malformed_signed_header_declaration_is_refused(
     )
 
 
+def _classified_header_names() -> list[str]:
+    """Every header name the send policy classifies itself, plus the forwarded-for header the
+    policy admits on a backend case only, so no signer may set one on any case."""
+    names = {
+        *pilot_policy.CLIENT_HEADERS,
+        *pilot_policy.CREDENTIAL_HEADERS,
+        *pilot_policy.SELECTOR_HEADERS,
+        "content-type",
+        pilot_policy.SIGNED_PREFIX + "synthetic-stamp",
+        "x-forwarded-for",
+    }
+    return sorted(names)
+
+
+def test_a_signed_header_declaration_naming_a_reserved_header_or_x_forwarded_for_is_refused(
+    tmp_path: Path,
+) -> None:
+    admitted: list[str] = []
+    for field in ("header", "timestamp_header"):
+        for name in _classified_header_names():
+            # Spelled as a family file would write it, so the refusal must ignore case.
+            spelled = "-".join(part.capitalize() for part in name.split("-"))
+            directory = tmp_path / field / name
+            declaration = {**DECLARATIONS["alpha_hmac"], field: spelled}
+            _write_family(
+                directory,
+                FAMILY,
+                routes={"echo": [SIGNED_ROUTE]},
+                signed_headers={"alpha_hmac": declaration},
+            )
+
+            error = _load_error(directory)
+
+            if error is None or "the signed header alpha_hmac" not in error:
+                admitted.append(f"{field}={spelled}: {error!r}")
+
+    assert admitted == [], f"the loader admitted a signed header declaration setting {admitted}"
+
+
+def test_check_send_still_refuses_an_undeclared_x_forwarded_for_on_a_non_backend_case(
+    tmp_path: Path,
+) -> None:
+    signed = dict.fromkeys(sorted(SIGNED_NAMES), "synthetic-signed-value")
+    forwarded = {"X-Forwarded-For": "127.0.0.1"}
+    own = _case(f"{FAMILY}_signed", SIGNED_ROUTE, FAMILY)
+    plain = _case(f"{FAMILY}_plain", UNSIGNED_ROUTE, FAMILY)
+    other = _case(f"{OTHER}_plain", {"method": "POST", "route": "/api/beta/echo"}, OTHER)
+    templated = _case(f"{FAMILY}_templated", SIGNED_ROUTE, FAMILY)
+    templated["request"]["headers"] = dict(forwarded)
+    wire = "the header x-forwarded-for is not a listed override"
+    sends = {
+        "own_with_signed": (own, {**signed, **forwarded}, wire),
+        "plain": (plain, forwarded, wire),
+        "other_family": (other, forwarded, wire),
+        "template": (templated, {}, "the template header X-Forwarded-For is not a listed override"),
+    }
+
+    misreported: dict[str, tuple[int, str | None]] = {}
+    for label, (case, headers, message) in sends.items():
+        reached, refusal = _send(tmp_path / label, case, headers)
+        if reached != 0 or refusal is None or message not in refusal:
+            misreported[label] = (reached, refusal)
+
+    assert misreported == {}, (
+        f"an undeclared x-forwarded-for on a non-backend case was not refused as before: "
+        f"{misreported}"
+    )
+
+
 @pytest.mark.parametrize(
     ("block", "message"),
     [
