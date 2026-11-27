@@ -35,8 +35,11 @@ use crate::startup::progress::shared;
 const DRAIN: &str = "recovery.hook_inbox_drain";
 const CLASSIFY: &str = "recovery.hook_barrier_classification";
 const READY: &str = "recovery.restart_recovery_ready";
+const SESSION: &str = "recovery.restart_session_reconciliation";
+const HANDOFF: &str = "recovery.dead_handoff_resume";
+const WAKE: &str = "recovery.wake_replay_open";
 /// The worker ops of the order at this head, in order.
-const ORDER_OPS: [&str; 3] = [DRAIN, CLASSIFY, READY];
+const ORDER_OPS: [&str; 6] = [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY];
 /// The five initialize phases, in order, as the fixture records them.
 const PHASES: [&str; 5] = [
     "storage_and_config",
@@ -496,8 +499,9 @@ async fn a_failed_drain_reaches_readiness_with_the_failure_and_replaces_the_work
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
     assert_eq!(
         spawn_ops(&home, 1),
-        [DRAIN, READY],
-        "spawn 1 skips the classification after the failed drain and still reaches readiness"
+        [DRAIN, SESSION, HANDOFF, READY],
+        "spawn 1 skips the classification and withholds the wake after the failed drain, and \
+         still reaches readiness"
     );
     assert_eq!(failed_steps(&home, 1), Some(json!(["hook_inbox_drain"])));
     let first = spawn_pid(&home, 1).expect("spawn 1 recorded its pid");

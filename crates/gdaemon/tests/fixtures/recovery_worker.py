@@ -50,6 +50,9 @@ from gobby.worker.phase_ids import PHASE_ORDER, InitPhase
 DRAIN = "recovery.hook_inbox_drain"
 CLASSIFY = "recovery.hook_barrier_classification"
 READY = "recovery.restart_recovery_ready"
+SESSION = "recovery.restart_session_reconciliation"
+HANDOFF = "recovery.dead_handoff_resume"
+WAKE = "recovery.wake_replay_open"
 POLL_SECONDS = 0.05
 
 HOME = Path(os.environ.get("GOBBY_HOME") or Path(sys.argv[-1]).parent)
@@ -174,11 +177,34 @@ async def restart_recovery_ready(*, failed_steps: list[str]) -> object:
     return await _worker().answer(READY, {"failed_steps": steps}, not steps)
 
 
+async def restart_session_reconciliation(
+    *,
+    restart_horizon_ms: int,
+    excluded_session_ids: list[str],
+    recovery_safe: bool,
+) -> object:
+    params = {
+        "restart_horizon_ms": restart_horizon_ms,
+        "excluded_session_ids": list(excluded_session_ids),
+        "recovery_safe": recovery_safe,
+    }
+    return await _worker().answer(SESSION, params, [])
+
+
+async def dead_handoff_resume(*, barrier_complete: bool, held_session_ids: list[str]) -> object:
+    params = {"barrier_complete": barrier_complete, "held_session_ids": list(held_session_ids)}
+    return await _worker().answer(HANDOFF, params, None)
+
+
+async def wake_replay_open(*, held_session_ids: list[str]) -> object:
+    return await _worker().answer(WAKE, {"held_session_ids": list(held_session_ids)}, None)
+
+
 # The real ops' names and param specs, each served by this module's function of the same name.
 SYNTHETIC_OPS = {
     name: DomainOp(name=name, func=f"{__name__}:{name.removeprefix('recovery.')}", params=op.params)
     for name, op in OPS.items()
-    if name in (DRAIN, CLASSIFY, READY)
+    if name in (DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY)
 }
 
 

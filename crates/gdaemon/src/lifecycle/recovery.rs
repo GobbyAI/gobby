@@ -105,13 +105,17 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
     ),
     r3(
         RecoverySlot::RestartSessionReconciliation,
-        None,
+        Some("recovery.restart_session_reconciliation"),
         &["phase:restart_session_reconciliation"],
     ),
-    r3(RecoverySlot::DeadHandoffResume, None, &[]),
+    r3(
+        RecoverySlot::DeadHandoffResume,
+        Some("recovery.dead_handoff_resume"),
+        &[],
+    ),
     r3(
         RecoverySlot::WakeReplayOpen,
-        None,
+        Some("recovery.wake_replay_open"),
         &["phase:wake_replay_open", "service:wake_replay_coordinator"],
     ),
     r3(

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use super::SlotSpec;
 use super::carry::{
     CallClass, classification_params, classify, decode_drain, decode_outcome, decode_ready,
+    hold_params, queued_hold_params, session_params,
 };
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::worker_handshake::{
@@ -175,6 +176,30 @@ impl OrderState {
     /// Whether the barrier is complete: false until the classification slot is processed.
     fn barrier_complete(&self) -> bool {
         self.carry.as_ref().is_some_and(|carry| carry.complete)
+    }
+
+    /// The params of a slot past the barrier. The session, handoff and wake steps take the
+    /// carried outcome, the one completeness value and the restart horizon; any other slot
+    /// takes none. The classification slot always sets the carry before these slots, so the
+    /// fail-closed outcome only stands in for a carry that is not there.
+    fn carried_params(&self, slot: RecoverySlot) -> Value {
+        let complete = self.carry.as_ref().map(|carry| carry.complete);
+        let fail_closed;
+        let outcome = match self.carry.as_ref() {
+            Some(carry) => &carry.outcome,
+            None => {
+                fail_closed = BarrierOutcome::fail_closed();
+                &fail_closed
+            }
+        };
+        match slot {
+            RecoverySlot::RestartSessionReconciliation => {
+                session_params(outcome, complete, self.horizon)
+            }
+            RecoverySlot::DeadHandoffResume => hold_params(complete, &outcome.queued_session_ids),
+            RecoverySlot::WakeReplayOpen => queued_hold_params(&outcome.queued_session_ids),
+            _ => json!({}),
+        }
     }
 
     /// The barrier slot an incomplete barrier names: the drain when it gave no fields,
@@ -369,8 +394,9 @@ impl RecoveryDriver {
                         .await?;
                 }
                 _ => {
+                    let params = order.carried_params(slot);
                     let ran = self
-                        .run_slot(entry, channel, session, order.input(), json!({}))
+                        .run_slot(entry, channel, session, order.input(), params)
                         .await?;
                     match ran {
                         Ran::Native(StepOutput::Done) | Ran::Python(_) => {
