@@ -344,7 +344,9 @@ async fn observe_request(
     window: &Window,
     backend: Option<std::net::SocketAddr>,
 ) -> Result<Observation, DriverError> {
-    let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
+    let (request, recording) = b64_json::expanded_exchange(request, recording)
+        .map_err(|error| shape(format!("{}: {}", case.name, error.0)))?;
+    let (request, recording, lengths) = large_body::expanded_exchange(&request, recording);
     let request = &request;
     let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
     let (target, recorded) = if let Some(backend) = backend {
@@ -375,7 +377,10 @@ async fn observe_request(
         _ => json!({"status": status, "headers": headers, "body": body}),
     };
     Ok(Observation {
-        response: large_body::contract(response, &lengths),
+        response: b64_json::contracted_response(
+            large_body::contract(response, &lengths),
+            &case.b64json_answers,
+        ),
         db_delta: self_db_delta(case, window)?,
         side_effects: self_side_effects(case, window)?,
     })

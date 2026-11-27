@@ -10,9 +10,13 @@ sends on purpose.
 
 A case names the answer values to contract under ``b64json_answers``: RFC 6901 pointers into the
 comparison document (``/response/...``), where a ``*`` token matches every array item and object
-member. Each value found there is contracted back to its clear form only when re-encoding that
-clear form gives back the same bytes; any other value is kept as the daemon answered it. The
-recorder, the Python replay and the Rust self-replay expand and contract identically, by the
+member. Each value found there is contracted back to its clear form only when both replays can
+hold that form (every string valid Unicode: a lone surrogate escape, which Rust's ``serde_json``
+cannot hold, is kept even though Python decodes and re-encodes it to the same bytes) and
+re-encoding that clear form gives back the same bytes; any other value is kept as the daemon
+answered it. A self-replay's stub answers the recording with every placeholder expanded,
+declared or not. The recorder, the Python replay and the Rust self-replay expand and contract
+identically, by the
 shared vectors in ``b64json_vectors.json``. The module names no route, tool or skill.
 """
 
