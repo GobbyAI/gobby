@@ -19,7 +19,8 @@ binary resolver looks first, so a verb that opens the hub applies schema with th
 
 Output that names the checkout, its venv or the venv interpreter's base prefix is aliased as
 ``@root:checkout@``, ``@root:venv@`` and ``@root:interpreter@``, so a recording made in one
-worktree replays in another.
+worktree replays in another. A case run beside the ``archive`` cwd fixture's archive names it as
+``@root:archive@``.
 """
 
 from __future__ import annotations
@@ -302,12 +303,13 @@ def open_cli_sandbox(
     )
 
 
-def cli_run_text(sandbox: CliSandbox) -> RunText:
+def cli_run_text(sandbox: CliSandbox, *, archive: Path | None = None) -> RunText:
     """What a CLI case's output may name that differs per run: the sandbox's roots and ports.
 
     The roots are the sandbox root, its home and its cwd, plus the host paths a traceback or a
-    usage line can print: the checkout, its venv and the interpreter's base prefix. The ports are
-    the family daemon's and the websocket and UI ports its bootstrap.yaml names.
+    usage line can print: the checkout, its venv and the interpreter's base prefix, and the
+    ``archive`` cwd fixture's archive when the case runs beside one. The ports are the family
+    daemon's and the websocket and UI ports its bootstrap.yaml names.
     """
     ports = {
         "daemon": _daemon_port(sandbox.daemon_url),
@@ -322,6 +324,8 @@ def cli_run_text(sandbox: CliSandbox) -> RunText:
         "venv": str(CHECKOUT_VENV),
         "interpreter": venv_base_prefix(CHECKOUT_VENV),
     }
+    if archive is not None:
+        roots["archive"] = str(archive)
     return run_text(roots, {name: port for name, port in ports.items() if port})
 
 
@@ -440,7 +444,8 @@ def send_cli_case(
 
     The credential is the daemon's bootstrap key, minted when the run's daemon started. The
     child runs in the case's cwd fixture (``recorder_v3_cli_fixtures``): the sandbox cwd, the
-    daemon's project directory or a fresh git repository under the home. Its stdout and stderr
+    daemon's project directory, or a fresh git repository or archive directory under the home.
+    Its stdout and stderr
     come back with the sandbox's roots (that cwd among them) and ports, and the ids, timestamps
     and SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
     clocks compare equal. The CLI send policy (``cli_send_policy``) checks the case before its
@@ -448,7 +453,11 @@ def send_cli_case(
     ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts.
     A timeout notice names the case's raw argv, never the expanded one.
     """
-    from tests.contracts.recorder_v3_cli_fixtures import arm_cli_files, open_case_cwd
+    from tests.contracts.recorder_v3_cli_fixtures import (
+        archive_path,
+        arm_cli_files,
+        open_case_cwd,
+    )
 
     invocation = case["invocation"]
     opened = open_cli_sandbox(
@@ -472,4 +481,5 @@ def send_cli_case(
         timeout_s=invocation_timeout(invocation),
         shown_argv=invocation["argv"],
     )
-    return alias_cli_response(result.response, cli_run_text(sandbox))
+    run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
+    return alias_cli_response(result.response, run_roots)

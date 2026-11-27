@@ -5,8 +5,10 @@ case's argv (``@root:home@`` and ``@root:cwd@`` to the family sandbox's home and
 ``@run:database_url@`` to the run's own database URL), then refuses the case unless:
 
 - the invocation gives only the keys a cli invocation has (``argv``, ``stdin``, ``timeout_s``,
-  ``sandbox`` and ``cwd``), so a misspelled mode key never falls back to the default mode;
+  ``sandbox``, ``cwd`` and ``archive``), so a misspelled mode key never falls back to the default mode;
 - its ``cwd``, when it gives one, names a fixture cli_cwd_fixtures.json lists;
+- its ``archive``, when it gives one, beside the ``archive`` cwd only, names an archive variant
+  that file lists;
 - the case's ``ledger_key``, when it gives one, is a string, and its argv is a list of strings;
 - every path-like argument (one that is not a URL or DSN argument and starts with ``/``, ``~``
   or ``.``, or holds a ``/``, and the value of a ``--option=value`` argument) resolves, symlinks
@@ -58,11 +60,14 @@ MODE_KEY = "sandbox"
 # The cwd fixture a case runs in, one the shared fixture file lists (recorder_v3_cli_fixtures).
 CWD_KEY = "cwd"
 CWD_FIXTURES_FILE = Path(__file__).resolve().parent / "cli_cwd_fixtures.json"
-CWD_FIXTURES = frozenset(json.loads(CWD_FIXTURES_FILE.read_text(encoding="utf-8"))["fixtures"])
+_CWD_DOCUMENT = json.loads(CWD_FIXTURES_FILE.read_text(encoding="utf-8"))
+CWD_FIXTURES = frozenset(_CWD_DOCUMENT["fixtures"])
 # The archive variant an ``archive`` cwd case runs beside, one the shared fixture file lists.
 ARCHIVE_KEY = "archive"
+ARCHIVE_CWD = "archive"
+ARCHIVE_VARIANTS = frozenset(_CWD_DOCUMENT[ARCHIVE_CWD]["variants"])
 # The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
-INVOCATION_KEYS = frozenset({"argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY})
+INVOCATION_KEYS = frozenset({"argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY, ARCHIVE_KEY})
 POLICY_KEYS = frozenset(
     {"default_mode", "modes", "placeholders", "reserved_ports", "url_schemes", "rows"}
 )
@@ -333,6 +338,15 @@ def check_cli_send(
         refuse(
             f"names the cwd {invocation[CWD_KEY]!r}, which is not a cwd fixture "
             f"({sorted(CWD_FIXTURES)})"
+        )
+    if ARCHIVE_KEY in invocation and (
+        invocation.get(CWD_KEY) != ARCHIVE_CWD
+        or not _is_name(invocation[ARCHIVE_KEY], ARCHIVE_VARIANTS)
+    ):
+        refuse(
+            f"names the archive variant {invocation[ARCHIVE_KEY]!r} with the cwd "
+            f"{invocation.get(CWD_KEY)!r}; an archive variant goes only with the "
+            f"{ARCHIVE_CWD!r} cwd and is one of {sorted(ARCHIVE_VARIANTS)}"
         )
     if not isinstance(invocation.get(MODE_KEY, ""), str):
         refuse(f"declares the sandbox mode {invocation[MODE_KEY]!r}, which is not a mode name")

@@ -32,11 +32,16 @@ before the daemon imports the project's definitions at start.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
+import tarfile
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +64,11 @@ SYNTHETIC_ONLY_KEY = "synthetic_only"
 GATE_FILE = Path(__file__).resolve().parents[1] / "ci" / "rust_bundled_definition_gate.json"
 # A git fixture lives at <home>/<dir>/<case name>, so a case name is one plain directory name.
 _CASE_DIR_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+# The archive member unpack reads first, and the file under the CLI home naming a live daemon.
+ARCHIVE_MANIFEST = "gobby/manifest.json"
+DAEMON_PID_FILE = "gobby.pid"
+# A stored deflate block holds at most this many bytes.
+_STORED_BLOCK_MAX = 0xFFFF
 
 
 def _git_spec() -> dict[str, Any]:
@@ -123,13 +133,81 @@ def _archive_spec() -> dict[str, Any]:
     return spec
 
 
-def build_archive_fixture(directory: Path, variant: str) -> Path:
-    """Build the archive fixture's ``variant`` afresh at ``directory``; the directory.
+def _archive_members(spec: Mapping[str, Any], variant: str) -> list[tuple[str, bytes]]:
+    """The archive variant's members in archive order: its manifest, then each fixture file."""
+    members: list[tuple[str, bytes]] = []
+    if spec["variants"][variant]["manifest"]:
+        manifest = json.dumps(spec["manifest"], indent=2, sort_keys=True)
+        members.append((ARCHIVE_MANIFEST, manifest.encode("utf-8")))
+    files: Mapping[str, str] = spec["files"]
+    members.extend((name, files[name].encode("utf-8")) for name in sorted(files))
+    return members
 
-    Red stub: it makes the directory and writes no archive yet, and the archive cwd refuses
-    neither an unlisted variant nor a home holding a daemon pid file.
+
+def _archive_tar(spec: Mapping[str, Any], variant: str) -> bytes:
+    """The variant's USTAR tar stream, every member a fixed-metadata regular file."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for name, data in _archive_members(spec, variant):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mtime = int(spec["mtime"])
+            info.mode = 0o644
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _gzip_stored(data: bytes) -> bytes:
+    """``data`` as a gzip file of one stored deflate block, zero mtime and the unknown-OS byte."""
+    if len(data) > _STORED_BLOCK_MAX:
+        raise CliSandboxError(f"the archive fixture's tar stream of {len(data)} bytes is too large")
+    header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
+    block = b"\x01" + struct.pack("<HH", len(data), len(data) ^ 0xFFFF) + data
+    trailer = struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
+    return header + block + trailer
+
+
+def archive_variant(case: Mapping[str, Any]) -> str:
+    """The archive variant an ``archive`` cwd case names, else the fixture's default variant.
+
+    Refused when the named variant is not a string the fixture file lists.
     """
-    directory.mkdir(parents=True, exist_ok=True)
+    spec = _archive_spec()
+    invocation = case.get("invocation") or {}
+    variant = invocation.get(ARCHIVE_KEY, spec["default_variant"])
+    if not isinstance(variant, str) or variant not in spec["variants"]:
+        raise CliSandboxError(
+            f"cli case {case.get('name', '<unnamed>')!r} names the archive variant {variant!r}, "
+            f"which the archive fixture does not list ({sorted(spec['variants'])})"
+        )
+    return variant
+
+
+def archive_path(case: Mapping[str, Any], cwd: Path) -> Path | None:
+    """The archive beside ``cwd`` when ``case`` runs in the ``archive`` cwd, else None."""
+    if (case.get("invocation") or {}).get(CWD_KEY, DEFAULT_CWD) != "archive":
+        return None
+    return cwd / str(_archive_spec()["file"])
+
+
+def build_archive_fixture(directory: Path, variant: str) -> Path:
+    """Build the archive fixture's ``variant`` afresh at ``directory``; refuse a drifted archive."""
+    spec = _archive_spec()
+    if variant not in spec["variants"]:
+        raise CliSandboxError(f"the archive fixture lists no archive variant {variant!r}")
+    blob = _gzip_stored(_archive_tar(spec, variant))
+    digest = hashlib.sha256(blob).hexdigest()
+    pinned = spec["variants"][variant]["sha256"]
+    if digest != pinned:
+        raise CliSandboxError(
+            f"the {variant} archive fixture built {digest}, not the pinned sha256 {pinned}"
+        )
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir(parents=True)
+    (directory / str(spec["file"])).write_bytes(blob)
     return directory
 
 
@@ -154,9 +232,13 @@ def open_case_cwd(
     if fixture == "archive":
         if _CASE_DIR_NAME.fullmatch(name) is None:
             raise CliSandboxError(f"cli case {name!r} is not an archive fixture directory name")
-        spec = _archive_spec()
-        variant = (case.get("invocation") or {}).get(ARCHIVE_KEY, spec["default_variant"])
-        return build_archive_fixture(sandbox.home / str(spec["dir"]) / name, str(variant))
+        variant = archive_variant(case)
+        if (sandbox.home / DAEMON_PID_FILE).exists():
+            raise CliSandboxError(
+                f"cli case {name!r} names the archive cwd, but the CLI home holds the daemon pid "
+                f"file {DAEMON_PID_FILE}, whose daemon unpack would stop and then restart"
+            )
+        return build_archive_fixture(sandbox.home / str(_archive_spec()["dir"]) / name, variant)
     raise CliSandboxError(
         f"cli case {name!r} names the cwd {fixture!r}, which is not a cwd fixture"
     )

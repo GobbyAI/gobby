@@ -26,16 +26,21 @@
 //!
 //! The sealed run mirrors the Python recorder's sandbox layout: a temporary root holding `home`
 //! and `cwd`, with the CLI started in the case's cwd fixture (`cwd`): that empty `cwd`, or a fresh
-//! git repository under the home. A `project` fixture is refused, because a replay target has no
-//! family project. Its stdout and stderr come back with that root, its
-//! home and cwd, the daemon's port, and the ids, timestamps and SHAs they print aliased
-//! (`text_alias`), as the recorder aliases them, so the recording and the run compare equal.
+//! git repository or synthetic pack archive directory under the home. A `project` fixture is
+//! refused, because a replay target has no family project. Its stdout and stderr come back with
+//! that root, its home and cwd, an archive fixture's archive (`@root:archive@`), the daemon's
+//! port, and the ids, timestamps and SHAs they print aliased (`text_alias`), as the recorder
+//! aliases them, so the recording and the run compare equal. The child runs under
+//! `GOBBY_TEST_PROTECT=1` with no isolated-home marker, as the Python sandbox's child does, so the
+//! CLI's daemon stop never signals a process.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Value, json};
 
+#[path = "cli_observe/archive.rs"]
+mod archive;
 #[path = "cli_observe/cwd.rs"]
 mod cwd;
 #[cfg(test)]
@@ -180,6 +185,9 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
     for (name, path) in host_roots().map_err(|error| shape(format!("{}: {error}", case.name)))? {
         roots[name] = Value::String(path);
     }
+    if let Some(archive) = cwd::archive_path(case, &cwd).map_err(shape)? {
+        roots["archive"] = Value::String(archive.to_string_lossy().into_owned());
+    }
     let run = run_text(&roots, &json!({"daemon": port}))
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let mut command = Command::new(&binary);
@@ -190,6 +198,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         .env("HOME", &home)
         .env("GOBBY_HOME", &home)
         .env("GOBBY_DAEMON_URL", url)
+        .env("GOBBY_TEST_PROTECT", "1")
         .env("PATH", path);
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(DriverError::Io)?;
     Ok(CliRun {
