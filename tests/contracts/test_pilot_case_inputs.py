@@ -12,10 +12,17 @@ file the daemon writes
 during a case has its declared secret leaves registered before the answer is written or
 compared, and a case that captures the run home's runtime directory records that file as its
 path and presence only. A family recording and a family replay pass one provider edge to every
-group daemon and every case.
+group daemon and every case, and every recorder entry point that starts a daemon refuses a
+missing edge before it opens a run database or prepares a daemon. The configuration the
+isolated daemon resolves from its seeded run database spaces its session expiry passes and its
+terminal host health pings beyond any run, so no pass idles or expires a seeded session and no
+host reconcile orphans a seeded terminal between its seed and its request, without moving the
+configuration revision a recorded case reads. Its schema step runs the stable copy of this
+checkout's gdaemon, which no other process's cargo run removes.
 
-No daemon starts here: a scripted transport stands in for the run's daemon, and the family
-driver runs on fakes that keep what they were given. Every comparison that touches a
+No daemon starts here: a scripted transport stands in for the run's daemon, the family
+driver runs on fakes that keep what they were given, and the resolved-configuration checks
+seed a test hub schema and resolve it as the runner does. Every comparison that touches a
 run-generated value is computed before its assert, so a failure prints labels and no value.
 """
 
@@ -23,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import hmac
+import inspect
 import json
 import os
 import secrets
@@ -40,6 +48,9 @@ from typing import Any
 import httpx
 import pytest
 
+from gobby.config.app import DaemonConfig
+from gobby.config.bootstrap import load_bootstrap
+from gobby.runner_init.storage import bootstrap_overlaid_config
 from gobby.runtime_grants.signed_request import (
     SIGNED_MAC_HEADER,
     SIGNED_NONCE_HEADER,
@@ -48,6 +59,8 @@ from gobby.runtime_grants.signed_request import (
     signed_request_mac,
     signed_route_operation,
 )
+from gobby.storage.config_repository import ConfigRepository
+from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils import local_token
 from tests.contracts import (
     corpus_v3,
@@ -70,6 +83,7 @@ from tests.contracts.recorder_v3_redact import (
 )
 from tests.contracts.recorder_v3_seeds import Principal, SeededCase
 from tests.contracts.recorder_v3_support import RecorderError
+from tests.fixtures import gdaemon_binary
 
 pytestmark = pytest.mark.unit
 
@@ -85,6 +99,13 @@ GRANT_FILE = Path("runtime") / "managed-executions" / EXECUTION_ID / "grant.json
 HEAD = "1" * 40
 # A case with no seed and no db_delta reads no run database.
 NO_RUN_DATABASE: Any = None
+# Longer than any recording or replay on one daemon: a session expiry interval at least this
+# long runs no pass after the start's own.
+QUIET_RUN_BOUND_MINUTES = 24 * 60
+# The same bound in seconds: a terminal host health interval at least this long runs no health
+# ping, and so no host reconcile, during a recording or replay.
+QUIET_RUN_BOUND_SECONDS = QUIET_RUN_BOUND_MINUTES * 60
+UNUSED_DATABASE_URL = "postgresql://unused.invalid/none"
 
 
 def _run_home(tmp_path: Path) -> tuple[Path, str]:
@@ -1067,3 +1088,211 @@ def test_recorder_daemon_without_a_provider_edge_is_refused(
     assert refusal is not None, "a recorder daemon without a provider edge is not refused"
     nothing = started == [] and launched == []
     assert nothing, "a refused recorder daemon reached the launcher or started a process"
+
+
+def _counted_launcher(monkeypatch: pytest.MonkeyPatch, started: list[str]) -> None:
+    """Replace the isolated daemon launcher with one that records each start it is asked for."""
+    from tests.contracts import recorder_daemon_v3
+
+    @contextmanager
+    def fake_launch(*args: Any, **options: Any) -> Iterator[Any]:
+        started.append("daemon")
+        yield SimpleNamespace(pid=0, home=Path("unused"), operator_headers=dict)
+
+    monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon", fake_launch)
+
+
+@EDGE_OMISSIONS
+def test_plain_recorder_daemon_without_a_provider_edge_reaches_no_launcher(
+    monkeypatch: pytest.MonkeyPatch, omission: dict[str, Any]
+) -> None:
+    from tests.contracts import recorder_daemon_v3
+
+    started: list[str] = []
+    _counted_launcher(monkeypatch, started)
+    refusal: str | None = None
+    try:
+        with recorder_daemon_v3.recorder_daemon(base_url="", database_url="", **omission):
+            pass
+    except Exception as error:
+        refusal = _edge_refusal(error)
+    assert refusal is not None, "the plain recorder daemon without a provider edge is not refused"
+    assert started == [], "a refused plain recorder daemon reached the launcher"
+
+
+def test_isolated_daemon_without_a_provider_edge_prepares_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts import recorder_daemon_v3
+
+    prepared: list[str] = []
+
+    def counted(step: str) -> Callable[..., Any]:
+        def record(*args: Any, **options: Any) -> Any:
+            prepared.append(step)
+            raise OSError(f"{step} is not run by this test")
+
+        return record
+
+    monkeypatch.setattr(recorder_daemon_v3, "worktree_override_accepted", lambda base_url: True)
+    monkeypatch.setattr("tests.e2e.conftest.create_host_socket_dir", counted("socket dir"))
+    monkeypatch.setattr("tests.e2e.conftest.build_e2e_project", counted("project"))
+    monkeypatch.setattr(recorder_daemon_v3, "start_isolated_daemon", counted("launch"))
+    monkeypatch.setattr("tests.contracts.pilot_teardown.stop_run_hosts", counted("teardown"))
+    monkeypatch.setattr(subprocess, "Popen", counted("process"))
+    refusal: str | None = None
+    try:
+        with recorder_daemon_v3.isolated_daemon("", "", None, None, run_root=tmp_path / "run"):
+            pass
+    except Exception as error:
+        refusal = _edge_refusal(error)
+    assert refusal is not None, "the isolated daemon without a provider edge is not refused"
+    assert prepared == [], f"a refused isolated daemon prepared or started: {prepared}"
+
+
+@EDGE_OMISSIONS
+def test_replay_group_daemon_without_a_provider_edge_opens_no_run_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, omission: dict[str, Any]
+) -> None:
+    databases: list[str] = []
+    started: list[str] = []
+    _counted_launcher(monkeypatch, started)
+
+    @contextmanager
+    def counted_database() -> Iterator[Any]:
+        databases.append("opened")
+        yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
+
+    monkeypatch.setattr(recorder_v3, "open_run_database", counted_database)
+    monkeypatch.setattr(pilot_replay, "_seed_registry", lambda registry, daemon, run: None)
+    refusal: str | None = None
+    try:
+        pilot_replay.GroupDaemon(FAMILY, FAMILY, MANIFEST, tmp_path / "group", **omission).close()
+    except Exception as error:
+        refusal = _edge_refusal(error)
+    assert refusal is not None, "a replay group daemon without a provider edge is not refused"
+    nothing = databases == [] and started == []
+    assert nothing, "a refused replay group daemon opened a run database or started a daemon"
+
+
+def test_own_run_recording_takes_no_default_provider_edge() -> None:
+    parameter = inspect.signature(recorder_v3.record_in_own_run).parameters["edge"]
+    required = parameter.default is inspect.Parameter.empty
+    assert required, "a recording in its own run still defaults its provider edge"
+
+
+def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+    recorded: list[str] = []
+    _counted_launcher(monkeypatch, started)
+
+    @contextmanager
+    def fake_database() -> Iterator[Any]:
+        yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
+
+    def fake_record(
+        run: object, daemon: object, template: Mapping[str, Any], **options: Any
+    ) -> Any:
+        recorded.append(str(template["name"]))
+        return dict(template)
+
+    monkeypatch.setattr(recorder_v3, "open_run_database", fake_database)
+    monkeypatch.setattr(recorder_v3, "record_template", fake_record)
+    refusal: str | None = None
+    try:
+        recorder_v3.record_in_own_run(
+            _probe_templates()[0], scratch=tmp_path / "scratch", edge=None
+        )
+    except Exception as error:
+        refusal = _edge_refusal(error)
+    assert refusal is not None, "a recording in its own run without a provider edge is not refused"
+    nothing = started == [] and recorded == []
+    assert nothing, "a refused recording in its own run started a daemon or recorded its case"
+
+
+def _resolved_isolated_daemon_config(database: PostgresHubDatabase, tmp_path: Path) -> DaemonConfig:
+    """The configuration the isolated daemon resolves at start from the run database it seeds.
+
+    The resolution is the runner's: the stored config rows, then the bootstrap overlay from the
+    home the harness writes.
+    """
+    from tests.contracts import recorder_daemon_v3
+
+    project_root = tmp_path / "run"
+    project_root.mkdir()
+    socket_dir = tmp_path / "sockets"
+    socket_dir.mkdir()
+    config_path = recorder_daemon_v3._write_home(
+        project_root / ".gobby-home",
+        database_url=UNUSED_DATABASE_URL,
+        http_port=47331,
+        ws_port=47431,
+    )
+    recorder_daemon_v3.seed_runtime_config(database, project_root, socket_dir)
+    repository = ConfigRepository(database)
+    stored = repository.read()
+    return bootstrap_overlaid_config(
+        repository.runtime_candidate(dict(stored.overrides), stored.secret_bindings),
+        load_bootstrap(str(config_path)),
+    )
+
+
+def test_isolated_daemon_resolved_config_spaces_session_expiry_passes_beyond_a_run(
+    postgres_db: PostgresHubDatabase, tmp_path: Path
+) -> None:
+    config = _resolved_isolated_daemon_config(postgres_db, tmp_path)
+    interval = config.session_lifecycle.expire_check_interval_minutes
+    assert interval >= QUIET_RUN_BOUND_MINUTES, (
+        "the isolated daemon resolves a session expiry interval that runs a pass during a run"
+    )
+
+
+def test_isolated_daemon_resolved_config_spaces_terminal_host_health_pings_beyond_a_run(
+    postgres_db: PostgresHubDatabase, tmp_path: Path
+) -> None:
+    config = _resolved_isolated_daemon_config(postgres_db, tmp_path)
+    interval = config.terminal_host.health_interval_seconds
+    assert interval >= QUIET_RUN_BOUND_SECONDS, (
+        "the isolated daemon resolves a terminal host health interval that pings during a run"
+    )
+
+
+def test_isolated_daemon_quiet_intervals_keep_the_config_revision(
+    postgres_db: PostgresHubDatabase, tmp_path: Path
+) -> None:
+    _resolved_isolated_daemon_config(postgres_db, tmp_path)
+    revision = ConfigRepository(postgres_db).current_revision()
+    assert revision == 1, "the quiet intervals moved the config revision a recorded case reads"
+
+
+def test_isolated_daemon_schema_step_runs_the_stable_gdaemon_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts import recorder_daemon_v3
+
+    artifact = tmp_path / "cargo-output" / "gdaemon"
+    artifact.parent.mkdir()
+    artifact.write_bytes(b"synthetic gdaemon build output")
+    target = tmp_path / "target"
+    ran: list[list[str]] = []
+
+    def fake_build(repo_root: Path, env: Mapping[str, str], binary_name: str) -> Path:
+        return artifact
+
+    def fake_run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        ran.append([str(part) for part in command])
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
+    monkeypatch.setattr(gdaemon_binary, "_BUILT", {})
+    monkeypatch.setattr(gdaemon_binary, "_STABLE", {})
+    monkeypatch.setattr(gdaemon_binary, "_cargo_build_gdaemon", fake_build)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    recorder_daemon_v3._apply_schema(UNUSED_DATABASE_URL, tmp_path / "home")
+    stable_dir = target / "debug" / gdaemon_binary.STABLE_COPY_DIR
+    programs = [Path(command[0]) for command in ran]
+    stable = len(programs) == 1 and programs[0].is_relative_to(stable_dir)
+    assert stable, "the schema step did not run the stable gdaemon copy"
+    assert ran[0][1:] == ["schema", "apply"], "the schema step did not run schema apply"

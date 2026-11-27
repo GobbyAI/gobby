@@ -79,13 +79,15 @@ class ProviderEdgeMissingError(RuntimeError):
     """A recording or a recorder daemon was asked to start without a provider edge."""
 
 
-def require_provider_edge(edge: object, what: str) -> None:
+def require_provider_edge[Edge](edge: Edge | None, what: str) -> Edge:
     """Refuse ``what`` when it was given no provider edge; no default edge is made up.
 
-    A daemon without an edge would send its outbound HTTPS to the public internet.
+    A daemon without an edge would send its outbound HTTPS to the public internet. The given
+    edge is returned, so a caller holds it as present from here on.
     """
     if edge is None:
         raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
+    return edge
 
 
 class RoleProvenanceError(RuntimeError):
@@ -406,7 +408,8 @@ def start_isolated_daemon(
     (log_file.parent / "startup-timings.jsonl").touch()
     child = dict(env)
     command = e2e.native_daemon_command(child, launcher_backend_command(config_path))
-    with log_file.open("w") as log_stream, error_log_file.open("w") as error_stream:
+    # The watchdog appends its report to the error log, so the daemon's stream appends too.
+    with log_file.open("w") as log_stream, error_log_file.open("a") as error_stream:
         process = subprocess.Popen(
             command,
             stdout=log_stream,
