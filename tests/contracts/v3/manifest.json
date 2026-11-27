@@ -1137,7 +1137,19 @@
     "agents_http_batch_web_chat.json",
     "agents_http_batch_empty.json",
     "agents_http_prompt_preview.json",
-    "agents_http_prompt_preview_unknown_task.json"
+    "agents_http_prompt_preview_unknown_task.json",
+    "agents_http_attention_roster_listed.json",
+    "agents_http_attention_roster_no_credential.json",
+    "agents_http_attention_metadata_set.json",
+    "agents_http_attention_metadata_ttl_invalid.json",
+    "agents_http_attention_seen_marked.json",
+    "agents_http_attention_seen_unknown.json",
+    "agents_http_attention_seen_stale.json",
+    "agents_http_attention_respond_unknown.json",
+    "agents_http_attention_respond_stale.json",
+    "agents_http_attention_respond_not_actionable.json",
+    "agents_http_attention_respond_invalid_option.json",
+    "agents_http_attention_respond_no_pane.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},

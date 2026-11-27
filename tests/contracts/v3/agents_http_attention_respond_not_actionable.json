@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_attention_respond_not_actionable",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:39ef1212c05dee9f41b9665459bd2a86c8077081"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/respond",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:7d076229-3b87-5e7a-b739-2c68d728ce72/respond",
+    "query": {},
+    "headers": {},
+    "body": {
+      "attention_id": "f607634f-51a2-5e05-a21c-3d65953d615c",
+      "fingerprint": "ea3e2190c62b8a5f7edcce516285522884e7b335a11ddd19b9e1cd7e4f996cbe",
+      "answer": {
+        "option": 1
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_attention_respond_not_actionable.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "code": "not_actionable"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "reason",
+        "kind",
+        "fingerprint"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

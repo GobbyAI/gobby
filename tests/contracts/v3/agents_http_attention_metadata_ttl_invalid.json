@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_attention_metadata_ttl_invalid",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:39ef1212c05dee9f41b9665459bd2a86c8077081"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/metadata",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:febd2d12-7be4-5f18-8dc4-fdc4c740e172/metadata",
+    "query": {},
+    "headers": {},
+    "body": {
+      "text": "Synthetic chip.",
+      "ttl_ms": 0
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "value_error",
+          "loc": [
+            "body",
+            "ttl_ms"
+          ],
+          "msg": "Value error, ttl_ms must be an integer from 1 to 600000",
+          "input": 0,
+          "ctx": {
+            "error": {}
+          }
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,100 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_attention_respond_stale",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:39ef1212c05dee9f41b9665459bd2a86c8077081"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/respond",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:ab08abd7-2465-5d82-88ba-ddeb4274f4c2/respond",
+    "query": {},
+    "headers": {},
+    "body": {
+      "attention_id": "a82985d2-d0a5-544a-86a5-6a7ad4a3ce20",
+      "fingerprint": "018955c52f9f9434ad26e0f38a495265bd483d25910a8f86a05229c918c337b7",
+      "answer": {
+        "option": 1
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_attention_respond_stale.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "code": "stale_episode",
+        "attention_id": "21a14b01-22cc-517a-98cd-263ff82f844f",
+        "fingerprint": "018955c52f9f9434ad26e0f38a495265bd483d25910a8f86a05229c918c337b7"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "reason",
+        "kind",
+        "fingerprint"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

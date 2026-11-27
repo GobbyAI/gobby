@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_attention_roster_listed",
+  "kind": "http",
+  "family": "agents_http",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/attention/roster",
+  "request": {
+    "method": "GET",
+    "path": "/api/attention/roster",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_attention_roster_listed.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/epoch": "uuid_ordinal"
+  },
+  "mask": []
+}

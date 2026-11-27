@@ -1,0 +1,88 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_attention_roster_listed",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:39ef1212c05dee9f41b9665459bd2a86c8077081"
+  ],
+  "ledger_key": "HTTP GET /api/attention/roster",
+  "request": {
+    "method": "GET",
+    "path": "/api/attention/roster",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_attention_roster_listed.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "epoch": "@uuid:1@",
+      "seq": 0,
+      "entries": [
+        {
+          "entry_id": "session:9904b7fc-f906-55b3-8f3f-58465fd57f5a",
+          "run_id": null,
+          "session_id": "9904b7fc-f906-55b3-8f3f-58465fd57f5a",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "project_id": "e5b86130-2457-5765-b0ca-50af2719770b",
+          "lifecycle_status": "active",
+          "definition": null,
+          "attention": {
+            "attention_id": "e0378a82-06c9-5e0f-b3f6-fb8cb93aca2c",
+            "state": "blocked",
+            "reason": "synthetic_prompt",
+            "kind": "actionable",
+            "fingerprint": "da174ffcf09af04964c4a5586767cb056078b7053bc4ec1ef85d47e6be91c6f2",
+            "payload": {
+              "options": [
+                {
+                  "label": "Yes",
+                  "option": 1
+                },
+                {
+                  "label": "No",
+                  "option": 2
+                }
+              ]
+            },
+            "since": "2100-01-01T00:00:00+00:00",
+            "seen_at": null
+          },
+          "provider_error": null,
+          "task": {
+            "id": "d135cce6-c8fc-5872-8d05-e881f24db49f",
+            "ref": "#1",
+            "title": "Synthetic spawn task",
+            "claim_holder": true
+          },
+          "status_line": null,
+          "parent_session_id": null,
+          "provider": "claude",
+          "model": null,
+          "model_display_name": null,
+          "terminal": null,
+          "last_activity_at": "2100-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "normalizers": {
+    "/response/body/epoch": "uuid_ordinal"
+  },
+  "mask": []
+}
