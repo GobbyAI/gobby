@@ -5,6 +5,8 @@ The vectors in cli_text_alias_vectors.json are shared with the Rust port
 text the same way. The token vectors and the generation store's own hold tokens pin the alias of
 the token `gobby rollback hold set` prints. The token boundary vectors pin that a run beside a span
 an earlier pass aliased is bounded by the printed text, not by the literal fragment left over.
+The run database vectors pin the whole-word aliases of the run database's name and its hub user,
+read from the run's database URL, and the response time vectors pin the printed duration mask.
 """
 
 from __future__ import annotations
@@ -77,6 +79,35 @@ def test_a_token_run_beside_an_earlier_alias_is_bounded_by_the_printed_text(
 ) -> None:
     run = cli_text_aliases.run_text(vector["roots"], vector["ports"])
     assert cli_text_aliases.alias_texts(vector["texts"], run) == vector["aliased"]
+
+
+@pytest.mark.parametrize("vector", _vectors("pass", "run_database_vectors"))
+def test_a_run_database_vector_aliases_the_run_database_and_hub_user_as_whole_words(
+    vector: dict[str, Any],
+) -> None:
+    run = cli_text_aliases.with_run_database(
+        cli_text_aliases.run_text(vector["roots"], vector["ports"]), vector["database_url"]
+    )
+    assert cli_text_aliases.alias_texts(vector["texts"], run) == vector["aliased"]
+
+
+@pytest.mark.parametrize("vector", _vectors("fail", "run_database_vectors"))
+def test_a_run_database_vector_refuses_its_url_without_echoing_it(vector: dict[str, Any]) -> None:
+    run = cli_text_aliases.run_text(vector["roots"], vector["ports"])
+    with pytest.raises(TextAliasError, match=re.escape(vector["error"])) as refused:
+        cli_text_aliases.with_run_database(run, vector["database_url"])
+    assert vector["database_url"] not in str(refused.value)
+
+
+def test_the_response_time_vectors_mask_each_printed_duration_and_nothing_else() -> None:
+    vectors = json.loads(VECTOR_FILE.read_text())["response_time_vectors"]
+    aliased = {
+        vector["id"]: cli_text_aliases.alias_texts(
+            vector["texts"], cli_text_aliases.run_text(vector["roots"], vector["ports"])
+        )
+        for vector in vectors
+    }
+    assert aliased == {vector["id"]: vector["aliased"] for vector in vectors}
 
 
 def test_every_hold_token_the_generation_store_mints_becomes_an_order_preserving_alias(

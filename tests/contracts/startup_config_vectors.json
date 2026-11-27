@@ -1,0 +1,120 @@
+{
+  "family": "vector_family",
+  "vectors": [
+    {
+      "name": "scalar_value",
+      "config": {"hook_extensions.webhooks.enabled": true},
+      "error": null
+    },
+    {
+      "name": "string_list_on_a_plain_list_key",
+      "config": {"tool_result_offload.exempt_tools": ["synthetic-server/synthetic_tool"]},
+      "error": null
+    },
+    {
+      "name": "object_list_on_a_fielded_list_key",
+      "config": {
+        "hook_extensions.webhooks.endpoints": [
+          {
+            "name": "vector-hook",
+            "url": "https://hook.example/vector",
+            "events": ["session-start"],
+            "retry_count": 2,
+            "timeout": 5.0,
+            "can_block": false
+          }
+        ]
+      },
+      "error": null
+    },
+    {
+      "name": "object_value",
+      "config": {"hook_extensions.webhooks.enabled": {"on": true}},
+      "error": "startup 'vector_family' config maps keys to scalar values or lists of strings"
+    },
+    {
+      "name": "string_member_on_a_fielded_list_key",
+      "config": {"hook_extensions.webhooks.endpoints": ["https://hook.example/vector"]},
+      "error": "startup 'vector_family' config 'hook_extensions.webhooks.endpoints' item 0 must be an object with the fields the config registry declares"
+    }
+  ],
+  "manifest_vectors": [
+    {
+      "name": "every_startup_key",
+      "manifest": {
+        "startup": {
+          "vector_family": {
+            "config": {},
+            "channels": [],
+            "secrets": [],
+            "definitions": {},
+            "mcp_servers": [],
+            "break_glass": true,
+            "git_histories": {},
+            "sql": [],
+            "keep_cors_origins": true,
+            "synthetic_only": true
+          }
+        }
+      },
+      "error": null
+    },
+    {
+      "name": "group_entry",
+      "manifest": {
+        "groups": {"vector_family": {"vector_group": {"config": {}, "keep_cors_origins": true}}}
+      },
+      "error": null
+    },
+    {
+      "name": "groups_not_an_object",
+      "manifest": {"groups": []},
+      "error": "groups must map manifest families to named groups"
+    },
+    {
+      "name": "groups_name_an_undeclared_family",
+      "manifest": {"groups": {"undeclared_family": {}}},
+      "error": "groups must map manifest families to named groups"
+    },
+    {
+      "name": "groups_of_a_family_not_an_object",
+      "manifest": {"groups": {"vector_family": []}},
+      "error": "groups must map manifest families to named groups"
+    },
+    {
+      "name": "group_entry_not_an_object",
+      "manifest": {"groups": {"vector_family": {"vector_group": []}}},
+      "error": "startup 'vector_family/vector_group' must be an object"
+    },
+    {
+      "name": "group_entry_with_an_unknown_key",
+      "manifest": {"groups": {"vector_family": {"vector_group": {"zeta": 1, "alpha": 2}}}},
+      "error": "startup 'vector_family/vector_group' has unknown key 'alpha'"
+    },
+    {
+      "name": "startup_outside_schema_3",
+      "manifest": {"schema_version": 2, "startup": {"vector_family": {}}},
+      "error": "startup is valid only in schema 3"
+    },
+    {
+      "name": "startup_not_an_object",
+      "manifest": {"startup": []},
+      "error": "startup must be an object keyed by family"
+    },
+    {
+      "name": "startup_names_an_undeclared_family",
+      "manifest": {"startup": {"undeclared_family": {}}},
+      "error": "startup names family 'undeclared_family', which the manifest does not declare"
+    },
+    {
+      "name": "startup_entry_not_an_object",
+      "manifest": {"startup": {"vector_family": "config"}},
+      "error": "startup 'vector_family' must be an object"
+    },
+    {
+      "name": "startup_entry_with_an_unknown_key",
+      "manifest": {"startup": {"vector_family": {"zeta": 1, "alpha": 2}}},
+      "error": "startup 'vector_family' has unknown key 'alpha'"
+    }
+  ]
+}

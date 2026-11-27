@@ -294,5 +294,173 @@
         "before Run_of_exactly_forty_two_characters_000042-@uuid:1@\nspaced @token:1@ @uuid:1@\n"
       ]
     }
+  ],
+  "run_database_description": "The run_database_vectors pin the run database aliases. Each vector also names the run's database_url. The database name that URL's path names becomes @run:database@, and the user that URL names (the test hub user) becomes @run:hub_user@, wherever each stands as a whole word: no [A-Za-z0-9_] character directly before or after it in the printed text. Both passes run right after the roots, the database before the user, so a root that holds either word wins, and a later pass still judges its boundaries on the printed text. A fail vector pins a substring of the error a URL raises when it is not a PostgreSQL URL, names no database or no user, names one that is not a word of [A-Za-z0-9_], or names one word for both; the error never echoes the URL. The URL is split as Python's urlsplit splits it: the query and fragment are not part of the database name, and the user ends at the first colon of the userinfo. The response_time_vectors pin the duration mask: in `Response time: <digits>ms` with no ASCII letter or digit after the ms, the digits become @elapsed@. That pass runs after the run database aliases and before the UUIDs.",
+  "run_database_vectors": [
+    {
+      "id": "D01",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "database=gobby_harness_4242_0123456789ab user=vec_user\n{\"dsn_db\": \"gobby_harness_4242_0123456789ab\", \"dsn_user\": \"vec_user\"}\n",
+        "connect vec_user@127.0.0.1/gobby_harness_4242_0123456789ab\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "database=@run:database@ user=@run:hub_user@\n{\"dsn_db\": \"@run:database@\", \"dsn_user\": \"@run:hub_user@\"}\n",
+        "connect @run:hub_user@@127.0.0.1/@run:database@\n"
+      ]
+    },
+    {
+      "id": "D02",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "",
+        "Error: PostgreSQL backup and restore require the Gobby-managed production database or protected gobby_test database; got host=127.0.0.1, port=60892, user=gobby_test, database=gobby_harness_4242_0123456789ab.\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "",
+        "Error: PostgreSQL backup and restore require the Gobby-managed production database or protected @run:hub_user@ database; got host=127.0.0.1, port=60892, user=@run:hub_user@, database=@run:database@.\n"
+      ]
+    },
+    {
+      "id": "D03",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "words vec_users xvec_user vec_user_old 9vec_user vec_user-x (vec_user) vec_user.\nnames gobby_harness_4242_0123456789abc xgobby_harness_4242_0123456789ab gobby_harness_4242_0123456789ab_copy gobby_harness_4242_0123456789ab-copy gobby_harness_4243_0123456789ab\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "words vec_users xvec_user vec_user_old 9vec_user @run:hub_user@-x (@run:hub_user@) @run:hub_user@.\nnames gobby_harness_4242_0123456789abc xgobby_harness_4242_0123456789ab gobby_harness_4242_0123456789ab_copy @run:database@-copy gobby_harness_4243_0123456789ab\n"
+      ]
+    },
+    {
+      "id": "D04",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "db gobby_harness_4242_0123456789ab-Run_of_exactly_forty_two_characters_000042\nuser vec_user-Run_of_exactly_forty_two_characters_000042\n",
+        "before Run_of_exactly_forty_two_characters_000042-vec_user\nspaced Hold-Token-One_for-the-CLI-alias-vectors-01 vec_user\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "db @run:database@-Run_of_exactly_forty_two_characters_000042\nuser @run:hub_user@-Run_of_exactly_forty_two_characters_000042\n",
+        "before Run_of_exactly_forty_two_characters_000042-@run:hub_user@\nspaced @token:1@ @run:hub_user@\n"
+      ]
+    },
+    {
+      "id": "D05",
+      "roots": {
+        "home": "/tmp/gobby-cli-7f3a/home",
+        "scratch": "/tmp/vec_user"
+      },
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "dump /tmp/gobby-cli-7f3a/home/vec_user/gobby_harness_4242_0123456789ab.dump\nscratch /tmp/vec_user/files for vec_user\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "dump @root:home@/@run:hub_user@/@run:database@.dump\nscratch @root:scratch@/files for @run:hub_user@\n"
+      ]
+    },
+    {
+      "id": "D06",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgres://vec_user:vec:secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab?sslmode=disable#frag",
+      "texts": [
+        "user=vec_user database=gobby_harness_4242_0123456789ab sslmode=disable\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "user=@run:hub_user@ database=@run:database@ sslmode=disable\n"
+      ]
+    },
+    {
+      "id": "D90",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892",
+      "expect": "fail",
+      "error": "run database URL names no database"
+    },
+    {
+      "id": "D91",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "expect": "fail",
+      "error": "run database URL names no user"
+    },
+    {
+      "id": "D92",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_same:vec_secret@127.0.0.1:60892/vec_same",
+      "expect": "fail",
+      "error": "run database and hub user share one name"
+    },
+    {
+      "id": "D93",
+      "roots": {},
+      "ports": {},
+      "database_url": "mysql://vec_user:vec_secret@127.0.0.1:3306/gobby_harness_4242_0123456789ab",
+      "expect": "fail",
+      "error": "run database URL is not a PostgreSQL URL"
+    },
+    {
+      "id": "D94",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/vec-db",
+      "expect": "fail",
+      "error": "run database name is not a word of [A-Za-z0-9_]"
+    },
+    {
+      "id": "D95",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec.user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "expect": "fail",
+      "error": "run database URL's user is not a word of [A-Za-z0-9_]"
+    }
+  ],
+  "response_time_vectors": [
+    {
+      "id": "E01",
+      "roots": {},
+      "ports": {
+        "daemon": 61234
+      },
+      "texts": [
+        "Webhook 'cli-hook' test successful!\n  Status: 200\n  Response time: 12ms\n",
+        "  Response time: 61234ms\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "Webhook 'cli-hook' test successful!\n  Status: 200\n  Response time: @elapsed@ms\n",
+        "  Response time: @elapsed@ms\n"
+      ]
+    },
+    {
+      "id": "E02",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "Response time: 12 ms\nResponse time: 12.5ms\nresponse time: 12ms\nResponse time: 12msec\nResponse time: ms\nElapsed: 12ms\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "Response time: 12 ms\nResponse time: 12.5ms\nresponse time: 12ms\nResponse time: 12msec\nResponse time: ms\nElapsed: 12ms\n"
+      ]
+    }
   ]
 }

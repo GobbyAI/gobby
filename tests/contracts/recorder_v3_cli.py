@@ -45,7 +45,12 @@ from urllib.parse import urlsplit
 import yaml
 
 from tests.contracts.cli_send_policy import check_cli_send
-from tests.contracts.cli_text_aliases import RunText, alias_cli_response, run_text
+from tests.contracts.cli_text_aliases import (
+    RunText,
+    alias_cli_response,
+    run_text,
+    with_run_database,
+)
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
@@ -315,7 +320,8 @@ def open_cli_sandbox(
 
 
 def cli_run_text(sandbox: CliSandbox, *, archive: Path | None = None) -> RunText:
-    """What a CLI case's output may name that differs per run: the sandbox's roots and ports.
+    """What a CLI case's output may name that differs per run: the sandbox's roots and ports,
+    and the run database's name and hub user, read from the sandbox's database URL.
 
     The roots are the sandbox root, its home and its cwd, plus the host paths a traceback or a
     usage line can print: the checkout, its venv and the interpreter's base prefix, and the
@@ -337,7 +343,8 @@ def cli_run_text(sandbox: CliSandbox, *, archive: Path | None = None) -> RunText
     }
     if archive is not None:
         roots["archive"] = str(archive)
-    return run_text(roots, {name: port for name, port in ports.items() if port})
+    run = run_text(roots, {name: port for name, port in ports.items() if port})
+    return with_run_database(run, sandbox.database_url)
 
 
 @functools.cache
