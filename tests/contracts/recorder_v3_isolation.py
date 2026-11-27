@@ -26,6 +26,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from psycopg import sql
 
 from tests.contracts import pilot_teardown
@@ -320,6 +321,76 @@ def await_startup_notice(
         time.sleep(STARTUP_NOTICE_POLL_SECONDS)
 
 
+# Restart recovery runs as a background task the startup notice does not wait for
+# (runner_lifecycle_subsystems.py init_subsystems); its cron scheduler start closes every
+# pending and running cron_runs row of this machine as interrupted. GET /api/health, the
+# public liveness route (servers/routes/admin/_health.py, router prefix /api), sets
+# restart_recovery_pending in every Python build, and the native front door passes that
+# body through. GET /api/admin/startup-progress is not used: gdaemon answers it natively.
+RESTART_RECOVERY_ROUTE = "/api/health"
+RESTART_RECOVERY_KEY = "restart_recovery_pending"
+RESTART_RECOVERY_TIMEOUT_SECONDS = 120.0
+RESTART_RECOVERY_POLL_SECONDS = 0.1
+
+
+class RestartRecoveryPendingError(RuntimeError):
+    """The daemon still reported restart recovery pending when the readiness deadline passed."""
+
+
+def await_restart_recovery(
+    http_port: int,
+    *,
+    process: subprocess.Popen[bytes] | None = None,
+    timeout: float = RESTART_RECOVERY_TIMEOUT_SECONDS,
+) -> None:
+    """Wait until the daemon's health route reports restart recovery finished.
+
+    Only ``restart_recovery_pending: false`` in a 200 answer counts as finished; an absent key,
+    a non-200 answer or an unreachable daemon keeps the wait going until ``timeout``, which
+    raises ``RestartRecoveryPendingError`` naming the last pending state observed.
+    """
+    url = f"http://127.0.0.1:{http_port}{RESTART_RECOVERY_ROUTE}"
+    deadline = time.monotonic() + timeout
+    state = "unreachable"
+    with httpx.Client(verify=False, trust_env=False) as client:
+        while True:
+            state = _restart_recovery_state(client, url, deadline)
+            if state == "false":
+                return
+            if process is not None and process.poll() is not None:
+                raise RuntimeError(
+                    f"the daemon exited while {RESTART_RECOVERY_KEY} was {state} on {url}"
+                )
+            if time.monotonic() >= deadline:
+                raise RestartRecoveryPendingError(
+                    f"{RESTART_RECOVERY_KEY} was still {state} on {url} after {timeout:.0f}s"
+                )
+            time.sleep(RESTART_RECOVERY_POLL_SECONDS)
+
+
+def _restart_recovery_state(client: httpx.Client, url: str, deadline: float) -> str:
+    """One health probe's recovery state: ``false``, ``true``, ``absent`` or why it had none."""
+    probe_timeout = max(0.05, min(5.0, deadline - time.monotonic()))
+    try:
+        response = client.get(url, timeout=probe_timeout)
+    except httpx.HTTPError as error:
+        return f"unreachable ({type(error).__name__})"
+    if response.status_code != 200:
+        return f"unknown (HTTP {response.status_code})"
+    try:
+        body = response.json()
+    except ValueError:
+        return "unknown (a non-JSON answer)"
+    if not isinstance(body, dict) or RESTART_RECOVERY_KEY not in body:
+        return "absent"
+    value = body[RESTART_RECOVERY_KEY]
+    if value is False:
+        return "false"
+    if value is True:
+        return "true"
+    return f"unknown ({value!r})"
+
+
 @contextmanager
 def start_isolated_daemon(
     project_dir: Path, config: tuple[Path, int, int], *, env: Mapping[str, str]
@@ -363,6 +434,7 @@ def start_isolated_daemon(
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
         await_startup_notice(log_file, process=process)
+        await_restart_recovery(http_port, process=process)
         yield instance
     finally:
         if process.poll() is None:
