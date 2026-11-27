@@ -178,8 +178,9 @@ pub struct Exposure {
 
 impl Exposure {
     /// The exposure the active configuration values name, with the defaults for absent keys.
-    /// A value of the wrong kind or out of range reads as its default, which admits no
-    /// further host.
+    /// A mode of the wrong kind or an unknown mode reads as off, which admits no further
+    /// host. A port of the wrong kind, zero or above 65535 reads as 443 and keeps the mode,
+    /// so a tailnet or funnel mode still admits the node name, without a port.
     pub fn from_values(values: &Map<String, Value>) -> Self {
         let mode = match values.get("mcp_exposure.mode").and_then(Value::as_str) {
             Some("tailnet") => ExposureMode::Tailnet,
