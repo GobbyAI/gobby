@@ -9,13 +9,48 @@
 //! loopback bind (`127.0.0.1`, `localhost` or `::1`, exactly), over the SDK's loopback forms
 //! plus the configured hosts, and, while `/mcp` is exposed, this node's Tailscale name.
 //!
-//! Every function here is still a placeholder that answers an inert value; the checks
-//! themselves are not ported yet.
+//! Headers are read as the SDK reads them: the first value of a name only, latin-1 decoded.
+//! Wherever this port and the SDK could part ways, the port answers "not pass", so a
+//! request it passes is one the SDK serves:
+//! - a port wildcard (`host:*`) admits only a port of digits, where the SDK admits any
+//!   `host:` prefix;
+//! - the body is parsed by serde_json, which refuses a few texts the SDK's parser accepts
+//!   (`NaN` and `Infinity` tokens, nesting past its depth limit), and reads an integer
+//!   beyond 64 bits as a float, so such an id is not a request id here.
+//!
+//! Nothing here logs: a refused Host or Origin value is never written anywhere.
 
 use axum::http::{HeaderMap, Method};
 use serde_json::{Map, Value};
 
+use super::session::SESSION_HEADER;
 use super::surface::GatewayMount;
+
+/// The header the SDK routes a request's era on.
+const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+
+/// The protocol versions the `initialize` handshake negotiates.
+const HANDSHAKE: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+/// The bind hosts on which the SDK checks Host and Origin, compared exactly.
+const LOOPBACK_BINDS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+
+/// The Host values the SDK allows on a loopback bind.
+const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1:*", "localhost:*", "[::1]:*"];
+
+/// The Origin values the SDK allows on a loopback bind.
+const LOOPBACK_ORIGINS: [&str; 3] = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"];
+
+const JSON: &str = "application/json";
+const SSE: &str = "text/event-stream";
+
+/// The port an exposure uses when none is configured, and the one a Host omits.
+const HTTPS_PORT: u16 = 443;
+
+/// JSON-RPC error codes the SDK answers with.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const INVALID_PARAMS: i64 = -32602;
 
 /// Which SDK transport a request's `mcp-protocol-version` header routes it to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,11 +128,21 @@ pub struct HostPolicy {
 impl HostPolicy {
     /// The allowance for `bind_host` with `admitted` hosts, or none when the bind is not
     /// loopback, where neither check runs.
-    pub fn for_bind(_bind_host: &str, _admitted: &[String]) -> Option<Self> {
-        Some(Self {
-            hosts: Vec::new(),
-            origins: Vec::new(),
-        })
+    pub fn for_bind(bind_host: &str, admitted: &[String]) -> Option<Self> {
+        if !LOOPBACK_BINDS.contains(&bind_host) {
+            return None;
+        }
+        let hosts = LOOPBACK_HOSTS
+            .iter()
+            .map(|host| (*host).to_owned())
+            .chain(admitted.iter().cloned())
+            .collect();
+        let origins = LOOPBACK_ORIGINS
+            .iter()
+            .map(|origin| (*origin).to_owned())
+            .chain(admitted.iter().map(|host| format!("https://{host}")))
+            .collect();
+        Some(Self { hosts, origins })
     }
 
     /// The Host values the allowance accepts, `host:*` port wildcards included.
@@ -133,17 +178,37 @@ pub struct Exposure {
 
 impl Exposure {
     /// The exposure the active configuration values name, with the defaults for absent keys.
-    pub fn from_values(_values: &Map<String, Value>) -> Self {
-        Self {
-            mode: ExposureMode::Off,
-            port: 443,
-        }
+    /// A value of the wrong kind or out of range reads as its default, which admits no
+    /// further host.
+    pub fn from_values(values: &Map<String, Value>) -> Self {
+        let mode = match values.get("mcp_exposure.mode").and_then(Value::as_str) {
+            Some("tailnet") => ExposureMode::Tailnet,
+            Some("funnel") => ExposureMode::Funnel,
+            _ => ExposureMode::Off,
+        };
+        let port = values
+            .get("mcp_exposure.port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(HTTPS_PORT);
+        Self { mode, port }
     }
 }
 
-/// The configured `mcp_allowed_hosts` of the active configuration values.
-pub fn configured_hosts(_values: &Map<String, Value>) -> Vec<String> {
-    Vec::new()
+/// The configured `mcp_allowed_hosts` of the active configuration values, or none when the
+/// value is not a list of strings.
+pub fn configured_hosts(values: &Map<String, Value>) -> Vec<String> {
+    values
+        .get("mcp_allowed_hosts")
+        .and_then(Value::as_array)
+        .and_then(|hosts| {
+            hosts
+                .iter()
+                .map(|host| host.as_str().map(str::to_owned))
+                .collect::<Option<Vec<String>>>()
+        })
+        .unwrap_or_default()
 }
 
 /// The admitted hosts: `configured`, plus this node's name while `/mcp` is exposed, with its
@@ -151,72 +216,347 @@ pub fn configured_hosts(_values: &Map<String, Value>) -> Vec<String> {
 /// read admits only `configured`.
 pub fn admitted_hosts(
     configured: &[String],
-    _exposure: Exposure,
-    _node_name: &mut dyn FnMut() -> Option<String>,
+    exposure: Exposure,
+    node_name: &mut dyn FnMut() -> Option<String>,
 ) -> Vec<String> {
-    configured.to_vec()
+    let mut hosts = configured.to_vec();
+    if exposure.mode == ExposureMode::Off {
+        return hosts;
+    }
+    if let Some(name) = node_name() {
+        hosts.push(if exposure.port == HTTPS_PORT {
+            name
+        } else {
+            format!("{name}:{}", exposure.port)
+        });
+    }
+    hosts
 }
 
 /// The admitted hosts a listener reads once when it starts, from the active configuration
 /// values, or none for a mount that serves nothing natively. `node_name` is asked only for
 /// the native mount with exposure on.
 pub fn listener_hosts(
-    _mount: GatewayMount,
-    _values: &Map<String, Value>,
-    _node_name: &mut dyn FnMut() -> Option<String>,
+    mount: GatewayMount,
+    values: &Map<String, Value>,
+    node_name: &mut dyn FnMut() -> Option<String>,
 ) -> Option<Vec<String>> {
-    None
+    match mount {
+        GatewayMount::Proxy => None,
+        GatewayMount::Native => Some(admitted_hosts(
+            &configured_hosts(values),
+            Exposure::from_values(values),
+            node_name,
+        )),
+    }
+}
+
+/// The first value of `name`, latin-1 decoded, as Starlette reads a header.
+fn first(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .map(|value| value.as_bytes().iter().copied().map(char::from).collect())
+}
+
+fn text(status: u16, body: &str) -> Verdict {
+    Verdict::Answer(SdkAnswer {
+        status,
+        content_type: None,
+        allow: None,
+        body: AnswerBody::Text(body.to_owned()),
+    })
+}
+
+fn rpc_answer(status: u16, code: i64, message: String) -> SdkAnswer {
+    SdkAnswer {
+        status,
+        content_type: Some(JSON),
+        allow: None,
+        body: AnswerBody::Rpc { code, message },
+    }
+}
+
+fn rpc(status: u16, message: &str) -> Verdict {
+    Verdict::Answer(rpc_answer(status, INVALID_REQUEST, message.to_owned()))
+}
+
+/// Whether `value` is one of `entries`: exactly, or under a `:*` entry with a port of digits.
+fn allowed(entries: &[String], value: &str) -> bool {
+    let digits = |port: &str| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit());
+    entries.iter().any(|entry| entry == value)
+        || entries.iter().any(|entry| {
+            entry.strip_suffix(":*").is_some_and(|base| {
+                value
+                    .strip_prefix(base)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .is_some_and(digits)
+            })
+        })
 }
 
 /// The transport `headers` route a request to.
-pub fn era(_headers: &HeaderMap) -> Era {
-    Era::Handshake
+pub fn era(headers: &HeaderMap) -> Era {
+    match headers.get(PROTOCOL_HEADER) {
+        None => Era::Handshake,
+        Some(value)
+            if HANDSHAKE
+                .iter()
+                .any(|known| known.as_bytes() == value.as_bytes()) =>
+        {
+            Era::Handshake
+        }
+        Some(_) => Era::Envelope,
+    }
 }
 
 /// The SDK's first POST check: a `content-type` that starts with `application/json`, case
 /// ignored.
-pub fn content_type_prefix(_headers: &HeaderMap) -> Verdict {
-    Verdict::Pass
+pub fn content_type_prefix(headers: &HeaderMap) -> Verdict {
+    match first(headers, "content-type") {
+        Some(value) if value.to_lowercase().starts_with(JSON) => Verdict::Pass,
+        _ => text(400, "Invalid Content-Type header"),
+    }
 }
 
 /// The Host check under `policy`; with no policy it does not run.
-pub fn host(_policy: Option<&HostPolicy>, _headers: &HeaderMap) -> Verdict {
-    Verdict::Pass
+pub fn host(policy: Option<&HostPolicy>, headers: &HeaderMap) -> Verdict {
+    let Some(policy) = policy else {
+        return Verdict::Pass;
+    };
+    match first(headers, "host") {
+        Some(value) if !value.is_empty() && allowed(&policy.hosts, &value) => Verdict::Pass,
+        _ => text(421, "Invalid Host header"),
+    }
 }
 
-/// The Origin check under `policy`; with no policy it does not run.
-pub fn origin(_policy: Option<&HostPolicy>, _headers: &HeaderMap) -> Verdict {
-    Verdict::Pass
+/// The Origin check under `policy`; with no policy it does not run. An absent or empty
+/// Origin passes.
+pub fn origin(policy: Option<&HostPolicy>, headers: &HeaderMap) -> Verdict {
+    let Some(policy) = policy else {
+        return Verdict::Pass;
+    };
+    match first(headers, "origin") {
+        Some(value) if !value.is_empty() && !allowed(&policy.origins, &value) => {
+            text(403, "Invalid Origin header")
+        }
+        _ => Verdict::Pass,
+    }
 }
 
 /// The `accept` check for `method`: a POST must accept JSON and an event stream, a GET an
-/// event stream.
-pub fn accept(_method: &Method, _headers: &HeaderMap) -> Verdict {
-    Verdict::Pass
+/// event stream. Other methods have no such check.
+pub fn accept(method: &Method, headers: &HeaderMap) -> Verdict {
+    let header = first(headers, "accept").unwrap_or_default();
+    let types: Vec<String> = header
+        .split(',')
+        .map(|entry| {
+            entry
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase()
+        })
+        .collect();
+    let any = types.iter().any(|kind| kind == "*/*");
+    let has = |exact: &str, wildcard: &str| {
+        any || types.iter().any(|kind| kind == exact || kind == wildcard)
+    };
+    let json = has(JSON, "application/*");
+    let sse = has(SSE, "text/*");
+    if *method == Method::POST && !(json && sse) {
+        rpc(
+            406,
+            "Not Acceptable: Client must accept both application/json and text/event-stream",
+        )
+    } else if *method == Method::GET && !sse {
+        rpc(406, "Not Acceptable: Client must accept text/event-stream")
+    } else {
+        Verdict::Pass
+    }
 }
 
 /// The SDK's strict POST media-type check: `application/json` exactly, parameters allowed.
-pub fn media_type(_headers: &HeaderMap) -> Verdict {
-    Verdict::Pass
+pub fn media_type(headers: &HeaderMap) -> Verdict {
+    let header = first(headers, "content-type").unwrap_or_default();
+    let essence = header.split(';').next().unwrap_or_default();
+    if essence.split(',').any(|part| part.trim() == JSON) {
+        Verdict::Pass
+    } else {
+        rpc(
+            415,
+            "Unsupported Media Type: Content-Type must be application/json",
+        )
+    }
+}
+
+/// A request id the SDK accepts: an integer (never a boolean or a float) or a string.
+fn request_id(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        Value::String(_) => true,
+        _ => false,
+    }
+}
+
+/// An error code the SDK's lax integer accepts: an integer, a boolean, a float with no
+/// fraction, or a string of digits. Any doubt reads as accepted, which makes the message a
+/// response, and a response is never served natively.
+fn lax_integer(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => true,
+        Value::Number(number) => {
+            number.is_i64()
+                || number.is_u64()
+                || number
+                    .as_f64()
+                    .is_some_and(|float| float.is_finite() && float.fract() == 0.0)
+        }
+        Value::String(text) => {
+            let trimmed = text.trim();
+            let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+            digits.chars().any(char::is_numeric)
+                && digits.chars().all(|c| c.is_numeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+/// The SDK's error member: an object with an integer code and a string message.
+fn error_member(value: Option<&Value>) -> bool {
+    let Some(Value::Object(error)) = value else {
+        return false;
+    };
+    error.get("code").is_some_and(lax_integer) && error.get("message").is_some_and(Value::is_string)
+}
+
+/// The SDK's reading of one JSON-RPC message. When the body fits more than one shape the
+/// SDK takes the one that sets the most fields, counting an error member's own fields, so
+/// a valid error wins over a request, and a request over a result or a notification.
+fn classify(value: &Value) -> Option<Message> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return None;
+    }
+    let id = map.get("id");
+    let method = map.get("method").and_then(Value::as_str);
+    let params = matches!(
+        map.get("params"),
+        None | Some(Value::Null) | Some(Value::Object(_))
+    );
+    if id.is_some_and(|id| id.is_null() || request_id(id)) && error_member(map.get("error")) {
+        return Some(Message::Response);
+    }
+    if let (Some(id), Some(method)) = (id, method)
+        && request_id(id)
+        && params
+    {
+        return Some(Message::Request {
+            id: id.clone(),
+            method: method.to_owned(),
+        });
+    }
+    if let Some(method) = method
+        && params
+    {
+        return Some(Message::Notification {
+            method: method.to_owned(),
+        });
+    }
+    if id.is_some_and(request_id) && map.get("result").is_some_and(Value::is_object) {
+        return Some(Message::Response);
+    }
+    None
 }
 
 /// The body parsed and validated as one JSON-RPC message.
-pub fn message(_body: &[u8]) -> Result<Message, SdkAnswer> {
-    Ok(Message::Response)
+pub fn message(body: &[u8]) -> Result<Message, SdkAnswer> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|error| rpc_answer(400, PARSE_ERROR, format!("Parse error: {error}")))?;
+    classify(&value).ok_or_else(|| {
+        rpc_answer(
+            400,
+            INVALID_PARAMS,
+            "Validation error: not a single JSON-RPC request, notification, response or error"
+                .to_owned(),
+        )
+    })
 }
 
-/// The presence check on `mcp-session-id`.
-pub fn session_id(_headers: &HeaderMap) -> Verdict {
-    Verdict::Pass
+/// The presence check on `mcp-session-id`; an empty value counts as absent.
+pub fn session_id(headers: &HeaderMap) -> Verdict {
+    match first(headers, SESSION_HEADER) {
+        Some(value) if !value.is_empty() => Verdict::Pass,
+        _ => rpc(400, "Bad Request: Missing session ID"),
+    }
+}
+
+/// Returns the answer of a check that does not pass.
+macro_rules! check {
+    ($verdict:expr) => {
+        if let Verdict::Answer(answer) = $verdict {
+            return Verdict::Answer(answer);
+        }
+    };
 }
 
 /// Every check of the session transport, in the SDK's order, for one request whose body is
 /// within the size limit.
 pub fn legacy(
-    _policy: Option<&HostPolicy>,
-    _method: &Method,
-    _headers: &HeaderMap,
-    _body: &[u8],
+    policy: Option<&HostPolicy>,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
 ) -> Verdict {
-    Verdict::Pass
+    if *method == Method::POST {
+        check!(content_type_prefix(headers));
+    }
+    check!(host(policy, headers));
+    check!(origin(policy, headers));
+    match *method {
+        Method::POST => {
+            check!(accept(method, headers));
+            check!(media_type(headers));
+            let message = match message(body) {
+                Ok(message) => message,
+                Err(answer) => return Verdict::Answer(answer),
+            };
+            let initialize =
+                matches!(&message, Message::Request { method, .. } if method == "initialize");
+            if !initialize {
+                check!(session_id(headers));
+            }
+            if matches!(message, Message::Request { .. }) {
+                Verdict::Pass
+            } else {
+                Verdict::Answer(SdkAnswer {
+                    status: 202,
+                    content_type: Some(JSON),
+                    allow: None,
+                    body: AnswerBody::Empty,
+                })
+            }
+        }
+        Method::GET => {
+            check!(accept(method, headers));
+            check!(session_id(headers));
+            Verdict::Pass
+        }
+        Method::DELETE => {
+            check!(session_id(headers));
+            Verdict::Pass
+        }
+        _ => Verdict::Answer(SdkAnswer {
+            status: 405,
+            content_type: Some(JSON),
+            allow: Some("GET, POST, DELETE"),
+            body: AnswerBody::Rpc {
+                code: INVALID_REQUEST,
+                message: "Method Not Allowed".to_owned(),
+            },
+        }),
+    }
 }

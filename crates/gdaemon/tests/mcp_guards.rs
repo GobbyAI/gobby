@@ -677,6 +677,123 @@ fn the_body_is_one_json_rpc_message_or_the_sdk_refusal() {
     assert_eq!(observed, expected);
 }
 
+/// Bodies that fit more than one JSON-RPC shape, or fit one only loosely, read as the SDK's
+/// own message adapter reads them: a valid error member wins over a request, an id that is
+/// not an integer or a string leaves a notification, and an error code is a lax integer.
+#[test]
+fn a_body_fitting_several_shapes_reads_as_the_sdk_reads_it() {
+    let request = |id: Value| {
+        Ok(Message::Request {
+            id,
+            method: "x".to_owned(),
+        })
+    };
+    let notification = || {
+        Ok(Message::Notification {
+            method: "x".to_owned(),
+        })
+    };
+    let rows: Vec<(&str, &str, Result<Message, SdkAnswer>)> = vec![
+        (
+            "a request with a result",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","result":{}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a request with an error",
+            r#"{"jsonrpc":"2.0","id":"1","method":"x","error":{"code":1,"message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a request with params and an error",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","params":{},"error":{"code":1,"message":"m","data":1}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a request with an error lacking a message",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":1}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a result with an error",
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a boolean id",
+            r#"{"jsonrpc":"2.0","id":true,"method":"x"}"#,
+            notification(),
+        ),
+        (
+            "a null id",
+            r#"{"jsonrpc":"2.0","id":null,"method":"x"}"#,
+            notification(),
+        ),
+        (
+            "a float id",
+            r#"{"jsonrpc":"2.0","id":1.0,"method":"x"}"#,
+            notification(),
+        ),
+        (
+            "a null id with an error",
+            r#"{"jsonrpc":"2.0","id":null,"method":"x","error":{"code":1,"message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "null params",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","params":null}"#,
+            request(json!(1)),
+        ),
+        (
+            "list params",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","params":[1]}"#,
+            Err(validation_error()),
+        ),
+        (
+            "a numeric method",
+            r#"{"jsonrpc":"2.0","method":5}"#,
+            Err(validation_error()),
+        ),
+        (
+            "an error without an id",
+            r#"{"jsonrpc":"2.0","error":{"code":1,"message":"m"}}"#,
+            Err(validation_error()),
+        ),
+        (
+            "a string code",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":"1","message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a padded string code",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":" 7 ","message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a whole float code",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":1.0,"message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a boolean code",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":true,"message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a fractional code",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":1.5,"message":"m"}}"#,
+            Err(validation_error()),
+        ),
+        (
+            "a word code",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":"x","message":"m"}}"#,
+            Err(validation_error()),
+        ),
+    ];
+    let (observed, expected) = table(rows, |body| message(body.as_bytes()).map_err(fixed));
+    assert_eq!(observed, expected);
+}
+
 #[test]
 fn the_session_id_check_needs_the_header() {
     let observed = vec![
