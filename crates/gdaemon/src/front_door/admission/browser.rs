@@ -279,6 +279,12 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// The WebSocket route a class B session may reach: Python takes its upgrade at `/ws`
+/// alone, whatever the method.
+pub fn upgrade_allowed(path: &str) -> bool {
+    path == "/ws"
+}
+
 /// Python's `browser_selectors_match`, with the session keys checked whenever a session
 /// is given: every project and session selector at any depth must equal the claim.
 pub fn selectors_match(body: &Value, project_id: &str, session_id: Option<&str>) -> bool {
@@ -355,7 +361,7 @@ pub async fn decide(
     let host_loopback =
         hostname(request.host, request.local).is_some_and(|host| is_loopback_host(&host));
     let route = if request.websocket {
-        request.path == "/ws"
+        upgrade_allowed(request.path)
     } else {
         route_allowed(request.method, request.path)
     };

@@ -36,7 +36,7 @@ use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
 use gobby_daemon::front_door::admission::browser::{
-    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness, route_allowed,
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness, route_allowed, upgrade_allowed,
 };
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
@@ -350,6 +350,65 @@ impl RouteFamily<FrontDoorState> for ClaimFamily {
     }
 }
 
+/// Serves the GET upgrade of `/ws` and nothing else, as the native WebSocket family's
+/// scope does.
+struct UpgradeScope;
+
+impl BrowserScope for UpgradeScope {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        (path == "/ws" && method == Method::GET).then_some(ObjectScope::ProjectSelector)
+    }
+}
+
+static UPGRADE_CLAIMS: &[RouteClaim] = &[RouteClaim {
+    method: None,
+    path: PathMatch::Exact("/ws"),
+    gate: Gate::AfterRefusal,
+    credential: Credential::AfterAuthenticate,
+    peer: PeerRule::Any,
+    kind: Kind::UpgradeOnly,
+}];
+
+/// An upgrade-only claim family on `/ws` answering `native`, under [`UpgradeScope`].
+struct UpgradeFamily {
+    probe: &'static Probe,
+}
+
+impl RouteFamily<FrontDoorState> for UpgradeFamily {
+    fn name(&self) -> &'static str {
+        "scope_upgrade"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+
+    fn route_claims(&self) -> &'static [RouteClaim] {
+        UPGRADE_CLAIMS
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&UpgradeScope)
+    }
+
+    fn serve_claim<'a>(
+        &'a self,
+        _state: &'a FrontDoorState,
+        _peer: SocketAddr,
+        _request: Request<Body>,
+    ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
+        Box::pin(async move { Err(self.probe.plain()) })
+    }
+}
+
 /// The four families every door case uses: a scoped and a scope-less family on each
 /// serving point.
 struct Families {
@@ -447,7 +506,17 @@ fn registry() -> Arc<BrowserTestingRegistry> {
 
 /// The status and body of the door's answer to a GET of `path` with `pairs`.
 async fn get_from(door: &FrontDoor, path: &str, pairs: &[(&str, &str)]) -> (u16, String) {
-    let mut builder = Request::builder().method(Method::GET).uri(path);
+    send_to(door, Method::GET, path, pairs).await
+}
+
+/// The status and body of the door's answer to `method` on `path` with `pairs`.
+async fn send_to(
+    door: &FrontDoor,
+    method: Method,
+    path: &str,
+    pairs: &[(&str, &str)],
+) -> (u16, String) {
+    let mut builder = Request::builder().method(method).uri(path);
     for (name, value) in pairs {
         builder = builder.header(*name, *value);
     }
@@ -629,6 +698,41 @@ async fn an_object_list_serves_a_confined_caller_only_its_own_projects_rows() {
     );
 }
 
+/// An upgrade-only claim hands a refused admission on to its handler, but a confined
+/// caller's upgrade the family's scope does not serve is refused before the handler runs,
+/// as on every other claim. Any other caller's upgrade is served as before.
+#[tokio::test]
+async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
+    let (backend, backend_count) = counting_backend().await;
+    let family: &'static UpgradeFamily = Box::leak(Box::new(UpgradeFamily {
+        probe: Probe::leak(),
+    }));
+    let registry = registry();
+    let cookie = format!("gobby_session={}", registry.mint(USER, &claims()));
+    let bearer = format!("Bearer {}", api_key_format::generate());
+    let native = door(backend, &[family], Some(&registry));
+    let upgrade = [HOST, ("connection", "upgrade"), ("upgrade", "websocket")];
+    let confined = [upgrade.as_slice(), &[("cookie", cookie.as_str())]].concat();
+    let api_key = [upgrade.as_slice(), &[("authorization", bearer.as_str())]].concat();
+    let rows = [
+        ("confined", &confined, Method::GET, served("native")),
+        ("confined", &confined, Method::POST, answer(FORBIDDEN)),
+        ("confined", &confined, Method::HEAD, answer(FORBIDDEN)),
+        ("api key", &api_key, Method::POST, served("native")),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (caller, pairs, method, outcome) in rows {
+        let label = format!("{caller}: {method} /ws upgrade");
+        actual.push((label.clone(), send_to(&native, method, "/ws", pairs).await));
+        expected.push((label, outcome));
+    }
+    assert_eq!(actual, expected);
+    // The confined GET and the API key's upgrade reached the handler.
+    assert_eq!(family.probe.runs(), 2);
+    assert_eq!(backend_count.load(Ordering::SeqCst), 0);
+}
+
 /// The routes Python serves to a confined caller today that a registered family answers
 /// natively, as (family, method, path). Python's `/api/health` route answers GET only (a
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
@@ -643,19 +747,21 @@ const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 2] = [
 /// these outside its auth and user routes.
 const CONFINED_METHODS: [Method; 3] = [Method::GET, Method::HEAD, Method::OPTIONS];
 
+/// The paths a claim row matching every path is walked at: the WebSocket entries a native
+/// family takes upgrades on, Python's publish bridge, and a plain API route.
+const ANY_PATH_PROBES: [&str; 5] = ["/ws", "/ws/x", "/_gobby/ws/bridge", "/api/health", "/"];
+
 /// Every registered route a confined caller reaches with an admission, as (family, method,
 /// path): each route-table prefix whose family claims a confined caller there, and each
-/// after-authenticate claim row. A row matching every path stands for each path Python
-/// serves a confined caller.
+/// after-authenticate claim row. A row matching every path is walked at each of
+/// [`ANY_PATH_PROBES`]. An upgrade-only row is reached where Python takes a class B
+/// upgrade, and every other row where its HTTP route allowlist admits the method. A row
+/// that checks no credential computes no admission, so no caller is confined there, and
+/// Python refuses a class B upgrade on any path but `/ws`, its publish bridge included.
 fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
-    let mut any_paths: Vec<&'static str> = SERVED_TO_CONFINED_BY_PYTHON
-        .iter()
-        .map(|(_, _, path)| *path)
-        .collect();
-    any_paths.dedup();
     let mut reach = Vec::new();
     for family in FAMILIES.iter().copied().chain(surfaces()) {
-        let mut candidates: Vec<(Option<Method>, &'static str)> = Vec::new();
+        let mut candidates: Vec<(Option<Method>, &'static str, bool)> = Vec::new();
         for prefix in family.prefixes() {
             let mut request = Request::builder().uri(*prefix).body(()).expect("a request");
             request
@@ -669,7 +775,7 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
                 })));
             let (parts, ()) = request.into_parts();
             if family.claims(&parts) {
-                candidates.push((None, prefix));
+                candidates.push((None, prefix, false));
             }
         }
         for claim in family.route_claims() {
@@ -680,20 +786,23 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
                 PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => {
                     vec![path]
                 }
-                PathMatch::Any => any_paths.clone(),
+                PathMatch::Any => ANY_PATH_PROBES.to_vec(),
             };
             for path in paths {
-                candidates.push((claim.method.clone(), path));
+                candidates.push((claim.method.clone(), path, claim.kind == Kind::UpgradeOnly));
             }
         }
-        for (claimed, path) in candidates {
+        for (claimed, path, upgrade) in candidates {
             if path.starts_with("/api/internal/") {
                 continue;
             }
             for method in &CONFINED_METHODS {
-                if claimed.as_ref().is_none_or(|claimed| claimed == method)
-                    && route_allowed(method, path)
-                {
+                let allowed = if upgrade {
+                    upgrade_allowed(path)
+                } else {
+                    route_allowed(method, path)
+                };
+                if claimed.as_ref().is_none_or(|claimed| claimed == method) && allowed {
                     reach.push((family.name(), method.clone(), path));
                 }
             }
