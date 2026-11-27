@@ -323,7 +323,8 @@ def start_isolated_daemon(
     """Start one daemon with exactly ``env`` and stop its process tree on exit.
 
     A watchdog holds the daemon from its spawn until the teardown is done, so the daemon, and
-    the terminal hosts serving ``host_socket_dir``, stop even when this process is killed.
+    the terminal hosts serving ``host_socket_dir``, stop even when this process is killed. A
+    teardown that fails hands the run to the watchdog, whose report goes to the error log.
     """
     from tests.e2e import conftest as e2e
 
@@ -346,7 +347,12 @@ def start_isolated_daemon(
     lifeline = ExitStack()
     try:
         lifeline.enter_context(
-            daemon_lifeline(process.pid, run_root=project_dir, socket_dir=host_socket_dir)
+            daemon_lifeline(
+                process.pid,
+                run_root=project_dir,
+                socket_dir=host_socket_dir,
+                report=error_log_file,
+            )
         )
         instance = e2e.DaemonInstance(
             process=process,
