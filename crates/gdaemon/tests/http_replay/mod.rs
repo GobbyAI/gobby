@@ -71,6 +71,11 @@ pub enum DriverError {
     Waiver(String),
     Io(std::io::Error),
     Shape(String),
+    /// The `gobby` entry point the CLI case `case` runs needs `path`, which does not exist.
+    MissingCli {
+        case: String,
+        path: PathBuf,
+    },
 }
 
 impl std::fmt::Display for DriverError {
@@ -83,6 +88,7 @@ impl std::fmt::Display for DriverError {
             Self::Waiver(detail) => write!(f, "waiver: {detail}"),
             Self::Io(error) => write!(f, "io: {error}"),
             Self::Shape(detail) => write!(f, "shape: {detail}"),
+            Self::MissingCli { .. } => write!(f, "cli: missing entry point"),
         }
     }
 }

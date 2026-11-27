@@ -20,7 +20,9 @@
 //! must still hold it, so the replay is refused. Each refusal test asserts the exact refusal
 //! detail. The never-ending-leg test holds the hop's write half to the stub open after the
 //! client closes, so the stub's capture never ends: the observation fails with a shape error
-//! that names its bound and can never read as the refusal.
+//! that names its bound and can never read as the refusal. The missing-entry-point test points a
+//! CLI case at an absent `.venv/bin/gobby`: the replay must fail with a typed error that names
+//! the case, the path and `uv sync --frozen`, never a bare I/O error.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -186,6 +188,37 @@ async fn a_cli_case_observes_the_stdout_of_its_entry_point() {
         Replay::Diff {
             pointer: "/response/stdout".to_owned()
         }
+    );
+}
+
+#[tokio::test]
+async fn a_missing_cli_entry_point_is_a_typed_error_naming_the_case_and_the_path() {
+    // An unsynced checkout has no `.venv`, so the entry point a CLI case runs is absent.
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("checkout dir");
+    let absent = dir.path().join(".venv/bin/gobby");
+    let mut transports = Transports::recorded();
+    transports.gobby = absent.clone();
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("a missing entry point is refused");
+
+    assert!(
+        matches!(
+            &error,
+            DriverError::MissingCli { case: name, path } if *name == case.name && *path == absent
+        ),
+        "a missing entry point is not the typed MissingCli error for {} at {}: {error:?}",
+        case.name,
+        absent.display()
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&case.name)
+            && message.contains(&absent.display().to_string())
+            && message.contains("uv sync --frozen"),
+        "the error must name the case, the missing path and `uv sync --frozen`: {message}"
     );
 }
 
