@@ -421,6 +421,8 @@ pub mod hook {
         AfterRename,
         /// `write_stream`, the directory fsync.
         DirectorySync,
+        /// `ensure_dir`, after a component's open found no entry and before its `mkdirat`.
+        BeforeCreate,
     }
 
     /// What the operation does at a point.

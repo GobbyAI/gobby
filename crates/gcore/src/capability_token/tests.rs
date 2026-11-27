@@ -272,6 +272,7 @@ const CANONICAL_CASES: &[&str] = &[
     "absent_kind_with_run_owner_verifies",
     "custom_kind_with_execution_owner_verifies",
     "payload_escaped_unicode_session_id",
+    "payload_escaped_del_session_id",
 ];
 
 #[test]
