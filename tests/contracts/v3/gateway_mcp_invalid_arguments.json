@@ -1,0 +1,117 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_invalid_arguments",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "tool_name": "big",
+      "arguments": {
+        "n": "many"
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "08bd1849-f106-528b-bbb8-b526c96daf4d"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "Error: Invalid arguments: [\"Invalid type for parameter 'n': expected integer, got string\"]\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"properties\": {\n    \"n\": {\n      \"title\": \"N\",\n      \"type\": \"integer\"\n    }\n  },\n  \"required\": [\n    \"n\"\n  ],\n  \"title\": \"bigArguments\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "a0ef5cd6-6f02-59c0-8253-29160d43ad13"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-caller"
+            },
+            "after": {
+              "project": {
+                "id": "08bd1849-f106-528b-bbb8-b526c96daf4d",
+                "name": "gateway_mcp_invalid_arguments",
+                "path": "@mask@"
+              },
+              "_agent_type": "synthetic-caller",
+              "_skill_format": null,
+              "active_task_id": null,
+              "unlocked_tools": [
+                "corpus-stdio:big"
+              ],
+              "is_spawned_agent": true,
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "session_edited_files": [],
+              "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+              "_agent_definition_keys": [],
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_variable_defaults_loaded": true,
+              "_agent_workspace_definition": "synthetic-caller",
+              "_agent_workspace_persistent": false,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "_agent_definition_explicit_keys": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/project/path",
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names"
+  ]
+}

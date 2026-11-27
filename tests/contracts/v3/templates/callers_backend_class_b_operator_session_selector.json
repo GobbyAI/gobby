@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_class_b_operator_session_selector",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "machine:bootstrap",
+  "target": "backend",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "c0c0e514-4a1b-4c2d-8e3f-000000008c01"
+    },
+    "body": null
+  },
+  "mask": []
+}

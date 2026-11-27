@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_class_d_break_glass",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "break_glass",
+  "target": "backend",
+  "ledger_key": "HTTP GET /api/mcp/bridge/tool-timeouts",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/bridge/tool-timeouts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -1,0 +1,132 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_after_fails",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8",
+    "observed:after_tool_raised:SecurityError"
+  ],
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "tool_name": "after_fails",
+      "arguments": {},
+      "session_id": "@session_id:caller@",
+      "project_id": "deac108a-4ee0-57d2-9777-c88fe0c30d27"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "_meta": {
+        "io.modelcontextprotocol/serverInfo": {
+          "name": "corpus-stdio",
+          "version": "1.0.0"
+        }
+      },
+      "content": [
+        {
+          "text": "Error executing tool after_fails: after_fails failed",
+          "type": "text"
+        }
+      ],
+      "isError": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "d808073f-3cc2-5aba-ac08-31345169de37"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-caller"
+            },
+            "after": {
+              "project": {
+                "id": "deac108a-4ee0-57d2-9777-c88fe0c30d27",
+                "name": "gateway_mcp_after_fails",
+                "path": "@mask@"
+              },
+              "_agent_type": "synthetic-caller",
+              "_skill_format": null,
+              "active_task_id": null,
+              "is_spawned_agent": true,
+              "open_tool_errors": [
+                {
+                  "tool": "corpus-stdio/after_fails",
+                  "count": 1,
+                  "error": "Error executing tool after_fails: after_fails failed",
+                  "last_at": "@mask@",
+                  "error_id": "error-6e2adc9a",
+                  "first_at": "@mask@",
+                  "target_key": "args:44136fa3"
+                }
+              ],
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "session_edited_files": [],
+              "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+              "_agent_definition_keys": [],
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_variable_defaults_loaded": true,
+              "_agent_workspace_definition": "synthetic-caller",
+              "_agent_workspace_persistent": false,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "_agent_definition_explicit_keys": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/project/path",
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/after/open_tool_errors/0/last_at",
+    "/db_delta/0/recorded/changed/0/after/open_tool_errors/0/first_at"
+  ]
+}

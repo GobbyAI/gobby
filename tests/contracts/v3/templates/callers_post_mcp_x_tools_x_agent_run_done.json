@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_x_tools_x_agent_run_done",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:done",
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/gobby-tasks/tools/list_tasks",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "done",
+        "agent": "synthetic-caller",
+        "status": "completed"
+      }
+    }
+  ],
+  "mask": []
+}

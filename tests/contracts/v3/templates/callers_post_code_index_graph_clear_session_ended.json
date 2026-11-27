@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_code_index_graph_clear_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP POST /api/code-index/graph/clear",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/graph/clear",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}
