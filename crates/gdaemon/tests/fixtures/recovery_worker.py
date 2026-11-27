@@ -1,12 +1,14 @@
 """A fixture worker for the recovery spawn and serve tests; never a production entry point.
 
-It serves the real ``WorkerFacade`` with a synthetic create and a synthetic recovery op table,
-and it records what it served under ``GOBBY_HOME``:
+It serves the real ``WorkerFacade`` with a synthetic create, a synthetic recovery op table and
+synthetic service start ops, and it records what it served under ``GOBBY_HOME``:
 
 - ``fixture-booted`` is written at process entry, so a harness can wait on it.
 - ``boots.jsonl`` gets one line per process: its pid, its spawn index and whether it was marked.
-- ``ops.jsonl`` gets one line per phase that finished and per op call: its name, params, pid,
-  spawn index and wall-clock millisecond.
+- ``ops.jsonl`` gets one line per phase that finished, per service start op call (kind
+  ``start``) and per recovery op call (kind ``op``): its name, params, pid, spawn index and
+  wall-clock millisecond. A start op's default reply says it ran, ``http_serve``'s that its
+  listener is bound; no listener is opened.
 
 ``<home>/fixture.json`` scripts it. Top-level keys apply to every spawn, and an entry of
 ``by_spawn`` (keyed by the spawn index as text) overrides them for that spawn:
@@ -61,7 +63,10 @@ SANDBOX = "recovery.sandbox_reaping"
 COMPLETION = "recovery.completion_subscriber_recovery"
 MONITOR = "recovery.agent_lifecycle_monitor"
 PIPELINE = "recovery.pipeline_recovery"
+COMMUNICATIONS = "services.communications_start"
+START_PREFIX = "services.start."
 SERVED = (
+    COMMUNICATIONS,
     DRAIN,
     CLASSIFY,
     READY,
@@ -127,8 +132,10 @@ class _Worker:
             self.record({"kind": "phase", "name": phase.value})
         return owner
 
-    async def answer(self, op: str, params: dict[str, Any], default: object) -> object:
-        self.record({"kind": "op", "name": op, "params": params})
+    async def answer(
+        self, op: str, params: dict[str, Any], default: object, kind: str = "op"
+    ) -> object:
+        self.record({"kind": kind, "name": op, "params": params})
         action = self.script.get(op, {})
         if self.script.get("exit_after") == op:
             self.exit_status = int(self.script.get("exit_status", 0))
@@ -265,11 +272,54 @@ async def pipeline_recovery(*, barrier_complete: bool, held_session_ids: list[st
     return await _worker().answer(PIPELINE, params, default)
 
 
-# The real ops' names and param specs, each served by this module's function of the same name.
+async def communications_start() -> object:
+    return await _worker().answer(COMMUNICATIONS, {}, None)
+
+
+def _started(entry: str, result: object = None) -> dict[str, Any]:
+    return {"entry": entry, "ran": True, "result": result}
+
+
+async def _answer_start(entry: str, params: dict[str, Any], result: object = None) -> object:
+    return await _worker().answer(
+        f"{START_PREFIX}{entry}", params, _started(entry, result), kind="start"
+    )
+
+
+def _paramless_start(entry: str) -> Any:
+    async def start() -> object:
+        return await _answer_start(entry, {})
+
+    return start
+
+
+async def start_http_serve(*, lifespan: list[str]) -> object:
+    return await _answer_start("http_serve", {"lifespan": list(lifespan)}, {"bound": True})
+
+
+async def start_code_index_tasks(*, bm25_ready: bool) -> object:
+    return await _answer_start("code_index_tasks", {"bm25_ready": bm25_ready})
+
+
+# Every other start op takes no params; each gets a module-level function named for its op.
+for _name, _op in OPS.items():
+    if _name.startswith(START_PREFIX) and not _op.params:
+        globals()[f"start_{_name.removeprefix(START_PREFIX)}"] = _paramless_start(
+            _name.removeprefix(START_PREFIX)
+        )
+
+
+def _function_name(name: str) -> str:
+    if name.startswith(START_PREFIX):
+        return f"start_{name.removeprefix(START_PREFIX)}"
+    return name.removeprefix("recovery.").removeprefix("services.")
+
+
+# The real ops' names and param specs, each served by this module's function for that op.
 SYNTHETIC_OPS = {
-    name: DomainOp(name=name, func=f"{__name__}:{name.removeprefix('recovery.')}", params=op.params)
+    name: DomainOp(name=name, func=f"{__name__}:{_function_name(name)}", params=op.params)
     for name, op in OPS.items()
-    if name in SERVED
+    if name in SERVED or name.startswith(START_PREFIX)
 }
 
 

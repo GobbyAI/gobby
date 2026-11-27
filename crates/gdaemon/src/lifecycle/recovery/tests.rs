@@ -1209,10 +1209,11 @@ async fn ready_is_succeeded_only_when_the_row_is_marked_ready() {
 
 /// Every filled worker slot before the readiness slot, in order: what a clean standalone order
 /// succeeds before readiness.
-const ORDER_STEPS: [RecoverySlot; 13] = [
+const ORDER_STEPS: [RecoverySlot; 14] = [
     RecoverySlot::FeedbackOrphanMark,
     RecoverySlot::MemoryDreamReconcile,
     RecoverySlot::WorktreeDeleteRecovery,
+    RecoverySlot::CommunicationsStart,
     RecoverySlot::HookInboxDrain,
     RecoverySlot::HookBarrierClassification,
     RecoverySlot::RestartSessionReconciliation,
@@ -1255,7 +1256,7 @@ async fn an_undecodable_ready_reply_is_a_recovery_crash() {
 async fn a_lost_reply_is_a_recovery_crash() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let sent = [FEEDBACK, DREAM, WORKTREE, DRAIN];
+    let sent = [FEEDBACK, DREAM, WORKTREE, COMMUNICATIONS, DRAIN];
     let mut channel = fx.channel(replies(&sent, [(DRAIN, Answer::Lost)]));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert!(
@@ -1313,7 +1314,7 @@ async fn a_native_fatal_error_ends_the_spawn_with_its_failure() {
 async fn an_undecodable_drain_reply_is_a_recovery_crash() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let sent = [FEEDBACK, DREAM, WORKTREE, DRAIN];
+    let sent = [FEEDBACK, DREAM, WORKTREE, COMMUNICATIONS, DRAIN];
     let mut channel = fx.channel(replies(
         &sent,
         [(DRAIN, Answer::Result(json!({"replayed": "two"})))],
@@ -1466,10 +1467,11 @@ async fn mode_fixture(mode: RunMode) -> Fixture {
         mode,
     );
     let row = FakeRow::default();
+    // The communications slot's native runs in place of its op outside node mode.
     let sent = if mode == RunMode::Node {
-        order_without(&[SANDBOX, PIPELINE])
+        order_without(&[COMMUNICATIONS, SANDBOX, PIPELINE])
     } else {
-        order_without(&[SANDBOX])
+        order_without(&[COMMUNICATIONS, SANDBOX])
     };
     let mut channel = fx.channel(replies(&sent, []));
     let result = fx.run(&mut channel, first_round(), &row).await;
@@ -1521,7 +1523,7 @@ async fn drain_runs_after_its_prerequisite_slots() {
     let natives = prerequisites.map(|slot| (slot, Gives::Done));
     let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Hub);
     let row = FakeRow::default();
-    let sent = order_without(&[FEEDBACK, DREAM, WORKTREE]);
+    let sent = order_without(&[FEEDBACK, DREAM, WORKTREE, COMMUNICATIONS]);
     let mut channel = fx.channel(replies(&sent, []));
     fx.run(&mut channel, first_round(), &row).await.ok();
     let mut expected: Vec<String> = prerequisites.into_iter().map(native_event).collect();
@@ -1557,6 +1559,7 @@ async fn an_incomplete_barrier_ends_the_attempt_after_every_slot_ran() {
             op_event(FEEDBACK),
             op_event(DREAM),
             native_event(RecoverySlot::WorktreeDeleteRecovery),
+            op_event(COMMUNICATIONS),
         ];
         expected.extend(barrier_ops.into_iter().map(op_event));
         expected.extend([
@@ -2035,15 +2038,29 @@ const SANDBOX: &str = "recovery.sandbox_reaping";
 const COMPLETION: &str = "recovery.completion_subscriber_recovery";
 const MONITOR: &str = "recovery.agent_lifecycle_monitor";
 const PIPELINE: &str = "recovery.pipeline_recovery";
+const COMMUNICATIONS: &str = "services.communications_start";
 /// The two record names the worker's tracker reports for the row.
 const MONITOR_STEP: &str = "Agent lifecycle monitor";
 const PIPELINE_STEP: &str = "Pipeline recovery";
 /// The error text of the monitor's and the pipeline step's skip records.
 const SKIPPED: &str = "skipped: the hook replay barrier is incomplete";
 /// Every request of a clean order over the compiled table in a hub-capable mode, in order.
-const CLEAN_ORDER_OPS: [&str; 14] = [
-    FEEDBACK, DREAM, WORKTREE, DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, AGENT_RUN, SANDBOX,
-    COMPLETION, MONITOR, PIPELINE, READY,
+const CLEAN_ORDER_OPS: [&str; 15] = [
+    FEEDBACK,
+    DREAM,
+    WORKTREE,
+    COMMUNICATIONS,
+    DRAIN,
+    CLASSIFY,
+    SESSION,
+    HANDOFF,
+    WAKE,
+    AGENT_RUN,
+    SANDBOX,
+    COMPLETION,
+    MONITOR,
+    PIPELINE,
+    READY,
 ];
 
 /// The reply of an op that returns a count.
@@ -2121,6 +2138,8 @@ struct Replies {
     /// Whether the barrier is complete. The wake and completion steps are withheld, and so
     /// take no reply, when it is not.
     complete: bool,
+    /// `None` when the mode skips the communications slot.
+    communications: Option<Answer>,
     sandbox: Answer,
     monitor: Answer,
     /// `None` when the mode skips the pipeline slot.
@@ -2135,6 +2154,7 @@ impl Replies {
         Self {
             barrier: vec![drain_reply(), classification],
             complete: true,
+            communications: Some(nothing()),
             sandbox: count(0),
             monitor: step_records(&[MONITOR_STEP], &[]),
             pipeline: Some(step_records(&[PIPELINE_STEP], &[])),
@@ -2148,6 +2168,7 @@ impl Replies {
         Self {
             barrier,
             complete: false,
+            communications: Some(nothing()),
             sandbox: count(0),
             monitor: step_records(&[], &[(MONITOR_STEP, SKIPPED)]),
             pipeline: Some(step_records(&[], &[(PIPELINE_STEP, SKIPPED)])),
@@ -2156,8 +2177,10 @@ impl Replies {
     }
 
     fn answers(self) -> Vec<Answer> {
-        // The feedback mark's count, the dream reconcile's ids and the worktree task's null.
+        // The feedback mark's count, the dream reconcile's ids and the worktree task's null,
+        // then the communications start's null.
         let mut answers = vec![count(0), Answer::Result(json!([])), nothing()];
+        answers.extend(self.communications);
         answers.extend(self.barrier);
         answers.extend([idled(&[]), nothing()]);
         if self.complete {
@@ -2562,17 +2585,15 @@ async fn pipeline_recovery_is_skipped_in_node_mode() {
     let fx = Fixture::new(RECOVERY_ORDER, &[], RunMode::Node);
     let row = FakeRow::default();
     let mut replies = Replies::complete(clean());
+    replies.communications = None;
     replies.pipeline = None;
     let mut channel = fx.channel(replies.answers());
     let result = fx.run(&mut channel, first_round(), &row).await;
-    let expected: Vec<&str> = CLEAN_ORDER_OPS
-        .into_iter()
-        .filter(|op| *op != PIPELINE)
-        .collect();
+    let expected = order_without(&[COMMUNICATIONS, PIPELINE]);
     assert_eq!(
         ops(&channel),
         expected,
-        "the monitor request is sent and the pipeline request is not"
+        "the monitor request is sent, and the communications and pipeline requests are not"
     );
     let reached = fx.progress.current();
     assert!(

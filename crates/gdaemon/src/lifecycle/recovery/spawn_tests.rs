@@ -33,6 +33,7 @@ use super::tests::capturing;
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
+use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::progress::shared;
 
@@ -48,10 +49,24 @@ const SANDBOX: &str = "recovery.sandbox_reaping";
 const COMPLETION: &str = "recovery.completion_subscriber_recovery";
 const MONITOR: &str = "recovery.agent_lifecycle_monitor";
 const PIPELINE: &str = "recovery.pipeline_recovery";
+const COMMUNICATIONS: &str = "services.communications_start";
 /// The worker ops of the order at this head, in order.
-const ORDER_OPS: [&str; 14] = [
-    FEEDBACK, DREAM, WORKTREE, DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, AGENT_RUN, SANDBOX,
-    COMPLETION, MONITOR, PIPELINE, READY,
+const ORDER_OPS: [&str; 15] = [
+    FEEDBACK,
+    DREAM,
+    WORKTREE,
+    COMMUNICATIONS,
+    DRAIN,
+    CLASSIFY,
+    SESSION,
+    HANDOFF,
+    WAKE,
+    AGENT_RUN,
+    SANDBOX,
+    COMPLETION,
+    MONITOR,
+    PIPELINE,
+    READY,
 ];
 /// The five initialize phases, in order, as the fixture records them.
 const PHASES: [&str; 5] = [
@@ -714,7 +729,8 @@ async fn python_mode_runs_no_recovery_step() {
     assert_eq!(progress.current().spawn, 0, "no attempt began");
 }
 
-/// A Rust-mode supervisor runs the order's worker ops after the five phases.
+/// A Rust-mode supervisor runs the compiled start list after the five phases, then the order's
+/// worker ops. The fixture's index is not ready, so the code index tasks are not started.
 #[tokio::test]
 async fn rust_mode_runs_the_order_after_the_phases() {
     let mut rig = Rig::rust(json!({}));
@@ -725,15 +741,20 @@ async fn rust_mode_runs_the_order_after_the_phases() {
     )
     .await;
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    let starts = SERVICE_START_ORDER
+        .iter()
+        .filter(|entry| **entry != StartEntry::CodeIndexTasks)
+        .map(|entry| format!("services.start.{}", entry.name()));
     let expected: Vec<String> = PHASES
         .iter()
-        .chain(&ORDER_OPS)
         .map(|name| (*name).to_owned())
+        .chain(starts)
+        .chain(ORDER_OPS.iter().map(|name| (*name).to_owned()))
         .collect();
     assert_eq!(
         spawn_sequence(&home, 1),
         expected,
-        "the order's ops follow the runtime_services phase"
+        "the start list follows the runtime_services phase, and the order follows the list"
     );
 }
 
@@ -818,8 +839,18 @@ async fn a_failed_drain_reaches_readiness_with_the_failure_and_replaces_the_work
     assert_eq!(
         spawn_ops(&home, 1),
         [
-            FEEDBACK, DREAM, WORKTREE, DRAIN, SESSION, HANDOFF, AGENT_RUN, SANDBOX, MONITOR,
-            PIPELINE, READY,
+            FEEDBACK,
+            DREAM,
+            WORKTREE,
+            COMMUNICATIONS,
+            DRAIN,
+            SESSION,
+            HANDOFF,
+            AGENT_RUN,
+            SANDBOX,
+            MONITOR,
+            PIPELINE,
+            READY,
         ],
         "spawn 1 skips the classification and withholds the wake and completion steps after \
          the failed drain, and still reaches readiness"

@@ -11,11 +11,20 @@
 //! is bound, a failed entry is recorded and ends the list there; the start goes on to the
 //! recovery order. A lost reply or a missed deadline at any entry is a crash.
 
-use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
 
 use super::recovery::driver::{RecoveryDriver, RecoveryRow};
-use super::worker_handshake::{WorkerChannel, WorkerSession};
-use super::worker_phases::WorkerStartError;
+use super::worker_handshake::{
+    ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_invoke,
+};
+use super::worker_phases::{RecoveryFailure, WorkerStartError};
+
+/// The step every start list failure names.
+const STEP: &str = "start_list";
+/// The prefix of every start entry's op name.
+const OP_PREFIX: &str = "services.start.";
 
 /// One entry of the worker start list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,10 +95,33 @@ impl LifespanEntry {
 }
 
 /// The compiled start order, in Python's service start order.
-pub const SERVICE_START_ORDER: &[StartEntry] = &[];
+pub const SERVICE_START_ORDER: &[StartEntry] = &[
+    StartEntry::MessageProcessor,
+    StartEntry::OwnerLoopBindings,
+    StartEntry::CoordinationWaits,
+    StartEntry::HttpServe,
+    StartEntry::WebChatRuntime,
+    StartEntry::GenerationEndpointHealth,
+    StartEntry::TerminalHost,
+    StartEntry::WebsocketServer,
+    StartEntry::McpConnections,
+    StartEntry::CodeIndexBm25,
+    StartEntry::EmbeddingCheck,
+    StartEntry::ExpansionCleanup,
+    StartEntry::VectorStore,
+    StartEntry::CodeIndexTasks,
+    StartEntry::UiDevelopmentServer,
+    StartEntry::TranscriptPoolPrewarm,
+    StartEntry::StartupReady,
+];
 
 /// The lifespan starts the compiled list lets run, in lifespan order.
-pub const LIFESPAN_START_ORDER: &[LifespanEntry] = &[];
+pub const LIFESPAN_START_ORDER: &[LifespanEntry] = &[
+    LifespanEntry::PendingInteractionExpire,
+    LifespanEntry::VisionTempSweep,
+    LifespanEntry::InteractiveAttentionMonitor,
+    LifespanEntry::SessionLivenessMonitor,
+];
 
 /// What one start entry did.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,12 +155,119 @@ pub async fn run_start_list<C: WorkerChannel>(
     list: &[StartEntry],
     lifespan: &[LifespanEntry],
 ) -> Result<StartListOutcome, WorkerStartError> {
-    let _ = (channel, session, list, lifespan);
-    Ok(StartListOutcome {
+    let mut outcome = StartListOutcome {
         entries: Vec::new(),
         bound: false,
         bound_ms: None,
-    })
+    };
+    let mut bm25_ready = false;
+    for &entry in list {
+        if entry == StartEntry::CodeIndexTasks && !bm25_ready {
+            continue;
+        }
+        let op = format!("{OP_PREFIX}{}", entry.name());
+        let value = match perform_invoke(channel, session, &op, params(entry, lifespan)).await {
+            Ok(value) => value,
+            Err(error) => {
+                // The worker answered: the entry failed. Any other call error is a crash.
+                let message = match &error {
+                    WorkerCallError::OpFailed(body) | WorkerCallError::Refused(body) => {
+                        body.message.clone()
+                    }
+                    _ => return Err(call_failed(error)),
+                };
+                tracing::warn!(
+                    target: "gobby.lifecycle",
+                    "worker start entry {} failed: {message}",
+                    entry.name()
+                );
+                if !outcome.bound {
+                    return Err(before_bind(entry));
+                }
+                outcome
+                    .entries
+                    .push((entry, EntryOutcome::OpFailed(message)));
+                return Ok(outcome);
+            }
+        };
+        let (ran, result) = decode_reply(entry, value)
+            .map_err(|violation| call_failed(WorkerCallError::Protocol(violation)))?;
+        match entry {
+            StartEntry::HttpServe if !(ran && result["bound"] == Value::Bool(true)) => {
+                return Err(before_bind(entry));
+            }
+            StartEntry::HttpServe => {
+                outcome.bound = true;
+                outcome.bound_ms = Some(now_ms());
+            }
+            StartEntry::CodeIndexBm25 => bm25_ready = ran && result == Value::Bool(true),
+            _ => {}
+        }
+        let entry_outcome = if ran {
+            EntryOutcome::Ran(result)
+        } else {
+            EntryOutcome::NotRun
+        };
+        outcome.entries.push((entry, entry_outcome));
+    }
+    Ok(outcome)
+}
+
+/// The params of `entry`'s op: the lifespan list for `http_serve`, the index's readiness for
+/// `code_index_tasks` (sent only when ready), and none for any other entry.
+fn params(entry: StartEntry, lifespan: &[LifespanEntry]) -> Value {
+    match entry {
+        StartEntry::HttpServe => {
+            let names: Vec<&str> = lifespan.iter().map(|start| start.name()).collect();
+            json!({ "lifespan": names })
+        }
+        StartEntry::CodeIndexTasks => json!({ "bm25_ready": true }),
+        _ => json!({}),
+    }
+}
+
+/// Decodes a start op's `{entry, ran, result}` reply into `ran` and `result`. The reply must
+/// name `entry`; a missing `result` is null, and any other member is ignored.
+fn decode_reply(entry: StartEntry, value: Value) -> Result<(bool, Value), ProtocolViolation> {
+    let Value::Object(mut fields) = value else {
+        return Err(ProtocolViolation::Malformed);
+    };
+    if fields.get("entry").and_then(Value::as_str) != Some(entry.name()) {
+        return Err(ProtocolViolation::Malformed);
+    }
+    let ran = fields
+        .get("ran")
+        .and_then(Value::as_bool)
+        .ok_or(ProtocolViolation::Malformed)?;
+    Ok((ran, fields.remove("result").unwrap_or(Value::Null)))
+}
+
+/// A crash-class call error at the start list.
+fn call_failed(error: WorkerCallError) -> WorkerStartError {
+    WorkerStartError::Recovery {
+        step: STEP,
+        cause: RecoveryFailure::Call(error),
+    }
+}
+
+/// The start ended before the listener was bound, at `entry`.
+fn before_bind(entry: StartEntry) -> WorkerStartError {
+    WorkerStartError::Recovery {
+        step: STEP,
+        cause: RecoveryFailure::StartBeforeBind {
+            entry: entry.name(),
+        },
+    }
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
 }
 
 /// Runs the start list, then the recovery order of `driver`'s stored round when a driver is
@@ -144,8 +283,16 @@ pub async fn run_worker_start<C: WorkerChannel>(
     driver: Option<&RecoveryDriver>,
     row: &dyn RecoveryRow,
 ) -> Result<StartListOutcome, WorkerStartError> {
-    let _ = (driver, row);
-    run_start_list(channel, session, list, lifespan).await
+    let outcome = run_start_list(channel, session, list, lifespan).await?;
+    let Some(bound_ms) = outcome.bound_ms.filter(|_| outcome.bound) else {
+        return Err(before_bind(StartEntry::HttpServe));
+    };
+    if let Some(driver) = driver {
+        driver
+            .run_order(channel, session, driver.round(), bound_ms, row)
+            .await?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

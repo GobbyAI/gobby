@@ -199,9 +199,12 @@ impl BackendSupervisor {
         self
     }
 
-    /// The start list a spawned worker runs.
+    /// The start list a spawned worker runs: none in Python mode.
     pub fn service_list(&self) -> &[StartEntry] {
-        self.services
+        match self.mode {
+            RunnerMode::Python => &[],
+            RunnerMode::Rust => self.services,
+        }
     }
 
     /// The runner mode the worker handshake runs for.
