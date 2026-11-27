@@ -42,6 +42,31 @@ pub fn classification_params(drain: &DrainFields) -> Value {
     serde_json::to_value(drain).unwrap_or(Value::Null)
 }
 
+/// The session step's params: the restart horizon, the outcome's exclusions, and
+/// `recovery_safe`, which is true only when the outcome is safe and the barrier is complete.
+pub fn session_params(outcome: &BarrierOutcome, complete: Option<bool>, horizon_ms: i64) -> Value {
+    serde_json::json!({
+        "restart_horizon_ms": horizon_ms,
+        "excluded_session_ids": outcome.excluded_session_ids,
+        "recovery_safe": outcome.session_recovery_safe && complete == Some(true),
+    })
+}
+
+/// The handoff step's params: the barrier's completeness and, after a complete barrier, the
+/// queued children to hold.
+pub fn hold_params(complete: Option<bool>, queued_session_ids: &[String]) -> Value {
+    if complete == Some(true) {
+        serde_json::json!({ "barrier_complete": true, "held_session_ids": queued_session_ids })
+    } else {
+        serde_json::json!({ "barrier_complete": false, "held_session_ids": [] })
+    }
+}
+
+/// The wake step's params: the queued children to hold.
+pub fn queued_hold_params(queued_session_ids: &[String]) -> Value {
+    serde_json::json!({ "held_session_ids": queued_session_ids })
+}
+
 /// What a failed recovery call does to the order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallClass {

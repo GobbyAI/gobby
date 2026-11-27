@@ -1,6 +1,6 @@
 """Allow-listed domain-invocation op table.
 
-``_REGISTRATIONS`` holds one ``DomainOp(...)`` entry per op the worker serves, such as the
+Each served op has one ``DomainOp(...)`` entry in ``_REGISTRATIONS``, among them the
 recovery ops of ``gobby.worker.recovery`` and the periodic ops.
 
 Caller ownership. A worker op binds no caller and no daemon-owned
@@ -91,6 +91,51 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="recovery.wake_replay_open",
         func="gobby.worker.recovery:wake_replay_open",
         params={"held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.feedback_orphan_mark",
+        func="gobby.worker.recovery:feedback_orphan_mark",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.memory_dream_reconcile",
+        func="gobby.worker.recovery:memory_dream_reconcile",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.worktree_delete_recovery",
+        func="gobby.worker.recovery:worktree_delete_recovery",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.agent_run_reconciliation",
+        func="gobby.worker.recovery:agent_run_reconciliation",
+        params={"run_ids": Optional(StrArray()), "excluded_run_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.fenced_run_ids",
+        func="gobby.worker.recovery:fenced_run_ids",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.sandbox_reaping",
+        func="gobby.worker.recovery:sandbox_reaping",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.completion_subscriber_recovery",
+        func="gobby.worker.recovery:completion_subscriber_recovery",
+        params={"held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.agent_lifecycle_monitor",
+        func="gobby.worker.recovery:agent_lifecycle_monitor",
+        params={"barrier_complete": Bool()},
+    ),
+    DomainOp(
+        name="recovery.pipeline_recovery",
+        func="gobby.worker.recovery:pipeline_recovery",
+        params={"barrier_complete": Bool(), "held_session_ids": StrArray()},
     ),
     DomainOp(
         name="periodic.schedule",

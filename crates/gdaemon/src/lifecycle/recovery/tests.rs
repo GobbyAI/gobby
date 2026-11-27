@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::carry::decode_outcome;
+use super::carry::{decode_outcome, hold_params, queued_hold_params, session_params};
 use super::driver::{HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round};
 use super::{RECOVERY_ORDER, SlotSpec};
 use crate::lifecycle::test_channel::ScriptedChannel;
@@ -29,6 +29,7 @@ use crate::lifecycle::worker_handshake::{
     ChannelError, ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
+use crate::startup::progress::UNNAMED_STEP;
 
 const GENERATION: u64 = 7;
 /// The bind instant a driver is built with.
@@ -42,6 +43,9 @@ const BARRIER_DEGRADED: &str = "hook_replay_barrier";
 const DRAIN: &str = "recovery.hook_inbox_drain";
 const CLASSIFY: &str = "recovery.hook_barrier_classification";
 const READY: &str = "recovery.restart_recovery_ready";
+const SESSION: &str = "recovery.restart_session_reconciliation";
+const HANDOFF: &str = "recovery.dead_handoff_resume";
+const WAKE: &str = "recovery.wake_replay_open";
 
 type OrderResult = Result<OrderReport, WorkerStartError>;
 
@@ -505,7 +509,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
 }
 
 /// Awaits `work` with every warn event of this thread captured.
-async fn capturing<F: Future>(work: F) -> (F::Output, Vec<String>) {
+pub(super) async fn capturing<F: Future>(work: F) -> (F::Output, Vec<String>) {
     let warnings = Warnings::default();
     let subscriber = Registry::default().with(warnings.clone());
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -519,9 +523,19 @@ async fn capturing<F: Future>(work: F) -> (F::Output, Vec<String>) {
 async fn drain_then_classification_then_ready_in_order() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, READY]);
+    assert_eq!(
+        ops(&channel),
+        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
+    );
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
 }
 
@@ -529,7 +543,14 @@ async fn drain_then_classification_then_ready_in_order() {
 async fn classification_receives_the_drain_fields_verbatim() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     fx.run(&mut channel, first_round(), &row).await.ok();
     assert_eq!(
         params(&channel, CLASSIFY),
@@ -578,10 +599,12 @@ async fn a_lookup_failure_fails_the_classification_slot_and_keeps_readiness_clos
     let mut channel = fx.channel([
         drain_reply(),
         classified(false, false, &["s1"]),
+        idled(&[]),
+        nothing(),
         ready(false),
     ]);
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, READY]);
+    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, SESSION, HANDOFF, READY]);
     assert_eq!(
         failed_steps(&channel),
         Some(json!(["hook_barrier_classification"]))
@@ -616,6 +639,9 @@ async fn a_queued_run_keeps_the_barrier_complete() {
             "queued_run_ids": ["r1"],
             "queued_session_ids": ["c1"],
         })),
+        idled(&[]),
+        nothing(),
+        nothing(),
         ready(true),
     ]);
     let result = fx.run(&mut channel, first_round(), &row).await;
@@ -637,6 +663,8 @@ async fn an_incomplete_barrier_marks_the_barrier_degraded_and_a_complete_one_cle
     let mut lookup = fx.channel([
         drain_reply(),
         classified(false, false, &["s1"]),
+        idled(&[]),
+        nothing(),
         ready(false),
     ]);
     fx.attempt(&mut lookup, &row).await.ok();
@@ -645,19 +673,35 @@ async fn an_incomplete_barrier_marks_the_barrier_degraded_and_a_complete_one_cle
         "a lookup failure marks the barrier: {:?}",
         fx.ctx.degraded().names()
     );
-    let mut raised = fx.channel([drain_reply(), Answer::OpFailed, ready(false)]);
+    let mut raised = fx.channel([
+        drain_reply(),
+        Answer::OpFailed,
+        idled(&[]),
+        nothing(),
+        ready(false),
+    ]);
     fx.attempt(&mut raised, &row).await.ok();
     assert!(
         fx.ctx.degraded().contains(BARRIER_DEGRADED),
         "a failed classification marks the barrier"
     );
-    let mut complete = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut complete = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     fx.attempt(&mut complete, &row).await.ok();
     assert!(
         !fx.ctx.degraded().contains(BARRIER_DEGRADED),
         "the replacement's complete barrier clears the mark"
     );
-    assert_eq!(ops(&complete), [DRAIN, CLASSIFY, READY]);
+    assert_eq!(
+        ops(&complete),
+        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
+    );
 
     let control = Fixture::compiled();
     let mut queued = control.channel([
@@ -669,6 +713,9 @@ async fn an_incomplete_barrier_marks_the_barrier_degraded_and_a_complete_one_cle
             "queued_run_ids": ["r1"],
             "queued_session_ids": ["c1"],
         })),
+        idled(&[]),
+        nothing(),
+        nothing(),
         ready(true),
     ]);
     control.attempt(&mut queued, &row).await.ok();
@@ -686,10 +733,24 @@ async fn a_first_start_drains_with_the_bind_instant_and_a_respawn_with_the_phase
         kind: SpawnKind::FirstStart,
         horizon: HorizonRule::Bind(BIND_MS),
     };
-    let mut first = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut first = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     fx.run(&mut first, bind, &row).await.ok();
     assert_eq!(drained_horizon(&first), Some(json!(BIND_MS)));
-    let mut second = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut second = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     fx.run(&mut second, respawn_round(2), &row).await.ok();
     assert_eq!(drained_horizon(&second), Some(json!(PHASES_MS)));
 }
@@ -702,14 +763,28 @@ async fn a_round_begun_before_the_spawn_keeps_first_start_and_the_bind_instant_a
     fx.driver.begin_round(&row);
     fx.driver.note_spawned();
     assert_eq!(fx.driver.round(), first_round());
-    let mut first = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut first = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     fx.run(&mut first, fx.driver.round(), &row).await.ok();
     assert_eq!(drained_horizon(&first), Some(json!(BIND_MS)));
 
     fx.driver.begin_round(&row);
     fx.driver.note_spawned();
     assert_eq!(fx.driver.round(), respawn_round(2));
-    let mut second = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut second = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     fx.run(&mut second, fx.driver.round(), &row).await.ok();
     assert_eq!(drained_horizon(&second), Some(json!(PHASES_MS)));
 }
@@ -744,7 +819,14 @@ async fn a_round_retried_without_a_child_starts_with_no_failures() {
     fx.progress
         .fail(fx.driver.round().n, RecoverySlot::PendingInteractionExpire);
     fx.driver.begin_round(&row);
-    let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     let result = fx.run(&mut channel, fx.driver.round(), &row).await;
     assert_eq!(failed_steps(&channel), Some(json!([])));
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
@@ -758,9 +840,19 @@ async fn run_order_carries_this_attempts_pre_spawn_failures() {
     fx.driver.begin_round(&row);
     fx.progress
         .fail(fx.driver.round().n, RecoverySlot::PendingInteractionExpire);
-    let mut channel = fx.channel([drain_reply(), clean(), ready(false)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(false),
+    ]);
     let result = fx.run(&mut channel, fx.driver.round(), &row).await;
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, READY]);
+    assert_eq!(
+        ops(&channel),
+        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
+    );
     assert_eq!(
         failed_steps(&channel),
         Some(json!(["pending_interaction_expire"]))
@@ -777,15 +869,22 @@ async fn run_order_carries_this_attempts_pre_spawn_failures() {
 
 // Provenance and the fail-closed outcome.
 
-/// Runs the compiled order with a recording consumer in the session slot.
-async fn consumer_after(classification: Answer) -> (Option<Seen>, OrderResult) {
+/// Runs the compiled order with a recording consumer in the session slot. The handoff request
+/// is answered, and so is the wake request when `complete` says the classification completes
+/// the barrier; an incomplete barrier withholds it.
+async fn consumer_after(classification: Answer, complete: bool) -> (Option<Seen>, OrderResult) {
     let fx = Fixture::new(
         RECOVERY_ORDER,
         &[(RecoverySlot::RestartSessionReconciliation, Gives::Done)],
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), classification, ready(false)]);
+    let mut answers = vec![drain_reply(), classification, nothing()];
+    if complete {
+        answers.push(nothing());
+    }
+    answers.push(ready(false));
+    let mut channel = fx.channel(answers);
     let result = fx.run(&mut channel, first_round(), &row).await;
     (
         fx.probe(RecoverySlot::RestartSessionReconciliation)
@@ -796,7 +895,7 @@ async fn consumer_after(classification: Answer) -> (Option<Seen>, OrderResult) {
 
 #[tokio::test]
 async fn a_native_consumer_sees_the_barrier_provenance_not_the_payload() {
-    let (returned, result) = consumer_after(lookup_failed()).await;
+    let (returned, result) = consumer_after(lookup_failed(), false).await;
     assert_eq!(
         returned,
         Some(Seen {
@@ -811,7 +910,7 @@ async fn a_native_consumer_sees_the_barrier_provenance_not_the_payload() {
         Some("hook_barrier_classification")
     );
 
-    let (raised, result) = consumer_after(Answer::OpFailed).await;
+    let (raised, result) = consumer_after(Answer::OpFailed, false).await;
     assert_eq!(
         raised,
         Some(Seen {
@@ -831,7 +930,7 @@ async fn a_native_consumer_sees_the_barrier_provenance_not_the_payload() {
         Some("hook_barrier_classification")
     );
 
-    let (safe, result) = consumer_after(classified(false, true, &["s1"])).await;
+    let (safe, result) = consumer_after(classified(false, true, &["s1"]), true).await;
     assert_eq!(
         safe.map(|seen| (seen.barrier, seen.barrier_complete)),
         Some((Some(BarrierProvenance::Succeeded), Some(true))),
@@ -860,7 +959,7 @@ async fn after_a_failed_drain(drain: Answer) -> AfterFailedDrain {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain, ready(false)]);
+    let mut channel = fx.channel([drain, nothing(), ready(false)]);
     let result = fx.run(&mut channel, first_round(), &row).await;
     let reached = fx.progress.current();
     AfterFailedDrain {
@@ -876,11 +975,12 @@ async fn after_a_failed_drain(drain: Answer) -> AfterFailedDrain {
     }
 }
 
-/// No classification is sent, the consumer gets the fail-closed outcome, readiness stays
-/// closed, progress completes with the drain failed, and the attempt ends at the drain.
+/// No classification is sent, the consumer gets the fail-closed outcome, the handoff request
+/// follows but no wake request, readiness stays closed, progress completes with the drain
+/// failed, and the attempt ends at the drain.
 fn the_fail_closed_outcome_handed_on() -> AfterFailedDrain {
     AfterFailedDrain {
-        ops: vec![DRAIN.to_owned(), READY.to_owned()],
+        ops: vec![DRAIN.to_owned(), HANDOFF.to_owned(), READY.to_owned()],
         failed_steps: Some(json!(["hook_inbox_drain"])),
         ready_calls: 0,
         failed: vec![RecoverySlot::HookInboxDrain],
@@ -913,7 +1013,7 @@ async fn a_refused_op_fails_only_its_slot() {
 
 #[tokio::test]
 async fn an_op_failed_classification_hands_the_fail_closed_outcome_on() {
-    let (seen, result) = consumer_after(Answer::OpFailed).await;
+    let (seen, result) = consumer_after(Answer::OpFailed, false).await;
     assert_eq!(
         seen,
         Some(Seen {
@@ -928,9 +1028,15 @@ async fn an_op_failed_classification_hands_the_fail_closed_outcome_on() {
     );
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), Answer::OpFailed, ready(false)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        Answer::OpFailed,
+        idled(&[]),
+        nothing(),
+        ready(false),
+    ]);
     fx.run(&mut channel, first_round(), &row).await.ok();
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, READY]);
+    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, SESSION, HANDOFF, READY]);
     assert_eq!(
         failed_steps(&channel),
         Some(json!(["hook_barrier_classification"]))
@@ -1031,7 +1137,14 @@ async fn a_native_ordinary_error_fails_its_slot_and_degrades_the_family() {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(false)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(false),
+    ]);
     fx.run(&mut channel, first_round(), &row).await.ok();
     assert_eq!(
         fx.progress.current().failed,
@@ -1055,12 +1168,12 @@ async fn a_wrong_native_output_fails_its_slot() {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([ready(false)]);
+    let mut channel = fx.channel([nothing(), ready(false)]);
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(
         ops(&channel),
-        [READY],
-        "no classification follows the drain"
+        [HANDOFF, READY],
+        "no classification follows the drain, and the wake request is withheld"
     );
     assert_eq!(fx.progress.current().failed, [RecoverySlot::HookInboxDrain]);
     assert_eq!(
@@ -1086,7 +1199,14 @@ async fn ready_with_a_failed_slot_keeps_the_row_pending_and_sends_the_failures()
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(false)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(false),
+    ]);
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(
         failed_steps(&channel),
@@ -1107,7 +1227,14 @@ async fn ready_with_a_failed_slot_keeps_the_row_pending_and_sends_the_failures()
 async fn ready_marks_the_row_ready_and_completes_progress() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(failed_steps(&channel), Some(json!([])));
     assert_eq!(row.count("ready"), 1, "{:?}", row.calls());
@@ -1119,9 +1246,19 @@ async fn ready_marks_the_row_ready_and_completes_progress() {
 async fn a_raising_ready_op_leaves_the_row_pending_and_still_completes_progress() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), Answer::OpFailed]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        Answer::OpFailed,
+    ]);
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, READY]);
+    assert_eq!(
+        ops(&channel),
+        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
+    );
     assert_eq!(row.count("ready"), 0, "{:?}", row.calls());
     assert_eq!(
         result.ok(),
@@ -1138,7 +1275,14 @@ async fn a_raising_ready_op_leaves_the_row_pending_and_still_completes_progress(
 async fn a_ready_op_that_set_no_flag_leaves_the_row_pending() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(false)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(false),
+    ]);
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(failed_steps(&channel), Some(json!([])));
     assert_eq!(row.count("ready"), 0, "{:?}", row.calls());
@@ -1150,20 +1294,37 @@ async fn a_ready_op_that_set_no_flag_leaves_the_row_pending() {
 async fn ready_is_succeeded_only_when_the_row_is_marked_ready() {
     let marked = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = marked.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = marked.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     marked.run(&mut channel, first_round(), &row).await.ok();
     assert_eq!(
         marked.progress.current().succeeded,
         [
             RecoverySlot::HookInboxDrain,
             RecoverySlot::HookBarrierClassification,
+            RecoverySlot::RestartSessionReconciliation,
+            RecoverySlot::DeadHandoffResume,
+            RecoverySlot::WakeReplayOpen,
             RecoverySlot::RecoveryReady,
         ]
     );
 
     let unmarked = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = unmarked.channel([drain_reply(), clean(), ready(false)]);
+    let mut channel = unmarked.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(false),
+    ]);
     unmarked.run(&mut channel, first_round(), &row).await.ok();
     let reached = unmarked.progress.current();
     assert_eq!(
@@ -1171,6 +1332,9 @@ async fn ready_is_succeeded_only_when_the_row_is_marked_ready() {
         [
             RecoverySlot::HookInboxDrain,
             RecoverySlot::HookBarrierClassification,
+            RecoverySlot::RestartSessionReconciliation,
+            RecoverySlot::DeadHandoffResume,
+            RecoverySlot::WakeReplayOpen,
         ]
     );
     assert_eq!(reached.last, Some(RecoverySlot::RecoveryReady));
@@ -1182,7 +1346,14 @@ async fn ready_is_succeeded_only_when_the_row_is_marked_ready() {
 async fn an_undecodable_ready_reply_is_a_recovery_crash() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), Answer::Result(Value::Null)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        Answer::Result(Value::Null),
+    ]);
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert!(
         matches!(
@@ -1277,9 +1448,18 @@ async fn an_undecodable_drain_reply_is_a_recovery_crash() {
 #[tokio::test]
 async fn a_native_registration_runs_in_its_slot_and_suppresses_the_python_op() {
     let cases = [
-        (RecoverySlot::HookInboxDrain, [CLASSIFY, READY]),
-        (RecoverySlot::HookBarrierClassification, [DRAIN, READY]),
-        (RecoverySlot::RecoveryReady, [DRAIN, CLASSIFY]),
+        (
+            RecoverySlot::HookInboxDrain,
+            [CLASSIFY, SESSION, HANDOFF, WAKE, READY],
+        ),
+        (
+            RecoverySlot::HookBarrierClassification,
+            [DRAIN, SESSION, HANDOFF, WAKE, READY],
+        ),
+        (
+            RecoverySlot::RecoveryReady,
+            [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE],
+        ),
     ];
     for (slot, remaining) in cases {
         let fx = Fixture::new(
@@ -1293,6 +1473,8 @@ async fn a_native_registration_runs_in_its_slot_and_suppresses_the_python_op() {
             .map(|&op| match op {
                 DRAIN => drain_reply(),
                 CLASSIFY => clean(),
+                SESSION => idled(&[]),
+                HANDOFF | WAKE => nothing(),
                 _ => ready(true),
             })
             .collect();
@@ -1315,9 +1497,9 @@ async fn a_native_drain_feeds_the_python_classification() {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([clean(), ready(true)]);
+    let mut channel = fx.channel([clean(), idled(&[]), nothing(), nothing(), ready(true)]);
     fx.run(&mut channel, first_round(), &row).await.ok();
-    assert_eq!(ops(&channel), [CLASSIFY, READY]);
+    assert_eq!(ops(&channel), [CLASSIFY, SESSION, HANDOFF, WAKE, READY]);
     assert_eq!(params(&channel, CLASSIFY), Some(drain_params()));
 }
 
@@ -1381,9 +1563,20 @@ async fn a_pre_spawn_registration_is_not_run_in_the_worker_order() {
     );
     let row = FakeRow::default();
     for n in 1..=3 {
-        let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+        let mut channel = fx.channel([
+            drain_reply(),
+            clean(),
+            idled(&[]),
+            nothing(),
+            nothing(),
+            ready(true),
+        ]);
         fx.run(&mut channel, respawn_round(n), &row).await.ok();
-        assert_eq!(ops(&channel), [DRAIN, CLASSIFY, READY], "order {n} runs");
+        assert_eq!(
+            ops(&channel),
+            [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY],
+            "order {n} runs"
+        );
         assert!(
             channel
                 .seen
@@ -1410,7 +1603,14 @@ async fn mode_fixture(mode: RunMode) -> Fixture {
         mode,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     fx.run(&mut channel, first_round(), &row).await.ok();
     fx
 }
@@ -1454,10 +1654,17 @@ async fn drain_runs_after_its_prerequisite_slots() {
     let natives = prerequisites.map(|slot| (slot, Gives::Done));
     let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Hub);
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     fx.run(&mut channel, first_round(), &row).await.ok();
     let mut expected: Vec<String> = prerequisites.into_iter().map(native_event).collect();
-    expected.extend([DRAIN, CLASSIFY, READY].map(op_event));
+    expected.extend([DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY].map(op_event));
     assert_eq!(fx.events.list(), expected);
 }
 
@@ -1472,12 +1679,12 @@ async fn an_incomplete_barrier_ends_the_attempt_after_every_slot_ran() {
     ];
     let cases = [
         (
-            vec![drain_reply(), lookup_failed(), ready(false)],
+            vec![drain_reply(), lookup_failed(), nothing(), ready(false)],
             "hook_barrier_classification",
             vec![DRAIN, CLASSIFY],
         ),
         (
-            vec![Answer::OpFailed, ready(false)],
+            vec![Answer::OpFailed, nothing(), ready(false)],
             "hook_inbox_drain",
             vec![DRAIN],
         ),
@@ -1491,6 +1698,7 @@ async fn an_incomplete_barrier_ends_the_attempt_after_every_slot_ran() {
         expected.extend(barrier_ops.into_iter().map(op_event));
         expected.extend([
             native_event(RecoverySlot::RestartSessionReconciliation),
+            op_event(HANDOFF),
             native_event(RecoverySlot::SandboxReaping),
             op_event(READY),
         ]);
@@ -1515,8 +1723,9 @@ async fn an_incomplete_barrier_ends_the_attempt_after_every_slot_ran() {
 
     let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Standalone);
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = fx.channel([drain_reply(), clean(), nothing(), nothing(), ready(true)]);
     let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, HANDOFF, WAKE, READY]);
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
 }
 
@@ -1540,10 +1749,19 @@ async fn an_incomplete_barrier_withholds_the_wake_delivering_slots() {
     ];
     let cases = [
         (
-            vec![drain_reply(), lookup_failed(), ready(false)],
+            vec![
+                drain_reply(),
+                lookup_failed(),
+                idled(&[]),
+                nothing(),
+                ready(false),
+            ],
             "hook_barrier_classification",
         ),
-        (vec![Answer::OpFailed, ready(false)], "hook_inbox_drain"),
+        (
+            vec![Answer::OpFailed, idled(&[]), nothing(), ready(false)],
+            "hook_inbox_drain",
+        ),
     ];
     for (answers, step) in cases {
         let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Standalone);
@@ -1573,8 +1791,9 @@ async fn an_incomplete_barrier_withholds_the_wake_delivering_slots() {
 
     let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Standalone);
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), ready(true)]);
+    let mut channel = fx.channel([drain_reply(), clean(), idled(&[]), nothing(), ready(true)]);
     let (result, warnings) = capturing(fx.run(&mut channel, first_round(), &row)).await;
+    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, SESSION, HANDOFF, READY]);
     let reached = fx.progress.current();
     for slot in wake_slots {
         assert_eq!(
@@ -1588,6 +1807,900 @@ async fn an_incomplete_barrier_withholds_the_wake_delivering_slots() {
     assert!(
         !warnings.iter().any(|line| line.contains("withheld")),
         "{warnings:?}"
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+// The session, handoff and wake slots.
+
+/// The session op's reply: the ids it idled.
+fn idled(ids: &[&str]) -> Answer {
+    Answer::Result(json!(ids))
+}
+
+/// The reply of an op that returns nothing.
+fn nothing() -> Answer {
+    Answer::Result(Value::Null)
+}
+
+/// A classification reply that queued run `r1`, whose child session `c1` it excluded.
+fn queued_child() -> Answer {
+    Answer::Result(json!({
+        "settled": false,
+        "session_recovery_safe": true,
+        "excluded_session_ids": ["c1"],
+        "queued_run_ids": ["r1"],
+        "queued_session_ids": ["c1"],
+    }))
+}
+
+/// The session request's params.
+fn session_request(horizon: i64, excluded: &[&str], recovery_safe: bool) -> Value {
+    json!({
+        "restart_horizon_ms": horizon,
+        "excluded_session_ids": excluded,
+        "recovery_safe": recovery_safe,
+    })
+}
+
+/// The handoff request's params.
+fn handoff_request(barrier_complete: bool, held: &[&str]) -> Value {
+    json!({ "barrier_complete": barrier_complete, "held_session_ids": held })
+}
+
+/// The wake request's params.
+fn wake_request(held: &[&str]) -> Value {
+    json!({ "held_session_ids": held })
+}
+
+/// The two failed barriers, as scripts that answer the session and handoff requests and the
+/// ready request: a failed drain and a failed classification, each with the step that ends
+/// the attempt and the barrier requests it sends.
+fn failed_barriers() -> [(Vec<Answer>, &'static str, Vec<&'static str>); 2] {
+    [
+        (
+            vec![Answer::OpFailed, idled(&[]), nothing(), ready(false)],
+            "hook_inbox_drain",
+            vec![DRAIN],
+        ),
+        (
+            vec![
+                drain_reply(),
+                Answer::OpFailed,
+                idled(&[]),
+                nothing(),
+                ready(false),
+            ],
+            "hook_barrier_classification",
+            vec![DRAIN, CLASSIFY],
+        ),
+    ]
+}
+
+#[test]
+fn session_params_send_recovery_safe_only_when_the_barrier_is_complete() {
+    let horizon = 4_242;
+    let safe = BarrierOutcome {
+        settled: false,
+        session_recovery_safe: true,
+        excluded_session_ids: vec!["s1".to_owned()],
+        queued_run_ids: Vec::new(),
+        queued_session_ids: Vec::new(),
+    };
+    assert_eq!(
+        session_params(&safe, Some(true), horizon),
+        session_request(horizon, &["s1"], true),
+        "a safe outcome of a complete barrier"
+    );
+    for complete in [Some(false), None] {
+        assert_eq!(
+            session_params(&safe, complete, horizon),
+            session_request(horizon, &["s1"], false),
+            "a safe outcome with completeness {complete:?}"
+        );
+    }
+    let unsafe_outcome = BarrierOutcome {
+        session_recovery_safe: false,
+        ..safe
+    };
+    assert_eq!(
+        session_params(&unsafe_outcome, Some(true), horizon),
+        session_request(horizon, &["s1"], false),
+        "an unsafe outcome of a complete barrier"
+    );
+}
+
+#[test]
+fn hold_params_carry_the_predicate_and_the_queued_children() {
+    let queued = ["c1".to_owned()];
+    assert_eq!(hold_params(Some(true), &[]), handoff_request(true, &[]));
+    assert_eq!(
+        hold_params(Some(true), &queued),
+        handoff_request(true, &["c1"])
+    );
+    assert_eq!(
+        hold_params(Some(false), &queued),
+        handoff_request(false, &[]),
+        "an incomplete barrier holds no queued child"
+    );
+    assert_eq!(hold_params(None, &[]), handoff_request(false, &[]));
+}
+
+#[test]
+fn queued_hold_params_name_the_queued_children() {
+    assert_eq!(queued_hold_params(&[]), wake_request(&[]));
+    let wake = queued_hold_params(&["c1".to_owned()]);
+    assert_eq!(wake, wake_request(&["c1"]));
+    assert!(
+        wake.get("barrier_complete").is_none(),
+        "the wake request takes no barrier predicate: {wake}"
+    );
+}
+
+#[tokio::test]
+async fn session_step_receives_the_outcome_fields_and_the_horizon() {
+    for (round, horizon) in [(first_round(), BIND_MS), (respawn_round(2), PHASES_MS)] {
+        let fx = Fixture::compiled();
+        let row = FakeRow::default();
+        let mut channel = fx.channel([
+            drain_reply(),
+            classified(false, true, &["s1"]),
+            idled(&[]),
+            nothing(),
+            nothing(),
+            ready(true),
+        ]);
+        let result = fx.run(&mut channel, round, &row).await;
+        assert_eq!(
+            params(&channel, SESSION),
+            Some(session_request(horizon, &["s1"], true)),
+            "{round:?}"
+        );
+        assert_eq!(
+            params(&channel, SESSION).map(|session| session["restart_horizon_ms"].clone()),
+            drained_horizon(&channel),
+            "{round:?}: the session step takes the drain's horizon"
+        );
+        assert_eq!(
+            result.ok(),
+            Some(OrderReport { failed: vec![] }),
+            "{round:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_settled_barrier_sends_recovery_safe_true() {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(
+        params(&channel, SESSION),
+        Some(session_request(BIND_MS, &[], true))
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_native_classification_feeds_the_python_session_step() {
+    let fx = Fixture::new(
+        RECOVERY_ORDER,
+        &[(RecoverySlot::HookBarrierClassification, Gives::Outcome)],
+        RunMode::Standalone,
+    );
+    let row = FakeRow::default();
+    let mut channel = fx.channel([drain_reply(), idled(&[]), nothing(), nothing(), ready(true)]);
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(
+        params(&channel, SESSION),
+        Some(session_request(BIND_MS, &[], true)),
+        "the native outcome reaches the Python session step"
+    );
+    assert_eq!(fx.probe(RecoverySlot::HookBarrierClassification).calls(), 1);
+    assert_eq!(
+        params(&channel, CLASSIFY),
+        None,
+        "no classification request"
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_failed_barrier_sends_the_session_step_recovery_safe_false_and_no_exclusions() {
+    for (answers, step, _) in failed_barriers() {
+        let fx = Fixture::compiled();
+        let row = FakeRow::default();
+        let mut channel = fx.channel(answers);
+        let result = fx.run(&mut channel, first_round(), &row).await;
+        assert_eq!(
+            params(&channel, SESSION),
+            Some(session_request(BIND_MS, &[], false)),
+            "{step}"
+        );
+        assert_eq!(
+            ops(&channel).last().map(String::as_str),
+            Some(READY),
+            "{step}"
+        );
+        assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_op_failed_session_step_still_runs_the_handoff_and_wake_slots() {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        Answer::OpFailed,
+        nothing(),
+        nothing(),
+        ready(false),
+    ]);
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(
+        ops(&channel),
+        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
+    );
+    assert_eq!(
+        failed_steps(&channel),
+        Some(json!(["restart_session_reconciliation"]))
+    );
+    assert_eq!(
+        result.ok(),
+        Some(OrderReport {
+            failed: vec![RecoverySlot::RestartSessionReconciliation],
+        })
+    );
+    assert_eq!(row.count("ready"), 0, "{:?}", row.calls());
+}
+
+#[tokio::test]
+async fn a_failed_barrier_sends_the_handoff_op_barrier_complete_false_and_withholds_the_wake_op() {
+    for (answers, step, barrier_ops) in failed_barriers() {
+        let fx = Fixture::compiled();
+        let row = FakeRow::default();
+        let mut channel = fx.channel(answers);
+        let result = fx.run(&mut channel, first_round(), &row).await;
+        assert_eq!(
+            params(&channel, HANDOFF),
+            Some(handoff_request(false, &[])),
+            "{step}"
+        );
+        let mut expected = barrier_ops;
+        expected.extend([SESSION, HANDOFF, READY]);
+        assert_eq!(ops(&channel), expected, "{step}: no wake request is sent");
+        let reached = fx.progress.current();
+        assert!(
+            !reached.succeeded.contains(&RecoverySlot::WakeReplayOpen)
+                && !reached.failed.contains(&RecoverySlot::WakeReplayOpen),
+            "{step}: the wake slot is withheld: {reached:?}"
+        );
+        assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_failure_sends_the_handoff_op_barrier_complete_false_and_withholds_the_wake_op() {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel([
+        drain_reply(),
+        classified(false, false, &["s1"]),
+        idled(&[]),
+        nothing(),
+        ready(false),
+    ]);
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(
+        params(&channel, HANDOFF),
+        Some(handoff_request(false, &[])),
+        "a returned classification whose lookup failed"
+    );
+    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, SESSION, HANDOFF, READY]);
+    assert_eq!(
+        params(&channel, SESSION),
+        Some(session_request(BIND_MS, &["s1"], false))
+    );
+    assert_eq!(
+        incomplete_step(&result),
+        Some("hook_barrier_classification"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_run_sends_the_session_step_recovery_safe_true_with_its_child_excluded() {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel([
+        drain_reply(),
+        queued_child(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(
+        params(&channel, SESSION),
+        Some(session_request(BIND_MS, &["c1"], true))
+    );
+    assert_eq!(
+        params(&channel, HANDOFF),
+        Some(handoff_request(true, &["c1"]))
+    );
+    assert_eq!(params(&channel, WAKE), Some(wake_request(&["c1"])));
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_complete_classification_sends_the_handoff_op_barrier_complete_true_and_invokes_the_wake_op()
+ {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel([
+        drain_reply(),
+        classified(false, true, &["s1"]),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(params(&channel, HANDOFF), Some(handoff_request(true, &[])));
+    assert_eq!(params(&channel, WAKE), Some(wake_request(&[])));
+    let sent = ops(&channel);
+    let position = |op: &str| sent.iter().position(|sent_op| sent_op == op);
+    assert!(
+        position(HANDOFF) < position(WAKE),
+        "the handoff request precedes the wake request: {sent:?}"
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn handoff_and_wake_run_in_order_after_the_session_step() {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel([
+        drain_reply(),
+        clean(),
+        idled(&["s2"]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(
+        ops(&channel),
+        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
+    );
+    let succeeded = fx.progress.current().succeeded;
+    for slot in [
+        RecoverySlot::RestartSessionReconciliation,
+        RecoverySlot::DeadHandoffResume,
+        RecoverySlot::WakeReplayOpen,
+    ] {
+        assert!(succeeded.contains(&slot), "{slot:?}: {succeeded:?}");
+    }
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+    assert_eq!(row.count("ready"), 1, "{:?}", row.calls());
+}
+
+// The construction, agent-run, sandbox, completion, monitor and pipeline slots.
+
+const FEEDBACK: &str = "recovery.feedback_orphan_mark";
+const DREAM: &str = "recovery.memory_dream_reconcile";
+const WORKTREE: &str = "recovery.worktree_delete_recovery";
+const AGENT_RUN: &str = "recovery.agent_run_reconciliation";
+const SANDBOX: &str = "recovery.sandbox_reaping";
+const COMPLETION: &str = "recovery.completion_subscriber_recovery";
+const MONITOR: &str = "recovery.agent_lifecycle_monitor";
+const PIPELINE: &str = "recovery.pipeline_recovery";
+/// The two record names the worker's tracker reports for the row.
+const MONITOR_STEP: &str = "Agent lifecycle monitor";
+const PIPELINE_STEP: &str = "Pipeline recovery";
+/// The error text of the monitor's and the pipeline step's skip records.
+const SKIPPED: &str = "skipped: the hook replay barrier is incomplete";
+/// Every request of a clean order over the compiled table in a hub-capable mode, in order.
+const CLEAN_ORDER_OPS: [&str; 14] = [
+    FEEDBACK, DREAM, WORKTREE, DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, AGENT_RUN, SANDBOX,
+    COMPLETION, MONITOR, PIPELINE, READY,
+];
+
+/// The reply of an op that returns a count.
+fn count(n: u64) -> Answer {
+    Answer::Result(json!(n))
+}
+
+/// A monitor or pipeline reply: the tracker's completed names and its `[name, text]` errors.
+fn step_records(completed: &[&str], errors: &[(&str, &str)]) -> Answer {
+    let errors: Vec<Value> = errors
+        .iter()
+        .map(|(name, text)| json!([name, text]))
+        .collect();
+    Answer::Result(json!({ "completed": completed, "errors": errors }))
+}
+
+/// One order's replies over the compiled table, which the script answers in request order.
+struct Replies {
+    /// The drain's reply, then the classification's when the drain returned.
+    barrier: Vec<Answer>,
+    /// Whether the barrier is complete. The wake and completion steps are withheld, and so
+    /// take no reply, when it is not.
+    complete: bool,
+    sandbox: Answer,
+    monitor: Answer,
+    /// `None` when the mode skips the pipeline slot.
+    pipeline: Option<Answer>,
+    ready: Answer,
+}
+
+impl Replies {
+    /// A complete barrier whose classification answers `classification`; every later step
+    /// returns, and the readiness op sets the flag.
+    fn complete(classification: Answer) -> Self {
+        Self {
+            barrier: vec![drain_reply(), classification],
+            complete: true,
+            sandbox: count(0),
+            monitor: step_records(&[MONITOR_STEP], &[]),
+            pipeline: Some(step_records(&[PIPELINE_STEP], &[])),
+            ready: ready(true),
+        }
+    }
+
+    /// An incomplete barrier from `barrier`; the monitor and pipeline ops return their skip
+    /// records, and the readiness op sets no flag.
+    fn incomplete(barrier: Vec<Answer>) -> Self {
+        Self {
+            barrier,
+            complete: false,
+            sandbox: count(0),
+            monitor: step_records(&[], &[(MONITOR_STEP, SKIPPED)]),
+            pipeline: Some(step_records(&[], &[(PIPELINE_STEP, SKIPPED)])),
+            ready: ready(false),
+        }
+    }
+
+    fn answers(self) -> Vec<Answer> {
+        // The feedback mark's count, the dream reconcile's ids and the worktree task's null.
+        let mut answers = vec![count(0), Answer::Result(json!([])), nothing()];
+        answers.extend(self.barrier);
+        answers.extend([idled(&[]), nothing()]);
+        if self.complete {
+            answers.push(nothing());
+        }
+        answers.extend([count(0), self.sandbox]);
+        if self.complete {
+            answers.push(count(0));
+        }
+        answers.push(self.monitor);
+        answers.extend(self.pipeline);
+        answers.push(self.ready);
+        answers
+    }
+}
+
+/// The two barriers whose slot failed: an `op_failed` drain and an `op_failed`
+/// classification, each with the step that ends the attempt.
+fn failed_slot_barriers() -> [(Vec<Answer>, &'static str); 2] {
+    [
+        (vec![Answer::OpFailed], "hook_inbox_drain"),
+        (
+            vec![drain_reply(), Answer::OpFailed],
+            "hook_barrier_classification",
+        ),
+    ]
+}
+
+/// The three incomplete barriers: the two failed slots and a returned lookup failure.
+fn incomplete_barriers() -> [(Vec<Answer>, &'static str); 3] {
+    let [drain, classification] = failed_slot_barriers();
+    [
+        drain,
+        classification,
+        (
+            vec![drain_reply(), lookup_failed()],
+            "hook_barrier_classification",
+        ),
+    ]
+}
+
+/// The agent-run request's params.
+fn agent_run_request(run_ids: Value, excluded: &[&str]) -> Value {
+    json!({ "run_ids": run_ids, "excluded_run_ids": excluded })
+}
+
+/// The monitor request's params.
+fn monitor_request(barrier_complete: bool) -> Value {
+    json!({ "barrier_complete": barrier_complete })
+}
+
+/// The pipeline request's params.
+fn pipeline_request(barrier_complete: bool, held: &[&str]) -> Value {
+    json!({ "barrier_complete": barrier_complete, "held_session_ids": held })
+}
+
+/// The row's recovery records, in order.
+fn row_records(row: &FakeRow) -> Vec<String> {
+    row.calls()
+        .into_iter()
+        .filter(|call| call.starts_with("record "))
+        .collect()
+}
+
+/// Runs the compiled order in a standalone start over `replies`.
+async fn run_replies(replies: Replies) -> (Fixture, Observed, FakeRow, OrderResult) {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel(replies.answers());
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    (fx, channel, row, result)
+}
+
+#[tokio::test]
+async fn monitor_and_pipeline_records_reach_the_row_with_pythons_names() {
+    let (_fx, _channel, row, result) = run_replies(Replies::complete(clean())).await;
+    assert_eq!(
+        row_records(&row),
+        [
+            format!("record {MONITOR_STEP} completed"),
+            format!("record {PIPELINE_STEP} completed"),
+        ],
+        "{:?}",
+        row.calls()
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_suffixed_pipeline_record_is_recorded_under_the_base_name() {
+    let mut replies = Replies::complete(clean());
+    replies.pipeline = Some(step_records(
+        &[],
+        &[("Pipeline recovery (p1)", "boom"), ("probe step", "boom")],
+    ));
+    let (_fx, _channel, row, _result) = run_replies(replies).await;
+    assert_eq!(
+        row_records(&row),
+        [
+            format!("record {MONITOR_STEP} completed"),
+            format!("record {PIPELINE_STEP} failed"),
+            format!("record {UNNAMED_STEP} failed"),
+        ],
+        "a project's pipeline record takes the base name, and an unknown name is unnamed: {:?}",
+        row.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_settled_barrier_sends_the_agent_run_step_null() {
+    let (_fx, channel, _row, result) = run_replies(Replies::complete(clean())).await;
+    assert_eq!(
+        params(&channel, AGENT_RUN),
+        Some(agent_run_request(Value::Null, &[]))
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_failed_barrier_sends_the_agent_run_step_an_empty_id_list() {
+    for (barrier, step) in failed_slot_barriers() {
+        let (_fx, channel, _row, result) = run_replies(Replies::incomplete(barrier)).await;
+        assert_eq!(
+            params(&channel, AGENT_RUN),
+            Some(agent_run_request(json!([]), &[])),
+            "{step}"
+        );
+        assert_eq!(
+            ops(&channel).last().map(String::as_str),
+            Some(READY),
+            "{step}"
+        );
+        assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_outcome_payload_after_success_and_after_failure_gives_the_same_barrier_inputs() {
+    let orders = [
+        (
+            "a returned lookup failure",
+            vec![drain_reply(), lookup_failed()],
+        ),
+        (
+            "an op_failed classification",
+            vec![drain_reply(), Answer::OpFailed],
+        ),
+    ];
+    let mut session_requests = Vec::new();
+    for (label, barrier) in orders {
+        let (_fx, channel, _row, result) = run_replies(Replies::incomplete(barrier)).await;
+        assert_eq!(
+            params(&channel, AGENT_RUN),
+            Some(agent_run_request(json!([]), &[])),
+            "{label}"
+        );
+        assert_eq!(
+            params(&channel, PIPELINE),
+            Some(pipeline_request(false, &[])),
+            "{label}"
+        );
+        assert_eq!(
+            params(&channel, MONITOR),
+            Some(monitor_request(false)),
+            "{label}"
+        );
+        assert!(
+            !ops(&channel).iter().any(|op| op == COMPLETION),
+            "{label}: no completion request is sent: {:?}",
+            ops(&channel)
+        );
+        assert_eq!(
+            failed_steps(&channel),
+            Some(json!(["hook_barrier_classification"])),
+            "{label}"
+        );
+        assert_eq!(
+            ops(&channel).last().map(String::as_str),
+            Some(READY),
+            "{label}"
+        );
+        assert_eq!(
+            incomplete_step(&result),
+            Some("hook_barrier_classification"),
+            "{label}: {result:?}"
+        );
+        session_requests.push(params(&channel, SESSION));
+    }
+    assert_eq!(
+        session_requests[0], session_requests[1],
+        "the session step cannot tell the two barriers apart"
+    );
+    assert_eq!(
+        session_requests[0],
+        Some(session_request(BIND_MS, &[], false))
+    );
+}
+
+#[tokio::test]
+async fn a_complete_barrier_sends_the_agent_run_step_null_and_the_consumers_true() {
+    let (_fx, channel, _row, result) =
+        run_replies(Replies::complete(classified(false, true, &["s1"]))).await;
+    assert_eq!(
+        params(&channel, AGENT_RUN),
+        Some(agent_run_request(Value::Null, &[]))
+    );
+    assert_eq!(params(&channel, COMPLETION), Some(wake_request(&[])));
+    assert_eq!(
+        params(&channel, PIPELINE),
+        Some(pipeline_request(true, &[]))
+    );
+    assert_eq!(params(&channel, MONITOR), Some(monitor_request(true)));
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn an_unsettled_complete_barrier_sends_the_monitor_barrier_complete_true() {
+    let (_fx, channel, _row, result) =
+        run_replies(Replies::complete(classified(false, true, &["s1"]))).await;
+    assert_eq!(
+        params(&channel, MONITOR),
+        Some(monitor_request(true)),
+        "the monitor's gate is the barrier's completeness alone, never `settled`"
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_failed_barrier_sends_the_monitor_barrier_complete_false() {
+    for (barrier, step) in failed_slot_barriers() {
+        let (_fx, channel, _row, result) = run_replies(Replies::incomplete(barrier)).await;
+        assert_eq!(
+            params(&channel, MONITOR),
+            Some(monitor_request(false)),
+            "{step}"
+        );
+        assert_eq!(
+            ops(&channel).last().map(String::as_str),
+            Some(READY),
+            "{step}"
+        );
+        assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_failure_sends_the_monitor_false_and_the_agent_step_no_runs() {
+    let (_fx, channel, _row, result) =
+        run_replies(Replies::incomplete(vec![drain_reply(), lookup_failed()])).await;
+    assert_eq!(params(&channel, MONITOR), Some(monitor_request(false)));
+    assert_eq!(
+        params(&channel, AGENT_RUN),
+        Some(agent_run_request(json!([]), &[]))
+    );
+    assert_eq!(
+        failed_steps(&channel),
+        Some(json!(["hook_barrier_classification"]))
+    );
+    assert_eq!(ops(&channel).last().map(String::as_str), Some(READY));
+    assert_eq!(
+        incomplete_step(&result),
+        Some("hook_barrier_classification"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_run_is_excluded_from_the_agent_step_and_its_child_held() {
+    let (_fx, channel, _row, result) = run_replies(Replies::complete(queued_child())).await;
+    assert_eq!(
+        params(&channel, AGENT_RUN),
+        Some(agent_run_request(Value::Null, &["r1"]))
+    );
+    assert_eq!(params(&channel, COMPLETION), Some(wake_request(&["c1"])));
+    assert_eq!(
+        params(&channel, PIPELINE),
+        Some(pipeline_request(true, &["c1"]))
+    );
+    assert_eq!(params(&channel, MONITOR), Some(monitor_request(true)));
+    assert_eq!(failed_steps(&channel), Some(json!([])));
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_failed_barrier_sends_the_pipeline_op_barrier_complete_false_and_withholds_the_completion_op()
+ {
+    for (barrier, step) in incomplete_barriers() {
+        let (fx, channel, _row, result) = run_replies(Replies::incomplete(barrier)).await;
+        assert_eq!(
+            params(&channel, PIPELINE),
+            Some(pipeline_request(false, &[])),
+            "{step}"
+        );
+        let sent = ops(&channel);
+        let sandbox_at = sent.iter().position(|op| op == SANDBOX);
+        assert_eq!(
+            sandbox_at
+                .and_then(|at| sent.get(at + 1))
+                .map(String::as_str),
+            Some(MONITOR),
+            "{step}: the monitor request follows the sandbox request: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|op| op == COMPLETION),
+            "{step}: no completion request is sent: {sent:?}"
+        );
+        let reached = fx.progress.current();
+        assert!(
+            !reached
+                .succeeded
+                .contains(&RecoverySlot::CompletionSubscriberRecovery)
+                && !reached
+                    .failed
+                    .contains(&RecoverySlot::CompletionSubscriberRecovery),
+            "{step}: the completion slot is withheld: {reached:?}"
+        );
+        assert_eq!(
+            sent.last().map(String::as_str),
+            Some(READY),
+            "{step}: {sent:?}"
+        );
+        assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_skipped_monitor_record_reaches_the_row_as_a_failed_record() {
+    let ((_fx, _channel, row, _result), warnings) =
+        capturing(run_replies(Replies::incomplete(vec![
+            drain_reply(),
+            lookup_failed(),
+        ])))
+        .await;
+    assert_eq!(
+        row_records(&row),
+        [
+            format!("record {MONITOR_STEP} failed"),
+            format!("record {PIPELINE_STEP} failed"),
+        ],
+        "{:?}",
+        row.calls()
+    );
+    let logged = format!("recovery record {MONITOR_STEP} failed: {SKIPPED}");
+    assert!(warnings.contains(&logged), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn a_failed_monitor_slot_still_runs_pipeline_recovery() {
+    let mut replies = Replies::complete(clean());
+    replies.monitor = Answer::OpFailed;
+    replies.ready = ready(false);
+    let (_fx, channel, _row, result) = run_replies(replies).await;
+    assert_eq!(
+        failed_steps(&channel),
+        Some(json!(["agent_lifecycle_monitor"]))
+    );
+    assert_eq!(
+        params(&channel, PIPELINE),
+        Some(pipeline_request(true, &[])),
+        "the pipeline slot runs after the failed monitor slot"
+    );
+    assert_eq!(
+        result.ok(),
+        Some(OrderReport {
+            failed: vec![RecoverySlot::AgentLifecycleMonitor],
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_caught_sandbox_failure_continues_to_completion_recovery() {
+    let mut replies = Replies::complete(clean());
+    replies.sandbox = Answer::OpFailed;
+    replies.ready = ready(false);
+    let (fx, channel, _row, result) = run_replies(replies).await;
+    let sent = ops(&channel);
+    let sandbox_at = sent.iter().position(|op| op == SANDBOX);
+    assert_eq!(
+        sandbox_at
+            .and_then(|at| sent.get(at + 1))
+            .map(String::as_str),
+        Some(COMPLETION),
+        "the completion request follows the failed sandbox request: {sent:?}"
+    );
+    let reached = fx.progress.current();
+    assert!(
+        reached.failed.contains(&RecoverySlot::SandboxReaping)
+            && !reached.succeeded.contains(&RecoverySlot::SandboxReaping),
+        "the sandbox failure is recorded: {reached:?}"
+    );
+    assert_eq!(failed_steps(&channel), Some(json!(["sandbox_reaping"])));
+    assert_eq!(
+        result.ok(),
+        Some(OrderReport {
+            failed: vec![RecoverySlot::SandboxReaping],
+        })
+    );
+}
+
+#[tokio::test]
+async fn pipeline_recovery_is_skipped_in_node_mode() {
+    let fx = Fixture::new(RECOVERY_ORDER, &[], RunMode::Node);
+    let row = FakeRow::default();
+    let mut replies = Replies::complete(clean());
+    replies.pipeline = None;
+    let mut channel = fx.channel(replies.answers());
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    let expected: Vec<&str> = CLEAN_ORDER_OPS
+        .into_iter()
+        .filter(|op| *op != PIPELINE)
+        .collect();
+    assert_eq!(
+        ops(&channel),
+        expected,
+        "the monitor request is sent and the pipeline request is not"
+    );
+    let reached = fx.progress.current();
+    assert!(
+        !reached.succeeded.contains(&RecoverySlot::PipelineRecovery)
+            && !reached.failed.contains(&RecoverySlot::PipelineRecovery),
+        "{reached:?}"
+    );
+    assert_eq!(
+        row_records(&row),
+        [format!("record {MONITOR_STEP} completed")]
     );
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
 }
@@ -1617,7 +2730,14 @@ async fn the_order_future_is_send() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
     let row: &dyn RecoveryRow = &row;
-    let mut channel = script([drain_reply(), clean(), ready(true)]);
+    let mut channel = script([
+        drain_reply(),
+        clean(),
+        idled(&[]),
+        nothing(),
+        nothing(),
+        ready(true),
+    ]);
     let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
     let order =
         assert_send(
