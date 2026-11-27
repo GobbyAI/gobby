@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_move_to_installed_preflight",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP OPTIONS /api/skills/{skill_id}/move-to-installed",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/skills/a48263e9-95ec-5be6-84bd-841f406ac63c/move-to-installed",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "609e9df3-db86-59e3-bb60-dd0472be93ce",
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_move_to_installed_preflight.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY",
+      "access-control-allow-origin": "http://localhost:5173",
+      "access-control-max-age": "600"
+    },
+    "body": "OK"
+  },
+  "cors_headers": true,
+  "mask": []
+}

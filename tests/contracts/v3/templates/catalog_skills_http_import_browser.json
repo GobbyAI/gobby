@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_import_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP POST /api/skills/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/import",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "7440f376-24e3-59af-9431-09b490eb35c3"
+    },
+    "body": {
+      "source": "./skills/absent-synthetic-skill",
+      "project_id": "7440f376-24e3-59af-9431-09b490eb35c3"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "mask": []
+}

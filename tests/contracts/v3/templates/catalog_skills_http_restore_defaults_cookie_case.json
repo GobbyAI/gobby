@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_restore_defaults_cookie_case",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/skills/restore-defaults",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/restore-defaults",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "3b499bac-4900-5e5a-b09b-b8b2da70010c"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "daemon": "own",
+  "mask": [
+    "/response/body/synced",
+    "/response/body/updated",
+    "/response/body/skipped",
+    "/response/body/orphaned",
+    "/response/body/purged_project_overrides",
+    "/response/body/errors",
+    "/response/body/warnings",
+    "/response/body/requirements_updated"
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_list_none",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/hubs",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/hubs",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "c3387ec0-065e-5ac4-b86f-8f3edc214f6a"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

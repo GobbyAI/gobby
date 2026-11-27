@@ -8,7 +8,9 @@ process as call-log cases (catalog/corpus.py), with the failing collaborator cap
 - D4: the source fetch fails during an update (MCP update_skill);
 - D5: an unexpected fault on each surface Python answers with the raw exception text, every
   HTTP route except import and every MCP tool;
-- D6: the slow work the request path runs inline (HTTP create, search and update).
+- D6: the slow work the request path runs inline (HTTP create, search and update);
+- a path traversal in a companion-file read or write, which the corpus send policy refuses to
+  send to the daemon (dot segments and encoded slashes), so it runs in process too.
 
 Each is Python-observed behaviour (D18), recorded as it is.
 """
@@ -21,16 +23,23 @@ from typing import Any
 import pytest
 
 from tests.contracts.catalog import corpus
+from tests.contracts.catalog.catalog_skills import targets
 from tests.contracts.test_catalog_replay_skills import FAMILY, HTTP_ROWS, MCP_ROWS
 
 CASES = {str(case["id"]): case for case in corpus.load_family(FAMILY)}
-# The builders the cases name as targets; the recording commit supplies them.
-TARGETS: Mapping[str, Callable[..., Any]] = {}
+# The builders the cases name as targets, bound to the test hub database per test.
+TARGETS: Callable[[Any], Mapping[str, Callable[..., Any]]] = targets.all_targets
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
 
 D5_HTTP = tuple(route for route in HTTP_ROWS if route != "import")
 D6_HTTP = ("create", "search", "update")
+TRAVERSAL_HTTP = ("file_read", "file_write")
+
+
+def _case_id(name: str) -> str:
+    """The pilot scan refuses a 43-character case name, so such a name gains ``_case``."""
+    return f"{name}_case" if len(name) == 43 else name
 
 
 def _named() -> dict[str, tuple[str, bool]]:
@@ -45,7 +54,11 @@ def _named() -> dict[str, tuple[str, bool]]:
     named |= {
         f"{FAMILY}_inproc_http_{route}_slow_work": (HTTP_ROWS[route], False) for route in D6_HTTP
     }
-    return named
+    named |= {
+        f"{FAMILY}_inproc_http_{route}_traversal": (HTTP_ROWS[route], False)
+        for route in TRAVERSAL_HTTP
+    }
+    return {_case_id(name): entry for name, entry in named.items()}
 
 
 NAMED = _named()
@@ -67,7 +80,7 @@ def test_named_fault_case_is_recorded(name: str) -> None:
     if fails:
         assert injected, f"{name} injects no failing collaborator"
     else:
-        assert not injected, f"{name} injects a failure into a slow-work case"
+        assert not injected, f"{name} injects a failure into a case that must not fail"
 
 
 def test_every_inproc_case_is_named() -> None:
@@ -77,7 +90,8 @@ def test_every_inproc_case_is_named() -> None:
 
 
 @pytest.mark.parametrize("name", list(CASES) or [NO_CASE])
-def test_inproc_replay_case(name: str) -> None:
+def test_inproc_replay_case(name: str, request: pytest.FixtureRequest) -> None:
     assert name in CASES, "the catalog_skills family has no recorded in-process case to replay"
     case = CASES[name]
-    assert corpus.replay_case(case, targets=TARGETS) == case["expect"], f"{name} replays apart"
+    bound = TARGETS(request.getfixturevalue("temp_db"))
+    assert corpus.replay_case(case, targets=bound) == case["expect"], f"{name} replays apart"

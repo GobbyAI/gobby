@@ -1,0 +1,136 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_move_to_installed_cookie",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP POST /api/skills/{skill_id}/move-to-installed",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/d08aa03d-af5a-55ed-a027-c71d09620332/move-to-installed",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "b7bfdd65-0822-5de6-a165-7028959b5a57"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_move_to_installed_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "moved": true,
+      "skill": {
+        "id": "d08aa03d-af5a-55ed-a027-c71d09620332",
+        "name": "syn-a-79d6b5eead",
+        "description": "Synthetic skill a for a corpus case.",
+        "content": "# Synthetic a\n\nStep one.\n",
+        "version": "1.0.0",
+        "license": null,
+        "compatibility": null,
+        "allowed_tools": null,
+        "metadata": null,
+        "source_path": null,
+        "source_type": "local",
+        "source_ref": null,
+        "hub_name": null,
+        "hub_slug": null,
+        "hub_version": null,
+        "enabled": true,
+        "always_apply": false,
+        "injection_format": "summary",
+        "project_id": null,
+        "source": "installed",
+        "deleted_at": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@ts:1@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "d08aa03d-af5a-55ed-a027-c71d09620332"
+            },
+            "column": "project_id",
+            "before": "b7bfdd65-0822-5de6-a165-7028959b5a57",
+            "after": null
+          },
+          {
+            "key": {
+              "id": "d08aa03d-af5a-55ed-a027-c71d09620332"
+            },
+            "column": "source",
+            "before": "project",
+            "after": "installed"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "skill_event",
+          "event": "skill_updated",
+          "skill_id": "d08aa03d-af5a-55ed-a027-c71d09620332",
+          "timestamp": "@ts:1@"
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/skill/updated_at": "ts_rank"
+  },
+  "mask": []
+}

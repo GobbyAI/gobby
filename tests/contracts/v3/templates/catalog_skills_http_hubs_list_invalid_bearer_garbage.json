@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_list_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "ledger_key": "HTTP GET /api/skills/hubs",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/hubs",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "91e7bf72-7043-5abb-bb74-ea5728ca1aed"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}
