@@ -5,6 +5,9 @@
   "family": "memory",
   "backend": "up",
   "credential": "operator",
+  "tags": [
+    "debt:memory.http-embeddings-reindex.internal-error-redaction"
+  ],
   "ledger_key": "HTTP POST /api/memories/embeddings/reindex",
   "request": {
     "method": "POST",

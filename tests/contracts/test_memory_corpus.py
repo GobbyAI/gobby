@@ -734,9 +734,10 @@ CLI_BASELINES: dict[str, str] = {
 # the prompt overrides are seeded rows, the revert conflict is a seeded run status, the
 # invalidate, backup and crossref baselines are ordinary calls, and each redaction is a fault
 # the case's seeded state produces in the store (an unreadable row, or a trigger that refuses
-# the write).
+# the write), or the embeddings reindex's refusal of a project id the write fence does not admit.
 MUST_RECORD = frozenset(
     {
+        "memory.http-embeddings-reindex.internal-error-redaction",
         "memory.http-graph-rebuild.unsupported-prompt-syntax",
         "memory.http-graph-rebuild-status.unsupported-prompt-syntax",
         "memory.http-dream-status.unsupported-prompt-syntax",
@@ -788,6 +789,21 @@ MUST_RECORD = frozenset(
         "memory.mcp-recall-review-lessons-for-files.internal-error-redaction",
         "memory.mcp-record-review-lesson.internal-error-redaction",
         "memory.mcp-retire-review-lesson.internal-error-redaction",
+    }
+)
+# The only behaviours a cannot-record row may close, each for the reason its row gives: no seeded
+# state reaches the invalidate or reconcile handler, and the six graph-store redactions need a
+# graph store that fails while the graph is on, which no startup group can point at a closed port.
+CANNOT_RECORD_BEHAVIOURS = frozenset(
+    {
+        "memory.http-invalidate.internal-error-redaction",
+        "memory.http-reconcile.internal-error-redaction",
+        "memory.http-graph-counts.internal-error-redaction",
+        "memory.http-graph-entities.internal-error-redaction",
+        "memory.http-entity-neighbors.internal-error-redaction",
+        "memory.mcp-recluster-knowledge-graph-entities.internal-error-redaction",
+        "memory.mcp-densify-knowledge-graph-cooccurrence.internal-error-redaction",
+        "memory.mcp-search-knowledge-graph.internal-error-redaction",
     }
 )
 # A fault state cannot produce is pinned natively by the memory leaf that owns the surface.
@@ -1069,6 +1085,29 @@ def test_reachable_memory_waiver_behaviours_close_by_a_recorded_case() -> None:
         if not isinstance(target, str) or target not in cases:
             problems.append(f"{waiver_id}: no recorded case ({target!r})")
     assert not problems, f"reachable memory waiver behaviours not recorded: {problems}"
+
+
+def test_only_the_named_memory_waiver_behaviours_close_by_a_cannot_record_row() -> None:
+    inventory = {behaviour.waiver_id for behaviour in _inventory()}
+    named = {
+        "recorded": MUST_RECORD,
+        "excused": CANNOT_RECORD_BEHAVIOURS,
+        "CLI": frozenset(CLI_BASELINES),
+    }
+    problems = [
+        f"{left} and {right} both name {sorted(named[left] & named[right])}"
+        for left, right in (("recorded", "excused"), ("recorded", "CLI"), ("excused", "CLI"))
+        if named[left] & named[right]
+    ]
+    covered = frozenset().union(*named.values())
+    problems.extend(f"{item}: in no set" for item in sorted(inventory - covered))
+    problems.extend(f"{item}: not an inventory id" for item in sorted(covered - inventory))
+    closed = _cannot_record_items() & inventory
+    problems.extend(
+        f"{item}: closed by an unnamed row" for item in sorted(closed - named["excused"])
+    )
+    problems.extend(f"{item}: has no row" for item in sorted(named["excused"] - closed))
+    assert not problems, f"memory waiver behaviours closed outside the named set: {problems}"
 
 
 def _waived_tags(case: Mapping[str, Any]) -> set[str]:

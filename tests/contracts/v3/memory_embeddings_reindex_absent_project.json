@@ -6,7 +6,8 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+    "head:4998ad3af84ce32680b609e41ff12187d07f25f0",
+    "debt:memory.http-embeddings-reindex.internal-error-redaction"
   ],
   "ledger_key": "HTTP POST /api/memories/embeddings/reindex",
   "request": {

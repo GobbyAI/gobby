@@ -229,8 +229,19 @@ message only, so the recorded proof is the seeded override and the completed ans
 writes its project's daily report after it turns terminal, so each dream case settles on its own
 run once the summary names the report (or the reason it could not be written).
 
-Ten behaviours close by `cannot_record` rows in `tests/contracts/family_policy/memory.json`: the
-invalidate failure; the six graph-store redactions (graph counts, entities and neighbors, and the
-recluster, densify and graph search tools), because only a graph store fault reaches them and the
-harness refuses a group's FalkorDB address; and the reconcile and embedding reindex redactions,
-whose services catch every error a seeded state can produce into a 200 answer.
+The embeddings reindex redaction is the `memory_embeddings_reindex_absent_project` case: the
+project write fence refuses a project id it cannot find before the service's own catch, so the
+route answers 500 with the raw text.
+
+Eight inventory behaviours close by `cannot_record` rows in
+`tests/contracts/family_policy/memory.json`, and a test refuses a row for any other one. The
+invalidate and reconcile redactions are reached only by a fault no seeded state produces: the
+invalidate's one unguarded step is the FalkorDB graph clear, and reconcile's are two id selects,
+which the superuser test role reads past every trigger and row policy. The six graph-store
+redactions (graph counts, entities and neighbors, and the recluster, densify and graph search
+tools) need a graph store that fails while the graph is on. A startup group naming a closed
+FalkorDB port cannot produce one: with the graph switch on, the engines write the test stack's
+address after the group's config, so the store answers; with it off, no FalkorDB password resolves
+and the graph is off, and a group cannot supply the password reference, because its config is
+patched before its secrets are written. Entities, neighbors and graph search would not reach their
+raw error even then, because the reader turns an unreachable store into a 502 or an empty result.

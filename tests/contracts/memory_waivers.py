@@ -27,6 +27,9 @@ WAIVER_BASELINES: dict[str, str | dict[str, str]] = {
     "memory.http-demote.internal-error-redaction": "memory_demote_internal_error",
     "memory.http-move.internal-error-redaction": "memory_move_internal_error",
     "memory.http-invalidate.tracked-rebuild": "memory_invalidate_ok",
+    "memory.http-embeddings-reindex.internal-error-redaction": (
+        "memory_embeddings_reindex_absent_project"
+    ),
     "memory.http-crossrefs-rebuild.internal-error-redaction": (
         "memory_crossrefs_rebuild_internal_error"
     ),
