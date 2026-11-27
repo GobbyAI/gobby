@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -550,6 +550,55 @@ def test_rest_listing_case_file_passes_the_corpus_scan(
     assert _corpus_scan(tmp_path, monkeypatch, case) == [], (
         "a REST listing case file was refused for the product's own tool text"
     )
+
+
+def _plain_tool(**extra: Any) -> dict[str, Any]:
+    return {
+        "name": "pilot_tool",
+        "brief": "plain",
+        "description": "plain",
+        "inputSchema": {"properties": {"note": {"type": "string"}}},
+        **extra,
+    }
+
+
+def _name_in_answer_field(case: dict[str, Any]) -> None:
+    case["response"]["body"]["tools"] = [_plain_tool(title=f"see {SYNTHETIC_NAME}")]
+
+
+def _name_in_tool_name(case: dict[str, Any]) -> None:
+    case["response"]["body"]["tools"] = [_plain_tool(name=f"x {SYNTHETIC_NAME}")]
+
+
+def _name_in_request(case: dict[str, Any]) -> None:
+    case["response"]["body"]["tools"] = [_plain_tool()]
+    if case["request"]["method"] == "GET":
+        case["request"]["query"] = {"server_filter": SYNTHETIC_NAME}
+    else:
+        case["request"]["body"] = {"server_name": "pilot-server", "tool_name": SYNTHETIC_NAME}
+
+
+@pytest.mark.parametrize(
+    "place",
+    [_name_in_answer_field, _name_in_tool_name, _name_in_request],
+    ids=["answer_field", "tool_name", "request"],
+)
+@pytest.mark.parametrize(
+    ("method", "path"), sorted(REST_DISCOVERY_ROUTES), ids=lambda part: str(part)
+)
+def test_rest_discovery_case_file_still_finds_a_name_outside_the_tool_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: Callable[[dict[str, Any]], None],
+    method: str,
+    path: str,
+) -> None:
+    case = _rest_case(method, path, None, {"success": True})
+    case["name"] = "pilot_rest_discovery_kept"
+    place(case)
+    assert _corpus_scan(tmp_path, monkeypatch, case) == [
+        f"pilot_rest_discovery_kept.json names {SYNTHETIC_NAME!r}"
+    ], f"a name outside the tool text of a {method} {path} case was blanked"
 
 
 CONTROL_CHARACTERS = pytest.mark.parametrize(
