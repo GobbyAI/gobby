@@ -6,7 +6,7 @@
 //! and runtime-grant routes, and answers an admitted request with its caller class. The recorded
 //! cases on those routes stay Python's at the front door and are not replayed. The hub the front
 //! door reads is test doubles: a liveness table for agent and session tokens, a key resolver, the
-//! browser-testing registry, and a class A cookie table in an isolated run database.
+//! class B cookie registry, and a class A cookie table in an isolated run database.
 //!
 //! A recorded answer is an admission refusal when Python's authentication layer wrote it: the
 //! `{error, code}` refusal body, or the middleware's own `{error}` body. Refusals are compared
@@ -35,7 +35,7 @@ mod corpus;
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -43,7 +43,9 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use axum::routing::any;
-use gobby_core::admission::{Admission, AgentClaims, BrowserScope, CallerClass, ObjectScope};
+use gobby_core::admission::{
+    Admission, AgentClaims, BrowserScope, Caller, CallerClass, ObjectScope,
+};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
@@ -111,10 +113,15 @@ const UNKNOWN_COOKIE: &str = "callers-replay-cookie-unknown";
 /// The API key the recorded minted-key case presents: a hub-minted key the resolver knows.
 const MINTED_KEY_SEED: [u8; 32] = [0x2b; 32];
 
-/// Recorded answers that Python's middleware writes with an `{error}` body and no code. Any
-/// other error-only body comes from a route handler, which the admission replay does not
+/// Recorded answers that Python's browser-confinement checks write as an `{error}` body with no
+/// code (`src/gobby/servers/middleware/auth.py:134-151`): the session, body and project refusals.
+/// Any other error-only body comes from a route handler, which the admission replay does not
 /// compare as a refusal.
-const MIDDLEWARE_REFUSALS: [&str; 1] = ["Browser session mismatch"];
+const MIDDLEWARE_REFUSALS: [&str; 3] = [
+    "Browser session mismatch",
+    "Browser body refused",
+    "Browser project mismatch",
+];
 
 /// Front-door recordings whose answer the replay compares with their backend twin instead.
 /// Each recording was made before the front door followed Python's bearer refusals, so it
@@ -137,11 +144,54 @@ const TWIN_COMPARED: [(&str, &str); 3] = [
 
 /// Python's signed-request routes, as `_SIGNED_ROUTES` in
 /// `src/gobby/runtime_grants/signed_request.py` lists them. The native door has no table for them
-/// yet, so this is the copy the replay reads.
-const SIGNED_ROUTES: [(&str, &str); 2] = [
-    ("POST", "/api/admin/restart"),
-    ("GET", "/api/admin/cron/protected-runs"),
-];
+/// yet, so the replay reads this copy from `tests/fixtures/signed_routes.json`, and
+/// `tests/runtime_grants/test_signed_routes_fixture.py` pins that fixture to Python's table.
+fn signed_routes() -> &'static [(String, String)] {
+    static ROUTES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ROUTES.get_or_init(|| {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/signed_routes.json");
+        let entries: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(&path).expect("the signed-route fixture"))
+                .expect("the signed-route fixture is JSON");
+        entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry["method"]
+                        .as_str()
+                        .expect("a signed method")
+                        .to_owned(),
+                    entry["path"].as_str().expect("a signed path").to_owned(),
+                )
+            })
+            .collect()
+    })
+}
+
+/// Whether `route` lies at or under `prefix`, on a path segment boundary.
+fn under_prefix(route: &str, prefix: &str) -> bool {
+    route
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The parts of a request for `method` and `route`, carrying the admission the front door attaches
+/// for an API key. A family reads that admission in `claims`.
+fn admitted_parts(method: &Method, route: &str) -> Parts {
+    let (mut parts, ()) = Request::builder()
+        .method(method.clone())
+        .uri(route)
+        .body(())
+        .expect("a signed request")
+        .into_parts();
+    parts.extensions.insert(Admission::Admitted(Caller::ApiKey {
+        user_id: "callers-replay-user".to_owned(),
+        machine_id: "callers-replay-machine".to_owned(),
+        key_id: "callers-replay-api-key".to_owned(),
+    }));
+    parts
+}
 
 /// The front-door recordings whose method and path name a signed or runtime-grant route.
 const SIGNED_OR_GRANT_CASES: usize = 93;
@@ -150,7 +200,7 @@ const SIGNED_OR_GRANT_CASES: usize = 93;
 /// native family may claim.
 fn is_signed_or_grant(method: &Method, path: &str) -> bool {
     match_grant_route(method, path).is_some()
-        || SIGNED_ROUTES.iter().any(|(signed_method, route)| {
+        || signed_routes().iter().any(|(signed_method, route)| {
             signed_method.eq_ignore_ascii_case(method.as_str())
                 && route.trim_matches('/') == path.trim_matches('/')
         })
@@ -222,8 +272,8 @@ impl RouteFamily<FrontDoorState> for CallersProbe {
         !is_signed_or_grant(&parts.method, parts.uri.path())
     }
 
-    fn preflight_owned(&self, _method: &Method, _path: &str) -> bool {
-        true
+    fn preflight_owned(&self, method: &Method, path: &str) -> bool {
+        !is_signed_or_grant(method, path)
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
@@ -266,8 +316,8 @@ fn owner_only(path: &Path) {
 #[cfg(not(unix))]
 fn owner_only(_path: &Path) {}
 
-/// The operator's API key: a well-formed key the replay's hub knows as the operator's.
-fn operator_key() -> String {
+/// The seeded API key: a well-formed key the replay's hub resolves to the replay's user.
+fn seeded_api_key() -> String {
     api_key_format::encode(&[7; 32])
 }
 
@@ -276,21 +326,21 @@ fn minted_key() -> String {
     api_key_format::encode(&MINTED_KEY_SEED)
 }
 
-/// Resolves the operator key's hash and the minted key's hash to their identities, and every
+/// Resolves the seeded API key's hash and the minted key's hash to their identities, and every
 /// other hash to no row, as a hub holding only those keys answers. A test double: no production
 /// key or environment variable.
 struct ReplayKeys {
-    operator_hash: String,
+    seeded_api_key_hash: String,
     minted_hash: String,
 }
 
 impl KeyResolver for ReplayKeys {
     fn resolve<'a>(&'a self, key_hash: &'a str) -> ResolveFuture<'a> {
-        let identity = if key_hash == self.operator_hash.as_str() {
+        let identity = if key_hash == self.seeded_api_key_hash.as_str() {
             Some(KeyIdentity {
                 user_id: "callers-replay-user".to_owned(),
                 machine_id: "callers-replay-machine".to_owned(),
-                key_id: "callers-replay-operator".to_owned(),
+                key_id: "callers-replay-api-key".to_owned(),
             })
         } else if key_hash == self.minted_hash.as_str() {
             Some(KeyIdentity {
@@ -374,7 +424,7 @@ fn door(
     registry: &Arc<BrowserTestingRegistry>,
 ) -> FrontDoor {
     let resolver: Arc<dyn KeyResolver> = Arc::new(ReplayKeys {
-        operator_hash: api_key_format::hash(&operator_key()),
+        seeded_api_key_hash: api_key_format::hash(&seeded_api_key()),
         minted_hash: api_key_format::hash(&minted_key()),
     });
     let auth = Arc::new(
@@ -497,7 +547,9 @@ fn credential_headers(
     let (kind, label) = credential.split_once(':').unwrap_or((credential, ""));
     match (kind, label) {
         ("none", _) => Ok(vec![]),
-        ("operator", _) => Ok(vec![bearer(&operator_key())]),
+        // "operator" is the label the recordings give the seeded API key. It is matched as recorded
+        // data, not as a name the front door knows.
+        ("operator", _) => Ok(vec![bearer(&seeded_api_key())]),
         ("break_glass", _) => {
             let value = std::fs::read_to_string(home.join("break_glass"))
                 .expect("the replay wrote the break-glass file");
@@ -586,6 +638,7 @@ fn expected_class(credential: &str) -> Option<CallerClass> {
         .split_once(':')
         .map_or(credential, |(kind, _)| kind);
     match kind {
+        // "operator" is the recordings' label for a seeded API key, matched as recorded data.
         "operator" | "api_key" => Some(CallerClass::ApiKey),
         "break_glass" => Some(CallerClass::BreakGlass),
         "cookie" => Some(CallerClass::Browser),
@@ -655,9 +708,9 @@ enum Expect {
 }
 
 /// Whether a recorded answer is one Python's authentication layer wrote. Its refusals render
-/// `{error, code}`, with the code omitted when there is none, and the middleware writes one
-/// error-only body of its own. A route handler writes the other shapes: a `detail` body, or a
-/// body with more keys, such as the handshake's claims mismatch.
+/// `{error, code}`, with the code omitted when there is none, and the middleware writes its
+/// confinement refusals as error-only bodies. A route handler writes the other shapes: a `detail`
+/// body, or a body with more keys, such as the handshake's claims mismatch.
 fn is_admission_refusal(response: &Value) -> bool {
     let Some(body) = response.get("body").and_then(Value::as_object) else {
         return false;
@@ -1048,8 +1101,9 @@ fn recorded_callers_twins_differ_from_listed_recordings() {
     }
 }
 
-/// Commit 22's `no_registered_family_or_surface_claims_a_grant_route` (admission_local/units.rs)
-/// asserts the same for the runtime-grant routes, so this test covers the signed routes only.
+/// `admission_local/units.rs` asserts the same for the runtime-grant routes, in
+/// `no_registered_family_or_surface_claims_a_grant_route`, so this test covers the signed routes
+/// only.
 #[test]
 fn recorded_callers_signed_routes_are_claimed_by_no_family() {
     let home = Path::new("/nonexistent/gobby-home");
@@ -1070,19 +1124,30 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
     let surfaces = surfaces();
 
     let mut claimed = Vec::new();
-    for (method, route) in SIGNED_ROUTES {
+    for (method, route) in signed_routes() {
         let method = Method::from_bytes(method.as_bytes()).expect("a signed method");
+        let route = route.as_str();
         for family in &families {
             for prefix in family.prefixes() {
-                if route
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                {
+                if under_prefix(route, prefix) {
                     claimed.push((family.name(), route, "prefix"));
                 }
             }
         }
         for family in families.iter().chain(&surfaces) {
+            if family.preflight_owned(&method, route) {
+                claimed.push((family.name(), route, "preflight"));
+            }
+            // A route-table family's `claims` is consulted only for requests under its prefixes,
+            // so it is asked there, with the admission an API key carries.
+            if family
+                .prefixes()
+                .iter()
+                .any(|prefix| under_prefix(route, prefix))
+                && family.claims(&admitted_parts(&method, route))
+            {
+                claimed.push((family.name(), route, "claims"));
+            }
             for claim in family.route_claims() {
                 // An upgrade row that names no path takes every WebSocket upgrade; a signed route
                 // is never one, so only a row naming a path is read for upgrades.
