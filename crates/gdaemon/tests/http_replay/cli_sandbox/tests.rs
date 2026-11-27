@@ -7,7 +7,8 @@
 //! the host-path probe prints paths under the checkout, its venv and the interpreter prefix. The
 //! machine id probe asks the venv interpreter which machine the CLI runs as. The argv probe calls
 //! the stubs with the sealed home, the archive cwd, its archive and a checkout path, and with the
-//! account uid in launchctl's per-user domain.
+//! account uid in launchctl's per-user domain. The missing interpreter tests ask for the base
+//! prefix of an interpreter path that no file holds.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -15,10 +16,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::super::DriverError;
 use super::super::cli_observe::run_sealed;
 use super::super::corpus::{Case, parse_case};
 use super::super::{contracts_dir, read_value, v3_case};
-use super::{CLI_TIMEOUT_SECONDS, invocation_timeout, stub_tools};
+use super::{
+    CLI_TIMEOUT_SECONDS, HostRootError, interpreter_prefix, invocation_timeout, stub_tools,
+};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
 const TARGET_URL: &str = "http://127.0.0.1:39118";
@@ -160,25 +164,59 @@ fn the_sealed_home_holds_the_fixed_synthetic_machine_id_the_cli_resolves() {
 }
 
 #[test]
-fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() {
+fn a_missing_venv_interpreter_is_a_typed_error_naming_its_path_and_uv_sync() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    let absent = dir.path().join(".venv/bin/python");
+    let error = interpreter_prefix(&absent).expect_err("a missing interpreter is refused");
+
+    assert!(
+        matches!(&error, HostRootError::MissingInterpreter { path } if *path == absent),
+        "a missing venv interpreter is not the typed MissingInterpreter error: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&absent.display().to_string()) && message.contains("uv sync --frozen"),
+        "the error names neither the missing interpreter nor `uv sync --frozen`: {message}"
+    );
+}
+
+#[test]
+fn a_missing_venv_interpreter_reaches_the_replay_as_its_typed_missing_cli_error() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    let absent = dir.path().join(".venv/bin/python");
+    let error = HostRootError::MissingInterpreter {
+        path: absent.clone(),
+    }
+    .into_driver_error("cli_schema_help");
+
+    assert!(
+        matches!(&error, DriverError::MissingCli { path } if *path == absent),
+        "a missing venv interpreter does not reach the replay as MissingCli: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&absent.display().to_string()) && message.contains("uv sync --frozen"),
+        "the replay error names neither the missing interpreter nor `uv sync --frozen`: {message}"
+    );
+}
+
+/// A checkout with no venv fails here with the interpreter error's own message, which names the
+/// missing path and `uv sync --frozen`.
+#[test]
+fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() -> Result<(), String> {
     let checkout = checkout_root();
     let interpreter = checkout.join(".venv/bin/python");
-    let prefix = std::process::Command::new(&interpreter)
-        .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
-        .output()
-        .expect("the venv interpreter reports its base prefix");
-    assert!(prefix.status.success(), "{prefix:?}");
-    let prefix = String::from_utf8(prefix.stdout).expect("a utf-8 prefix");
+    let prefix = interpreter_prefix(&interpreter).map_err(|error| error.to_string())?;
     let checkout = checkout.to_string_lossy();
     let body = format!(
         "printf 'checkout=%s\\n' '{checkout}/src/gobby/cli/app.py'\n\
          printf 'venv=%s\\n' '{checkout}/.venv/bin/gobby'\n\
-         printf 'interpreter=%s\\n' '{}/lib/subprocess.py' >&2\n",
-        prefix.trim_end()
+         printf 'interpreter=%s\\n' '{prefix}/lib/subprocess.py' >&2\n"
     );
     let dir = tempfile::tempdir().expect("probe dir");
     let case = case_with(json!({"argv": ["schema", "--help"]}));
-    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL)
+        .map_err(|error| error.to_string())?;
 
     assert_eq!(
         run.response,
@@ -189,6 +227,7 @@ fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() {
         }),
         "the checkout, its venv and the interpreter prefix are not aliased as Python aliases them"
     );
+    Ok(())
 }
 
 #[test]

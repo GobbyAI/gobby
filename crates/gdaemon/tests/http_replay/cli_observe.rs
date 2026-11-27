@@ -186,7 +186,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         "home": home.to_string_lossy(),
         "cwd": cwd.to_string_lossy(),
     });
-    for (name, path) in host_roots().map_err(|error| shape(format!("{}: {error}", case.name)))? {
+    for (name, path) in host_roots().map_err(|error| error.into_driver_error(&case.name))? {
         roots[name] = Value::String(path);
     }
     if let Some(archive) = cwd::archive_path(case, &cwd).map_err(shape)? {

@@ -17,6 +17,8 @@
 //! - The home holds one native binary, the checkout's own gdaemon build, copied to
 //!   `<home>/.gobby/bin/gdaemon` ([`install_gdaemon`]), and the checkout, its venv and the venv
 //!   interpreter's base prefix are declared roots of the run's text aliases ([`host_roots`]).
+//!   A checkout with no venv interpreter is a [`HostRootError::MissingInterpreter`] naming the
+//!   path and `uv sync --frozen`, which the replay reports as its typed missing CLI error.
 //! - The home's `machine_id` file holds the fixed synthetic id Python's `SANDBOX_MACHINE_ID`
 //!   names ([`write_machine_id`]), so every case runs as the machine a family seed registers.
 
@@ -30,6 +32,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use super::{DriverError, shape};
 
 #[cfg(test)]
 #[path = "cli_sandbox/tests.rs"]
@@ -83,34 +87,73 @@ pub(super) fn write_machine_id(home: &Path) -> Result<(), String> {
         .map_err(|error| format!("the machine id {}: {error}", path.display()))
 }
 
+/// A host root the sealed CLI sandbox cannot derive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HostRootError {
+    /// The checkout's venv interpreter does not exist.
+    MissingInterpreter { path: PathBuf },
+    /// Any other failure, as its message.
+    Unresolved(String),
+}
+
+impl std::fmt::Display for HostRootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingInterpreter { path } => write!(
+                f,
+                "no venv interpreter at {}; run `uv sync --frozen` in the checkout",
+                path.display()
+            ),
+            Self::Unresolved(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl HostRootError {
+    /// This error as the replay's error for the case named `case`.
+    pub(super) fn into_driver_error(self, case: &str) -> DriverError {
+        shape(format!("{case}: {self}"))
+    }
+}
+
+/// The venv interpreter `python`'s `sys.base_prefix`, as it reports it in isolated mode with an
+/// empty environment.
+pub(super) fn interpreter_prefix(python: &Path) -> Result<String, HostRootError> {
+    let output = Command::new(python)
+        .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            HostRootError::Unresolved(format!(
+                "the venv interpreter {}: {error}",
+                python.display()
+            ))
+        })?;
+    String::from_utf8(output.stdout)
+        .ok()
+        .filter(|_| output.status.success())
+        .map(|text| text.trim_end().to_owned())
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            HostRootError::Unresolved(format!(
+                "the venv interpreter {} reports no base prefix",
+                python.display()
+            ))
+        })
+}
+
 /// The host paths CLI output can name, as Python's `cli_run_text` declares them: the resolved
-/// checkout, its venv, and the venv interpreter's `sys.base_prefix`.
-pub(super) fn host_roots() -> Result<[(&'static str, String); 3], String> {
-    static ROOTS: OnceLock<Result<[(&'static str, String); 3], String>> = OnceLock::new();
+/// checkout, its venv, and the venv interpreter's `sys.base_prefix` ([`interpreter_prefix`]).
+pub(super) fn host_roots() -> Result<[(&'static str, String); 3], HostRootError> {
+    static ROOTS: OnceLock<Result<[(&'static str, String); 3], HostRootError>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {
-            let checkout = Path::new(CHECKOUT)
-                .canonicalize()
-                .map_err(|error| format!("the checkout root {CHECKOUT}: {error}"))?;
+            let checkout = Path::new(CHECKOUT).canonicalize().map_err(|error| {
+                HostRootError::Unresolved(format!("the checkout root {CHECKOUT}: {error}"))
+            })?;
             let venv = checkout.join(".venv");
-            let python = venv.join("bin/python");
-            let output = Command::new(&python)
-                .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
-                .env_clear()
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|error| format!("the venv interpreter {}: {error}", python.display()))?;
-            let prefix = String::from_utf8(output.stdout)
-                .ok()
-                .filter(|_| output.status.success())
-                .map(|text| text.trim_end().to_owned())
-                .filter(|text| !text.is_empty())
-                .ok_or_else(|| {
-                    format!(
-                        "the venv interpreter {} reports no base prefix",
-                        python.display()
-                    )
-                })?;
+            let prefix = interpreter_prefix(&venv.join("bin/python"))?;
             Ok([
                 ("checkout", checkout.to_string_lossy().into_owned()),
                 ("venv", venv.to_string_lossy().into_owned()),
