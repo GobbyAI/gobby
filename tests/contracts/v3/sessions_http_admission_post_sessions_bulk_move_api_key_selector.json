@@ -1,0 +1,110 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_bulk_move_api_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:778b87de61f8b8180b6ab1ac9ec13153b95bc291"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/bulk-move",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/bulk-move",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "345cc9ca-4688-5af4-8671-c2b7948c2325"
+    },
+    "body": {
+      "session_ids": [
+        "345cc9ca-4688-5af4-8671-c2b7948c2325",
+        "2b7122f1-93e5-5597-9859-3b084e0599c4",
+        "synthetic-not-a-uuid"
+      ],
+      "target_project_id": "c1fa62ac-5548-541a-8614-9d1324c490ae"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_bulk_move_api_key_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

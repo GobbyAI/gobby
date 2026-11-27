@@ -1,0 +1,179 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_update_status_api_key",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:778b87de61f8b8180b6ab1ac9ec13153b95bc291"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/update_status",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/update_status",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_id": "3fa4eb20-319a-5533-844b-40f6b534b69a",
+      "status": "paused"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_update_status_api_key.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "session": {
+        "ref": "sessions_http_admission_post_sessions_update_status_api_key#1",
+        "external_id": "sessions_http_admission_post_sessions_update_status_api_key/subject",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "source": "claude",
+        "project_id": "fac2ff34-7df5-549b-b3f1-44d782bf7611",
+        "reasoning_effort": null,
+        "status": "paused",
+        "transcript_path": null,
+        "summary_path": null,
+        "summary_markdown": null,
+        "handoff_markdown": null,
+        "summary_source_context_hash": null,
+        "summary_generation_mode": null,
+        "summary_generated_at": null,
+        "git_branch": null,
+        "parent_session_id": null,
+        "agent_depth": 0,
+        "spawned_by_agent_id": null,
+        "workflow_name": null,
+        "agent_run_id": null,
+        "context_injected": false,
+        "original_prompt": null,
+        "usage_input_tokens": 0,
+        "usage_output_tokens": 0,
+        "usage_cache_creation_tokens": 0,
+        "usage_cache_read_tokens": 0,
+        "context_window": null,
+        "context_used_tokens": null,
+        "context_usage_ratio": null,
+        "context_usage_source": null,
+        "context_usage_confidence": null,
+        "context_usage_updated_at": null,
+        "last_prompt_input_tokens": null,
+        "last_prompt_uncached_input_tokens": null,
+        "last_prompt_cache_read_tokens": null,
+        "last_prompt_cache_creation_tokens": null,
+        "last_completion_output_tokens": null,
+        "model": null,
+        "is_local": false,
+        "terminal_context": null,
+        "had_edits": false,
+        "chat_mode": "plan",
+        "message_count": 0,
+        "turn_count": 0,
+        "tool_call_count": 0,
+        "last_assistant_content": null,
+        "approved_tools_json": null,
+        "session_type": "terminal",
+        "sandbox_enabled": false,
+        "sandbox_policy_hash": null,
+        "workspace_path": null,
+        "workspace_generation": 0,
+        "startup_claim_generation": 0,
+        "startup_claim_owner": null,
+        "startup_claim_state": "idle",
+        "can_proxy_attach": false,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@mask@",
+        "last_activity": "2100-01-01T00:00:00+00:00",
+        "seq_num": 1,
+        "claimed_task_refs": null,
+        "created_task_refs": null,
+        "closed_task_refs": null,
+        "id": "3fa4eb20-319a-5533-844b-40f6b534b69a"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "3fa4eb20-319a-5533-844b-40f6b534b69a"
+            },
+            "column": "status",
+            "before": "active",
+            "after": "paused"
+          }
+        ]
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/session/updated_at"
+  ]
+}

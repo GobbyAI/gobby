@@ -1,0 +1,103 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_delete_sessions_session_id_stop_api_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:778b87de61f8b8180b6ab1ac9ec13153b95bc291"
+  ],
+  "ledger_key": "HTTP DELETE /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/sessions/e07dd99a-c863-5c71-b478-4267dee392fd/stop",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "e07dd99a-c863-5c71-b478-4267dee392fd"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_delete_sessions_session_id_stop_api_key_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_stop_signals",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "source",
+        "reason",
+        "acknowledged_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

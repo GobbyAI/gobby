@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_forged_identity",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "invalid:front_door_forged",
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/native-terminal-binding",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/2da9b3f2-a150-5cb9-b798-6f4e57458169/native-terminal-binding",
+    "query": {},
+    "headers": {},
+    "body": {
+      "terminal_id": "9a6c4571-1c6f-5581-80d1-fabc43599907"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_forged_identity.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}
