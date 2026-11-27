@@ -283,6 +283,16 @@ def test_adopted_terminal_cannot_sit_in_two_panes() -> None:
     assert added == [], f"a refused adopt added panes {added}"
 
 
+def test_wait_on_a_stale_pane_answers_pane_lost() -> None:
+    """The host reconcile orphans a live row of another host epoch on any health ping, so the
+    case seeds it already orphaned and its answer cannot depend on when a ping falls."""
+    case = _by_name().get(f"{PREFIX}wait_stale")
+    result = _result(case)
+    assert (result.get("matched"), result.get("reason")) == (False, "pane_lost"), (
+        f"a wait on a stale pane answers {dict(result)}"
+    )
+
+
 def test_workspace_gap_cases_pass_pilot_lint() -> None:
     policy = pilot_policy.load_policy()
     problems = {
