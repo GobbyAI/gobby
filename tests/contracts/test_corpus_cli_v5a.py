@@ -6,7 +6,8 @@ a refusal case, and with a success case unless the family policy file lists its 
 one the sandbox cannot record (a row still pending a ruling is not exempt). ``cron add`` of the
 handler kind records its success. Every cron case that names a job names one the family seed
 inserts or an absent one, and the family shares one daemon, so each job a successful cron write
-changes is named by that case alone. The family policy lists no success path as one it cannot
+changes is named by that case alone. Each cron write that changes its job row in place records
+that row, park and wake included. The family policy lists no success path as one it cannot
 record. ``webhooks test`` succeeds against an endpoint the family startup declares, whose host
 the loopback provider edge answers. ``pipelines approve`` and ``reject`` name approval tokens the
 seed fixes and record both the execution and its step, and every delta on pipeline executions is
@@ -98,6 +99,14 @@ CRON_JOB_ROWS = tuple(
 CRON_WRITER_ROWS = tuple(
     f"CLI gobby cron {verb}" for verb in ("edit", "park", "remove", "run", "toggle", "wake")
 )
+# Cron rows whose success changes its job row in place, and the columns each delta must record.
+CRON_ROW_DELTA_COLUMNS = {
+    "CLI gobby cron edit": ("name", "description"),
+    "CLI gobby cron park": ("name", "next_run_at"),
+    "CLI gobby cron remove": ("name",),
+    "CLI gobby cron toggle": ("name", "enabled"),
+    "CLI gobby cron wake": ("name", "next_run_at"),
+}
 # Success paths the pin requires outright, whatever the family policy says.
 REQUIRED_SUCCESSES = (
     "CLI gobby pipelines approve",
@@ -182,7 +191,7 @@ def _unrecordable_successes() -> set[str]:
 def _seeded_cron_jobs() -> set[str]:
     """The cron job names the family seed inserts."""
     text = (pilot_family.V3_DIR / "seeds" / SEED).read_text()
-    return set(re.findall(r"'(cli-v5a-[a-z-]+)', 'interval'", text))
+    return set(re.findall(r"'(cli-v5a-[a-z-]+)', '(?:interval|once)'", text))
 
 
 def _seeded_approval_tokens() -> set[str]:
@@ -287,6 +296,25 @@ def test_cron_cases_name_seeded_jobs_and_each_write_its_own_job() -> None:
             if named.get(job) != [str(case["name"])]:
                 shared.append(f"{case['name']} writes {job}, also named by {named.get(job)}")
     assert not shared, f"cron writes another case reads: {shared}"
+
+
+def test_cron_row_writes_record_the_job_row_they_change() -> None:
+    cases = _cases()
+    unrecorded: list[str] = []
+    for case in cases:
+        key = str(case.get("ledger_key"))
+        if key not in CRON_ROW_DELTA_COLUMNS or not _runs(case) or _exit(case) != 0:
+            continue
+        required = set(CRON_ROW_DELTA_COLUMNS[key])
+        recorded = [
+            entry
+            for entry in _deltas(case, "cron_jobs")
+            if list(entry.get("key", [])) == ["name"]
+            and required <= set(entry.get("columns", []) or [])
+        ]
+        if not recorded:
+            unrecorded.append(f"{case['name']} needs a cron_jobs delta on {sorted(required)}")
+    assert not unrecorded, f"cron writes whose golden misses the row they change: {unrecorded}"
 
 
 def test_no_v5a_success_path_is_listed_as_unrecordable() -> None:
