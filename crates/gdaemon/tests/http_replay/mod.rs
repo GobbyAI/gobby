@@ -7,8 +7,9 @@
 //! Proxy self-replay is the fixture-validity gate. The observation is the recording itself, with
 //! each normalized token re-expanded to a raw value that the case's normalizers map back to the
 //! same token; `@pattern@` inside a response string becomes its rule's sample. The transport
-//! (the front door, the WS route, the CLI process) is real; the database and `pg_notify` are not observed in-process, so their observed values come from the
-//! recording (the full-daemon leg owns those observers, a found line).
+//! (the front door, the WS route, the CLI process) is real; the database and `pg_notify` are not
+//! observed in-process, so their observed values come from the recording (the full-daemon leg
+//! owns those observers, a found line).
 
 mod adapters;
 mod backend;
@@ -640,8 +641,9 @@ fn expand_value(value: Value, window: &Window, sequence: &mut u64) -> Value {
 /// The recorded response of an HTTP or MCP case, as the case stores it, with every `@pattern@` in
 /// the string at a case-level pattern rule's pointer (under `/response`) replaced by that rule's
 /// sample. The loader holds each sample to a full match of its regex, so the replay's rule finds
-/// one match wherever the recording has the token. Pattern rules are read on these responses
-/// only: a WS frame, a db_delta entry or a side-effect entry that declared one keeps the token.
+/// one match wherever the recording has the token. Both loaders admit a pattern rule only there,
+/// so no other placement reaches the replay: a rule on a WS or CLI response, a db_delta column, a
+/// side-effect pointer, or a case-level pointer outside `/response` is refused at load.
 fn with_pattern_samples(case: &Case, mut recording: Value) -> Value {
     for (pointer, spec) in &case.normalizers {
         let rule = (

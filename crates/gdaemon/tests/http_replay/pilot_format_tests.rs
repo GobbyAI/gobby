@@ -345,7 +345,7 @@ fn the_loader_takes_a_pattern_normalizer() {
             .expect("case object")
             .clone();
         let mask = object.remove("mask").expect("mask");
-        object.insert("normalizers".into(), json!({"/body/text": spec}));
+        object.insert("normalizers".into(), json!({"/response/body/text": spec}));
         object.insert("mask".into(), mask);
         Value::Object(object)
     };
@@ -425,7 +425,7 @@ fn the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match() {
             .expect("case object")
             .clone();
         let mask = object.remove("mask").expect("mask");
-        object.insert("normalizers".into(), json!({"/body/text": spec}));
+        object.insert("normalizers".into(), json!({"/response/body/text": spec}));
         object.insert("mask".into(), mask);
         Value::Object(object)
     };
