@@ -198,6 +198,11 @@ local daemon. It is not a shared family: every case starts its own daemon. Recor
   bytes. The family startup's `files_home_files` writes those bytes under the run home's files
   root before the daemon starts, at the locator the sweep rebuilds from project id, attachment id
   and file name; the case's `files_home_write` capture records both removals.
+- The Rust self-replay does not observe those removals. It returns each case's recorded captures
+  unchanged (`self_side_effects`, `crates/gdaemon/tests/http_replay/mod.rs:605-612`), and no Rust
+  code reads `files_home_files`, so a green self-replay of the sweep is no evidence of the file
+  removals. The chat port's full-daemon replay must seed `files_home_files` before the daemon
+  starts and check that both files are gone.
 - The message rows' JSON columns are typed, so the read's fallback for undecodable JSON is not
   reachable from state and no case records it.
 - The remote-files branch is not recorded. An isolated daemon cannot run in remote files mode
