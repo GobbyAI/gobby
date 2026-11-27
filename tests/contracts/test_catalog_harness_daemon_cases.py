@@ -357,11 +357,15 @@ def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Out
     out.mkdir(parents=True)
     outcomes: dict[str, Outcome] = {}
     try:
-        with recorder_v3.open_run_database() as run:
+        with (
+            pilot_replay.provider_edge(root / "record-edge") as edge,
+            recorder_v3.open_run_database() as run,
+        ):
             with recorder_v3_isolation.isolated_recorder_daemon(
                 run,
                 run_root=root / "run",
                 startup=pilot_replay.group_startup(group, FAMILY, manifest),
+                edge=edge,
             ) as daemon:
                 assert daemon is not None
                 registry = SecretRegistry()
@@ -373,6 +377,7 @@ def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Out
                             templates[name],
                             operator=daemon.operator_headers(),
                             scratch=root / "scratch",
+                            edge=edge,
                             registry=registry,
                             seed_registry=True,
                         )
@@ -427,19 +432,21 @@ def _replay_group(
         for variant in variants
         if variant.source in loaded
     ]
-    try:
-        daemon = pilot_replay.GroupDaemon(group, FAMILY, manifest, root / "replay")
-    except Exception as error:  # the replay daemon never served a case
-        return {name: Outcome(error=f"group daemon: {_described(error)}") for name in every}
-    try:
-        for name, case in runs:
-            try:
-                pilot_replay.replay_case(case, daemon=daemon)
-                outcomes[name] = Outcome(case=case)
-            except Exception as error:  # a mismatch or a harness failure fails this case alone
-                outcomes[name] = Outcome(error=_described(error))
-    finally:
-        daemon.close()
+    # The group daemon does not own its edge: the edge opens before it and stops after it.
+    with pilot_replay.provider_edge(root / "replay-edge") as edge:
+        try:
+            daemon = pilot_replay.GroupDaemon(group, FAMILY, manifest, root / "replay", edge=edge)
+        except Exception as error:  # the replay daemon never served a case
+            return {name: Outcome(error=f"group daemon: {_described(error)}") for name in every}
+        try:
+            for name, case in runs:
+                try:
+                    pilot_replay.replay_case(case, daemon=daemon)
+                    outcomes[name] = Outcome(case=case)
+                except Exception as error:  # a mismatch or a harness failure fails this case alone
+                    outcomes[name] = Outcome(error=_described(error))
+        finally:
+            daemon.close()
     return outcomes
 
 

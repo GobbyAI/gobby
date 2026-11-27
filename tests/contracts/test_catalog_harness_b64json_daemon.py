@@ -154,10 +154,14 @@ def _record(out: Path, root: Path, wire: Wire) -> Outcome:
     out.mkdir(parents=True)
     outcome = Outcome(error="not recorded")
     try:
-        with pytest.MonkeyPatch.context() as patch, recorder_v3.open_run_database() as run:
+        with (
+            pilot_replay.provider_edge(root / "record-edge") as edge,
+            pytest.MonkeyPatch.context() as patch,
+            recorder_v3.open_run_database() as run,
+        ):
             patch.setattr(httpx.Client, "request", _wire_spy(httpx.Client.request, wire))
             with recorder_v3_isolation.isolated_recorder_daemon(
-                run, run_root=root / "run", startup=None
+                run, run_root=root / "run", startup=None, edge=edge
             ) as daemon:
                 assert daemon is not None
                 registry = SecretRegistry()
@@ -167,6 +171,7 @@ def _record(out: Path, root: Path, wire: Wire) -> Outcome:
                     _template(),
                     operator=daemon.operator_headers(),
                     scratch=root / "scratch",
+                    edge=edge,
                     registry=registry,
                     seed_registry=True,
                 )
@@ -190,17 +195,19 @@ def _replay(out: Path, root: Path) -> Outcome:
         return Outcome(error=f"loader: {_described(error)}")
     if CASE not in loaded:
         return Outcome(error="not recorded")
-    try:
-        daemon = pilot_replay.GroupDaemon(FAMILY, FAMILY, manifest, root / "replay")
-    except Exception as error:  # the replay daemon never served the case
-        return Outcome(error=f"group daemon: {_described(error)}")
-    try:
-        pilot_replay.replay_case(loaded[CASE], daemon=daemon)
-        return Outcome(case=loaded[CASE])
-    except Exception as error:  # a mismatch or a harness failure fails the replay
-        return Outcome(error=_described(error))
-    finally:
-        daemon.close()
+    # The group daemon does not own its edge: the edge opens before it and stops after it.
+    with pilot_replay.provider_edge(root / "replay-edge") as edge:
+        try:
+            daemon = pilot_replay.GroupDaemon(FAMILY, FAMILY, manifest, root / "replay", edge=edge)
+        except Exception as error:  # the replay daemon never served the case
+            return Outcome(error=f"group daemon: {_described(error)}")
+        try:
+            pilot_replay.replay_case(loaded[CASE], daemon=daemon)
+            return Outcome(case=loaded[CASE])
+        except Exception as error:  # a mismatch or a harness failure fails the replay
+            return Outcome(error=_described(error))
+        finally:
+            daemon.close()
 
 
 @pytest.fixture(scope="module")
