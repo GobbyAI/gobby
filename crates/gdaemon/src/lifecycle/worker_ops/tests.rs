@@ -296,6 +296,44 @@ async fn deadline_after_write_answers_deadline_and_sends_one_retire_for_the_gene
 }
 
 #[tokio::test(start_paused = true)]
+async fn deadline_passed_at_dispatch_while_the_caller_is_unpolled_writes_no_frame() {
+    let mut rig = rig([
+        Answer::Held(json!("first")),
+        Answer::Reply(json!("expired")),
+    ]);
+    let first = spawn_invoke(&rig.ops, "probe.first", FAR);
+    assert!(
+        turns_until(|| rig.worker.ops().len() == 1).await,
+        "the first call is in flight"
+    );
+    let expired = rig
+        .ops
+        .invoke("probe.expired", json!({}), Instant::now() + NEAR);
+    tokio::pin!(expired);
+    // One poll queues the call; the caller is then left unpolled past its deadline.
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut expired)
+            .await
+            .is_err(),
+        "the call is queued behind the first"
+    );
+    tokio::time::advance(NEAR * 2).await;
+    rig.worker.release();
+    assert_eq!(first.await.unwrap(), Ok(json!("first")));
+    settle().await;
+    assert_eq!(
+        rig.worker.ops(),
+        vec!["probe.first"],
+        "a call whose deadline passed in the queue is not written at dispatch"
+    );
+    assert_eq!(expired.await, Err(OpError::Deadline));
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "a call refused at dispatch retires nothing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn dropped_invoke_before_dispatch_writes_no_frame() {
     let rig = rig([Answer::Held(json!("first")), Answer::Reply(json!("next"))]);
     let first = spawn_invoke(&rig.ops, "probe.first", FAR);
