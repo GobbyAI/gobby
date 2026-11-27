@@ -47,6 +47,7 @@ import pytest
 import yaml
 
 from gobby.config.sessions import SessionLifecycleConfig
+from gobby.config.terminal_host import TerminalHostConfig
 from gobby.runtime_grants.signed_request import (
     SIGNED_MAC_HEADER,
     SIGNED_NONCE_HEADER,
@@ -96,6 +97,9 @@ NO_RUN_DATABASE: Any = None
 # Longer than any recording or replay on one daemon: a session expiry interval at least this
 # long runs no pass after the start's own.
 QUIET_RUN_BOUND_MINUTES = 24 * 60
+# The same bound in seconds: a terminal host health interval at least this long runs no health
+# ping, and so no host reconcile, during a recording or replay.
+QUIET_RUN_BOUND_SECONDS = QUIET_RUN_BOUND_MINUTES * 60
 UNUSED_DATABASE_URL = "postgresql://unused.invalid/none"
 
 
@@ -1218,6 +1222,27 @@ def test_isolated_daemon_boot_config_spaces_session_expiry_passes_beyond_a_run(
     assert quiet, "the isolated daemon boot config lets a session expiry pass run during a run"
     accepted = SessionLifecycleConfig.model_validate(lifecycle).expire_check_interval_minutes
     assert accepted == interval, "the daemon's config model does not keep the expiry interval"
+
+
+def test_isolated_daemon_boot_config_spaces_terminal_host_health_pings_beyond_a_run(
+    tmp_path: Path,
+) -> None:
+    from tests.contracts import recorder_daemon_v3
+
+    config_path = recorder_daemon_v3._write_home(
+        tmp_path / "home", database_url=UNUSED_DATABASE_URL, http_port=47331, ws_port=47431
+    )
+    config = yaml.safe_load(config_path.read_text())
+    host: dict[str, Any] = config.get("terminal_host") or {}
+    interval: object = host.get("health_interval_seconds")
+    quiet = (
+        isinstance(interval, int | float)
+        and not isinstance(interval, bool)
+        and interval >= QUIET_RUN_BOUND_SECONDS
+    )
+    assert quiet, "the isolated daemon boot config lets a terminal host health ping run in a run"
+    accepted = TerminalHostConfig.model_validate(host).health_interval_seconds
+    assert accepted == interval, "the daemon's config model does not keep the health interval"
 
 
 def test_isolated_daemon_schema_step_runs_the_stable_gdaemon_copy(
