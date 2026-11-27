@@ -1,11 +1,13 @@
 """Seeds and snapshots for the recovery crash-point corpus.
 
-``seed`` writes one case's rows (agent runs, sessions and inter-session messages), inbox
-envelopes and processing markers into an isolated run database and temporary home, writes
-``<home>/recovery-park.json``, and for the Rust leg routes the startup-progress row native in
-``<home>/bootstrap.yaml``. It prints ``{"tables": [...], "seeded": <snapshot>, "session_ids":
-{<label>: <id>}}``. ``snapshot`` prints the same snapshot of the case's tables and the inbox.
-Rows are written through the storage managers; the only agent name is a synthetic one. Every
+``seed`` writes one case's rows (agent runs with their terminals and tasks, sessions,
+inter-session messages, completion subscribers, feedback review runs, memory dream runs,
+worktree records and pipeline executions), inbox envelopes and processing markers into an
+isolated run database and temporary home, writes ``<home>/recovery-park.json``, and for the Rust
+leg routes the startup-progress row native in ``<home>/bootstrap.yaml``. It prints
+``{"tables": [...], "seeded": <snapshot>, "session_ids": {<label>: <id>}, "run_ids": {<label>:
+<id>}}``. ``snapshot`` prints the same snapshot of the case's tables and the inbox. Rows are
+written through the storage managers; the only agent and pipeline names are synthetic ones. Every
 timestamp is relative to the moment of seeding, and the snapshot holds no timestamp or id, so two
 recordings of one case compare equal.
 """
@@ -71,6 +73,10 @@ def _seed_runs(db: Any, case: dict[str, Any], now: datetime) -> dict[str, str]:
         source="claude",
         project_id=PROJECT_ID,
     )
+    parent_status = case["seed"].get("parent_status")
+    if parent_status is not None:
+        # A bystander parent seeded idle stays idle under a complete barrier's session step.
+        db.execute("UPDATE sessions SET status = %s WHERE id = %s", (parent_status, parent.id))
     manager = LocalAgentRunManager(db)
     for run in runs:
         run_id = _seeded_id(case, run["label"])
@@ -80,6 +86,7 @@ def _seed_runs(db: Any, case: dict[str, Any], now: datetime) -> dict[str, str]:
             prompt="r3 recovery probe",
             agent_name=run["agent_name"],
             run_id=run_id,
+            task_id=_seed_task(db, case, run),
             resume_metadata_json=run["resume_metadata"] or None,
             machine_id=machine_id,
         )
@@ -87,12 +94,124 @@ def _seed_runs(db: Any, case: dict[str, Any], now: datetime) -> dict[str, str]:
             manager.start(run_id)
         if run["status"] == "success":
             manager.complete(run_id)
+        if run["status"] == "queued":
+            db.execute("UPDATE agent_runs SET status = 'queued' WHERE id = %s", (run_id,))
+        if run["terminal"] is not None:
+            _seed_run_terminal(db, case, run, machine_id)
         aged = now - timedelta(minutes=run["age_minutes"])
         db.execute(
             "UPDATE agent_runs SET created_at = %s, updated_at = %s WHERE id = %s",
             (aged, aged, run_id),
         )
     return {PARENT_LABEL: parent.id}
+
+
+def _seed_task(db: Any, case: dict[str, Any], run: dict[str, Any]) -> str | None:
+    """Write the run's bound task in its stated status; return its id, or None."""
+    from gobby.storage.tasks import LocalTaskManager
+
+    spec = run.get("task")
+    if spec is None:
+        return None
+    if spec["status"] != "open":
+        raise RuntimeError(f"the recovery seed writes only open tasks, not {spec['status']!r}")
+    # A new task carries no close metadata, so it reads as open.
+    task = LocalTaskManager(db).create_task(PROJECT_ID, title=f"r3 recovery probe {run['label']}")
+    return str(task.id)
+
+
+def _seed_run_terminal(db: Any, case: dict[str, Any], run: dict[str, Any], machine_id: str) -> None:
+    """Write the run's terminal row in its stated state and point the run at it."""
+    from gobby.storage.terminals import TerminalManager
+
+    run_id = _seeded_id(case, run["label"])
+    terminal_id = _seeded_id(case, f"{run['label']}/terminal")
+    TerminalManager(db).create_pending(
+        terminal_id,
+        PROJECT_ID,
+        "native",
+        "gobby",
+        terminal_id,
+        machine_id=machine_id,
+        agent_run_id=run_id,
+    )
+    db.execute(
+        "UPDATE terminals SET state = %s WHERE id = %s", (run["terminal"]["state"], terminal_id)
+    )
+    db.execute("UPDATE agent_runs SET terminal_id = %s WHERE id = %s", (terminal_id, run_id))
+
+
+def _run_ids(case: dict[str, Any]) -> dict[str, str]:
+    return {run["label"]: _seeded_id(case, run["label"]) for run in case["seed"]["runs"]}
+
+
+def _seed_subscribers(db: Any, case: dict[str, Any], session_ids: dict[str, str]) -> None:
+    """Subscribe each listed session to its run's completion."""
+    from gobby.storage.pipeline_subscribers import CompletionSubscriberManager
+
+    manager = CompletionSubscriberManager(db)
+    for spec in case["seed"].get("subscribers", []):
+        manager.add_completion_subscriber(
+            _seeded_id(case, spec["run"]), session_ids[spec["session"]]
+        )
+
+
+def _seed_feedback_runs(db: Any, case: dict[str, Any]) -> None:
+    from gobby.feedback.storage import FeedbackReviewStore
+
+    for spec in case["seed"].get("feedback_runs", []):
+        run_id = FeedbackReviewStore(db).create_run(
+            dry_run=True, window_start=None, window_end=None, rows_considered=0
+        )
+        db.execute(
+            "UPDATE feedback_review_runs SET id = %s, status = %s WHERE id = %s",
+            (_seeded_id(case, spec["label"]), spec["status"], run_id),
+        )
+
+
+def _seed_dream_runs(db: Any, case: dict[str, Any]) -> None:
+    from gobby.memory.dream.storage import MemoryDreamStore
+
+    for spec in case["seed"].get("dream_runs", []):
+        run_id = MemoryDreamStore(db).create_run(
+            project_id=PROJECT_ID, dry_run=True, options={}, status=spec["status"]
+        )
+        db.execute(
+            "UPDATE memory_dream_runs SET id = %s WHERE id = %s",
+            (_seeded_id(case, spec["label"]), run_id),
+        )
+
+
+def _seed_worktrees(db: Any, home: Path, case: dict[str, Any]) -> None:
+    """Write each worktree record in its stated status, at a path and branch that do not exist."""
+    from gobby.storage.worktrees import LocalWorktreeManager
+
+    for spec in case["seed"].get("worktrees", []):
+        worktree = LocalWorktreeManager(db).create(
+            PROJECT_ID, spec["branch"], str(home / f"r3-worktree-{spec['label']}")
+        )
+        db.execute(
+            "UPDATE worktrees SET id = %s, status = %s WHERE id = %s",
+            (_seeded_id(case, spec["label"]), spec["status"], worktree.id),
+        )
+
+
+def _seed_pipelines(db: Any, case: dict[str, Any], now: datetime) -> None:
+    from gobby.storage.pipelines import LocalPipelineExecutionManager
+    from gobby.workflows.pipeline_state import ExecutionStatus
+
+    manager = LocalPipelineExecutionManager(db, project_id=PROJECT_ID)
+    for spec in case["seed"].get("pipelines", []):
+        execution = manager.create_execution(spec["pipeline_name"])
+        manager.update_execution_status(execution.id, ExecutionStatus(spec["status"]))
+        aged = now - timedelta(minutes=spec["age_minutes"])
+        db.execute(
+            """
+            UPDATE pipeline_executions SET id = %s, created_at = %s, updated_at = %s
+            WHERE id = %s
+            """,
+            (_seeded_id(case, spec["label"]), aged, aged, execution.id),
+        )
 
 
 def _seed_sessions(db: Any, case: dict[str, Any], now: datetime) -> dict[str, str]:
@@ -337,6 +456,55 @@ def _live_wake_labels(db: Any, case: dict[str, Any]) -> list[str]:
     return labels
 
 
+def _status_rows(db: Any, case: dict[str, Any], table: str, seed_key: str) -> list[dict[str, Any]]:
+    """Each seeded row of ``table`` by label: present, its status, and whether it holds an error."""
+    columns = "status, error" if table == "memory_dream_runs" else "status"
+    rows: list[dict[str, Any]] = []
+    for spec in sorted(case["seed"].get(seed_key, []), key=lambda spec: spec["label"]):
+        # The table name is one of the fixed names `snapshot` passes.
+        row = db.fetchone(
+            f"SELECT {columns} FROM {table} WHERE id = %s", (_seeded_id(case, spec["label"]),)
+        )
+        entry: dict[str, Any] = {"label": spec["label"], "present": row is not None}
+        if row is not None:
+            entry["status"] = row["status"]
+            if table == "memory_dream_runs":
+                entry["has_error"] = row["error"] is not None
+        rows.append(entry)
+    return rows
+
+
+def _feedback_cron_rows(db: Any) -> list[dict[str, Any]]:
+    """The feedback review system cron job as construction registers it."""
+    from gobby.feedback.cron import FEEDBACK_REVIEW_CRON_JOB_NAME
+
+    row = db.fetchone(
+        "SELECT enabled FROM cron_jobs WHERE name = %s", (FEEDBACK_REVIEW_CRON_JOB_NAME,)
+    )
+    if row is None:
+        return [{"job": "feedback_review", "present": False}]
+    return [{"job": "feedback_review", "present": True, "enabled": bool(row["enabled"])}]
+
+
+def _subscriber_labels(db: Any, case: dict[str, Any]) -> list[dict[str, str]]:
+    """The completion subscriber rows of the seeded runs, by run and session label."""
+    by_session = {_external_id(case, label): label for label in _session_labels(case)}
+    rows: list[dict[str, str]] = []
+    for label, run_id in sorted(_run_ids(case).items()):
+        found = db.fetchall(
+            """
+            SELECT s.external_id FROM completion_subscribers c
+            JOIN sessions s ON s.id = c.session_id
+            WHERE c.completion_id = %s
+            """,
+            (run_id,),
+        )
+        for row in found:
+            session = by_session.get(row["external_id"], "unseeded")
+            rows.append({"completion": label, "session": session})
+    return sorted(rows, key=lambda row: (row["completion"], row["session"]))
+
+
 def snapshot(db: Any, home: Path, case: dict[str, Any]) -> dict[str, Any]:
     tables: dict[str, Any] = {}
     if "agent_runs" in case["tables"]:
@@ -345,9 +513,24 @@ def snapshot(db: Any, home: Path, case: dict[str, Any]) -> dict[str, Any]:
         tables["sessions"] = _session_rows(db, case)
     if "inter_session_messages" in case["tables"]:
         tables["inter_session_messages"] = _message_rows(db, case)
+    if "completion_subscribers" in case["tables"]:
+        tables["completion_subscribers"] = _subscriber_labels(db, case)
+    if "feedback_review_runs" in case["tables"]:
+        tables["feedback_review_runs"] = _status_rows(
+            db, case, "feedback_review_runs", "feedback_runs"
+        )
+    if "cron_jobs" in case["tables"]:
+        tables["cron_jobs"] = _feedback_cron_rows(db)
+    if "memory_dream_runs" in case["tables"]:
+        tables["memory_dream_runs"] = _status_rows(db, case, "memory_dream_runs", "dream_runs")
+    if "worktrees" in case["tables"]:
+        tables["worktrees"] = _status_rows(db, case, "worktrees", "worktrees")
+    if "pipeline_executions" in case["tables"]:
+        tables["pipeline_executions"] = _status_rows(db, case, "pipeline_executions", "pipelines")
     taken: dict[str, Any] = {"tables": tables, "inbox": _inbox(home)}
     if case.get("transport") == "record":
         taken["live_wake"] = _live_wake_labels(db, case)
+        taken["subscribers"] = _subscriber_labels(db, case)
     return taken
 
 
@@ -360,6 +543,7 @@ def _park_directive(case: dict[str, Any]) -> dict[str, Any]:
         park = {"step": point["step"], "action": actions[point["kind"]]}
     if point["kind"] == "fail_run_lookup":
         park["run_id"] = _seeded_id(case, point["run"])
+    if point["kind"] in {"raise", "fail_run_lookup"}:
         park["once"] = point.get("once") is True
     for key in ("probe", "transport"):
         if case.get(key) is not None:
@@ -372,6 +556,11 @@ def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
     session_ids = _seed_runs(db, case, now)
     session_ids.update(_seed_sessions(db, case, now))
     _seed_messages(db, case, session_ids)
+    _seed_subscribers(db, case, session_ids)
+    _seed_feedback_runs(db, case)
+    _seed_dream_runs(db, case)
+    _seed_worktrees(db, home, case)
+    _seed_pipelines(db, case, now)
     _seed_envelopes(home, case, now, session_ids)
     (home / PARK_FILE).write_text(json.dumps(_park_directive(case)), encoding="utf-8")
     if leg == "rust":
@@ -380,6 +569,7 @@ def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
         "tables": case["tables"],
         "seeded": snapshot(db, home, case),
         "session_ids": session_ids,
+        "run_ids": _run_ids(case),
     }
 
 

@@ -62,6 +62,8 @@ const NEED_OWNERS: [(&str, &str); 4] = [
 /// pending timeout has passed for a run created two hours before seeding.
 const SWEEPABLE_AGE_MINUTES: u64 = 120;
 const SYNTHETIC_AGENT: &str = "r3-probe-agent";
+/// The two-leg case whose recorded Python end state shows the monitor sweeping that stale run.
+const MONITOR_CONTROL: &str = "monitor-stale-pending-kill-before-startup";
 const RESUME_KEYS: [&str; 2] = ["reconciliation_pending", "daemon_stop_resume_phase"];
 /// A residue envelope lies at least an hour before seeding, a live one a day after it.
 const RESIDUE_BEFORE_MS: i64 = 3_600_000;
@@ -206,6 +208,8 @@ struct Seeded {
     snapshot: Value,
     /// Each seeded session's id by its label.
     session_ids: Value,
+    /// Each seeded agent run's id by its label.
+    run_ids: Value,
 }
 
 fn seed_step(
@@ -222,6 +226,7 @@ fn seed_step(
         slot.database_url = context.database_url.to_owned();
         slot.snapshot = output["seeded"].clone();
         slot.session_ids = output["session_ids"].clone();
+        slot.run_ids = output["run_ids"].clone();
         Ok(key)
     }
 }
@@ -280,18 +285,21 @@ fn sorted(mut values: Vec<Value>) -> Value {
     Value::Array(values)
 }
 
-/// The wake seams a `transport: record` case observed, with each session id read back as its
-/// seeded label: the transport sends and the acknowledgements, split between the first worker
+/// The wake seams a `transport: record` case observed, with each session and run id read back as
+/// its seeded label: the transport sends and the acknowledgements, split between the first worker
 /// (the first line of the boot log) and every later one, and the sessions holding a live-wake
-/// variable when the first worker's readiness op ran (`null` when it never ran).
-fn wake_seams(home: &Path, session_ids: &Value) -> Value {
+/// variable and the completion subscriber rows when the first worker's readiness op ran (`null`
+/// when it never ran).
+fn wake_seams(home: &Path, session_ids: &Value, run_ids: &Value) -> Value {
     let first_pid = json_lines(home, BOOTS)
         .first()
         .map(|boot| boot["pid"].clone());
     let label = |id: &Value| -> Value {
-        session_ids
-            .as_object()
-            .and_then(|ids| ids.iter().find(|(_, seeded)| *seeded == id))
+        [session_ids, run_ids]
+            .iter()
+            .filter_map(|ids| ids.as_object())
+            .flat_map(|ids| ids.iter())
+            .find(|(_, seeded)| *seeded == id)
             .map_or_else(|| id.clone(), |(label, _)| json!(label))
     };
     let split = |lines: Vec<Value>, entry: &dyn Fn(&Value) -> Value| -> Value {
@@ -304,27 +312,55 @@ fn wake_seams(home: &Path, session_ids: &Value) -> Value {
         })
     };
     let ack = |line: &Value| -> Value {
-        if line["ack"] == json!("live_wake") {
-            json!({"ack": "live_wake", "session": label(&line["session_id"])})
-        } else {
-            let mut entry = line.clone();
-            if let Some(fields) = entry.as_object_mut() {
-                fields.remove("pid");
+        match line["ack"].as_str() {
+            Some("live_wake") => {
+                json!({"ack": "live_wake", "session": label(&line["session_id"])})
             }
-            entry
+            Some("subscriber_removed") => {
+                let sessions = line["session_ids"]
+                    .as_array()
+                    .map(|ids| sorted(ids.iter().map(label).collect()))
+                    .unwrap_or(Value::Null);
+                json!({
+                    "ack": "subscriber_removed",
+                    "completion": label(&line["completion_id"]),
+                    "sessions": sessions,
+                })
+            }
+            _ => {
+                let mut entry = line.clone();
+                if let Some(fields) = entry.as_object_mut() {
+                    fields.remove("pid");
+                }
+                entry
+            }
         }
     };
     let first_ready = json_lines(home, READY_LOG)
         .into_iter()
-        .find(|line| Some(&line["pid"]) == first_pid.as_ref())
-        .map_or(Value::Null, |line| {
-            let holders = line["live_wake"].as_array().cloned().unwrap_or_default();
-            sorted(holders.iter().map(label).collect())
-        });
+        .find(|line| Some(&line["pid"]) == first_pid.as_ref());
+    let first_live_wake = first_ready.as_ref().map_or(Value::Null, |line| {
+        let holders = line["live_wake"].as_array().cloned().unwrap_or_default();
+        sorted(holders.iter().map(label).collect())
+    });
+    let first_subscribers = first_ready.as_ref().map_or(Value::Null, |line| {
+        let rows = line["subscribers"].as_array().cloned().unwrap_or_default();
+        sorted(
+            rows.iter()
+                .map(|row| {
+                    json!({
+                        "completion": label(&row["completion_id"]),
+                        "session": label(&row["session_id"]),
+                    })
+                })
+                .collect(),
+        )
+    });
     json!({
         "transport": split(json_lines(home, TRANSPORT), &|line| label(&line["session_id"])),
         "acks": split(json_lines(home, ACKS), &ack),
-        "live_wake_first_boot": first_ready,
+        "live_wake_first_boot": first_live_wake,
+        "subscribers_first_boot": first_subscribers,
     })
 }
 
@@ -399,8 +435,9 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         launches += 1;
     }
     // Step 4: the end of the order. A raise or a lookup failure that repeats in every attempt
-    // ends at the readiness op; a `once` failure ends when the replacement reaches readiness.
-    if matches!(kind, "raise" | "fail_run_lookup") && !is_once(case) {
+    // ends at the readiness op; a `once` failure ends when the replacement reaches readiness. A
+    // raise in a two-leg case is one a step's own guard catches, so its order reaches readiness.
+    if matches!(kind, "raise" | "fail_run_lookup") && !is_once(case) && rust_only(case) {
         if !wait_until(RECOVERY_WAIT, || home.join(READY).exists()) {
             return Err(format!(
                 "the order ended after the {kind} at {step}: no {READY} within {RECOVERY_WAIT:?}"
@@ -441,12 +478,13 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         _ => {}
     }
     // Step 6: two snapshots, the stability check's gap apart.
-    let (database_url, seed_snapshot, session_ids) = {
+    let (database_url, seed_snapshot, session_ids, run_ids) = {
         let slot = seeded.lock().map_err(|_| "the seed slot is poisoned")?;
         (
             slot.database_url.clone(),
             slot.snapshot.clone(),
             slot.session_ids.clone(),
+            slot.run_ids.clone(),
         )
     };
     let take = |daemon: &FullDaemon| -> Result<Value, String> {
@@ -457,7 +495,7 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     let first = take(&daemon)?;
     std::thread::sleep(STABILITY_GAP);
     let second = take(&daemon)?;
-    let seams = wake_seams(&home, &session_ids);
+    let seams = wake_seams(&home, &session_ids, &run_ids);
     match daemon.teardown() {
         Ok(report) if report.processes_alive_at_drop => {
             failures.push("teardown left processes alive".to_owned());
@@ -595,6 +633,25 @@ fn replay_expect(case: &Value) -> Vec<String> {
                     failures.push(format!(
                         "{label}: the sessions holding a live-wake variable at the end are \
                          {wanted}: {observed}"
+                    ));
+                }
+            }
+            let subscribers = &expect["subscribers"];
+            for (moment, observed) in [
+                ("first_boot", &run.seams["subscribers_first_boot"]),
+                ("end", &run.snapshot["subscribers"]),
+            ] {
+                if subscribers[moment].is_null() {
+                    continue;
+                }
+                let wanted = sorted(subscribers[moment].as_array().cloned().unwrap_or_default());
+                let observed = observed
+                    .as_array()
+                    .map_or_else(|| observed.clone(), |rows| sorted(rows.clone()));
+                if wanted != observed {
+                    failures.push(format!(
+                        "{label}: the completion subscriber rows at the {moment} are {wanted}: \
+                         {observed}"
                     ));
                 }
             }
@@ -778,14 +835,49 @@ fn sweepable(run: &Value) -> bool {
         && RESUME_KEYS.iter().all(|key| metadata.get(key).is_none())
 }
 
-/// Every Rust-only case that raises in the drain or the classification, except a `once` case,
-/// seeds a run the normal monitor's startup cleanup would sweep and asserts its table unchanged.
+/// Every Rust-only case that raises in the drain or the classification or fails a run lookup,
+/// except a `once` case, seeds a run the normal monitor's startup cleanup would sweep and asserts
+/// its table unchanged. The positive control proves the seed is one the monitor sweeps: the
+/// two-leg case killed before the monitor seeds such a run, and Python's recorded end state has
+/// it at `error`.
 #[test]
 fn every_barrier_raise_case_seeds_a_sweepable_pending_run() {
     let cases = cases();
+    let control = cases
+        .iter()
+        .find(|case| name(case) == MONITOR_CONTROL)
+        .unwrap_or_else(|| panic!("the corpus has the positive control {MONITOR_CONTROL}"));
+    assert!(
+        has_leg(control, Leg::Python) && has_leg(control, Leg::Rust),
+        "the positive control {MONITOR_CONTROL} has both legs"
+    );
+    let control_runs = control["seed"]["runs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let swept: Vec<&Value> = control_runs.iter().filter(|run| sweepable(run)).collect();
+    assert!(
+        !swept.is_empty(),
+        "the positive control {MONITOR_CONTROL} seeds a sweepable stale pending run: \
+         {control_runs:?}"
+    );
+    let recorded = control["expected"]["tables"]["agent_runs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for run in swept {
+        assert!(
+            recorded
+                .iter()
+                .any(|row| row["label"] == run["label"] && row["status"] == json!("error")),
+            "the positive control {MONITOR_CONTROL} recorded {} at error: {recorded:?}",
+            run["label"]
+        );
+    }
     let raising: Vec<&Value> = cases
         .iter()
-        .filter(|case| rust_only(case) && raises_in_barrier(case) && !is_once(case))
+        .filter(|case| rust_only(case) && (raises_in_barrier(case) || fails_run_lookup(case)))
+        .filter(|case| !is_once(case))
         .collect();
     assert!(!raising.is_empty(), "the corpus has barrier raise cases");
     for case in raising {
@@ -877,21 +969,61 @@ fn every_hold_case_names_an_idling_control() {
     }
 }
 
-/// Every lookup-failure case that fails only its first attempt records the wake seams and expects
-/// the replacement to reach readiness, with nothing sent, acknowledged or persisted as a live wake
-/// by the failed attempt and a send, its acknowledgement and its live-wake variable from the
-/// replacement for at least one seeded session.
+/// Every case whose lookup failure repeats in every attempt keeps the row pending, and every
+/// Rust-only case with no raise and no lookup failure opens readiness. A `once` case of either
+/// kind is left to the replacement check.
+#[test]
+fn every_lookup_failure_case_keeps_the_row_pending() {
+    let cases = cases();
+    let failing: Vec<&Value> = cases
+        .iter()
+        .filter(|case| fails_run_lookup(case) && !is_once(case))
+        .collect();
+    assert!(!failing.is_empty(), "the corpus has lookup-failure cases");
+    for case in failing {
+        assert_eq!(
+            case["expect"]["row_pending"],
+            json!(true),
+            "{}: a repeating lookup failure keeps the row pending",
+            name(case)
+        );
+    }
+    let quiet: Vec<&Value> = cases
+        .iter()
+        .filter(|case| rust_only(case) && !matches!(point_kind(case), "raise" | "fail_run_lookup"))
+        .collect();
+    assert!(
+        !quiet.is_empty(),
+        "the corpus has a Rust-only case with no failure"
+    );
+    for case in quiet {
+        assert_eq!(
+            case["expect"]["row_pending"],
+            json!(false),
+            "{}: with no failure the row opens readiness",
+            name(case)
+        );
+    }
+}
+
+/// Every case whose lookup failure or raise fails only its first attempt records the wake seams
+/// and expects the replacement to reach readiness, with nothing sent, acknowledged or persisted
+/// as a live wake by the failed attempt and a send, its acknowledgement and its live-wake variable
+/// from the replacement for at least one seeded session. A seeded completion subscriber is still
+/// present when the failed attempt's readiness op runs, and the replacement removes it.
 #[test]
 fn every_once_case_expects_a_replacement_and_a_delivery() {
     let cases = cases();
     let once: Vec<&Value> = cases
         .iter()
-        .filter(|case| fails_run_lookup(case) && is_once(case))
+        .filter(|case| matches!(point_kind(case), "raise" | "fail_run_lookup") && is_once(case))
         .collect();
-    assert!(
-        !once.is_empty(),
-        "the corpus has a once lookup-failure case"
-    );
+    for kind in ["raise", "fail_run_lookup"] {
+        assert!(
+            once.iter().any(|case| point_kind(case) == kind),
+            "the corpus has a once {kind} case"
+        );
+    }
     let empty = json!([]);
     for case in once {
         let label = name(case);
@@ -951,6 +1083,36 @@ fn every_once_case_expects_a_replacement_and_a_delivery() {
                     .as_array()
                     .is_some_and(|ends| ends.contains(session)),
                 "{label}: {session} holds a live-wake variable at the end"
+            );
+        }
+        let subscribers = case["seed"]["subscribers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for subscriber in &subscribers {
+            let row = json!({"completion": subscriber["run"], "session": subscriber["session"]});
+            let removed = json!({
+                "ack": "subscriber_removed",
+                "completion": subscriber["run"],
+                "sessions": [subscriber["session"]],
+            });
+            assert!(
+                expect["acks"]["later_boots"]
+                    .as_array()
+                    .is_some_and(|acks| acks.contains(&removed)),
+                "{label}: the replacement removes the subscriber {row}"
+            );
+            assert!(
+                expect["subscribers"]["first_boot"]
+                    .as_array()
+                    .is_some_and(|rows| rows.contains(&row)),
+                "{label}: the subscriber {row} is present when attempt 1 ends"
+            );
+            assert!(
+                expect["subscribers"]["end"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.contains(&row)),
+                "{label}: the subscriber {row} is gone at the end"
             );
         }
     }

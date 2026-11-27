@@ -9,7 +9,8 @@ the file counts every worker the supervisor spawns. It reads ``<home>/recovery-p
   the slot's target on its defining module or class, on every loaded module attribute that is the
   original, and on every ``init_subsystems`` keyword default that is the original. A parked target
   writes ``<home>/recovery-parked`` and waits; a raising one writes ``<home>/recovery-raised`` and
-  raises. ``fail_run_lookup`` wraps the classification so that its lookup of ``run_id`` raises and
+  raises, and with ``once`` it raises only while that file is absent and otherwise calls the
+  original, so a replacement worker runs the step. ``fail_run_lookup`` wraps the classification so that its lookup of ``run_id`` raises and
   writes ``<home>/recovery-lookup-failed``; with ``once`` it fails only while that file is absent.
 - ``probe: idle_empty`` makes every session's activity read an idle, empty composer.
 - ``transport: record`` replaces the web chat registry's wake with a fake that appends to
@@ -19,8 +20,8 @@ the file counts every worker the supervisor spawns. It reads ``<home>/recovery-p
 
 In every case ``gobby.worker.recovery._set_restart_recovery_ready`` is wrapped to write
 ``<home>/recovery-ready.json`` with the ``failed_steps`` it was called with. Under
-``transport: record`` it also appends, per pid, the sessions that hold a live-wake variable at
-that moment to ``<home>/recovery-ready.jsonl``.
+``transport: record`` it also appends, per pid, the sessions that hold a live-wake variable and
+the completion subscriber rows at that moment to ``<home>/recovery-ready.jsonl``.
 """
 
 from __future__ import annotations
@@ -73,6 +74,36 @@ TARGETS: dict[str, tuple[tuple[str, str, bool], ...]] = {
     ),
     "dead_handoff_resume": ((SUBSYSTEMS, "_resume_dead_handoff_dispatches", False),),
     "wake_replay_open": (("gobby.events.wake_recovery", "WakeReplayCoordinator.open", False),),
+    "feedback_orphan_mark": (
+        ("gobby.feedback.storage", "FeedbackReviewStore.mark_running_interrupted", False),
+    ),
+    "memory_dream_reconcile": (
+        ("gobby.memory.dream.cron", "reconcile_interrupted_dream_runs", False),
+    ),
+    # The delete recovery runs in its own task, so this park sits inside that task.
+    "worktree_delete_recovery": ((SUBSYSTEMS, "_recover_deleting_worktrees_after_start", False),),
+    "agent_run_reconciliation": (
+        ("gobby.runner_lifecycle_reconcile", "_reconcile_agent_runs_after_restart", False),
+    ),
+    "sandbox_reaping": (
+        ("gobby.runner_lifecycle_agents", "_reap_orphaned_srt_runners_on_startup", False),
+    ),
+    "completion_subscriber_recovery": (
+        (
+            "gobby.runner_lifecycle_agents",
+            "_recover_agent_completion_subscribers_on_startup",
+            False,
+        ),
+    ),
+    # The first call of the monitor's startup half in both legs.
+    "agent_lifecycle_monitor": (
+        (
+            "gobby.agents.lifecycle_monitor",
+            "AgentLifecycleMonitor.cleanup_stale_pending_runs",
+            False,
+        ),
+    ),
+    "pipeline_recovery": ((SUBSYSTEMS, "_recover_pipelines", False),),
     "recovery_ready": (
         (SUBSYSTEMS, "_start_system_automation_loop", True),
         (*READY_TARGET, False),
@@ -101,8 +132,15 @@ async def _park_async(home: Path) -> None:
         await asyncio.sleep(0.1)
 
 
-def _directive(home: Path, action: str, after: bool) -> Callable[[Any], Any]:
-    """A wrapper factory: park before the call (or after it), or raise instead of it."""
+def _directive(home: Path, action: str, after: bool, once: bool) -> Callable[[Any], Any]:
+    """A wrapper factory: park before the call (or after it), or raise instead of it.
+
+    With ``once`` a raise happens only while ``recovery-raised`` is absent; afterwards, in this
+    worker or a replacement, the original runs.
+    """
+
+    def raised_before() -> bool:
+        return once and (home / RAISED).exists()
 
     def wrap(original: Any) -> Any:
         if inspect.iscoroutinefunction(original):
@@ -110,6 +148,8 @@ def _directive(home: Path, action: str, after: bool) -> Callable[[Any], Any]:
             @functools.wraps(original)
             async def directed_async(*args: Any, **kwargs: Any) -> Any:
                 if action == "raise":
+                    if raised_before():
+                        return await original(*args, **kwargs)
                     _signal(home, RAISED)
                     raise RuntimeError("recovery park raise")
                 if after:
@@ -121,6 +161,8 @@ def _directive(home: Path, action: str, after: bool) -> Callable[[Any], Any]:
         @functools.wraps(original)
         def directed(*args: Any, **kwargs: Any) -> Any:
             if action == "raise":
+                if raised_before():
+                    return original(*args, **kwargs)
                 _signal(home, RAISED)
                 raise RuntimeError("recovery park raise")
             if after:
@@ -178,6 +220,16 @@ def _live_wake_holders(runner: Any) -> list[str]:
     return sorted(str(row["session_id"]) for row in rows)
 
 
+def _subscriber_rows(runner: Any) -> list[dict[str, str]]:
+    rows = runner.session_manager.db.fetchall(
+        "SELECT completion_id, session_id FROM completion_subscribers"
+    )
+    return [
+        {"completion_id": str(row["completion_id"]), "session_id": str(row["session_id"])}
+        for row in rows
+    ]
+
+
 def _record_ready(home: Path, transport: bool) -> Callable[[Any], Any]:
     def wrap(original: Any) -> Any:
         @functools.wraps(original)
@@ -185,7 +237,11 @@ def _record_ready(home: Path, transport: bool) -> Callable[[Any], Any]:
             payload = {"pid": os.getpid(), "failed_steps": list(failed_steps)}
             (home / READY).write_text(json.dumps(payload), encoding="utf-8")
             if transport:
-                _append(home, READY_LOG, {**payload, "live_wake": _live_wake_holders(runner)})
+                observed = {
+                    "live_wake": _live_wake_holders(runner),
+                    "subscribers": _subscriber_rows(runner),
+                }
+                _append(home, READY_LOG, {**payload, **observed})
             return original(runner, failed_steps)
 
         return recorded
@@ -299,8 +355,9 @@ def install(home: Path) -> None:
         raise RuntimeError(f"unknown recovery park action {action!r}")
     if step not in TARGETS:
         raise RuntimeError(f"no recovery park target for step {step!r}")
+    once = directive.get("once") is True
     for module_name, qualified_name, after in TARGETS[step]:
-        replace(module_name, qualified_name, _directive(home, action, after))
+        replace(module_name, qualified_name, _directive(home, action, after, once))
 
 
 def main() -> None:
