@@ -5,9 +5,11 @@
 //! directories, as a grandchild of the observer, so its kill proves the whole group is killed.
 //! The gdaemon probe compares the sealed home's managed gdaemon with the checkout's own build, and
 //! the host-path probe prints paths under the checkout, its venv and the interpreter prefix. The
-//! machine id probe asks the venv interpreter which machine the CLI runs as.
+//! machine id probe asks the venv interpreter which machine the CLI runs as. The argv probe calls
+//! the stubs with the sealed home, the archive cwd, its archive and a checkout path, and with the
+//! account uid in launchctl's per-user domain.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::super::cli_observe::run_sealed;
 use super::super::corpus::{Case, parse_case};
-use super::super::v3_case;
+use super::super::{contracts_dir, read_value, v3_case};
 use super::{CLI_TIMEOUT_SECONDS, invocation_timeout, stub_tools};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
@@ -186,6 +188,56 @@ fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() {
             "stderr": "interpreter=@root:interpreter@/lib/subprocess.py\n",
         }),
         "the checkout, its venv and the interpreter prefix are not aliased as Python aliases them"
+    );
+}
+
+#[test]
+fn the_stub_argv_a_run_captures_names_its_roots_and_account_uid_as_its_response_does() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    // A directory this run created is owned by the account the run and its child run as.
+    let uid = std::fs::metadata(dir.path())
+        .expect("probe dir metadata")
+        .uid();
+    let other = format!("gui/{}", uid + 1);
+    let fixtures = read_value(&contracts_dir().join("cli_cwd_fixtures.json"));
+    let archive = fixtures["archive"]["file"]
+        .as_str()
+        .expect("the archive file name");
+    let checkout = checkout_root();
+    let checkout = checkout.to_string_lossy();
+    let body = format!(
+        "uid=\"$(/usr/bin/id -u)\"\n\
+         launchctl bootout \"gui/$uid/com.gobby.daemon\"\n\
+         launchctl bootstrap \"gui/$uid\" \"$HOME/Library/LaunchAgents/com.gobby.daemon.plist\"\n\
+         docker run -v \"$PWD/{archive}:/a\" -v \"$PWD:/w\" -v '{checkout}/src:/src' probe\n\
+         launchctl print '{other}'\n\
+         printf 'cwd=%s\\n' \"$PWD\"\n"
+    );
+    let case = case_with(json!({"argv": ["schema", "--help"], "cwd": "archive"}));
+    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+
+    assert_eq!(
+        run.response["stdout"],
+        json!("cwd=@root:cwd@\n"),
+        "{}",
+        run.response
+    );
+    assert_eq!(
+        run.external_argv,
+        vec![
+            json!({"tool": "launchctl", "argv": ["bootout", "gui/@account:uid@/com.gobby.daemon"]}),
+            json!({"tool": "launchctl", "argv": [
+                "bootstrap",
+                "gui/@account:uid@",
+                "@root:home@/Library/LaunchAgents/com.gobby.daemon.plist",
+            ]}),
+            json!({"tool": "docker", "argv": [
+                "run", "-v", "@root:archive@:/a", "-v", "@root:cwd@:/w",
+                "-v", "@root:checkout@/src:/src", "probe",
+            ]}),
+            json!({"tool": "launchctl", "argv": ["print", other]}),
+        ],
+        "the captured stub argv is not aliased as the Python recorder aliases it"
     );
 }
 

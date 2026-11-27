@@ -119,11 +119,13 @@ pub(super) fn host_roots() -> Result<[(&'static str, String); 3], String> {
         .clone()
 }
 
-/// One CLI run: its `{exit, stdout, stderr}` response and whether its timeout expired.
+/// One CLI run: its `{exit, stdout, stderr}` response, whether its timeout expired, and the
+/// `{"tool", "argv"}` calls its stubbed external tools captured.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CliRun {
     pub response: Value,
     pub timed_out: bool,
+    pub external_argv: Vec<Value>,
 }
 
 /// The case's `timeout_s` (a positive number), or [`CLI_TIMEOUT_SECONDS`] when it gives none.
@@ -297,5 +299,6 @@ pub(super) fn run_with_timeout(
     Ok(CliRun {
         response: json!({"exit": exit, "stdout": stdout, "stderr": stderr}),
         timed_out,
+        external_argv: Vec::new(),
     })
 }

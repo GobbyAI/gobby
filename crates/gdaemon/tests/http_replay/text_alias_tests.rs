@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::corpus::parse_case;
-use super::text_alias::{alias_response, alias_texts, run_text, with_run_database};
+use super::text_alias::{
+    alias_external_argv, alias_response, alias_texts, run_text, with_run_database,
+};
 use super::{Replay, Transports, classify, contracts_dir, no_waivers, observe, open_window};
 use super::{read_value, v3_case};
 
@@ -153,6 +155,39 @@ fn response_time_vectors_mask_each_printed_duration_and_nothing_else() {
         let aliased = alias_texts(&texts(&vector["texts"]), &run);
         assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
     }
+}
+
+#[test]
+fn external_argv_vectors_alias_roots_ports_ids_and_the_account_uid_domain() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["external_argv_vectors"]
+        .as_array()
+        .expect("external_argv_vectors");
+    let mut passed = 0;
+    for vector in vectors {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let uid = vector["account_uid"]
+            .as_u64()
+            .filter(|_| !vector["account_uid"].is_boolean())
+            .and_then(|uid| u32::try_from(uid).ok());
+        match (vector["expect"].as_str(), uid) {
+            (Some("pass"), Some(uid)) => {
+                let run = run_text(&vector["roots"], &vector["ports"])
+                    .unwrap_or_else(|error| panic!("{id}: {error}"));
+                let calls = vector["calls"].as_array().expect("a vector's calls");
+                let aliased = alias_external_argv(calls, &run, uid);
+                assert_eq!(Value::Array(aliased), vector["aliased"], "{id}");
+                passed += 1;
+            }
+            // The uid is a u32, so the type refuses each uid a fail vector pins.
+            (Some("fail"), None) => {}
+            (expect, uid) => panic!("{id}: expect {expect:?} with account uid {uid:?}"),
+        }
+    }
+    assert!(
+        passed > 0,
+        "the vector file has no external argv pass vectors"
+    );
 }
 
 #[test]

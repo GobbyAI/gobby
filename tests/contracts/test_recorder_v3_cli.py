@@ -83,6 +83,8 @@ REQUIRED_STUB_TOOLS = (
     "lms",
     "ollama",
 )
+# A launchctl domain of a uid that is not this account's, so no account uid alias applies to it.
+OTHER_DOMAIN = f"gui/{os.getuid() + 1}"
 # Calls each tool through PATH, but only once every one of them resolves under @ROOT@ (the
 # sandbox root), so a tool that would reach the host is never executed.
 TOOL_CALLER = """#!/bin/sh
@@ -92,15 +94,15 @@ for tool in launchctl docker brew; do
     *) printf 'unstubbed %s\\n' "$tool" >&2; exit 9 ;;
   esac
 done
-launchctl bootstrap gui/501 com.example.probe.plist
+launchctl bootstrap @DOMAIN@ com.example.probe.plist
 docker run --name 'two words' probe
 brew --version
-launchctl print gui/501
+launchctl print @DOMAIN@
 exit 0
-"""
+""".replace("@DOMAIN@", OTHER_DOMAIN)
 LAUNCHCTL_CALLS = [
-    {"tool": "launchctl", "argv": ["bootstrap", "gui/501", "com.example.probe.plist"]},
-    {"tool": "launchctl", "argv": ["print", "gui/501"]},
+    {"tool": "launchctl", "argv": ["bootstrap", OTHER_DOMAIN, "com.example.probe.plist"]},
+    {"tool": "launchctl", "argv": ["print", OTHER_DOMAIN]},
 ]
 REAL_TOOL = """#!/bin/sh
 : > "@MARKER@"

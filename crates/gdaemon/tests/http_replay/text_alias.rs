@@ -618,3 +618,8 @@ pub fn alias_response(response: &Value, run: &RunText) -> Value {
     }
     Value::Object(aliased)
 }
+
+/// Alias one case's captured stub calls (`{"tool", "argv"}`) for `_run` and `_account_uid`.
+pub fn alias_external_argv(calls: &[Value], _run: &RunText, _account_uid: u32) -> Vec<Value> {
+    calls.to_vec()
+}

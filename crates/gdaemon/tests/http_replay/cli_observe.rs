@@ -206,5 +206,6 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
     Ok(CliRun {
         response: alias_response(&ran.response, &run),
         timed_out: ran.timed_out,
+        external_argv: ran.external_argv,
     })
 }

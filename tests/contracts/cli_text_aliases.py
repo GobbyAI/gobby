@@ -486,3 +486,10 @@ def alias_cli_response(response: Mapping[str, Any], run: RunText) -> dict[str, A
     keys = [key for key in ("stdout", "stderr") if isinstance(response.get(key), str)]
     aliased = alias_texts([response[key] for key in keys], run)
     return {**response, **dict(zip(keys, aliased, strict=True))}
+
+
+def alias_external_argv(
+    calls: Sequence[Mapping[str, Any]], run: RunText, *, account_uid: int
+) -> list[dict[str, Any]]:
+    """Alias one case's captured stub calls (``{"tool", "argv"}``) for ``run``."""
+    return [dict(call) for call in calls]
