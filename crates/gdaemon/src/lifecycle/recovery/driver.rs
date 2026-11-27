@@ -7,6 +7,7 @@
 //! native fatal error ends the order at once; an incomplete barrier ends the attempt only
 //! after every slot was processed.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -256,6 +257,18 @@ fn reports_records(slot: RecoverySlot) -> bool {
     )
 }
 
+/// The slots whose start work no longer runs at recovery time: the periodic driver runs their
+/// recurring work after admission. With no native step registered, each succeeds with no call,
+/// so the groups it gates are admitted.
+pub(crate) fn has_no_work(slot: RecoverySlot) -> bool {
+    matches!(
+        slot,
+        RecoverySlot::CoreServices
+            | RecoverySlot::SystemAutomationStart
+            | RecoverySlot::NodeMachineLocalLifecycle
+    )
+}
+
 /// The row name of a reported record: the public name it is, or whose per-project form
 /// `<name> (<project>)` it is. Any other name is unnamed.
 fn row_name(name: &str) -> &'static str {
@@ -371,6 +384,16 @@ impl RecoveryDriver {
     /// The stored round.
     pub fn round(&self) -> Round {
         *self.round.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The slots the stored round's spawn has succeeded so far; empty when the published
+    /// progress belongs to another spawn.
+    pub fn succeeded(&self) -> BTreeSet<RecoverySlot> {
+        let reached = self.progress.current();
+        if reached.spawn != self.round().n {
+            return BTreeSet::new();
+        }
+        reached.succeeded.into_iter().collect()
     }
 
     /// Counts a spawned child; the stored round is not touched.
@@ -726,7 +749,11 @@ impl RecoveryDriver {
             };
         }
         let Some(op) = entry.python_op else {
-            return Ok(Ran::Skipped);
+            return Ok(if has_no_work(slot) {
+                Ran::Native(StepOutput::Done)
+            } else {
+                Ran::Skipped
+            });
         };
         match perform_recovery_invoke(channel, session, op, params).await {
             Ok(value) => Ok(Ran::Python(value)),

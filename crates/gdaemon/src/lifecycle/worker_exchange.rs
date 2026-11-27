@@ -76,8 +76,8 @@ pub enum ExchangeError {
     /// The exchange is draining, closed or retired, and the request had not begun. Nothing was
     /// sent.
     Closed,
-    /// A `periodic.start`'s iteration budget was spent when its frame would have been written.
-    /// Nothing was sent.
+    /// A `periodic.start`'s iteration budget, or an invoke's `not_after`, was spent when its
+    /// frame would have been written. Nothing was sent.
     Expired,
     /// The request could not be written, for the reason given (it exceeded its size bound).
     /// Nothing was sent.
@@ -178,6 +178,7 @@ fn mark_retired(state: &SharedState) -> bool {
 
 /// A cloneable handle to one generation's exchange.
 pub struct ExchangeClient<C = WorkerLink> {
+    generation: u64,
     queue: mpsc::Sender<Item<C>>,
     state: SharedState,
 }
@@ -185,6 +186,7 @@ pub struct ExchangeClient<C = WorkerLink> {
 impl<C> Clone for ExchangeClient<C> {
     fn clone(&self) -> Self {
         Self {
+            generation: self.generation,
             queue: self.queue.clone(),
             state: Arc::clone(&self.state),
         }
@@ -194,7 +196,7 @@ impl<C> Clone for ExchangeClient<C> {
 impl<C> ExchangeClient<C> {
     /// The generation this client's exchange serves.
     pub fn generation(&self) -> u64 {
-        0
+        self.generation
     }
 }
 
@@ -461,13 +463,20 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
             Request::Invoke {
                 op,
                 params,
-                not_after: _,
-            } => (
-                Box::pin(
-                    async move { perform_recovery_invoke(channel, session, &op, params).await },
-                ),
-                INVOKE_DEADLINE,
-            ),
+                not_after,
+            } => {
+                // The last check before the write: a `not_after` already passed writes nothing.
+                if not_after.is_some_and(|limit| dispatched_at >= limit) {
+                    let _ = reply.send(Err(ExchangeError::Expired));
+                    return None;
+                }
+                (
+                    Box::pin(async move {
+                        perform_recovery_invoke(channel, session, &op, params).await
+                    }),
+                    INVOKE_DEADLINE,
+                )
+            }
             Request::Lend(sequence) => (sequence(channel, session), LEND_DEADLINE),
         };
         let flight = core.fly(call, dispatched_at + deadline).await;
@@ -534,6 +543,7 @@ impl ExchangeDriver {
         };
         let task = tokio::spawn(task.run());
         let client = ExchangeClient {
+            generation,
             queue,
             state: Arc::clone(&state),
         };

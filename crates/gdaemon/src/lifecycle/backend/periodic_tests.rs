@@ -49,6 +49,8 @@ use gobby_core::family::lifecycle::SpawnKind;
 const DRAIN: &str = "recovery.hook_inbox_drain";
 const CLASSIFY: &str = "recovery.hook_barrier_classification";
 const READY: &str = "recovery.restart_recovery_ready";
+const MONITOR: &str = "recovery.agent_lifecycle_monitor";
+const PIPELINE: &str = "recovery.pipeline_recovery";
 const SCHEDULE: &str = "periodic.schedule";
 const START: &str = "periodic.start";
 /// The synthetic native-only group and its counting step.
@@ -90,9 +92,13 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The op group gated on `slot`.
-fn gated(slot: RecoverySlot) -> String {
-    format!("probe-{}", slot.name())
+/// The op groups gated on `slot`: two of them, so a withhold that misses any group of the slot
+/// is caught.
+fn gated(slot: RecoverySlot) -> BTreeSet<String> {
+    ["a", "b"]
+        .into_iter()
+        .map(|part| format!("probe-{}-{part}", slot.name()))
+        .collect()
 }
 
 fn python_group(name: &str, slots: Vec<RecoverySlot>) -> GroupSpec {
@@ -139,14 +145,14 @@ fn free_groups() -> Vec<GroupSpec> {
     ]
 }
 
-/// The native group, one ungated op group and one op group per prerequisite slot.
+/// The native group, one ungated op group and two op groups per prerequisite slot.
 fn gated_groups() -> Vec<GroupSpec> {
     let mut groups = vec![native_group(), python_group(FREE_A, Vec::new())];
-    groups.extend(
-        PREREQUISITES
-            .iter()
-            .map(|slot| python_group(&gated(*slot), vec![*slot])),
-    );
+    groups.extend(PREREQUISITES.iter().flat_map(|slot| {
+        gated(*slot)
+            .into_iter()
+            .map(|name| python_group(&name, vec![*slot]))
+    }));
     groups
 }
 
@@ -971,9 +977,9 @@ struct WithheldRun {
     /// Whether the spawn called its readiness op, and the failed steps it sent it.
     ready: bool,
     failed_steps: Option<Value>,
-    /// Every op group of the table, and the one `failing` gates.
+    /// Every op group of the table, and the ones `failing` gates.
     all: Vec<String>,
-    withheld_group: String,
+    withheld_groups: BTreeSet<String>,
     /// The lease's group statuses after admission.
     statuses: Option<Statuses>,
     /// Whether every other op group was started, and the groups that were.
@@ -981,9 +987,9 @@ struct WithheldRun {
     started: BTreeSet<String>,
 }
 
-/// Every check of a [`WithheldRun`]: exactly the group the failed slot gates is withheld and
-/// never started, and every other op group runs.
-macro_rules! assert_withheld_exactly_its_group {
+/// Every check of a [`WithheldRun`]: exactly the groups the failed slot gates, every one of
+/// them, are withheld and never started, and every other op group runs.
+macro_rules! assert_withheld_exactly_its_groups {
     ($run:expr) => {{
         let run: &WithheldRun = &$run;
         let failing = run.failing;
@@ -993,9 +999,15 @@ macro_rules! assert_withheld_exactly_its_group {
             Some(json!([failing.name()])),
             "{failing:?}: the order failed exactly that slot"
         );
+        assert_eq!(
+            run.withheld_groups.len(),
+            2,
+            "{failing:?}: the slot gates two groups"
+        );
         assert!(
-            !run.started.contains(&run.withheld_group),
-            "{failing:?}: the withheld group was never started"
+            run.started.is_disjoint(&run.withheld_groups),
+            "{failing:?}: no withheld group was started: {:?}",
+            run.started
         );
         assert!(
             run.statuses.is_some(),
@@ -1004,7 +1016,10 @@ macro_rules! assert_withheld_exactly_its_group {
         let statuses = run.statuses.clone().unwrap_or_default();
         for group in &run.all {
             let status = statuses.group(group).expect("the table has the group");
-            let expected = (*group == run.withheld_group).then(|| format!("withheld:{failing:?}"));
+            let expected = run
+                .withheld_groups
+                .contains(group)
+                .then(|| format!("withheld:{failing:?}"));
             assert_eq!(
                 status.withheld, expected,
                 "{failing:?}: {group}'s withheld status"
@@ -1032,10 +1047,10 @@ async fn run_with_failed_slot(failing: RecoverySlot) -> WithheldRun {
         prerequisite_probes(failing),
     );
     let home = tempdir.path().to_path_buf();
-    let withheld_group = gated(failing);
+    let withheld_groups = gated(failing);
     let expected: BTreeSet<String> = all
         .iter()
-        .filter(|group| **group != withheld_group)
+        .filter(|group| !withheld_groups.contains(*group))
         .cloned()
         .collect();
     let (ready, admitted) = supervise(&mut supervisor, async {
@@ -1049,7 +1064,7 @@ async fn run_with_failed_slot(failing: RecoverySlot) -> WithheldRun {
         ready,
         failed_steps: op_call(&home, 1, READY).map(|call| call["params"]["failed_steps"].clone()),
         all,
-        withheld_group,
+        withheld_groups,
         statuses: probe.statuses(),
         admitted,
         started: started_groups(&home, 1),
@@ -1058,26 +1073,26 @@ async fn run_with_failed_slot(failing: RecoverySlot) -> WithheldRun {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_cron_scheduler_slot_withholds_exactly_its_groups() {
-    assert_withheld_exactly_its_group!(run_with_failed_slot(RecoverySlot::CronScheduler).await);
+    assert_withheld_exactly_its_groups!(run_with_failed_slot(RecoverySlot::CronScheduler).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_agent_lifecycle_monitor_slot_withholds_exactly_its_groups() {
-    assert_withheld_exactly_its_group!(
+    assert_withheld_exactly_its_groups!(
         run_with_failed_slot(RecoverySlot::AgentLifecycleMonitor).await
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_system_automation_start_slot_withholds_exactly_its_groups() {
-    assert_withheld_exactly_its_group!(
+    assert_withheld_exactly_its_groups!(
         run_with_failed_slot(RecoverySlot::SystemAutomationStart).await
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_core_services_slot_withholds_exactly_its_groups() {
-    assert_withheld_exactly_its_group!(run_with_failed_slot(RecoverySlot::CoreServices).await);
+    assert_withheld_exactly_its_groups!(run_with_failed_slot(RecoverySlot::CoreServices).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1257,6 +1272,100 @@ async fn retire_arm_ignores_a_stale_generation_and_the_current_worker_keeps_serv
     );
 }
 
+/// What the supervisor showed a quiet window after a second Retire for a generation that the
+/// first Retire already replaced.
+struct DuplicateRetire {
+    /// The statuses and watch readings published before and after the second Retire.
+    statuses_before: Vec<(BackendStatus, bool)>,
+    statuses_after: Vec<(BackendStatus, bool)>,
+    clients_before: Vec<Option<u64>>,
+    clients_after: Vec<Option<u64>>,
+    /// Whether any spawn after the replacement booted.
+    booted: bool,
+    /// The replacement's pid from its boot record, and whether its process still runs.
+    serving_pid: Option<u32>,
+    serving_alive: bool,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_retire_for_a_replaced_generation_through_the_public_sender_is_ignored() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let (published, status_collector) = Published::collect(&supervisor);
+    let (clients, client_collector) = Clients::collect(&supervisor);
+    let retire = supervisor.retire_sender();
+    let home = tempdir.path().to_path_buf();
+    let probe_clients = clients.clone();
+    let (attached, replaced, duplicate) = supervise(&mut supervisor, async move {
+        let attached = ready_ran(&home, 1).await
+            && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&1)).await;
+        // The first Retire, from a holder other than the exchange, replaces generation 1.
+        let _ = retire.send(Retire { generation: 1 });
+        let replaced = attached
+            && ready_ran(&home, 2).await
+            && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&2)).await;
+        let statuses_before = published.list();
+        let clients_before = probe_clients.list();
+        let serving_pid = boot_pid(&home, 2);
+        // The second Retire for the same generation arrives after the respawn.
+        let _ = retire.send(Retire { generation: 1 });
+        let booted = wait_until(QUIET, || booted_after(&home, 2)).await;
+        let duplicate = DuplicateRetire {
+            statuses_before,
+            statuses_after: published.list(),
+            clients_before,
+            clients_after: probe_clients.list(),
+            booted,
+            serving_pid,
+            serving_alive: serving_pid.is_some_and(alive),
+        };
+        (attached, replaced, duplicate)
+    })
+    .await;
+    status_collector.abort();
+    client_collector.abort();
+    assert!(
+        attached,
+        "generation 1's client was published: {:?}",
+        clients.list()
+    );
+    assert!(
+        replaced,
+        "the first Retire through the public sender replaced generation 1: {:?}",
+        clients.list()
+    );
+    assert!(
+        !duplicate.booted,
+        "the second Retire spawned no third worker"
+    );
+    assert_eq!(
+        duplicate.statuses_after, duplicate.statuses_before,
+        "the second Retire published no status"
+    );
+    assert_eq!(
+        duplicate.clients_after, duplicate.clients_before,
+        "the second Retire left the current client alone"
+    );
+    assert_eq!(
+        duplicate.clients_after.last(),
+        Some(&Some(2)),
+        "the replacement's client stays current"
+    );
+    assert!(
+        duplicate.serving_pid.is_some() && duplicate.serving_alive,
+        "the replacement's worker still runs: {:?}",
+        duplicate.serving_pid
+    );
+}
+
 // The recovery order's no-work slots.
 
 /// A startup row that keeps nothing.
@@ -1289,6 +1398,8 @@ fn default_reply(op: &str) -> Value {
             "queued_session_ids": [],
         }),
         READY => json!(true),
+        // The two ops whose replies carry step records for the startup row: none here.
+        MONITOR | PIPELINE => json!({ "completed": [], "errors": [] }),
         _ => Value::Null,
     }
 }

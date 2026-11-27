@@ -22,7 +22,7 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::carry::{decode_outcome, hold_params, queued_hold_params, session_params};
-use super::driver::{HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round};
+use super::driver::{HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round, has_no_work};
 use super::{RECOVERY_ORDER, SlotSpec};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{
@@ -1207,9 +1207,9 @@ async fn ready_is_succeeded_only_when_the_row_is_marked_ready() {
     assert_eq!(reached.last, Some(RecoverySlot::RecoveryReady));
 }
 
-/// Every filled worker slot before the readiness slot, in order: what a clean standalone order
-/// succeeds before readiness.
-const ORDER_STEPS: [RecoverySlot; 13] = [
+/// Every filled or no-work worker slot before the readiness slot, in order: what a clean
+/// standalone order succeeds before readiness.
+const ORDER_STEPS: [RecoverySlot; 15] = [
     RecoverySlot::FeedbackOrphanMark,
     RecoverySlot::MemoryDreamReconcile,
     RecoverySlot::WorktreeDeleteRecovery,
@@ -1221,8 +1221,10 @@ const ORDER_STEPS: [RecoverySlot; 13] = [
     RecoverySlot::AgentRunReconciliation,
     RecoverySlot::SandboxReaping,
     RecoverySlot::CompletionSubscriberRecovery,
+    RecoverySlot::CoreServices,
     RecoverySlot::AgentLifecycleMonitor,
     RecoverySlot::PipelineRecovery,
+    RecoverySlot::SystemAutomationStart,
 ];
 
 // Crash classes.
@@ -1384,9 +1386,12 @@ async fn unfilled_and_reserved_slots_are_skipped_and_published() {
         RecoverySlot::HookBarrierClassification,
         RecoverySlot::RecoveryReady,
     ];
+    // A no-work slot succeeds with no call, so it is not one of the skipped slots here.
     let unfilled: Vec<RecoverySlot> = RECOVERY_ORDER
         .iter()
-        .filter(|entry| entry.python_op.is_none() && !entry.slot.pre_spawn())
+        .filter(|entry| {
+            entry.python_op.is_none() && !entry.slot.pre_spawn() && !has_no_work(entry.slot)
+        })
         .map(|entry| entry.slot)
         .collect();
     for slot in unfilled {
