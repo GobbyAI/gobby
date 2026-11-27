@@ -408,7 +408,8 @@ def start_isolated_daemon(
     (log_file.parent / "startup-timings.jsonl").touch()
     child = dict(env)
     command = e2e.native_daemon_command(child, launcher_backend_command(config_path))
-    with log_file.open("w") as log_stream, error_log_file.open("w") as error_stream:
+    # The watchdog appends its report to the error log, so the daemon's stream appends too.
+    with log_file.open("w") as log_stream, error_log_file.open("a") as error_stream:
         process = subprocess.Popen(
             command,
             stdout=log_stream,
