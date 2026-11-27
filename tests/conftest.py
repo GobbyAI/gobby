@@ -136,17 +136,18 @@ def _checkout_schema_contract_gdaemon() -> Iterator[None]:
     checkout's migrations. The build happens on first schema use, through cargo's shared
     target cache, and a failed build raises instead of falling back. Session-scoped and
     autouse so the choice is active before the session-scoped postgres fixtures run their
-    first schema apply/sweep, and it cannot vary between test modules.
+    first schema apply/sweep, and it cannot vary between test modules. Calls run a stable
+    copy of the build, because each xdist worker's own cargo run replaces the build output.
     """
     from gobby.utils.native_bin import native_bin_name, resolve_native_bin
-    from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
+    from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 
     repo_root = Path(__file__).resolve().parents[1]
     binary_name = native_bin_name("gdaemon")
 
     def resolve(name: str) -> str | None:
         if name == "gdaemon":
-            return str(build_checkout_gdaemon(repo_root, os.environ, binary_name))
+            return str(stable_checkout_gdaemon(repo_root, os.environ, binary_name))
         return resolve_native_bin(name)
 
     monkeypatch = pytest.MonkeyPatch()

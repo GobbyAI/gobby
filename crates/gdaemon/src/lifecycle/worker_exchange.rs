@@ -1,0 +1,610 @@
+//! The worker exchange: the one steady-state owner of a generation's worker link.
+//!
+//! At the supervisor's `Ready` arm the generation's link and session move into an
+//! [`ExchangeDriver`], one task per generation. Every later caller reaches the worker through a
+//! cloneable [`ExchangeClient`] over a bounded queue, so exactly one exchange is ever in flight
+//! on the link. An ambiguous outcome (a lost or late reply, or a periodic `op_failed`) retires
+//! the generation: queued requests are answered [`ExchangeError::Closed`] with no frame, and one
+//! [`Retire`] goes to the supervisor, which replaces the worker. Nothing is ever replayed on a
+//! generation's link.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until, timeout};
+
+use super::worker_channel::WorkerLink;
+use super::worker_handshake::{
+    COMMAND_REPLY_DEADLINE, ErrorBody, WorkerCallError, WorkerChannel, WorkerSession,
+    perform_recovery_invoke,
+};
+use crate::periodic::{Delivered, PeriodicRequest, PortError, PortFuture, WorkerPort};
+
+/// Unbegun requests the queue holds. The one in-flight request is not counted.
+pub const QUEUE_DEPTH: usize = 4;
+/// The reply deadline of `periodic.schedule`, `periodic.start` and `periodic.poll`.
+pub const PERIODIC_DEADLINE: Duration = Duration::from_secs(30);
+/// The reply deadline of any other op invocation: the worker command deadline.
+pub const INVOKE_DEADLINE: Duration = COMMAND_REPLY_DEADLINE;
+/// The deadline of a whole lent sequence.
+pub const LEND_DEADLINE: Duration = Duration::from_secs(300);
+/// At drain, the in-flight request runs at most this long past the drain.
+pub const DRAIN_BOUND: Duration = Duration::from_secs(30);
+/// Lease loss aborts the in-flight request and joins the driver within this bound.
+pub const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
+
+const SCHEDULE_OP: &str = "periodic.schedule";
+const START_OP: &str = "periodic.start";
+const POLL_OP: &str = "periodic.poll";
+
+/// The exchange's request to the supervisor to replace `generation`'s worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retire {
+    pub generation: u64,
+}
+
+/// Whether `retire` names the attached generation. A Retire from a replaced generation is
+/// stale and never touches its successor.
+pub fn retire_applies(retire: Retire, attached: Option<u64>) -> bool {
+    attached == Some(retire.generation)
+}
+
+/// Where a generation's exchange is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeState {
+    /// Requests queue, up to [`QUEUE_DEPTH`].
+    Open,
+    /// Admission is closed and the one in-flight request is finishing.
+    Draining,
+    /// The driver ended after a drain with no ambiguous outcome.
+    Closed,
+    /// An ambiguous outcome or lease loss ended the generation; a [`Retire`] was sent.
+    Retired,
+}
+
+/// Why a request produced no reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExchangeError {
+    /// The queue was full. Nothing was sent.
+    Busy,
+    /// The exchange is draining, closed or retired, and the request had not begun. Nothing was
+    /// sent.
+    Closed,
+    /// A `periodic.start`'s iteration budget was spent when its frame would have been written.
+    /// Nothing was sent.
+    Expired,
+    /// The request could not be written, for the reason given (it exceeded its size bound).
+    /// Nothing was sent.
+    Unsendable(String),
+    /// The worker refused the request before any effect.
+    Refused(ErrorBody),
+    /// The op ran and raised; it may have had a partial effect. From a `periodic.*` op it is
+    /// ambiguous: the generation is retired, and through [`WorkerPort`] it is
+    /// [`PortError::Unknown`].
+    OpFailed(ErrorBody),
+    /// The outcome is ambiguous; the generation is retired.
+    Unknown,
+}
+
+/// One lent sequence's future: it borrows the link and the session for its whole run.
+pub type LendFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, WorkerCallError>> + Send + 'a>>;
+
+/// A bounded sequence that runs with `&mut` access to the link and the session.
+pub type Lend<C> =
+    Box<dyn for<'a> FnOnce(&'a mut C, &'a mut WorkerSession) -> LendFuture<'a> + Send>;
+
+/// Boxes `sequence` as a [`Lend`].
+pub fn lend<C, F>(sequence: F) -> Lend<C>
+where
+    F: for<'a> FnOnce(&'a mut C, &'a mut WorkerSession) -> LendFuture<'a> + Send + 'static,
+{
+    Box::new(sequence)
+}
+
+/// One request to the worker.
+pub enum Request<C = WorkerLink> {
+    /// A `periodic.*` op, held to [`PERIODIC_DEADLINE`].
+    Periodic(PeriodicRequest),
+    /// Any other op, held to [`INVOKE_DEADLINE`].
+    Invoke { op: String, params: Value },
+    /// A lent sequence, held to [`LEND_DEADLINE`] as a whole.
+    Lend(Lend<C>),
+}
+
+/// One accepted request's outcome.
+pub type ReplyFuture = Pin<Box<dyn Future<Output = Result<Delivered, ExchangeError>> + Send>>;
+
+type Outcome = Result<Delivered, ExchangeError>;
+
+/// Where one request's outcome goes.
+///
+/// Until the request begins, a dropped `Reply` answers [`ExchangeError::Closed`]: a request
+/// still queued when its driver task dies or is aborted sent no frame. Once it begins, the
+/// raw sender is held instead, and a sender dropped unanswered reads
+/// [`ExchangeError::Unknown`] at the client.
+struct Reply(Option<oneshot::Sender<Outcome>>);
+
+impl Reply {
+    /// The request begins: from here an unanswered drop is ambiguous.
+    fn begin(mut self) -> Option<oneshot::Sender<Outcome>> {
+        self.0.take()
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.0.take() {
+            let _ = reply.send(Err(ExchangeError::Closed));
+        }
+    }
+}
+
+/// One queued request and where its outcome goes.
+struct Item<C> {
+    request: Request<C>,
+    reply: Reply,
+}
+
+type SharedState = Arc<Mutex<ExchangeState>>;
+
+fn read(state: &SharedState) -> ExchangeState {
+    *state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write(state: &SharedState, next: ExchangeState) {
+    *state.lock().unwrap_or_else(PoisonError::into_inner) = next;
+}
+
+/// Marks the exchange retired. Returns whether this call did it, so the generation's one
+/// [`Retire`] is sent by whichever path retires it first.
+fn mark_retired(state: &SharedState) -> bool {
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let first = *state != ExchangeState::Retired;
+    *state = ExchangeState::Retired;
+    first
+}
+
+/// A cloneable handle to one generation's exchange.
+pub struct ExchangeClient<C = WorkerLink> {
+    queue: mpsc::Sender<Item<C>>,
+    state: SharedState,
+}
+
+impl<C> Clone for ExchangeClient<C> {
+    fn clone(&self) -> Self {
+        Self {
+            queue: self.queue.clone(),
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<C: WorkerChannel + Send + 'static> ExchangeClient<C> {
+    /// Queues `request`. Returns [`ExchangeError::Busy`] when the queue is full and
+    /// [`ExchangeError::Closed`] once the exchange is draining, closed or retired.
+    pub fn try_request(&self, request: Request<C>) -> Result<ReplyFuture, ExchangeError> {
+        if read(&self.state) != ExchangeState::Open {
+            return Err(ExchangeError::Closed);
+        }
+        let (reply, outcome) = oneshot::channel();
+        let reply = Reply(Some(reply));
+        match self.queue.try_send(Item { request, reply }) {
+            // A reply sender dropped unanswered means the driver task died mid-request.
+            Ok(()) => Ok(Box::pin(async move {
+                outcome.await.unwrap_or(Err(ExchangeError::Unknown))
+            })),
+            Err(TrySendError::Full(_)) => Err(ExchangeError::Busy),
+            Err(TrySendError::Closed(_)) => Err(ExchangeError::Closed),
+        }
+    }
+}
+
+/// The periodic driver's view of an exchange outcome. A raised periodic op is ambiguous.
+fn port_error(error: ExchangeError) -> PortError {
+    match error {
+        ExchangeError::Busy => PortError::Busy,
+        ExchangeError::Closed => PortError::Closed,
+        ExchangeError::Expired => PortError::Expired,
+        ExchangeError::Unsendable(reason) => PortError::Refused(reason),
+        ExchangeError::Refused(body) => PortError::Refused(body.code),
+        ExchangeError::OpFailed(_) | ExchangeError::Unknown => PortError::Unknown,
+    }
+}
+
+impl<C: WorkerChannel + Send + 'static> WorkerPort for ExchangeClient<C> {
+    fn request(&self, request: PeriodicRequest) -> PortFuture {
+        match self.try_request(Request::Periodic(request)) {
+            Ok(reply) => Box::pin(async move { reply.await.map_err(port_error) }),
+            Err(error) => {
+                let error = port_error(error);
+                Box::pin(async move { Err(error) })
+            }
+        }
+    }
+}
+
+/// The op and params of a periodic frame, built when it is written. A start whose iteration
+/// budget is not positive at `now` is [`ExchangeError::Expired`].
+fn periodic_frame(
+    request: PeriodicRequest,
+    now: Instant,
+) -> Result<(&'static str, Value), ExchangeError> {
+    match request {
+        PeriodicRequest::Schedule {
+            generation,
+            bound_natives,
+        } => Ok((
+            SCHEDULE_OP,
+            json!({"generation": generation, "bound_natives": bound_natives}),
+        )),
+        PeriodicRequest::Start {
+            group,
+            attempt,
+            segment,
+            iteration_deadline,
+        } => {
+            let deadline_ms = match iteration_deadline {
+                None => Value::Null,
+                Some(deadline) => {
+                    let budget = deadline.saturating_duration_since(now).as_millis();
+                    if budget == 0 {
+                        return Err(ExchangeError::Expired);
+                    }
+                    json!(u64::try_from(budget).unwrap_or(u64::MAX))
+                }
+            };
+            Ok((
+                START_OP,
+                json!({
+                    "group": group,
+                    "attempt": attempt,
+                    "segment": segment,
+                    "deadline_ms": deadline_ms,
+                }),
+            ))
+        }
+        PeriodicRequest::Poll {
+            group,
+            attempt,
+            segment,
+        } => Ok((
+            POLL_OP,
+            json!({"group": group, "attempt": attempt, "segment": segment}),
+        )),
+    }
+}
+
+/// A failed call as the caller sees it, and whether it retires the generation.
+fn classify(error: WorkerCallError, periodic: bool) -> (ExchangeError, bool) {
+    match error {
+        WorkerCallError::Unknown(_) | WorkerCallError::Protocol(_) => {
+            (ExchangeError::Unknown, true)
+        }
+        WorkerCallError::OpFailed(body) => (ExchangeError::OpFailed(body), periodic),
+        WorkerCallError::Refused(body) => (ExchangeError::Refused(body), false),
+        WorkerCallError::RequestTooLarge { .. } => (
+            ExchangeError::Unsendable("request_too_large".to_owned()),
+            false,
+        ),
+        WorkerCallError::CredentialMissing => (
+            ExchangeError::Unsendable("credential_missing".to_owned()),
+            false,
+        ),
+    }
+}
+
+/// What the driver's owner asks of its task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Run,
+    Drain,
+    LeaseLost,
+}
+
+/// How the in-flight request ended.
+enum Flight {
+    Done(Result<Value, WorkerCallError>),
+    /// Its deadline, or the drain bound, passed first.
+    Cut,
+    LeaseLost,
+}
+
+type CallFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, WorkerCallError>> + Send + 'a>>;
+
+/// The driver task's state apart from the link and the session.
+struct Core<C> {
+    generation: u64,
+    queue: mpsc::Receiver<Item<C>>,
+    control: watch::Receiver<Control>,
+    state: SharedState,
+    retire: mpsc::UnboundedSender<Retire>,
+}
+
+impl<C> Core<C> {
+    /// Closes admission at `next` and answers every unbegun request `Closed`.
+    fn close_admission(&mut self, next: ExchangeState) {
+        write(&self.state, next);
+        self.queue.close();
+        while let Ok(item) = self.queue.try_recv() {
+            // An unbegun item's reply answers `Closed` as it drops.
+            drop(item);
+        }
+    }
+
+    /// Ends the generation: admission closes and one [`Retire`] is sent.
+    fn retire_generation(&mut self) -> ExchangeState {
+        let first = mark_retired(&self.state);
+        self.close_admission(ExchangeState::Retired);
+        if first {
+            let _ = self.retire.send(Retire {
+                generation: self.generation,
+            });
+        }
+        ExchangeState::Retired
+    }
+
+    /// The newest control value, marked seen. A dropped owner counts as lease loss.
+    fn observe(&mut self) -> Control {
+        if self.control.has_changed().is_err() {
+            return Control::LeaseLost;
+        }
+        *self.control.borrow_and_update()
+    }
+
+    /// Holds `call` to `deadline`, or at drain to the earlier of that and [`DRAIN_BOUND`].
+    async fn fly(&mut self, mut call: CallFuture<'_>, deadline: Instant) -> Flight {
+        let mut cut = deadline;
+        loop {
+            tokio::select! {
+                biased;
+                outcome = &mut call => return Flight::Done(outcome),
+                () = sleep_until(cut) => return Flight::Cut,
+                changed = self.control.changed() => {
+                    if changed.is_err() {
+                        return Flight::LeaseLost;
+                    }
+                    let mode = *self.control.borrow_and_update();
+                    match mode {
+                        Control::LeaseLost => return Flight::LeaseLost,
+                        Control::Drain => {
+                            if read(&self.state) == ExchangeState::Open {
+                                self.close_admission(ExchangeState::Draining);
+                            }
+                            cut = cut.min(Instant::now() + DRAIN_BOUND);
+                        }
+                        Control::Run => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The driver task: the link, the session and the rest of its state.
+struct Task<C> {
+    channel: C,
+    session: WorkerSession,
+    core: Core<C>,
+}
+
+impl<C: WorkerChannel + Send + 'static> Task<C> {
+    async fn run(mut self) -> ExchangeState {
+        let mut clients_gone = false;
+        loop {
+            match self.core.observe() {
+                Control::Drain => {
+                    self.core.close_admission(ExchangeState::Closed);
+                    return ExchangeState::Closed;
+                }
+                Control::LeaseLost => return self.core.retire_generation(),
+                Control::Run => {}
+            }
+            let item = tokio::select! {
+                biased;
+                _ = self.core.control.changed() => continue,
+                item = self.core.queue.recv(), if !clients_gone => match item {
+                    Some(item) => item,
+                    None => {
+                        clients_gone = true;
+                        continue;
+                    }
+                },
+            };
+            if let Some(end) = self.serve(item).await {
+                return end;
+            }
+        }
+    }
+
+    /// Runs one request to its outcome. Returns the final state when the driver ends.
+    async fn serve(&mut self, item: Item<C>) -> Option<ExchangeState> {
+        let Self {
+            channel,
+            session,
+            core,
+        } = self;
+        let Item { request, reply } = item;
+        let reply = reply.begin()?;
+        // The budget check and the frame's write share this instant, with no await between.
+        let dispatched_at = Instant::now();
+        let periodic = matches!(request, Request::Periodic(_));
+        let (call, deadline): (CallFuture<'_>, Duration) = match request {
+            Request::Periodic(request) => match periodic_frame(request, dispatched_at) {
+                Ok((op, params)) => (
+                    Box::pin(perform_recovery_invoke(channel, session, op, params)),
+                    PERIODIC_DEADLINE,
+                ),
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return None;
+                }
+            },
+            Request::Invoke { op, params } => (
+                Box::pin(
+                    async move { perform_recovery_invoke(channel, session, &op, params).await },
+                ),
+                INVOKE_DEADLINE,
+            ),
+            Request::Lend(sequence) => (sequence(channel, session), LEND_DEADLINE),
+        };
+        let flight = core.fly(call, dispatched_at + deadline).await;
+        let received_at = Instant::now();
+        let (outcome, ambiguous) = match flight {
+            Flight::Done(Ok(reply)) => (
+                Ok(Delivered {
+                    reply,
+                    dispatched_at,
+                    received_at,
+                }),
+                false,
+            ),
+            Flight::Done(Err(error)) => {
+                let (error, ambiguous) = classify(error, periodic);
+                (Err(error), ambiguous)
+            }
+            Flight::Cut | Flight::LeaseLost => (Err(ExchangeError::Unknown), true),
+        };
+        let end = if ambiguous {
+            Some(core.retire_generation())
+        } else if read(&core.state) == ExchangeState::Draining {
+            write(&core.state, ExchangeState::Closed);
+            Some(ExchangeState::Closed)
+        } else {
+            None
+        };
+        let _ = reply.send(outcome);
+        end
+    }
+}
+
+/// The owner of one generation's link and session.
+pub struct ExchangeDriver {
+    generation: u64,
+    state: SharedState,
+    control: watch::Sender<Control>,
+    retire: mpsc::UnboundedSender<Retire>,
+    task: Option<JoinHandle<ExchangeState>>,
+}
+
+impl ExchangeDriver {
+    /// Moves `channel` and `session` into a new driver task and returns it with its client.
+    /// An ambiguous outcome sends one [`Retire`] on `retire`.
+    pub fn spawn<C: WorkerChannel + Send + 'static>(
+        channel: C,
+        session: WorkerSession,
+        retire: mpsc::UnboundedSender<Retire>,
+    ) -> (Self, ExchangeClient<C>) {
+        let generation = session.generation();
+        let state: SharedState = Arc::new(Mutex::new(ExchangeState::Open));
+        let (queue, requests) = mpsc::channel(QUEUE_DEPTH);
+        let (control, controls) = watch::channel(Control::Run);
+        let task = Task {
+            channel,
+            session,
+            core: Core {
+                generation,
+                queue: requests,
+                control: controls,
+                state: Arc::clone(&state),
+                retire: retire.clone(),
+            },
+        };
+        let task = tokio::spawn(task.run());
+        let client = ExchangeClient {
+            queue,
+            state: Arc::clone(&state),
+        };
+        (
+            Self {
+                generation,
+                state,
+                control,
+                retire,
+                task: Some(task),
+            },
+            client,
+        )
+    }
+
+    /// The generation this driver serves.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Where the exchange is now.
+    pub fn state(&self) -> ExchangeState {
+        read(&self.state)
+    }
+
+    /// Closes admission, answers every unbegun request `Closed`, holds the in-flight request
+    /// to the earlier of its deadline and [`DRAIN_BOUND`], and joins the driver task. Returns
+    /// the final state: `Closed`, or `Retired` when the in-flight request was cut.
+    pub async fn drain(mut self) -> ExchangeState {
+        self.control.send_if_modified(|mode| {
+            let running = *mode == Control::Run;
+            if running {
+                *mode = Control::Drain;
+            }
+            running
+        });
+        let Some(task) = self.task.take() else {
+            return self.state();
+        };
+        match task.await {
+            Ok(end) => end,
+            Err(_) => self.abandon(),
+        }
+    }
+
+    /// Retires the generation: answers every unbegun request `Closed`, aborts the in-flight
+    /// request, sends one [`Retire`] and joins the driver task within [`LEASE_LOSS_BOUND`].
+    pub async fn lease_lost(mut self) -> ExchangeState {
+        self.control.send_replace(Control::LeaseLost);
+        let Some(mut task) = self.task.take() else {
+            return self.state();
+        };
+        match timeout(LEASE_LOSS_BOUND, &mut task).await {
+            Ok(Ok(end)) => end,
+            Ok(Err(_)) => self.abandon(),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                self.abandon()
+            }
+        }
+    }
+
+    /// Marks a driver task that died or was aborted retired, and sends its one [`Retire`]
+    /// unless the task already did. Requests still queued in it answer `Closed` as they drop.
+    fn abandon(&self) -> ExchangeState {
+        if mark_retired(&self.state) {
+            let _ = self.retire.send(Retire {
+                generation: self.generation,
+            });
+        }
+        ExchangeState::Retired
+    }
+}
+
+impl Drop for ExchangeDriver {
+    /// A driver dropped without `drain` or `lease_lost` aborts its task and retires the
+    /// generation: queued requests answer `Closed`, the in-flight one `Unknown`, and one
+    /// [`Retire`] goes to the supervisor best effort, so the worker is still replaced. A driver
+    /// that already ended through `drain` or `lease_lost` has no task left and sends nothing.
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            self.abandon();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_exchange/tests.rs"]
+mod tests;

@@ -150,30 +150,39 @@ async def serve_worker(
     # Imported here so that a start which takes no worker boot never loads the facade chain.
     from gobby.worker import stop
     from gobby.worker.facade import WorkerFacade
+    from gobby.worker.gate import clear_in_worker, mark_in_worker
 
-    reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=boot.channel_fd))
-    serving = _Serving(writer)
-    facade = WorkerFacade(
-        credential=boot.credential, config_path=config_path, verbose=verbose, on_ready=serving.arm
-    )
+    # Set before the facade runs any create phase, so create-time starters read it.
+    mark_in_worker()
     try:
-        while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
-            await serving.serve_frame(facade.handle, request)
-    except (FrameError, ConnectionError) as exc:
-        logger.warning("worker channel closed: %s", exc)
-    except asyncio.CancelledError:
-        # The stop cancels an abandoned frame when it closes the channel; that cancel ends
-        # serving. Any other cancel stays a cancel.
-        current = asyncio.current_task()
-        if not serving.closing or current is None:
-            raise
-        current.uncancel()
+        reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=boot.channel_fd))
+        serving = _Serving(writer)
+        facade = WorkerFacade(
+            credential=boot.credential,
+            config_path=config_path,
+            verbose=verbose,
+            on_ready=serving.arm,
+        )
+        try:
+            while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
+                await serving.serve_frame(facade.handle, request)
+        except (FrameError, ConnectionError) as exc:
+            logger.warning("worker channel closed: %s", exc)
+        except asyncio.CancelledError:
+            # The stop cancels an abandoned frame when it closes the channel; that cancel ends
+            # serving. Any other cancel stays a cancel.
+            current = asyncio.current_task()
+            if not serving.closing or current is None:
+                raise
+            current.uncancel()
+        finally:
+            if serving.runner is not None:
+                await stop.settle_stop(serving.runner)
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
     finally:
-        if serving.runner is not None:
-            await stop.settle_stop(serving.runner)
-        writer.close()
-        with contextlib.suppress(OSError):
-            await writer.wait_closed()
+        clear_in_worker()
 
 
 class _Serving:

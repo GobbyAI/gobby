@@ -6,6 +6,7 @@ use super::{
     stop::budget,
     worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode},
 };
+use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::startup::gate::{GateError, StartGate};
@@ -442,9 +443,48 @@ impl BackendSupervisor {
             if shutdown_requested(shutdown) {
                 return Ok(SupervisorExit::Stopped);
             }
-            // The round is captured before the spawn, and the row goes pending with it.
+            // The round is captured before the spawn, and the row goes pending with it. The
+            // pre-spawn steps and each family's `before_spawn` then run with no worker alive.
             if let Some(driver) = self.recovery_driver() {
                 driver.begin_round(&**shared());
+                let ran = pulse.through(None, driver.run_pre_spawn()).await;
+                // `through` can return with a heartbeat in flight or keep a heartbeat error to
+                // itself, so the lease is proven again before anything is spawned on it.
+                if let Err(error) = pulse.now().await {
+                    tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                    return Ok(SupervisorExit::LeaseLost);
+                }
+                if let Err(failure) = ran {
+                    match disposition(&failure) {
+                        Disposition::Exit => {
+                            // A relaunch could clear it: the crash backoff, no child this round.
+                            tracing::warn!(
+                                target: "gobby.lifecycle",
+                                "pre-spawn recovery step failed: {}: {}",
+                                failure.family,
+                                failure.message
+                            );
+                            let delay = crash_delay(crashes);
+                            crashes = crashes.saturating_add(1);
+                            self.state.send_replace(BackendStatus::Backoff { delay });
+                            if let Some(exit) = pulse.back_off(delay, shutdown).await {
+                                return Ok(exit);
+                            }
+                            continue;
+                        }
+                        Disposition::Refuse { reason } => {
+                            tracing::warn!(
+                                target: "gobby.lifecycle",
+                                "pre-spawn recovery step refused the start: {reason}"
+                            );
+                            self.refuse(reason);
+                            return Ok(SupervisorExit::Refused);
+                        }
+                    }
+                }
+                if shutdown_requested(shutdown) {
+                    return Ok(SupervisorExit::Stopped);
+                }
             }
             let mut backend = BackendChild::spawn(&self.config, self.spawn_generations()).await?;
             if let Some(driver) = self.recovery_driver() {

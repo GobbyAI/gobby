@@ -25,6 +25,7 @@ from gobby.utils.datetime import utc_now
 if TYPE_CHECKING:
     from gobby.config.app import DaemonConfig
     from gobby.events.wake import NativeWakeTarget
+    from gobby.memory.manager import MemoryManager
     from gobby.runner import GobbyRunner
     from gobby.terminals.native_runtime import NativeBatchFailure
     from gobby.terminals.runtime import WriteOutcome
@@ -341,6 +342,29 @@ async def _settle_earlier_wake(coordinator: Any, terminal: Any, action_key: str)
     await coordinator.observe_resolved_async(terminal.id, action_key)
 
 
+def reconcile_orphaned_memory_dream_runs(runner: GobbyRunner, manager: MemoryManager) -> list[str]:
+    """Interrupt memory dream runs a dead daemon left running; return their ids.
+
+    Construction and the worker's recovery op share this one path. A failure degrades
+    the reconciliation and returns an empty list.
+    """
+    try:
+        from gobby.memory.dream.cron import reconcile_interrupted_dream_runs
+
+        interrupted_runs = reconcile_interrupted_dream_runs(manager)
+        if interrupted_runs:
+            logger.info(
+                "Reconciled %d orphaned memory dream run(s) to interrupted after restart: %s",
+                len(interrupted_runs),
+                ", ".join(interrupted_runs),
+            )
+        return interrupted_runs
+    except Exception:
+        mark_service_degraded(runner, "memory_dream_reconciliation")
+        logger.exception("Failed to reconcile orphaned memory dream runs")
+        return []
+
+
 def init_orchestration(runner: GobbyRunner, config: DaemonConfig) -> None:
     """Initialize workflows, pipelines, agents, cron, and communications."""
     runner.project_purge_service = None
@@ -546,19 +570,7 @@ def init_orchestration(runner: GobbyRunner, config: DaemonConfig) -> None:
     init_cron(runner, config)
 
     if runner.memory_manager is not None:
-        try:
-            from gobby.memory.dream.cron import reconcile_interrupted_dream_runs
-
-            interrupted_runs = reconcile_interrupted_dream_runs(runner.memory_manager)
-            if interrupted_runs:
-                logger.info(
-                    "Reconciled %d orphaned memory dream run(s) to interrupted after restart: %s",
-                    len(interrupted_runs),
-                    ", ".join(interrupted_runs),
-                )
-        except Exception:
-            mark_service_degraded(runner, "memory_dream_reconciliation")
-            logger.exception("Failed to reconcile orphaned memory dream runs")
+        reconcile_orphaned_memory_dream_runs(runner, runner.memory_manager)
 
     runner.communications_manager = None
     if hasattr(config, "communications") and config.communications.enabled:

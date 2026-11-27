@@ -274,6 +274,18 @@ def test_op_table_at_this_head() -> None:
         "restart_notice",
         "restart_start_proof",
         "admit_managed_activation",
+        "recovery.feedback_orphan_mark",
+        "recovery.memory_dream_reconcile",
+        "recovery.worktree_delete_recovery",
+        "recovery.agent_run_reconciliation",
+        "recovery.fenced_run_ids",
+        "recovery.sandbox_reaping",
+        "recovery.completion_subscriber_recovery",
+        "recovery.agent_lifecycle_monitor",
+        "recovery.pipeline_recovery",
+        "periodic.schedule",
+        "periodic.start",
+        "periodic.poll",
     }
 
 

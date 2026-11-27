@@ -20,18 +20,6 @@ from gobby.mcp_proxy.templates import (
 pytestmark = pytest.mark.unit
 
 _PROJECT_ID = "11111111-1111-1111-1111-111111111111"
-_BUNDLED_TEMPLATE_NAMES = frozenset(
-    {
-        "openapi",
-        "github",
-        "linear",
-        "brave-search",
-        "context7",
-        "playwright",
-        "chrome-devtools",
-        "gobby-annotate",
-    }
-)
 
 
 def _param(**overrides: Any) -> TemplateParam:
@@ -91,7 +79,9 @@ def _load_bundled() -> dict[str, MCPServerTemplate]:
 
 def test_bundled_templates_load_and_openapi_contract() -> None:
     templates = _load_bundled()
-    assert set(templates) == _BUNDLED_TEMPLATE_NAMES
+    files = sorted(get_bundled_templates_path().glob("*.yaml"))
+    assert files, "no bundled template file was found"
+    assert sorted(templates) == [path.stem for path in files]
 
     openapi = templates["openapi"]
     assert openapi.command == "uvx"

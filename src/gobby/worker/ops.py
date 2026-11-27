@@ -1,10 +1,9 @@
-"""Allow-listed domain-invocation op table (R0 design 5.9, 5.10).
+"""Allow-listed domain-invocation op table.
 
-R0 registered no op (R11). Each later chunk adds one ``DomainOp(...)`` entry to
-``_REGISTRATIONS`` for each op it serves; R3 adds the recovery ops of
-``gobby.worker.recovery``.
+Each served op has one ``DomainOp(...)`` entry in ``_REGISTRATIONS``, among them the
+recovery ops of ``gobby.worker.recovery`` and the periodic ops.
 
-Caller ownership (R19, design 5.20). A worker op binds no caller and no daemon-owned
+Caller ownership. A worker op binds no caller and no daemon-owned
 execution. ``require_machine_owned`` returns at once because no caller scope is bound
 (``gobby.hub.caller_scope``), and ``is_daemon_execution`` reads False
 (``gobby.utils.session_context``). A native route that exposes a worker op checks machine
@@ -24,7 +23,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Literal, Spec, Str, StrArray
+from gobby.worker.decode import Bool, Int, Literal, Optional, Spec, Str, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -214,6 +213,66 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
             "budget_ms": Int(),
         },
     ),
+    DomainOp(
+        name="recovery.feedback_orphan_mark",
+        func="gobby.worker.recovery:feedback_orphan_mark",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.memory_dream_reconcile",
+        func="gobby.worker.recovery:memory_dream_reconcile",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.worktree_delete_recovery",
+        func="gobby.worker.recovery:worktree_delete_recovery",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.agent_run_reconciliation",
+        func="gobby.worker.recovery:agent_run_reconciliation",
+        params={"run_ids": Optional(StrArray()), "excluded_run_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.fenced_run_ids",
+        func="gobby.worker.recovery:fenced_run_ids",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.sandbox_reaping",
+        func="gobby.worker.recovery:sandbox_reaping",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.completion_subscriber_recovery",
+        func="gobby.worker.recovery:completion_subscriber_recovery",
+        params={"held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.agent_lifecycle_monitor",
+        func="gobby.worker.recovery:agent_lifecycle_monitor",
+        params={"barrier_complete": Bool()},
+    ),
+    DomainOp(
+        name="recovery.pipeline_recovery",
+        func="gobby.worker.recovery:pipeline_recovery",
+        params={"barrier_complete": Bool(), "held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="periodic.schedule",
+        func="gobby.worker.periodic.runtime:periodic_schedule",
+        params={"generation": Int(), "bound_natives": StrArray()},
+    ),
+    DomainOp(
+        name="periodic.start",
+        func="gobby.worker.periodic.runtime:periodic_start",
+        params={"group": Str(), "attempt": Str(), "segment": Int(), "deadline_ms": Optional(Int())},
+    ),
+    DomainOp(
+        name="periodic.poll",
+        func="gobby.worker.periodic.runtime:periodic_poll",
+        params={"group": Str(), "attempt": Str(), "segment": Int()},
+    ),
 )
 
 OPS: Mapping[str, DomainOp] = _build(_REGISTRATIONS)
@@ -233,7 +292,7 @@ def _resolve_path(path: str, declared: frozenset[str]) -> Callable[..., object]:
         found: object = importlib.import_module(module_name)
     except Exception as exc:
         # A module that fails on import is a registration fault of any class, not only a
-        # missing module (R53). The text names the module and the failure.
+        # missing module. The text names the module and the failure.
         raise OpRegistrationError(f"op module does not import: {module_name}: {exc}") from exc
     for part in qualname.split("."):
         found = getattr(found, part, None)

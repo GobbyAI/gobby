@@ -9,10 +9,13 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
-use gobby_core::family::lifecycle::{ActivationEntry, HookError, SpawnKind, StartFailure};
+use gobby_core::family::lifecycle::{
+    ActivationEntry, HookError, SpawnKind, StartFailure, run_before_spawn,
+};
 use gobby_core::recovery_step::{
     BarrierOutcome, BarrierProvenance, DrainFields, RecoveryProgress, RecoverySlot, Registration,
     StepInput, StepOutput, barrier_complete,
@@ -23,6 +26,7 @@ use serde_json::{Value, json};
 use super::SlotSpec;
 use super::carry::{
     CallClass, classification_params, classify, decode_drain, decode_outcome, decode_ready,
+    hold_params, queued_hold_params, session_params,
 };
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::worker_handshake::{
@@ -42,6 +46,8 @@ pub struct RecoveryDriver {
     order: &'static [SlotSpec],
     /// The frozen native registrations.
     native: Vec<Registration>,
+    /// The activation entries whose `before_spawn` runs before each spawn.
+    entries: Vec<ActivationEntry<FrontDoorState>>,
     /// The context every native step runs with; its degraded set outlives each worker.
     ctx: FamilyContext,
     /// A clone of serve's progress handle.
@@ -177,6 +183,30 @@ impl OrderState {
         self.carry.as_ref().is_some_and(|carry| carry.complete)
     }
 
+    /// The params of a slot past the barrier. The session, handoff and wake steps take the
+    /// carried outcome, the one completeness value and the restart horizon; any other slot
+    /// takes none. The classification slot always sets the carry before these slots, so the
+    /// fail-closed outcome only stands in for a carry that is not there.
+    fn carried_params(&self, slot: RecoverySlot) -> Value {
+        let complete = self.carry.as_ref().map(|carry| carry.complete);
+        let fail_closed;
+        let outcome = match self.carry.as_ref() {
+            Some(carry) => &carry.outcome,
+            None => {
+                fail_closed = BarrierOutcome::fail_closed();
+                &fail_closed
+            }
+        };
+        match slot {
+            RecoverySlot::RestartSessionReconciliation => {
+                session_params(outcome, complete, self.horizon)
+            }
+            RecoverySlot::DeadHandoffResume => hold_params(complete, &outcome.queued_session_ids),
+            RecoverySlot::WakeReplayOpen => queued_hold_params(&outcome.queued_session_ids),
+            _ => json!({}),
+        }
+    }
+
     /// The barrier slot an incomplete barrier names: the drain when it gave no fields,
     /// otherwise the classification.
     fn incomplete_step(&self) -> &'static str {
@@ -243,7 +273,7 @@ impl RecoveryDriver {
     pub fn new(
         order: &'static [SlotSpec],
         native: Vec<Registration>,
-        _entries: Vec<ActivationEntry<FrontDoorState>>,
+        entries: Vec<ActivationEntry<FrontDoorState>>,
         ctx: FamilyContext,
         progress: RecoveryProgress,
         mode: RunMode,
@@ -252,6 +282,7 @@ impl RecoveryDriver {
         Self {
             order,
             native,
+            entries,
             ctx,
             progress,
             mode,
@@ -304,6 +335,62 @@ impl RecoveryDriver {
     /// The child's exit was observed: the row goes back to pending before any backoff.
     pub fn note_child_exited(&self, row: &dyn RecoveryRow) {
         row.pending();
+    }
+
+    /// Runs the stored round's pre-spawn steps and then each family's `before_spawn`, with
+    /// no worker alive. A fatal error stops the pass and is returned for the supervisor to
+    /// act on.
+    ///
+    /// Each pre-spawn slot is published when no native step fills it, succeeded when its step
+    /// returned `Done`, and failed otherwise. A failed slot reaches this attempt's readiness
+    /// through the progress the worker order starts from. Before any phase ran, a later spawn's
+    /// horizon is the instant of this pass.
+    pub async fn run_pre_spawn(&self) -> Result<(), StartFailure> {
+        let round = self.round();
+        let now_ms = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX);
+        let input = StepInput {
+            spawn: round.kind,
+            restart_horizon_ms: round.horizon.resolve(now_ms),
+            drain: None,
+            outcome: None,
+            barrier: None,
+            barrier_complete: None,
+        };
+        for entry in self.order.iter().filter(|entry| entry.slot.pre_spawn()) {
+            let slot = entry.slot;
+            let Some(registration) = self.native.iter().find(|native| native.slot == slot) else {
+                self.progress.publish(round.n, slot);
+                continue;
+            };
+            match registration.step.run(&self.ctx, input).await {
+                Ok(StepOutput::Done) => self.progress.succeed(round.n, slot),
+                Ok(_) => self.fail_slot(round.n, slot, WRONG_OUTPUT),
+                Err(HookError::Ordinary { message }) => {
+                    self.ctx.degraded().mark(registration.family);
+                    self.fail_slot(round.n, slot, &message);
+                }
+                Err(HookError::Fatal {
+                    message,
+                    relaunch_could_clear,
+                }) => {
+                    self.fail_slot(round.n, slot, &message);
+                    return Err(StartFailure {
+                        family: registration.family,
+                        message,
+                        relaunch_could_clear,
+                    });
+                }
+            }
+        }
+        run_before_spawn(&self.entries, &self.ctx, round.kind)
+            .await
+            .map(|_| ())
     }
 
     /// Runs the worker order of `round` over the worker channel.
@@ -369,8 +456,9 @@ impl RecoveryDriver {
                         .await?;
                 }
                 _ => {
+                    let params = order.carried_params(slot);
                     let ran = self
-                        .run_slot(entry, channel, session, order.input(), json!({}))
+                        .run_slot(entry, channel, session, order.input(), params)
                         .await?;
                     match ran {
                         Ran::Native(StepOutput::Done) | Ran::Python(_) => {
@@ -405,14 +493,19 @@ impl RecoveryDriver {
         (entry.hub_only && node) || (entry.node_only && !node)
     }
 
-    /// Logs a failed slot and records it as passed and failed.
-    fn fail(&self, order: &mut OrderState, slot: RecoverySlot, reason: &str) {
+    /// Logs a failed slot of spawn `n` and records it as passed and failed.
+    fn fail_slot(&self, n: u64, slot: RecoverySlot, reason: &str) {
         tracing::warn!(
             target: "gobby.lifecycle",
             "recovery step {} failed: {reason}",
             slot.name()
         );
-        self.progress.fail(order.n, slot);
+        self.progress.fail(n, slot);
+    }
+
+    /// Fails `slot` in the running order and adds it to the order's failed slots.
+    fn fail(&self, order: &mut OrderState, slot: RecoverySlot, reason: &str) {
+        self.fail_slot(order.n, slot, reason);
         if !order.failed.contains(&slot) {
             order.failed.push(slot);
         }
