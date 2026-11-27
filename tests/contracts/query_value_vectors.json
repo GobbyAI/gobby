@@ -1,0 +1,45 @@
+{
+  "about": "Query values a case request may carry and the decoded (key, value) pairs the sender puts on the wire, in order. A scalar is one pair: a string as written, a number as written, true and false as the words, null as an empty value. A list is one pair per item with the same key, and an empty list sends no pair.",
+  "vectors": [
+    {
+      "name": "strings",
+      "query": {"project_id": "5a2cf1e4-b48e-54f7-9794-69a61e4b0001", "path": "a/b c"},
+      "pairs": [["project_id", "5a2cf1e4-b48e-54f7-9794-69a61e4b0001"], ["path", "a/b c"]]
+    },
+    {
+      "name": "integers",
+      "query": {"limit": 3, "offset": -2},
+      "pairs": [["limit", "3"], ["offset", "-2"]]
+    },
+    {
+      "name": "float",
+      "query": {"threshold": 1.5},
+      "pairs": [["threshold", "1.5"]]
+    },
+    {
+      "name": "booleans",
+      "query": {"include_closed": true, "archived": false},
+      "pairs": [["include_closed", "true"], ["archived", "false"]]
+    },
+    {
+      "name": "null",
+      "query": {"parent": null},
+      "pairs": [["parent", ""]]
+    },
+    {
+      "name": "string_list",
+      "query": {"status": ["open", "in progress"]},
+      "pairs": [["status", "open"], ["status", "in progress"]]
+    },
+    {
+      "name": "mixed_list",
+      "query": {"value": ["x", 7, true, null]},
+      "pairs": [["value", "x"], ["value", "7"], ["value", "true"], ["value", ""]]
+    },
+    {
+      "name": "empty_list",
+      "query": {"before": "1", "labels": [], "after": "2"},
+      "pairs": [["before", "1"], ["after", "2"]]
+    }
+  ]
+}

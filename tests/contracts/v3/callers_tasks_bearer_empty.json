@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_tasks_bearer_empty",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "invalid:bearer_empty",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

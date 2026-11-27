@@ -979,12 +979,14 @@ def test_registry_seeded_from_run_home_before_first_case(tmp_path: Path) -> None
     def on_case(case: RecordedCase, daemon: RecorderDaemon) -> None:
         keys.append((daemon.home / "capability_signing_key").read_bytes())
 
-    pilot_replay.record_family(
-        "pilot_probe",
-        corpus_dir=_probe_corpus(tmp_path / "corpus"),
-        scratch=tmp_path / "scratch",
-        hooks=RecordHooks(on_started=on_started, on_case=on_case),
-    )
+    with pilot_replay.provider_edge(tmp_path / "edge") as edge:
+        pilot_replay.record_family(
+            "pilot_probe",
+            corpus_dir=_probe_corpus(tmp_path / "corpus"),
+            scratch=tmp_path / "scratch",
+            hooks=RecordHooks(on_started=on_started, on_case=on_case),
+            edge=edge,
+        )
     assert started and KINDS_BEFORE_FIRST_CASE <= started[0], "a secret is missing at start"
     unchanged = len(keys) >= 2 and len(set(keys)) == 1
     assert unchanged, "the capability signing key changed"

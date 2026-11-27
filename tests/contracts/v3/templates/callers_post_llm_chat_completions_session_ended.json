@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_llm_chat_completions_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Synthetic."
+        }
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_call_native_ok",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "get_task",
+      "arguments": {
+        "task_id": "#1"
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "2f2af126-e184-5d50-9a49-e71c86007cb1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-tasks/tools/create_task",
+        "credential": "agent_run:caller",
+        "body": {
+          "title": "Synthetic gateway task",
+          "task_type": "task",
+          "category": "manual"
+        }
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"ref\": \"#1\",\n  \"id\": \"@pattern@\",\n  \"seq_num\": 1,\n  \"title\": \"Synthetic gateway task\",\n  \"task_type\": \"task\",\n  \"category\": \"manual\",\n  \"priority\": 2,\n  \"path_cache\": \"1\",\n  \"description\": null,\n  \"validation_criteria\": null,\n  \"labels\": [],\n  \"parent_task_id\": null,\n  \"created_at\": \"@pattern@\",\n  \"updated_at\": \"@pattern@\",\n  \"state\": {\n    \"is_closed\": false,\n    \"closed_at\": null,\n    \"is_claimed\": false,\n    \"claimed_by_session_id\": null,\n    \"is_blocked\": false,\n    \"is_escalated\": false\n  },\n  \"dependencies\": {\n    \"blocked_by\": [],\n    \"blocking\": []\n  },\n  \"assigned_agent\": null,\n  \"implementation_domain\": null,\n  \"additional_skills\": [],\n  \"attestations\": []\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false
+    }
+  },
+  "db_delta": [
+    {
+      "table": "workflow_audit_log",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "event_type",
+        "tool_name",
+        "rule_id",
+        "result",
+        "reason"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/content/0/text": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "mask": []
+}

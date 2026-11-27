@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_pipelines_definitions_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP GET /api/pipelines/definitions",
+  "request": {
+    "method": "GET",
+    "path": "/api/pipelines/definitions",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

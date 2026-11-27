@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_class_c_break_glass_terminal_selector",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "break_glass",
+  "target": "backend",
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {
+      "X-Gobby-Terminal-Context": "c0c0e514-4a1b-4c2d-8e3f-000000008c04"
+    },
+    "body": {
+      "server_name": "gobby-tasks",
+      "tool_name": "list_tasks",
+      "arguments": {}
+    }
+  },
+  "mask": []
+}

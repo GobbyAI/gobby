@@ -1,0 +1,224 @@
+{
+  "schema_version": 3,
+  "name": "gateway_rest_fail_once_resolved",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/corpus-stdio/tools/fail_once",
+    "query": {},
+    "headers": {},
+    "body": {
+      "key": "@fail_once_key@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/corpus-stdio/tools/fail_once",
+        "credential": "agent_run:caller",
+        "body": {
+          "key": "@fail_once_key@"
+        },
+        "expect": "tool_failure"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "result": {
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "corpus-stdio",
+            "version": "1.0.0"
+          }
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "fail_once succeeded for key gateway_rest_fail_once_resolved",
+            "annotations": null,
+            "_meta": null
+          }
+        ],
+        "structuredContent": {
+          "result": "fail_once succeeded for key gateway_rest_fail_once_resolved"
+        },
+        "isError": false,
+        "resultType": "complete"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "25219203-6ed2-5f90-bde2-f20130efe49a"
+            },
+            "column": "variables",
+            "before": {
+              "project": {
+                "id": "afd73462-8359-58e2-be7d-78a36e829ea8",
+                "name": "gateway_rest_fail_once_resolved",
+                "path": "@mask@"
+              },
+              "mcp_calls": {
+                "corpus-stdio": [
+                  "fail_once"
+                ]
+              },
+              "_agent_type": "synthetic-caller",
+              "mcp_results": {
+                "corpus-stdio": {
+                  "fail_once": null
+                }
+              },
+              "_skill_format": null,
+              "active_task_id": null,
+              "is_spawned_agent": true,
+              "open_tool_errors": [
+                {
+                  "tool": "corpus-stdio/fail_once",
+                  "count": 1,
+                  "error": "Error executing tool fail_once: fail_once failed for key gateway_rest_fail_once_resolved",
+                  "last_at": "@mask@",
+                  "error_id": "error-3d2c9637",
+                  "first_at": "@mask@",
+                  "target_key": "args:977133ac"
+                }
+              ],
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_last_blocked_tool": "",
+              "tool_block_pending": false,
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "_last_blocked_reason": "",
+              "session_edited_files": [],
+              "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+              "_agent_definition_keys": [],
+              "_last_blocked_rule_name": "",
+              "consecutive_tool_blocks": 0,
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_variable_defaults_loaded": true,
+              "_agent_workspace_definition": "synthetic-caller",
+              "_agent_workspace_persistent": false,
+              "_last_blocked_batch_counted": false,
+              "_found_work_activity_revision": 1,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "context_compact_block_message": "",
+              "context_compact_guidance_kind": "",
+              "_agent_definition_explicit_keys": [],
+              "context_compact_guidance_message": "",
+              "_last_blocked_recovery_conditions": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1,
+              "context_compact_mid_turn_pressure_band": "none"
+            },
+            "after": {
+              "project": {
+                "id": "afd73462-8359-58e2-be7d-78a36e829ea8",
+                "name": "gateway_rest_fail_once_resolved",
+                "path": "@mask@"
+              },
+              "mcp_calls": {
+                "corpus-stdio": [
+                  "fail_once"
+                ]
+              },
+              "_agent_type": "synthetic-caller",
+              "mcp_results": {
+                "corpus-stdio": {
+                  "fail_once": null
+                }
+              },
+              "_skill_format": null,
+              "active_task_id": null,
+              "is_spawned_agent": true,
+              "open_tool_errors": [],
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_last_blocked_tool": "",
+              "tool_block_pending": false,
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "_last_blocked_reason": "",
+              "session_edited_files": [],
+              "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+              "_agent_definition_keys": [],
+              "_last_blocked_rule_name": "",
+              "consecutive_tool_blocks": 0,
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_variable_defaults_loaded": true,
+              "_agent_workspace_definition": "synthetic-caller",
+              "_agent_workspace_persistent": false,
+              "_last_blocked_batch_counted": false,
+              "_found_work_activity_revision": 2,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "context_compact_block_message": "",
+              "context_compact_guidance_kind": "",
+              "_agent_definition_explicit_keys": [],
+              "context_compact_guidance_message": "",
+              "_last_blocked_recovery_conditions": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1,
+              "context_compact_mid_turn_pressure_band": "none"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/before/project/path",
+    "/db_delta/0/recorded/changed/0/before/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/before/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/before/open_tool_errors/0/last_at",
+    "/db_delta/0/recorded/changed/0/before/open_tool_errors/0/first_at",
+    "/db_delta/0/recorded/changed/0/after/project/path",
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names"
+  ]
+}
