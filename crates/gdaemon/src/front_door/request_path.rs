@@ -40,6 +40,9 @@ impl DecodedPath {
             let escaped = (input[index] == b'%')
                 .then(|| input.get(index + 1..index + 3))
                 .flatten()
+                // Two ASCII hex digits only, as `unquote` requires: `from_str_radix` alone
+                // would also take a leading `+`.
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
                 .and_then(|hex| std::str::from_utf8(hex).ok())
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok());
             match escaped {
@@ -176,6 +179,7 @@ mod tests {
             ("/%+6", ("/%+6", true)),
             ("/a%+Fb", ("/a%+Fb", true)),
             ("/a%-1b", ("/a%-1b", true)),
+            ("/a%+0", ("/a%+0", true)),
             ("/a+b", ("/a+b", true)),
             ("/%C3%A9", ("/\u{e9}", true)),
             ("/a%2Fb", ("/a/b", false)),
