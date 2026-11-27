@@ -2,8 +2,10 @@
 
 A worker runs those two recovery steps as ops, in the order its driver sends, so construction
 must leave them alone there. ``GobbyRunner.create`` reads the worker form once, before its
-first phase, and stores it on the runner. Only a literal ``True`` selects worker form: a full
-runner, a ``MagicMock`` runner and a namespace without the attribute keep the full form.
+first phase, and stores it on the runner; ``_prepare_base_state`` sets the full form. A runner
+whose ``worker_form`` is ``True`` skips both steps, one whose ``worker_form`` is ``False`` runs
+each once, and a ``MagicMock`` runner, whose attribute is truthy but not ``True``, keeps the full
+form.
 """
 
 from __future__ import annotations
