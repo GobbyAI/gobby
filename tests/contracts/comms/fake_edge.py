@@ -40,7 +40,7 @@ import socket
 import ssl
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
@@ -498,6 +498,13 @@ class FakeEdge:
         """
         with self._hits_lock:
             return [{**hit, "semantic": dict(hit["semantic"])} for hit in self._hits]
+
+    def declare_fields(self, host: str, pointers: Sequence[str]) -> None:
+        """Keep the value at each JSON pointer of the bodies ``host`` receives from now on."""
+
+    def field_values(self, host: str) -> dict[str, str]:
+        """The values kept for ``host``'s declared pointers, keyed by pointer; never in ``hits``."""
+        return {}
 
     def clear(self) -> None:
         """End the current generation and empty the log, atomically under the log lock.

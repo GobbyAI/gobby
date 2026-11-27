@@ -28,6 +28,7 @@ from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
 from tests.contracts import http_corpus
 from tests.contracts.comms.fake_edge import DECODE_ERROR_KEY, PENDING_KEY
+from tests.contracts.pilot_minted import MintedValueEdge
 
 # The quiet period and the cap that bound every capture window. The recorder's other channels
 # drain with the same values.
@@ -219,6 +220,7 @@ def send_seed_http(
     operator: Mapping[str, str],
     context: Any = None,
     registry: Any = None,
+    edge: MintedValueEdge | None = None,
 ) -> dict[str, str]:
     """Send one seed step, refuse a failed answer and return the header values it captures.
 
