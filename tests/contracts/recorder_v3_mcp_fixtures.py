@@ -24,8 +24,9 @@ that file's path; the server listing shows no plain template value.
 
 A case names an http fixture's URL with the send-time token ``@mcp_fixture_url:<name>@``;
 ``expand`` replaces it just before the request leaves, so the case bytes hold no port.
-``stop_mcp_fixtures`` stops every http fixture the run started; the daemon start calls it in
-its teardown, before it checks that no process of the run is left.
+``stop_mcp_fixtures`` stops every http fixture the run started. The isolated daemon calls it
+inside the daemon start's scope, before that scope exits and checks that no process of the run
+is left, and again in its own teardown as a backstop.
 """
 
 from __future__ import annotations

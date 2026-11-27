@@ -4,7 +4,8 @@ The launch route is tests/e2e/conftest.py's: the same gdaemon front door over th
 runner, the same readiness and cleanup helpers, and the same environment. This module only
 replaces the pytest fixtures that wrap them (``postgres_db``, ``e2e_config``) with plain
 context managers, so the recorder runs without pytest. Teardown follows this order:
-the daemon tree stops first, then the caller drops the per-run database.
+the fixture MCP servers stop first, then the daemon tree, then the caller drops the per-run
+database.
 """
 
 from __future__ import annotations
@@ -398,26 +399,31 @@ def isolated_daemon(
         with start_isolated_daemon(
             root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
         ) as instance:
-            assert instance is not None
-            daemon = RecorderDaemon(
-                http_url=instance.http_url,
-                ws_port=instance.ws_port,
-                home=home,
-                project_dir=root,
-                pid=instance.pid,
-                test_user_password=password,
-                test_user_password_hash=password_hash,
-                git_histories=dict((startup or {}).get("git_histories") or {}),
-            )
-            if startup is not None and startup.get("channels"):
-                _await_live_channel(daemon, present_edge)
-            if startup is not None and startup.get(FAKE_AGENTS_KEY):
-                await_back_notice(home)
-            yield daemon
+            try:
+                assert instance is not None
+                daemon = RecorderDaemon(
+                    http_url=instance.http_url,
+                    ws_port=instance.ws_port,
+                    home=home,
+                    project_dir=root,
+                    pid=instance.pid,
+                    test_user_password=password,
+                    test_user_password_hash=password_hash,
+                    git_histories=dict((startup or {}).get("git_histories") or {}),
+                )
+                if startup is not None and startup.get("channels"):
+                    _await_live_channel(daemon, present_edge)
+                if startup is not None and startup.get(FAKE_AGENTS_KEY):
+                    await_back_notice(home)
+                yield daemon
+            finally:
+                # A fixture MCP server runs under the run root, and the start checks that no
+                # process of the run is left as its scope exits, so the fixtures stop here.
+                stop_mcp_fixtures(root)
     finally:
         if database is not None:
             database.close()
-        # A fixture MCP server runs under the run root, so it stops before the run-process check.
+        # A backstop for fixtures started before a start that never reached its scope.
         stop_mcp_fixtures(root)
         pilot_teardown.stop_run_hosts(socket_dir, root)
         shutil.rmtree(socket_dir, ignore_errors=True)
