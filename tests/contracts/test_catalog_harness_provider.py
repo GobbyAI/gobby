@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from tests.contracts.catalog.fakes.provider_http import (
     ProviderLoopbackCapture,
     ScriptedReply,
 )
+from tests.contracts.catalog.harness_startup import harness_startup_problem
 from tests.contracts.http_corpus import CorpusError
 
 pytestmark = pytest.mark.unit
@@ -186,3 +189,157 @@ def test_the_loader_accepts_a_provider_loopback_effect_that_lists_its_fakes(
         effect = {"channel": "provider_loopback", "match": match}
         refusal = _load_refusal(_corpus(tmp_path / what.replace(" ", "-"), effect))
         assert refusal is not None and "fakes" in refusal, f"{what} loads: {refusal}"
+
+
+HELD_BODY = {"id": "synthetic-held", "choices": []}
+HELD = (ScriptedReply("POST", CHAT, body=HELD_BODY, hold=True),)
+HELD_FAKE = "synthetic_held"
+# How long a test waits for a request to reach the fake, and for a released reply.
+ARRIVAL_SECONDS = 5.0
+ANSWER_SECONDS = 10.0
+
+
+class CaseFailed(Exception):
+    """A synthetic failure raised inside a case."""
+
+
+def _post(fake: LoopbackProvider, timeout: float = ANSWER_SECONDS) -> tuple[int, Any]:
+    with httpx.Client(trust_env=False, timeout=timeout) as client:
+        answer = client.post(f"{fake.base_url}{CHAT}", json={"model": "synthetic"})
+    return answer.status_code, answer.json()
+
+
+def _gone_post(fake: LoopbackProvider) -> str:
+    """A client that gives up on its request before any reply comes."""
+    try:
+        _post(fake, timeout=0.5)
+    except httpx.TimeoutException as error:
+        return type(error).__name__
+    return "answered"
+
+
+def _arrival(fake: LoopbackProvider) -> int | None:
+    """The first logged request's arrival number, once one reaches the fake."""
+    deadline = time.monotonic() + ARRIVAL_SECONDS
+    while time.monotonic() < deadline:
+        entries = fake.requests()
+        if entries:
+            return int(entries[0]["arrival"])
+        time.sleep(0.02)
+    return None
+
+
+def _events(fake: LoopbackProvider, arrival: int | None, last: str = "released") -> list[str]:
+    """The request's reply events, once ``last`` is among them or the arrival wait runs out.
+
+    The client can read its reply before the handler logs ``replied``, so the events settle.
+    """
+    deadline = time.monotonic() + ARRIVAL_SECONDS
+    while True:
+        events = [item["event"] for item in fake.reply_events() if item["arrival"] == arrival]
+        if last in events or time.monotonic() >= deadline:
+            return events
+        time.sleep(0.02)
+
+
+def _settled(future: Future[Any]) -> Any:
+    return future.result(timeout=ANSWER_SECONDS)
+
+
+def test_a_held_reply_waits_until_the_case_capture_ends() -> None:
+    with LoopbackProvider(HELD_FAKE, HELD) as fake, ThreadPoolExecutor(1) as pool:
+        with ProviderLoopbackCapture({HELD_FAKE: fake}, [HELD_FAKE]) as capture:
+            answer = pool.submit(_post, fake)
+            arrival = _arrival(fake)
+            pending = fake.pending()
+            drained = capture.drain()
+            answered_inside = answer.done()
+        settled = _settled(answer)
+        events = _events(fake, arrival, "replied")
+    assert pending == [arrival], f"the request {arrival} is not held: pending {pending}"
+    assert not answered_inside, "the held reply was answered before the case ended"
+    assert [(item["method"], item["path"]) for item in drained] == [("POST", CHAT)], drained
+    assert settled == (200, HELD_BODY), f"the released reply differs: {settled}"
+    assert events == ["held", "released", "replied"], f"the reply events differ: {events}"
+
+
+def test_a_held_reply_is_released_when_the_case_raises() -> None:
+    pending: list[int] = []
+    with LoopbackProvider(HELD_FAKE, HELD) as fake, ThreadPoolExecutor(1) as pool:
+        with (
+            pytest.raises(CaseFailed),
+            ProviderLoopbackCapture({HELD_FAKE: fake}, [HELD_FAKE]),
+        ):
+            answer = pool.submit(_post, fake)
+            arrival = _arrival(fake)
+            pending = fake.pending()
+            raise CaseFailed("synthetic failure mid-case")
+        settled = _settled(answer)
+        left = fake.pending()
+    assert pending == [arrival], f"the request {arrival} is not held: pending {pending}"
+    assert settled == (200, HELD_BODY), f"a failed case kept its held reply: {settled}"
+    assert left == [], f"held replies outlived the failed case: {left}"
+
+
+def test_a_reply_held_before_the_case_boundary_stays_held_until_the_capture_ends() -> None:
+    # A seed step's request arrives before the boundary restarts the fake's log and replies.
+    with LoopbackProvider(HELD_FAKE, HELD) as fake, ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(_post, fake)
+        arrival = _arrival(fake)
+        fake.clear()
+        with ProviderLoopbackCapture({HELD_FAKE: fake}, [HELD_FAKE]):
+            pending = fake.pending()
+            answered_inside = answer.done()
+        settled = _settled(answer)
+    assert pending == [arrival], f"the boundary dropped the held request {arrival}: {pending}"
+    assert not answered_inside, "the boundary answered the held reply"
+    assert settled == (200, HELD_BODY), f"the released reply differs: {settled}"
+
+
+def test_stopping_the_fake_releases_a_held_reply() -> None:
+    with ThreadPoolExecutor(1) as pool:
+        with LoopbackProvider(HELD_FAKE, HELD) as fake:
+            answer = pool.submit(_post, fake)
+            arrival = _arrival(fake)
+            pending = fake.pending()
+        settled = _settled(answer)
+        left = fake.pending()
+    assert pending == [arrival], f"the request {arrival} is not held: pending {pending}"
+    assert settled == (200, HELD_BODY), f"the stopped fake kept its held reply: {settled}"
+    assert left == [], f"held replies outlived the fake: {left}"
+
+
+def test_a_held_reply_whose_client_is_gone_leaves_nothing_pending() -> None:
+    with ThreadPoolExecutor(1) as pool:
+        with LoopbackProvider(HELD_FAKE, HELD) as fake:
+            gone = pool.submit(_gone_post, fake)
+            arrival = _arrival(fake)
+            outcome = _settled(gone)
+            pending = fake.pending()
+            started = time.monotonic()
+        stop_seconds = time.monotonic() - started
+        left = fake.pending()
+        events = _events(fake, arrival)
+    assert outcome == "ReadTimeout", f"the client was answered while held: {outcome}"
+    assert pending == [arrival], f"the request {arrival} is not held: pending {pending}"
+    assert left == [] and "released" in events, f"left {left}, events {events}"
+    assert stop_seconds < ARRIVAL_SECONDS, f"the stop waited {stop_seconds:.1f} s on the reply"
+
+
+def _fake_entry(hold: Any) -> dict[str, Any]:
+    reply = {"method": "POST", "path": CHAT, "hold": hold}
+    return {"loopback_fakes": {"synthetic_llm": {"replies": [reply]}}}
+
+
+@pytest.mark.parametrize("hold", [True, False])
+def test_the_startup_shape_accepts_a_boolean_hold(hold: bool) -> None:
+    problem = harness_startup_problem(_fake_entry(hold))
+    assert problem is None, f"a hold of {hold} is refused: {problem}"
+
+
+@pytest.mark.parametrize("hold", ["yes", 1, None, {}], ids=["text", "integer", "null", "object"])
+def test_the_startup_shape_refuses_a_non_boolean_hold(hold: Any) -> None:
+    problem = harness_startup_problem(_fake_entry(hold))
+    assert problem is not None and "hold is a boolean" in problem, (
+        f"a hold of {hold!r} is not refused as a non-boolean: {problem}"
+    )
