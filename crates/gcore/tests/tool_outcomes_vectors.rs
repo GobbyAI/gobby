@@ -1081,7 +1081,9 @@ fn flag_beside_text(flag: (&str, &Value), place: &str, text: &str, flag_first: b
 #[test]
 fn raw_object_flag_beside_text_past_ten_thousand_levels_fails_closed_where_python_parses_the_text()
 {
-    let outcome = |status: &str, exit_code: Option<i64>, provenance: &str| json!({"status": status, "exit_code": exit_code, "provenance": provenance});
+    fn outcome(status: &str, exit_code: Option<i64>, provenance: &str) -> Value {
+        json!({"status": status, "exit_code": exit_code, "provenance": provenance})
+    }
     // The flag, Python's answer, whether Python parses the text beside it, and the answer
     // wanted at 10,000 levels where Python parses it.
     let flags = [
