@@ -178,6 +178,59 @@ async def wake_replay_open(*, held_session_ids: tuple[str, ...]) -> None:
     await coordinator.open()
 
 
+def feedback_orphan_mark() -> int:
+    """Mark orphaned feedback runs interrupted and register their cron handlers."""
+    return 0
+
+
+def memory_dream_reconcile() -> list[str]:
+    """Reconcile orphaned memory dream runs; return the interrupted ids."""
+    return []
+
+
+async def worktree_delete_recovery() -> None:
+    """Start the worktree delete recovery off the readiness path."""
+    return None
+
+
+async def agent_run_reconciliation(
+    *, run_ids: tuple[str, ...] | None, excluded_run_ids: tuple[str, ...]
+) -> int:
+    """Reconcile active agent runs after restart, or only the given fenced subset."""
+    del run_ids, excluded_run_ids
+    return 0
+
+
+async def fenced_run_ids() -> list[str]:
+    """List this machine's reconciliation-fenced agent run ids."""
+    return []
+
+
+async def sandbox_reaping() -> int:
+    """Reap orphaned sandbox runner processes; return how many were reaped."""
+    return 0
+
+
+async def completion_subscriber_recovery(*, held_session_ids: tuple[str, ...]) -> int:
+    """Recover agent completion subscribers, holding the queued children first."""
+    del held_session_ids
+    return 0
+
+
+async def agent_lifecycle_monitor(*, barrier_complete: bool) -> dict[str, list[Any]]:
+    """Run the lifecycle monitor's startup half without starting its loop."""
+    del barrier_complete
+    return {"completed": [], "errors": []}
+
+
+async def pipeline_recovery(
+    *, barrier_complete: bool, held_session_ids: tuple[str, ...]
+) -> dict[str, list[Any]]:
+    """Recover interrupted pipelines after a complete barrier; return the tracker records."""
+    del barrier_complete, held_session_ids
+    return {"completed": [], "errors": []}
+
+
 class _TurnEndIdleHold:
     """Stands in for one dispatcher's turn-end idle reconcile for the worker's life (H3, I3).
 

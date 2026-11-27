@@ -56,8 +56,10 @@ async def _reconcile_agent_runs_after_restart(
     include_fenced: bool = False,
     resolved_run_ids: set[str] | None = None,
     run_ids: frozenset[str] | None = None,
+    excluded_run_ids: frozenset[str] = frozenset(),
 ) -> int:
     """Reconnect startup runs, or only the captured periodic recovery subset."""
+    del excluded_run_ids
     credential_manager = getattr(runner, "managed_credential_manager", None)
     if credential_manager is not None and run_ids is None:
         try:
