@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_runs_api_key_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:abd92dfbf0818da68c7df6240cb351d5bbd52914"
+  ],
+  "ledger_key": "HTTP GET /api/agents/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs",
+    "query": {
+      "project_id": "eb5fac8e-4c44-5cc4-934a-001e4a6401a8"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "85698409-ae71-51d2-ba52-b6d81eb32f56"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_get_agents_runs_api_key_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "mask": []
+}

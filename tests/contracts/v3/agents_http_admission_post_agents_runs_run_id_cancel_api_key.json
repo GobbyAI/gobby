@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_runs_run_id_cancel_api_key",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:abd92dfbf0818da68c7df6240cb351d5bbd52914"
+  ],
+  "ledger_key": "HTTP POST /api/agents/runs/{run_id}/cancel",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/runs/5116cc51-5ace-523a-a2d6-fbeb69a1cc7b/cancel",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_agents_runs_run_id_cancel_api_key.sql"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Agent run '5116cc51-5ace-523a-a2d6-fbeb69a1cc7b' is not active (status=completed)"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

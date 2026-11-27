@@ -5,8 +5,9 @@
   "family": "agents_http",
   "backend": "up",
   "credential": "operator",
+  "daemon": "own",
   "tags": [
-    "head:de9b712f7abe64f15d627b18bbb08f33f4974a4c"
+    "head:abd92dfbf0818da68c7df6240cb351d5bbd52914"
   ],
   "ledger_key": "HTTP POST /api/agents/runs/{run_id}/cancel",
   "request": {

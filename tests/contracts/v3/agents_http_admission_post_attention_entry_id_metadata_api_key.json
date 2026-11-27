@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_metadata_api_key",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:abd92dfbf0818da68c7df6240cb351d5bbd52914"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/metadata",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:04c43a88-fb05-5373-a559-2d54847a9160/metadata",
+    "query": {},
+    "headers": {},
+    "body": {
+      "text": "Synthetic chip.",
+      "ttl_ms": 1000
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "updated",
+      "entry_id": "session:04c43a88-fb05-5373-a559-2d54847a9160",
+      "metadata": {
+        "text": "Synthetic chip.",
+        "expires_at": "@mask@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/metadata/expires_at"
+  ]
+}

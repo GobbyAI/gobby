@@ -3,6 +3,7 @@
   "name": "agents_http_cancel_foreign_machine",
   "kind": "http",
   "family": "agents_http",
+  "daemon": "own",
   "backend": "up",
   "credential": "operator",
   "ledger_key": "HTTP POST /api/agents/runs/{run_id}/cancel",

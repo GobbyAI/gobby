@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_metadata_api_key_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:abd92dfbf0818da68c7df6240cb351d5bbd52914"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/metadata",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:935fd6d2-6707-5e9d-903b-f056ec39c8b5/metadata",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "935fd6d2-6707-5e9d-903b-f056ec39c8b5"
+    },
+    "body": {
+      "text": "Synthetic chip.",
+      "ttl_ms": 1000
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}
