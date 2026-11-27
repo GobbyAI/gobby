@@ -85,7 +85,7 @@ from tests.contracts.recorder_v3_support import (
     recorder_credential_headers,
     refuse_pending_captures,
     send_mcp_rest,
-    with_captured_headers,
+    with_captured_values,
 )
 from tests.contracts.recorder_v3_support import RecorderError as RecorderError
 from tests.contracts.recorder_v3_support import send_seed_http as send_seed_http
@@ -544,20 +544,18 @@ def _run_case(
         captured: dict[str, str] = {}
 
         def seed_http(step: Mapping[str, Any]) -> None:
-            step = fill_captured(step, captured)
-            if context is None:
-                captured.update(
-                    send_seed_http(client, step, operator=operator, registry=run_registry)
-                )
-                return
-            resolved = resolve_step(step, prepared, str(case.get("name")))
+            step, target = fill_captured(step, captured), client
+            if context is not None:
+                step = resolve_step(step, prepared, str(case.get("name")))
+                target = pool.client({**case, "credential": step["credential"]})
             captured.update(
                 send_seed_http(
-                    pool.client({**case, "credential": resolved["credential"]}),
-                    resolved,
+                    target,
+                    step,
                     operator=operator,
                     context=context,
                     registry=run_registry,
+                    edge=edge,
                 )
             )
 
@@ -602,11 +600,11 @@ def _run_case(
 
             def deliver(sent: Mapping[str, Any]) -> Any:
                 if context is None:
-                    filled = with_captured_headers(sent, captured)
+                    filled = with_captured_values(sent, captured)
                     return _send(kind, filled, client, daemon, operator=operator, scratch=scratch)
                 return _send(
                     kind,
-                    with_captured_headers(prepared.sent, captured),
+                    with_captured_values(prepared.sent, captured),
                     client,
                     daemon,
                     operator=operator,

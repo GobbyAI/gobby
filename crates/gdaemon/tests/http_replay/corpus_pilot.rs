@@ -194,6 +194,54 @@ pub fn check_seed_capture(step: &Value, bound: &mut BTreeSet<String>) -> Result<
     Ok(())
 }
 
+/// Refuse an `http` seed step's `capture_edge` unless it is exactly a non-empty `host` string and
+/// a non-empty `fields` map from JSON pointers (each starting with `/`) to distinct
+/// `@placeholder@` names (Python `_check_seed_capture_edge`). `bound` already holds this step's
+/// `capture_header` placeholders and every earlier step's, and none may be bound again.
+pub fn check_seed_capture_edge(step: &Value, bound: &mut BTreeSet<String>) -> Result<(), String> {
+    let Some(capture) = step.get("http").and_then(|http| http.get("capture_edge")) else {
+        return Ok(());
+    };
+    let refused = || {
+        "a seed step's capture_edge is a non-empty host and fields mapping JSON pointers to \
+         distinct @placeholder@ names"
+            .to_owned()
+    };
+    let map = capture.as_object().ok_or_else(refused)?;
+    if map.len() != 2 {
+        return Err(refused());
+    }
+    let host = map.get("host").and_then(Value::as_str).unwrap_or_default();
+    let fields = map
+        .get("fields")
+        .and_then(Value::as_object)
+        .filter(|fields| !fields.is_empty() && !host.is_empty())
+        .ok_or_else(refused)?;
+    let mut seen = Vec::new();
+    for (pointer, placeholder) in fields {
+        let placeholder = placeholder.as_str().ok_or_else(refused)?;
+        if !pointer.starts_with('/') || !is_placeholder(placeholder) || seen.contains(&placeholder)
+        {
+            return Err(refused());
+        }
+        seen.push(placeholder);
+    }
+    let mut rebound: Vec<&str> = seen
+        .iter()
+        .copied()
+        .filter(|placeholder| bound.contains(*placeholder))
+        .collect();
+    if !rebound.is_empty() {
+        rebound.sort_unstable();
+        return Err(format!(
+            "a seed step's capture_edge captures into {}, which another capture bound",
+            rebound.join(", ")
+        ));
+    }
+    bound.extend(seen.into_iter().map(str::to_owned));
+    Ok(())
+}
+
 /// Whether `text` is `@<label>@` with a `[a-z][a-z0-9_]*` label.
 fn is_placeholder(text: &str) -> bool {
     text.strip_prefix('@')

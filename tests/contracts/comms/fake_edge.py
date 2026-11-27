@@ -21,7 +21,8 @@ stage and the error type, never the error message. What such a request never rev
 as a fixed placeholder. A tunnel that carries no byte of a request, fresh or reused, logs
 nothing, and the CONNECT itself is not logged. A Telegram bot token in a path is replaced before
 the log keeps the path. Any host or path no script names answers HTTP 200 with a generic JSON
-body.
+body. A recorder may declare JSON pointers for one host (``declare_fields``); the strings the
+host's JSON bodies hold there are kept apart from the log and read back with ``field_values``.
 """
 
 from __future__ import annotations
@@ -173,6 +174,20 @@ def http_semantics(method: str, path: str, headers: dict[str, str], body: bytes)
             payload = body
     semantic["payload_sha256"] = payload_digest(payload)
     return semantic
+
+
+def _at_pointer(document: Any, pointer: str) -> Any:
+    """The value at a JSON pointer (RFC 6901) of ``document``, or None where nothing is."""
+    value = document
+    for token in pointer.split("/")[1:]:
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, dict):
+            value = value.get(token)
+        elif isinstance(value, list) and token.isdigit() and int(token) < len(value):
+            value = value[int(token)]
+        else:
+            return None
+    return value
 
 
 def _decode_error(stage: str, error: BaseException) -> str:
@@ -442,6 +457,10 @@ class FakeEdge:
         self._hits: list[dict[str, Any]] = []
         self._generation = 0
         self._hits_lock = threading.Lock()
+        # Declared pointers and the values kept at them, per host, apart from the log.
+        self._declared: dict[str, tuple[str, ...]] = {}
+        self._kept: dict[str, dict[str, str]] = {}
+        self._fields_lock = threading.Lock()
         self._closing = False
 
     def start(self) -> None:
@@ -500,11 +519,42 @@ class FakeEdge:
             return [{**hit, "semantic": dict(hit["semantic"])} for hit in self._hits]
 
     def declare_fields(self, host: str, pointers: Sequence[str]) -> None:
-        """Keep the value at each JSON pointer of the bodies ``host`` receives from now on."""
+        """Keep the value at each JSON pointer of the bodies ``host`` receives from now on.
+
+        The declaration replaces ``host``'s earlier one and drops the values kept for it. The
+        first JSON body that holds a string at a pointer fixes that pointer's value.
+        """
+        with self._fields_lock:
+            self._declared[host] = tuple(pointers)
+            self._kept[host] = {}
 
     def field_values(self, host: str) -> dict[str, str]:
         """The values kept for ``host``'s declared pointers, keyed by pointer; never in ``hits``."""
-        return {}
+        with self._fields_lock:
+            return dict(self._kept.get(host, {}))
+
+    def _keep_fields(self, host: str, headers: dict[str, str], body: bytes) -> None:
+        """Keep the string at each of ``host``'s declared pointers that this body is first to hold.
+
+        Only a JSON body is read, and a body that is not JSON keeps nothing.
+        """
+        with self._fields_lock:
+            pointers = self._declared.get(host, ())
+        content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if not pointers or content_type != "application/json":
+            return
+        try:
+            document = json.loads(body)
+        except ValueError:
+            return
+        found = {pointer: _at_pointer(document, pointer) for pointer in pointers}
+        with self._fields_lock:
+            if self._declared.get(host) != pointers:
+                return
+            kept = self._kept.setdefault(host, {})
+            for pointer, value in found.items():
+                if isinstance(value, str) and pointer not in kept:
+                    kept[pointer] = value
 
     def clear(self) -> None:
         """End the current generation and empty the log, atomically under the log lock.
@@ -648,6 +698,7 @@ class FakeEdge:
             body = _read_body(reader, headers)
             stage = "payload"
             semantic = http_semantics(method, path, headers, body)
+            self._keep_fields(host, headers, body)
         except Exception as error:  # every failure completes the request with its stage marker
             failure = error
         finally:

@@ -26,7 +26,7 @@ from gobby.storage.communications import LocalCommunicationsStore
 from gobby.storage.config_mutations import ConfigMutations, ConfigPatch
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
-from tests.contracts import http_corpus
+from tests.contracts import http_corpus, pilot_minted
 from tests.contracts.comms.fake_edge import DECODE_ERROR_KEY, PENDING_KEY
 from tests.contracts.pilot_minted import MintedValueEdge
 
@@ -220,7 +220,7 @@ def send_seed_http(
     operator: Mapping[str, str],
     context: Any = None,
     registry: Any = None,
-    edge: MintedValueEdge | None = None,
+    edge: object = None,
 ) -> dict[str, str]:
     """Send one seed step, refuse a failed answer and return the header values it captures.
 
@@ -236,12 +236,21 @@ def send_seed_http(
     must be in the answer; its value is registered in ``registry`` as a run-generated value and
     returned under its placeholder, so the caller substitutes it where the case names the
     placeholder and no case ever holds the value.
+
+    A step's ``capture_edge`` does the same for values the daemon sends ``edge`` while the step
+    runs (``pilot_minted``). Its pointers are declared to the edge before the step is sent, and a
+    step that declares it is refused, unsent, when the run's edge keeps no such values.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
     path = step["path"]
     expects_failure = _expects_tool_failure(step)
     capture: Mapping[str, str] = step.get("capture_header") or {}
+    edge_capture: Mapping[str, Any] | None = step.get("capture_edge")
+    if edge_capture is not None:
+        if not isinstance(edge, MintedValueEdge):
+            raise RecorderError(f"seed {path} declares capture_edge and the run's edge keeps none")
+        edge.declare_fields(str(edge_capture["host"]), list(edge_capture["fields"]))
     with declared_step(client, step["method"], path, step["credential"]):
         headers = case_headers(
             str(step["credential"]),
@@ -260,6 +269,9 @@ def send_seed_http(
     if response.status_code not in SEED_STATUSES:
         raise RecorderError(f"seed {path} answered {response.status_code}")
     captured = _captured_headers(response, capture, path=path, registry=registry)
+    if edge_capture is not None:
+        assert isinstance(edge, MintedValueEdge), "the step was refused above without an edge"
+        captured.update(_captured_edge_values(edge, edge_capture, path=path, registry=registry))
     if not path.startswith(REST_TOOL_PREFIX):
         return captured
     try:
@@ -289,6 +301,32 @@ def _captured_headers(
     return captured
 
 
+def _captured_edge_values(
+    edge: MintedValueEdge, capture: Mapping[str, Any], *, path: str, registry: Any
+) -> dict[str, str]:
+    """The values ``edge`` kept at a step's declared pointers, each registered before return.
+
+    The step waits until the edge holds every pointer or the cap passes, and is then refused
+    naming the pointers still missing, never a value.
+    """
+    host = str(capture["host"])
+    fields: Mapping[str, str] = capture["fields"]
+    deadline = time.monotonic() + pilot_minted.MINTED_VALUE_CAP_SECONDS
+    kept = edge.field_values(host)
+    while set(fields) - set(kept) and time.monotonic() < deadline:
+        time.sleep(pilot_minted.MINTED_VALUE_POLL_SECONDS)
+        kept = edge.field_values(host)
+    missing = sorted(set(fields) - set(kept))
+    if missing:
+        raise RecorderError(f"seed {path}: the edge {host} received no value at {missing}")
+    captured: dict[str, str] = {}
+    for pointer, placeholder in fields.items():
+        if registry is not None:
+            registry.register(kept[pointer], "minted_value")
+        captured[str(placeholder)] = kept[pointer]
+    return captured
+
+
 def fill_captured(value: Any, captured: Mapping[str, str]) -> Any:
     """``value`` with every captured placeholder inside its strings replaced by its value."""
     if isinstance(value, str):
@@ -302,13 +340,15 @@ def fill_captured(value: Any, captured: Mapping[str, str]) -> Any:
     return value
 
 
-def with_captured_headers(case: Mapping[str, Any], captured: Mapping[str, str]) -> dict[str, Any]:
-    """A copy of ``case`` whose request headers carry the captured values for their placeholders."""
+def with_captured_values(case: Mapping[str, Any], captured: Mapping[str, str]) -> dict[str, Any]:
+    """A copy of ``case`` whose request headers and body carry the captured values."""
     request = case.get("request")
     if not captured or not isinstance(request, Mapping):
         return dict(case)
-    headers = fill_captured(dict(request.get("headers") or {}), captured)
-    return {**case, "request": {**request, "headers": headers}}
+    filled = {**request, "headers": fill_captured(dict(request.get("headers") or {}), captured)}
+    if "body" in request:
+        filled["body"] = fill_captured(request["body"], captured)
+    return {**case, "request": filled}
 
 
 def _expects_tool_failure(step: Mapping[str, Any]) -> bool:
