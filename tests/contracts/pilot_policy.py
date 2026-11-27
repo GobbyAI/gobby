@@ -115,7 +115,13 @@ class FamilyPolicyError(ValueError):
 
 
 FAMILY_REQUIRED_KEYS = frozenset({"family", "cannot_record", "admits"})
-FAMILY_OPTIONAL_KEYS = frozenset({"routes", "tools", "role_issuers"})
+FAMILY_OPTIONAL_KEYS = frozenset({"routes", "tools", "role_issuers", "signed_headers"})
+SIGNING_KINDS = ("hmac_sha256", "ed25519", "static_token")
+SIGNING_ENCODINGS = ("hex", "base64")
+# Every signed header declaration names these; a signing kind other than the static token also
+# names what it signs, its value template and the signature's encoding.
+_SIGNED_FIELDS = frozenset({"route", "header", "kind", "secret"})
+_SIGNATURE_FIELDS = frozenset({"signs", "value", "encoding"})
 _ADMITS_ENTRY = re.compile(r"([A-Z]+) (/\S*)")
 
 
@@ -246,6 +252,93 @@ def _check_role_issuers(listed: dict[str, str], document: Mapping[str, Any], nam
                 )
 
 
+def _reserved_header(header: str) -> bool:
+    """Whether the send policy classifies ``header`` itself, so no signer may set it."""
+    lower = header.lower()
+    return (
+        lower in CLIENT_HEADERS
+        or lower in CREDENTIAL_HEADERS
+        or lower in SELECTOR_HEADERS
+        or lower == "content-type"
+        or lower.startswith(SIGNED_PREFIX)
+    )
+
+
+def _check_signed_declaration(
+    seen: dict[str, set[Any]], label: str, declaration: Mapping[str, Any]
+) -> None:
+    kind = declaration.get("kind")
+    if kind not in SIGNING_KINDS:
+        raise FamilyPolicyError(f"{label} has an unknown signing kind {kind!r}")
+    if not isinstance(declaration.get("header"), str) or not declaration["header"]:
+        raise FamilyPolicyError(f"{label} names no header")
+    secret = declaration.get("secret")
+    if not isinstance(secret, str) or not secret:
+        raise FamilyPolicyError(f"{label} names no daemon secret")
+    match = _ADMITS_ENTRY.fullmatch(str(declaration.get("route")))
+    if match is None or (match.group(1), match.group(2)) not in seen["routes"]:
+        raise FamilyPolicyError(f"{label} signs a route outside the inventory")
+    fields = _SIGNED_FIELDS if kind == "static_token" else _SIGNED_FIELDS | _SIGNATURE_FIELDS
+    optional = set() if kind == "static_token" else {"timestamp_header"}
+    if set(declaration) - fields - optional or fields - set(declaration):
+        raise FamilyPolicyError(
+            f"{label} must give {sorted(fields)} and may give only {sorted(optional)} besides"
+        )
+    if kind != "static_token" and not (
+        isinstance(declaration["signs"], str)
+        and isinstance(declaration["value"], str)
+        and "{signature}" in declaration["value"]
+        and declaration["encoding"] in SIGNING_ENCODINGS
+    ):
+        raise FamilyPolicyError(
+            f"{label} must sign a text template into a value holding {{signature}}, encoded as"
+            f" one of {list(SIGNING_ENCODINGS)}"
+        )
+    headers = [declaration["header"], declaration.get("timestamp_header", declaration["header"])]
+    for header in headers:
+        if not isinstance(header, str) or not header or _reserved_header(header):
+            raise FamilyPolicyError(f"{label} sets a header the send policy classifies itself")
+        if (match.group(0), header.lower()) in seen["signed.headers"]:
+            raise FamilyPolicyError(f"{label} sets {header}, which its route already signs")
+    seen["signed.headers"].update((match.group(0), header.lower()) for header in set(headers))
+    if secret in seen["signed.secrets"]:
+        raise FamilyPolicyError(f"{label} names the daemon secret {secret}, already declared")
+    seen["signed.secrets"].add(secret)
+
+
+def _check_signed_headers(
+    seen: dict[str, set[Any]], document: Mapping[str, Any], name: str
+) -> None:
+    """Refuse a signed headers block unless each declaration names a known signing kind, a
+    header the send policy does not classify itself, a daemon secret and a route in the
+    inventory; a block name, a daemon secret and a header on one route are each declared once."""
+    block = document.get("signed_headers", {})
+    if not isinstance(block, Mapping) or not all(
+        isinstance(entry, str) and entry and isinstance(declaration, Mapping)
+        for entry, declaration in block.items()
+    ):
+        raise FamilyPolicyError(f"{name}: signed_headers must map block names to declarations")
+    for entry, declaration in block.items():
+        label = f"{name}: the signed header {entry}"
+        if entry in seen["signed.blocks"]:
+            raise FamilyPolicyError(f"{label} is already declared")
+        seen["signed.blocks"].add(entry)
+        _check_signed_declaration(seen, label, declaration)
+
+
+def signed_declarations(
+    families: Mapping[str, Mapping[str, Any]], case: Mapping[str, Any], method: str, path: str
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """The signed header declarations the case's own family makes for ``method path``."""
+    document = families.get(str(case.get("family"))) if case.get("family") is not None else None
+    found: list[tuple[str, Mapping[str, Any]]] = []
+    for entry, declaration in (document or {}).get("signed_headers", {}).items():
+        match = _ADMITS_ENTRY.fullmatch(str(declaration.get("route")))
+        if match is not None and match.group(1) == method and route_matches(match.group(2), path):
+            found.append((str(entry), declaration))
+    return found
+
+
 def role_issuers(
     policy: Mapping[str, Any], families: Mapping[str, Mapping[str, Any]]
 ) -> dict[str, list[str]]:
@@ -310,6 +403,9 @@ def load_family_policies(
         "tools": set(_tool_entries(policy)),
         "routes.blocks": set(),
         "tools.blocks": set(),
+        "signed.blocks": set(),
+        "signed.secrets": set(),
+        "signed.headers": set(),
     }
     listed = {
         str(case): str(prefix)
@@ -339,6 +435,7 @@ def load_family_policies(
         _check_admits(policy, document["admits"], name)
         _check_inventory(seen, document, name, policy)
         _check_role_issuers(listed, document, name)
+        _check_signed_headers(seen, document, name)
         families[family] = document
     return families
 
@@ -610,7 +707,11 @@ def _check_paths(arguments: Mapping[str, Any], run_root: Path, case: Mapping[str
 
 
 def _check_headers(
-    request: httpx.Request, case: Mapping[str, Any], policy: Mapping[str, Any], landed: bool
+    request: httpx.Request,
+    case: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    landed: bool,
+    signed: frozenset[str] = frozenset(),
 ) -> None:
     allowed = {str(name).lower() for name in policy.get("header_overrides", [])}
     if landed:
@@ -626,7 +727,7 @@ def _check_headers(
         lower = name.lower()
         if lower in CLIENT_HEADERS or lower in CREDENTIAL_HEADERS or lower in allowed:
             continue
-        if lower == form_header:
+        if lower == form_header or lower in signed:
             continue
         if lower.startswith(SIGNED_PREFIX) or lower in SELECTOR_HEADERS or lower == "content-type":
             continue
@@ -720,7 +821,13 @@ def check_send(
     effective = effective_credential(request, run_root=run_root)
     _check_credential(declared, effective, case)
     landed = str(case.get("name")) in policy.get("landed", {}).get("cases", [])
-    _check_headers(request, case, policy, landed)
+    signed = frozenset(
+        str(header).lower()
+        for _entry, declaration in signed_declarations(families, case, method, path)
+        for header in (declaration["header"], declaration.get("timestamp_header"))
+        if header
+    )
+    _check_headers(request, case, policy, landed, signed)
     body = _json_body(request) if method in ("POST", "PUT", "PATCH", "DELETE") else None
     if landed and _landed_pairs(policy, method, path):
         tools = {(str(t["server"]), str(t["tool"])) for t in policy["landed"].get("tools", [])}

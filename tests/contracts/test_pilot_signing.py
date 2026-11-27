@@ -280,8 +280,23 @@ def test_a_family_file_declaring_signed_headers_loads(tmp_path: Path) -> None:
         ({"header": ""}, "names no header"),
         ({"secret": ""}, "names no daemon secret"),
         ({"route": "POST /api/synthetic-alpha/missing"}, "signs a route outside the inventory"),
+        ({"header": "Authorization"}, "sets a header the send policy classifies itself"),
+        ({"timestamp_header": "X-Gobby-Signed-Stamp"}, "the send policy classifies itself"),
+        ({"encoding": "base32"}, "encoded as one of"),
+        ({"value": "v0="}, "into a value holding {signature}"),
+        ({"retries": "3"}, "may give only"),
     ],
-    ids=["unknown_kind", "no_header", "no_daemon_secret", "route_outside_inventory"],
+    ids=[
+        "unknown_kind",
+        "no_header",
+        "no_daemon_secret",
+        "route_outside_inventory",
+        "credential_header",
+        "policy_signed_prefix",
+        "unknown_encoding",
+        "value_without_signature",
+        "unknown_field",
+    ],
 )
 def test_a_malformed_signed_header_declaration_is_refused(
     tmp_path: Path, change: Mapping[str, str], message: str
@@ -300,6 +315,36 @@ def test_a_malformed_signed_header_declaration_is_refused(
     assert error is not None and message in error, (
         f"the malformed declaration was refused with {error!r}, not {message!r}"
     )
+
+
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        ("alpha_hmac", "the signed header alpha_hmac is already declared"),
+        ("beta_hmac", "names the daemon secret synthetic_alpha_hmac_secret, already declared"),
+    ],
+    ids=["block_name_twice", "daemon_secret_twice"],
+)
+def test_a_signed_header_block_and_daemon_secret_are_declared_once_across_families(
+    tmp_path: Path, block: str, message: str
+) -> None:
+    # Keys are held by block name and delivered by secret name, so neither may repeat.
+    directory = tmp_path / "family_policy"
+    _write_family(
+        directory,
+        FAMILY,
+        routes={"echo": [SIGNED_ROUTE]},
+        signed_headers={"alpha_hmac": DECLARATIONS["alpha_hmac"]},
+    )
+    beta_route = {"method": "POST", "route": "/api/beta/echo"}
+    declaration = {**DECLARATIONS["alpha_hmac"], "route": "POST /api/beta/echo"}
+    _write_family(
+        directory, OTHER, routes={"echo": [beta_route]}, signed_headers={block: declaration}
+    )
+
+    error = _load_error(directory)
+
+    assert error is not None and message in error, f"refused with {error!r}, not {message!r}"
 
 
 def test_check_send_admits_a_declared_signed_header_for_the_declaring_family_only(

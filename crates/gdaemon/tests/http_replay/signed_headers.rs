@@ -9,7 +9,15 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, Mac};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// The shared vectors' fixed keys are the SHA-256 digest of this prefix and the vector's label.
+const VECTOR_KEY_PREFIX: &str = "pilot signed header vector key:";
 
 /// One signer's key: the half the replay signs with and the half the daemon is given.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,22 +26,103 @@ pub(super) struct SignerKey {
     pub(super) daemon_value: String,
 }
 
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn ed25519_pair(seed: &[u8]) -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(seed).expect("an ed25519 seed is 32 bytes")
+}
+
 /// The fixed test key of a shared vector, derived from its label.
-pub(super) fn vector_key(_kind: &str, _label: &str) -> SignerKey {
+///
+/// An ed25519 key uses the digest as its seed and gives the daemon the raw public key in hex;
+/// any other kind's key is the digest's hex text, which the daemon is given as itself.
+pub(super) fn vector_key(kind: &str, label: &str) -> SignerKey {
+    let mut digest = Sha256::new();
+    digest.update(VECTOR_KEY_PREFIX.as_bytes());
+    digest.update(label.as_bytes());
+    let material = digest.finalize().to_vec();
+    if kind == "ed25519" {
+        let daemon_value = lower_hex(ed25519_pair(&material).public_key().as_ref());
+        return SignerKey {
+            signing: material,
+            daemon_value,
+        };
+    }
+    let text = lower_hex(&material);
     SignerKey {
-        signing: Vec::new(),
-        daemon_value: String::new(),
+        signing: text.clone().into_bytes(),
+        daemon_value: text,
+    }
+}
+
+fn field<'a>(declaration: &'a Value, name: &str) -> &'a str {
+    declaration[name]
+        .as_str()
+        .unwrap_or_else(|| panic!("a signed header declaration gives {name} as text"))
+}
+
+/// `template` with each `{timestamp}` and `{body}` substituted in one pass, so a brace inside
+/// the body is never read as a placeholder.
+fn message(template: &str, body: &[u8], timestamp: u64) -> Vec<u8> {
+    let stamp = timestamp.to_string();
+    let mut out = Vec::new();
+    let mut rest = template;
+    loop {
+        let next = [("{timestamp}", stamp.as_bytes()), ("{body}", body)]
+            .into_iter()
+            .filter_map(|(placeholder, value)| {
+                rest.find(placeholder)
+                    .map(|at| (at, placeholder.len(), value))
+            })
+            .min_by_key(|(at, _, _)| *at);
+        let Some((at, length, value)) = next else {
+            out.extend_from_slice(rest.as_bytes());
+            return out;
+        };
+        out.extend_from_slice(&rest.as_bytes()[..at]);
+        out.extend_from_slice(value);
+        rest = &rest[at + length..];
     }
 }
 
 /// The headers one declaration sets on a request whose wire body is `body`.
 pub(super) fn signed_headers(
-    _declaration: &Value,
-    _key: &SignerKey,
-    _body: &[u8],
-    _timestamp: u64,
+    declaration: &Value,
+    key: &SignerKey,
+    body: &[u8],
+    timestamp: u64,
 ) -> BTreeMap<String, String> {
-    BTreeMap::new()
+    let header = field(declaration, "header").to_owned();
+    let kind = field(declaration, "kind");
+    if kind == "static_token" {
+        let token = String::from_utf8(key.signing.clone()).expect("a static token is text");
+        return BTreeMap::from([(header, token)]);
+    }
+    let signed = message(field(declaration, "signs"), body, timestamp);
+    let raw = match kind {
+        "hmac_sha256" => {
+            let mut mac = Hmac::<Sha256>::new_from_slice(&key.signing).expect("an hmac key");
+            mac.update(&signed);
+            mac.finalize().into_bytes().to_vec()
+        }
+        "ed25519" => ed25519_pair(&key.signing).sign(&signed).as_ref().to_vec(),
+        other => panic!("unknown signing kind {other:?}"),
+    };
+    let encoded = match field(declaration, "encoding") {
+        "hex" => lower_hex(&raw),
+        "base64" => STANDARD.encode(&raw),
+        other => panic!("unknown signature encoding {other:?}"),
+    };
+    let mut headers = BTreeMap::from([(
+        header,
+        field(declaration, "value").replace("{signature}", &encoded),
+    )]);
+    if let Some(stamp) = declaration["timestamp_header"].as_str() {
+        headers.insert(stamp.to_owned(), timestamp.to_string());
+    }
+    headers
 }
 
 #[cfg(test)]

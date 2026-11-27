@@ -529,8 +529,11 @@ def _run_case(
     if case.get("target") == "backend":
         port += BACKEND_PORT_OFFSET
     origin = f"http://127.0.0.1:{port}"
-    pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent)
+    signers = getattr(daemon, "signer_keys", None) or {}
+    pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent, keys=signers)
     run_registry = registry if registry is not None else SecretRegistry()
+    for signer in signers.values():
+        run_registry.register(signer.daemon_value, "signer_key")
     window_start = datetime.now(UTC)
     with closing(pool):
         client = pool.client(case)

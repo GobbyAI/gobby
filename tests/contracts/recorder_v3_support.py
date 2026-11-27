@@ -68,13 +68,15 @@ def apply_startup(
     database: PostgresHubDatabase,
     home: Path,
     machine_id: str,
+    signer_secrets: Mapping[str, str] | None = None,
 ) -> None:
     """Apply one family's startup block before its daemon starts: config, channels, then secrets.
 
     The config patch is one compare-and-swap at the current revision. Each channel row is written
     with its fixed id; the store overwrites its timestamps. Each secret gets a value generated at
-    run time, written under the daemon's home so the daemon decrypts it with the same key file.
-    No generated value is returned or recorded.
+    run time, written under the daemon's home so the daemon decrypts it with the same key file:
+    a secret a signed header declaration names gets the daemon's half of the run's signer key
+    from ``signer_secrets``, any other a random value. No generated value is returned or recorded.
     """
     config: dict[str, Any] = dict(entry.get("config", {}))
     if config:
@@ -100,8 +102,9 @@ def apply_startup(
             )
         )
     secrets = SecretStore(database, gobby_home=home)
+    signed = signer_secrets or {}
     for name in entry.get("secrets", []):
-        secrets.set(str(name), f"corpus-fake-{uuid.uuid4()}")
+        secrets.set(str(name), signed.get(str(name)) or f"corpus-fake-{uuid.uuid4()}")
 
 
 @contextmanager

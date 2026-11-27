@@ -330,11 +330,13 @@ def apply_family_startup(
     project_root: Path,
     machine_id: str,
     seed_dir: Path | None = None,
+    signer_secrets: Mapping[str, str] | None = None,
 ) -> None:
     """Apply one daemon's whole startup entry: the landed keys, then the pilot keys.
 
     The code-index family applies its own ``sql`` seed files, last, against the database the
     other keys have written; for any other family ``sql`` stays with the pilot applier.
+    ``signer_secrets`` are the daemon's halves of the run's signer keys, by secret name.
     """
     from tests.contracts.recorder_v3_support import apply_startup
 
@@ -349,7 +351,13 @@ def apply_family_startup(
         for key, value in entry.items()
         if key in PILOT_STARTUP_KEYS and not (own_sql and key == "sql")
     }
-    apply_startup(landed, database=database, home=home, machine_id=machine_id)
+    apply_startup(
+        landed,
+        database=database,
+        home=home,
+        machine_id=machine_id,
+        signer_secrets=signer_secrets,
+    )
     if pilot:
         apply_pilot_startup(
             pilot,

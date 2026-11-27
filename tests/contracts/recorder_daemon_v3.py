@@ -28,7 +28,7 @@ from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.local_token import read_managed_signing_key
-from tests.contracts import pilot_teardown
+from tests.contracts import pilot_signing, pilot_teardown
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.recorder_v3_code_index import (
     CODE_INDEX_PROJECT_KEY,
@@ -72,6 +72,8 @@ class RecorderDaemon:
     test_user_password_hash: str = field(default="", repr=False)
     # The startup's named git histories, which a case's git seed builds in its checkout.
     git_histories: Mapping[str, Any] = field(default_factory=dict)
+    # The run's signer keys by signed header block; the daemon holds their halves as secrets.
+    signer_keys: Mapping[str, pilot_signing.SignerKey] = field(default_factory=dict, repr=False)
 
     def operator_headers(self) -> dict[str, str]:
         """Bearer headers for the bootstrap key, read from the isolated home."""
@@ -298,6 +300,29 @@ def _await_live_channel(daemon: RecorderDaemon, edge: FakeEdge) -> None:
     edge.clear()
 
 
+def apply_signed_startup(
+    startup: Mapping[str, Any],
+    *,
+    database: PostgresHubDatabase,
+    home: Path,
+    project_root: Path,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, pilot_signing.SignerKey]:
+    """Apply one daemon's startup entry with fresh signer keys for every signed header the
+    family files declare (``families`` when given): each secret a declaration names receives
+    the daemon's half. Return the keys the run's sender signs with; they are held in memory."""
+    signer_keys, signer_secrets = pilot_signing.run_signers(families)
+    apply_family_startup(
+        startup,
+        database=database,
+        home=home,
+        project_root=project_root,
+        machine_id=E2E_MACHINE_ID,
+        signer_secrets=signer_secrets,
+    )
+    return signer_keys
+
+
 @contextmanager
 def isolated_daemon(
     database_url: str,
@@ -339,13 +364,10 @@ def isolated_daemon(
         # The persistent capability key exists before the start, so it is registered before the
         # first case and the daemon reads the same key rather than creating one.
         read_managed_signing_key(home / "bootstrap.yaml")
+        signer_keys: dict[str, pilot_signing.SignerKey] = {}
         if startup is not None:
-            apply_family_startup(
-                startup,
-                database=database,
-                home=home,
-                project_root=root,
-                machine_id=E2E_MACHINE_ID,
+            signer_keys = apply_signed_startup(
+                startup, database=database, home=home, project_root=root
             )
         # The seeding pool is closed before the start: a daemon a replay module shares across
         # its tests holds no pool of this process open past the test that started it.
@@ -371,6 +393,7 @@ def isolated_daemon(
                 test_user_password=password,
                 test_user_password_hash=password_hash,
                 git_histories=dict((startup or {}).get("git_histories") or {}),
+                signer_keys=signer_keys,
             )
             if startup is not None and startup.get("channels"):
                 if edge is None:
