@@ -648,8 +648,8 @@ def _check_normalizers(
     A case's own normalizers (``allow_unordered``) may also declare a response collection
     ``{"name": "unordered", "key": "<field>"}``, which normalizers_v3 sorts by that field.
     A pattern rule stands only where ``allow_pattern`` says so: the case-level map of an http
-    or mcp case, under a pointer that starts with /response, never a db_delta column or a
-    side-effect pointer.
+    or mcp case, under a pointer that is /response or starts with /response/, never a db_delta
+    column or a side-effect pointer.
     """
     if not isinstance(normalizers, dict):
         raise CorpusError(f"{file_name}: normalizers must be an object")
@@ -662,7 +662,8 @@ def _check_normalizers(
                 )
             continue
         name, after = _normalizer_spec(spec, file_name)
-        if name == PATTERN and not (allow_pattern and pointer.startswith("/response")):
+        under_response = pointer == "/response" or pointer.startswith("/response/")
+        if name == PATTERN and not (allow_pattern and under_response):
             raise CorpusError(f"{file_name}: {PATTERN_PLACEMENT}")
         if after is not None and not allow_after:
             raise CorpusError(f"{file_name}: 'after' is declared only on db_delta normalizers")

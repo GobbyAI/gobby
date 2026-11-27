@@ -35,7 +35,9 @@ use std::time::Duration;
 
 use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
 use compare::{comparison_document, first_difference, normalized_document};
-use corpus::{Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects};
+use corpus::{
+    Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects, under_response,
+};
 use db_delta::{DeltaError, Row, table_delta};
 use differential::{DifferentialError, Observation, Verdict, compare_legs, send_request};
 use gobby_core::bootstrap::RouteBackend;
@@ -688,7 +690,7 @@ fn with_pattern_samples(case: &Case, mut recording: Value) -> Value {
         let rule = (
             spec.get("name").and_then(Value::as_str),
             spec.get("sample").and_then(Value::as_str),
-            pointer.strip_prefix("/response"),
+            under_response(pointer),
         );
         let (Some(PATTERN), Some(sample), Some(at)) = rule else {
             continue;
