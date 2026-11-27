@@ -1,0 +1,146 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_attach_stored",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:456a8adbb2c94b7d5909babef049e6a391715b88"
+  ],
+  "ledger_key": "MCP gobby-agents:send_attachment",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "send_attachment",
+    "arguments": {
+      "target": "session",
+      "target_id": "@session_id:recipient@",
+      "content": "Synthetic message.",
+      "filename": "notes.md",
+      "document": "Synthetic document.\n",
+      "media_type": "text/markdown"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "recipient",
+        "agent": "synthetic-open-recipient"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "target": "session",
+      "recipient_count": 1,
+      "delivery_status": "sent_with_declined_wakes",
+      "message_ids": [
+        "@mask@"
+      ],
+      "attachment": {
+        "filename": "notes.md",
+        "media_type": "text/markdown",
+        "size_bytes": 20,
+        "sha256": "05643facac56518ca3535d90fb63fff86a5e396ad3095b3f2535fea143651cb8"
+      },
+      "target_id": "@uuid:1@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "from_session",
+        "to_session",
+        "content",
+        "priority",
+        "message_type",
+        "metadata_json",
+        "delivered_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "from_session": "@uuid:2@",
+            "to_session": "@uuid:3@",
+            "content": "Synthetic message.",
+            "priority": "normal",
+            "message_type": "message",
+            "metadata_json": {
+              "wake_requested": true
+            },
+            "delivered_at": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "inter_session_attachments",
+      "key": [
+        "message_id"
+      ],
+      "columns": [
+        "message_id",
+        "filename",
+        "media_type",
+        "size_bytes",
+        "sha256"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "message_id"
+      ],
+      "normalizers": {
+        "message_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "message_id": "@uuid:1@",
+            "filename": "notes.md",
+            "media_type": "text/markdown",
+            "size_bytes": 20,
+            "sha256": "05643facac56518ca3535d90fb63fff86a5e396ad3095b3f2535fea143651cb8"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/target_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/message_ids/0"
+  ]
+}

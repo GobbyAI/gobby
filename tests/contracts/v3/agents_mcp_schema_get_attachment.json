@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_get_attachment",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:456a8adbb2c94b7d5909babef049e6a391715b88"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "get_attachment",
+      "project_id": "488f426f-836d-561a-ac9f-6ed3f223f9b6"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_attachment\",\n    \"description\": \"Retrieve the document attached to one inter-session message by message ID. Only the message's sender or recipient can read it. Anyone else gets attachment_not_found, the same response as a message with no attachment.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"message_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"message_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_attachment",
+          "description": "Retrieve the document attached to one inter-session message by message ID. Only the message's sender or recipient can read it. Anyone else gets attachment_not_found, the same response as a message with no attachment.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "message_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "message_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

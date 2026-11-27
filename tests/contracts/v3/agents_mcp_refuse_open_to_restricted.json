@@ -1,0 +1,122 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_refuse_open_to_restricted",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:456a8adbb2c94b7d5909babef049e6a391715b88",
+    "recipient_admission:synthetic-open-recipient:synthetic-restricted-recipient"
+  ],
+  "ledger_key": "MCP gobby-agents:send_message",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "send_message",
+    "arguments": {
+      "content": "Synthetic message.",
+      "target": "session",
+      "target_id": "@session_id:recipient@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-open-recipient"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "recipient",
+        "agent": "synthetic-restricted-recipient"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "message_ids": [],
+    "recipient_session_ids": [],
+    "broadcast_id": null,
+    "target": "session",
+    "target_id": "@uuid:1@",
+    "selector_metadata": {
+      "target": "session",
+      "session_id": "@uuid:1@"
+    },
+    "wake_results": [],
+    "failed_broadcasts": [],
+    "error_code": "message_recipient_not_allowed",
+    "error": "The recipient definition does not admit this sender's capabilities. Report to the report_to session named in your launch prompt, or through your report route. Use gobby-agents:send_message(target='session', target_id=<report route>).",
+    "failed_ws_broadcasts": [],
+    "message": null
+  },
+  "db_delta": [
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "from_session",
+        "to_session",
+        "content",
+        "priority",
+        "message_type",
+        "metadata_json",
+        "delivered_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "inter_session_attachments",
+      "key": [
+        "message_id"
+      ],
+      "columns": [
+        "message_id",
+        "filename",
+        "media_type",
+        "size_bytes",
+        "sha256"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "message_id"
+      ],
+      "normalizers": {
+        "message_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/target_id": "uuid_ordinal",
+    "/response/selector_metadata/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

@@ -1,0 +1,115 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_send_project_no_recipient",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:456a8adbb2c94b7d5909babef049e6a391715b88"
+  ],
+  "ledger_key": "MCP gobby-agents:send_message",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "send_message",
+    "arguments": {
+      "content": "Synthetic message.",
+      "target": "project"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "message_ids": [],
+    "recipient_session_ids": [],
+    "broadcast_id": "@mask@",
+    "target": "project",
+    "target_id": null,
+    "selector_metadata": {
+      "scope": {
+        "kind": "project",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "project_id": "a1191c27-2c30-5cde-8edc-517f5008db4f"
+      },
+      "recipient_states": []
+    },
+    "wake_results": [],
+    "failed_broadcasts": [],
+    "error_code": "no_recipients",
+    "error": "No recipients matched the target selector.",
+    "failed_ws_broadcasts": [],
+    "message": null
+  },
+  "db_delta": [
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "from_session",
+        "to_session",
+        "content",
+        "priority",
+        "message_type",
+        "metadata_json",
+        "delivered_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "inter_session_attachments",
+      "key": [
+        "message_id"
+      ],
+      "columns": [
+        "message_id",
+        "filename",
+        "media_type",
+        "size_bytes",
+        "sha256"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "message_id"
+      ],
+      "normalizers": {
+        "message_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/broadcast_id"
+  ]
+}

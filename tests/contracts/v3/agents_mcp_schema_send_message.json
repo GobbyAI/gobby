@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_send_message",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:456a8adbb2c94b7d5909babef049e6a391715b88"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "send_message",
+      "project_id": "d56e5a40-0fed-5933-8aa7-c77781141a5a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"send_message\",\n    \"description\": \"Send a durable message to global, project, parent, session, or agent. global reaches every live non-system session owned by this machine; project reaches that population in the sender's project. Both exclude the sender and forbid target_id. Session targets accept a full UUID, #N (caller project), or <project>#N (e.g. gobby#11265) for a session in another project. Messages are automatically injected into the recipient's context on their next tool call via hook rules — no polling or mailbox fetch needed. Also auto-writes to agent_runs.result when sending to parent. Pass target_id for target='session' (session ref, forms above) or target='agent' (agent run id). A non-system project send derives its project from from_session and rejects project_id; a system-originated project send requires project_id. from_session defaults to the calling session's id from SessionContext when omitted. Spawned agents may omit target (defaults to parent). target='parent' reaches the session that spawned the sender, forbids target_id, and is available only to spawned agent sessions, which cannot override from_session. The bundled rule definition-selected messaging policy limits a spawned agent to the target modes its agent definition lists in send_message_targets (default: parent only). Recipient admission follows installed definitions: message_sender_capabilities requires any listed capability from the sender, with system and operator-terminal exemptions. Refused direct sends fail with message_recipient_not_allowed and fanout skips that recipient. Message content never causes wake behavior. Omitting wake requests immediate processing for direct session, parent, or agent targets. Fanout (global, and project with wake=true) applies that same rule to each recipient, with no claimed-task filter. A wake types '[Gobby] Check messages' only into an idle, paused, or waiting seat with no open turn whose foreground process is an agent CLI. No pane text decides a wake: while a viewer holding the seat's terminal reports focus the wake is held, and it is sent once focus is reported lost after the viewer's idle window; an unfocused pane takes the wake. An active turn takes no typed input at any priority; its message arrives through the hook mailbox on its next tool call. A typed draft, held daemon text, or a blocked composer, and an interrupted, awaiting-input, awaiting-approval, or awaiting-handoff session, take no typed input, so the message stays queued until the seat is safe to wake. The one handoff exception is the get_handoff continuation of an awaiting-handoff terminal with a confirmed compact boundary and an empty composer. Otherwise project fanout stays queued without live wakes, and wake=false queues any target without a live wake. The daemon sends restart and cutover notices itself. Wake-result delivery means trigger dispatch, not mailbox acknowledgement. Optional priority, message_type, metadata, and wake are keyword-only. For message_type='task_blocker', metadata.task_id must name the blocked assigned task. Responses are brief by default: target, recipient count, delivery status, and message IDs. A direct send to a session outside the live statuses returns delivery_status sent_recipient_not_live with that session's recipient_status and a message: the durable message is stored and waits until the session resumes, and no live wake is delivered. A live session whose wake is declined returns sent_with_declined_wakes. Pass brief=false for the full message, selector, wake, and broadcast diagnostics.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"target\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"global\",\n            \"project\",\n            \"parent\",\n            \"session\",\n            \"agent\"\n          ]\n        },\n        \"content\": {\n          \"type\": \"string\",\n          \"default\": \"\"\n        },\n        \"target_id\": {\n          \"type\": \"string\"\n        },\n        \"from_session\": {\n          \"type\": \"string\"\n        },\n        \"project_id\": {\n          \"type\": \"string\"\n        },\n        \"priority\": {\n          \"type\": \"string\",\n          \"default\": \"normal\"\n        },\n        \"wake\": {\n          \"type\": \"boolean\"\n        },\n        \"message_type\": {\n          \"type\": \"string\",\n          \"default\": \"message\"\n        },\n        \"metadata\": {\n          \"type\": \"object\"\n        },\n        \"brief\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "send_message",
+          "description": "Send a durable message to global, project, parent, session, or agent. global reaches every live non-system session owned by this machine; project reaches that population in the sender's project. Both exclude the sender and forbid target_id. Session targets accept a full UUID, #N (caller project), or <project>#N (e.g. gobby#11265) for a session in another project. Messages are automatically injected into the recipient's context on their next tool call via hook rules — no polling or mailbox fetch needed. Also auto-writes to agent_runs.result when sending to parent. Pass target_id for target='session' (session ref, forms above) or target='agent' (agent run id). A non-system project send derives its project from from_session and rejects project_id; a system-originated project send requires project_id. from_session defaults to the calling session's id from SessionContext when omitted. Spawned agents may omit target (defaults to parent). target='parent' reaches the session that spawned the sender, forbids target_id, and is available only to spawned agent sessions, which cannot override from_session. The bundled rule definition-selected messaging policy limits a spawned agent to the target modes its agent definition lists in send_message_targets (default: parent only). Recipient admission follows installed definitions: message_sender_capabilities requires any listed capability from the sender, with system and operator-terminal exemptions. Refused direct sends fail with message_recipient_not_allowed and fanout skips that recipient. Message content never causes wake behavior. Omitting wake requests immediate processing for direct session, parent, or agent targets. Fanout (global, and project with wake=true) applies that same rule to each recipient, with no claimed-task filter. A wake types '[Gobby] Check messages' only into an idle, paused, or waiting seat with no open turn whose foreground process is an agent CLI. No pane text decides a wake: while a viewer holding the seat's terminal reports focus the wake is held, and it is sent once focus is reported lost after the viewer's idle window; an unfocused pane takes the wake. An active turn takes no typed input at any priority; its message arrives through the hook mailbox on its next tool call. A typed draft, held daemon text, or a blocked composer, and an interrupted, awaiting-input, awaiting-approval, or awaiting-handoff session, take no typed input, so the message stays queued until the seat is safe to wake. The one handoff exception is the get_handoff continuation of an awaiting-handoff terminal with a confirmed compact boundary and an empty composer. Otherwise project fanout stays queued without live wakes, and wake=false queues any target without a live wake. The daemon sends restart and cutover notices itself. Wake-result delivery means trigger dispatch, not mailbox acknowledgement. Optional priority, message_type, metadata, and wake are keyword-only. For message_type='task_blocker', metadata.task_id must name the blocked assigned task. Responses are brief by default: target, recipient count, delivery status, and message IDs. A direct send to a session outside the live statuses returns delivery_status sent_recipient_not_live with that session's recipient_status and a message: the durable message is stored and waits until the session resumes, and no live wake is delivered. A live session whose wake is declined returns sent_with_declined_wakes. Pass brief=false for the full message, selector, wake, and broadcast diagnostics.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "target": {
+                "type": "string",
+                "enum": [
+                  "global",
+                  "project",
+                  "parent",
+                  "session",
+                  "agent"
+                ]
+              },
+              "content": {
+                "type": "string",
+                "default": ""
+              },
+              "target_id": {
+                "type": "string"
+              },
+              "from_session": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "priority": {
+                "type": "string",
+                "default": "normal"
+              },
+              "wake": {
+                "type": "boolean"
+              },
+              "message_type": {
+                "type": "string",
+                "default": "message"
+              },
+              "metadata": {
+                "type": "object"
+              },
+              "brief": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,102 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_send_attachment",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:456a8adbb2c94b7d5909babef049e6a391715b88"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "send_attachment",
+      "project_id": "db30e1b6-4059-58a8-888b-75ff079e3259"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"send_attachment\",\n    \"description\": \"Send a message with one document attached. The message follows send_message for target, wake, and fanout; each recipient of a project or global send gets its own copy. document is the complete UTF-8 text, filename names it, and media_type is text/plain or text/markdown. The daemon stores the document in the database with its byte size and SHA-256 digest. A document over 262144 bytes is refused with attachment_too_large and nothing is stored. Only the sender and that message's recipient can read the document, with get_attachment. Brief responses report delivery_status as send_message does, including sent_recipient_not_live with recipient_status for an expired recipient.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"target\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"global\",\n            \"project\",\n            \"parent\",\n            \"session\",\n            \"agent\"\n          ]\n        },\n        \"content\": {\n          \"type\": \"string\",\n          \"default\": \"\"\n        },\n        \"filename\": {\n          \"type\": \"string\",\n          \"default\": \"\"\n        },\n        \"document\": {\n          \"type\": \"string\",\n          \"default\": \"\"\n        },\n        \"media_type\": {\n          \"type\": \"string\",\n          \"default\": \"text/markdown\"\n        },\n        \"target_id\": {\n          \"type\": \"string\"\n        },\n        \"from_session\": {\n          \"type\": \"string\"\n        },\n        \"project_id\": {\n          \"type\": \"string\"\n        },\n        \"priority\": {\n          \"type\": \"string\",\n          \"default\": \"normal\"\n        },\n        \"wake\": {\n          \"type\": \"boolean\"\n        },\n        \"message_type\": {\n          \"type\": \"string\",\n          \"default\": \"message\"\n        },\n        \"metadata\": {\n          \"type\": \"object\"\n        },\n        \"brief\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "send_attachment",
+          "description": "Send a message with one document attached. The message follows send_message for target, wake, and fanout; each recipient of a project or global send gets its own copy. document is the complete UTF-8 text, filename names it, and media_type is text/plain or text/markdown. The daemon stores the document in the database with its byte size and SHA-256 digest. A document over 262144 bytes is refused with attachment_too_large and nothing is stored. Only the sender and that message's recipient can read the document, with get_attachment. Brief responses report delivery_status as send_message does, including sent_recipient_not_live with recipient_status for an expired recipient.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "target": {
+                "type": "string",
+                "enum": [
+                  "global",
+                  "project",
+                  "parent",
+                  "session",
+                  "agent"
+                ]
+              },
+              "content": {
+                "type": "string",
+                "default": ""
+              },
+              "filename": {
+                "type": "string",
+                "default": ""
+              },
+              "document": {
+                "type": "string",
+                "default": ""
+              },
+              "media_type": {
+                "type": "string",
+                "default": "text/markdown"
+              },
+              "target_id": {
+                "type": "string"
+              },
+              "from_session": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "priority": {
+                "type": "string",
+                "default": "normal"
+              },
+              "wake": {
+                "type": "boolean"
+              },
+              "message_type": {
+                "type": "string",
+                "default": "message"
+              },
+              "metadata": {
+                "type": "object"
+              },
+              "brief": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

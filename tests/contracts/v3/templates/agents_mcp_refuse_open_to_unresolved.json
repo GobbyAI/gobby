@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_refuse_open_to_unresolved",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "recipient_admission:synthetic-open-recipient:unresolved"
+  ],
+  "ledger_key": "MCP gobby-agents:send_message",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "send_message",
+    "arguments": {
+      "content": "Synthetic message.",
+      "target": "session",
+      "target_id": "@session_id:recipient@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-open-recipient"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "recipient",
+        "agent": "synthetic-undeclared-role"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/target_id": "uuid_ordinal",
+    "/response/selector_metadata/session_id": "uuid_ordinal"
+  },
+  "db_delta": [
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "from_session",
+        "to_session",
+        "content",
+        "priority",
+        "message_type",
+        "metadata_json",
+        "delivered_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "inter_session_attachments",
+      "key": [
+        "message_id"
+      ],
+      "columns": [
+        "message_id",
+        "filename",
+        "media_type",
+        "size_bytes",
+        "sha256"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "message_id"
+      ],
+      "normalizers": {
+        "message_id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

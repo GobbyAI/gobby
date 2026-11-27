@@ -1,6 +1,27 @@
 {
   "family": "agents_mcp",
-  "cannot_record": [],
+  "cannot_record": [
+    {
+      "item": "The injected faults of the gobby-agents messaging, wait and team tools",
+      "reason": "The v3 fault placeholder resolves to the case name and only the gateway fixture MCP server's fail-once tool reads it, so no daemon case can make a gobby-agents tool's message, attachment, wait, team or seat storage call fail once",
+      "owner": "AG-3 native tests",
+      "rows": [
+        "fault MCP gobby-agents:send_message",
+        "fault MCP gobby-agents:send_attachment",
+        "fault MCP gobby-agents:get_attachment",
+        "fault MCP gobby-agents:get_inter_session_message",
+        "fault MCP gobby-agents:get_inter_session_messages",
+        "fault MCP gobby-agents:wait_for_coordination",
+        "fault MCP gobby-agents:admit_team",
+        "fault MCP gobby-agents:check_runbook_seats"
+      ]
+    },
+    {
+      "item": "send_message project_scope_required",
+      "reason": "Only a send from the system session needs project_id, and the tool refuses the system session as sender before that check unless the call is daemon-owned execution (a pipeline step or cron action), which no MCP call of a daemon case is; recorded: project_scope_forbidden and send_message_sender_mismatch",
+      "owner": "AG-3 native tests"
+    }
+  ],
   "admits": [],
   "routes": {},
   "tools": {
