@@ -550,7 +550,9 @@ class GroupDaemon:
 
         self._stack = ExitStack()
         self.startup = group_startup(group, family, manifest)
-        self.scratch = run_root
+        # The run root is the daemon's e2e project and git repo; cases get its parent, as
+        # record_family gives them, so a CLI cwd never resolves that project or repo.
+        self.scratch = run_root.parent
         try:
             self.run = self._stack.enter_context(recorder_v3.open_run_database())
             daemon = self._stack.enter_context(
