@@ -28,10 +28,15 @@ DEFAULT_GRAPH_LIMIT = 500
 DEFAULT_RELATIONSHIP_LIMIT = 2000
 
 
-# While any rebuild runs, the background graph job extracts nothing. Both run
-# only in the daemon process, and a memory-services swap builds a new rebuild
-# service, so the pause is kept per process rather than per service instance.
-# Every read and write happens on the event loop thread.
+# Rebuilds run one at a time: every caller (the HTTP route, the MCP tool and the
+# index rebuild) queues on this lock at the shared entry. Rebuilds run only in
+# the daemon process, on its event loop, and a memory-services swap builds a new
+# rebuild service, so the lock is kept per process rather than per service
+# instance. It is not re-entrant: no call path enters a rebuild from inside one.
+_rebuild_lock = asyncio.Lock()
+# While a rebuild runs, the background graph job extracts nothing. The pause is
+# kept per process for the same reason, and every read and write happens on the
+# event loop thread.
 _running_rebuilds = 0
 # One event per background extraction in flight, set once its state write lands.
 _background_extractions: set[asyncio.Event] = set()
@@ -61,7 +66,7 @@ def background_graph_extraction() -> Iterator[bool]:
 async def _pause_background_graph_job() -> AsyncIterator[None]:
     """Pause the background graph job for the block, after its in-flight extraction ends.
 
-    Rebuilds nest: the job resumes when the last one exits, on every exit path.
+    The job resumes when the block exits, on every exit path.
     """
     global _running_rebuilds
     _running_rebuilds += 1
@@ -100,8 +105,13 @@ async def finish_before_release[T](write: Awaitable[T]) -> T:
 
 
 def reset_graph_rebuild_pause() -> None:
-    """Forget every running rebuild and background graph extraction. For test isolation only."""
-    global _running_rebuilds
+    """Forget every running rebuild and background graph extraction. For test isolation only.
+
+    The rebuild lock is replaced with a free one, since a lock that waited on
+    one test's event loop cannot be waited on from another's.
+    """
+    global _rebuild_lock, _running_rebuilds
+    _rebuild_lock = asyncio.Lock()
     _running_rebuilds = 0
     _background_extractions.clear()
 
@@ -178,11 +188,13 @@ class KnowledgeGraphRebuildService:
         if not kg_service:
             return {"success": False, "error": "KnowledgeGraphService not initialized"}
 
-        # The pause takes effect at once and lasts through the last extraction
-        # and its state write. The memory read and the workers wait for the
-        # background job's in-flight extraction, so no memory is extracted by
-        # both at once.
-        async with _pause_background_graph_job():
+        # A rebuild requested while another runs waits here and reads its
+        # memories only once that one ends; one cancelled while waiting holds
+        # nothing. The pause takes effect once the lock is held and lasts through
+        # the last extraction and its state write. The memory read and the
+        # workers wait for the background job's in-flight extraction, so no
+        # memory is extracted by both at once.
+        async with _rebuild_lock, _pause_background_graph_job():
             if project_id:
                 all_memories = (await self._fetch_all_project_memories(project_id))[:limit]
             else:
