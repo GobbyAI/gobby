@@ -10,7 +10,8 @@ HTTP rows and the admission cells.
 
 Git state is observed in the forms a v3 case carries: a ``git`` seed that builds a history the
 startup declares with its expected SHAs, the answer's fields and the compared ``worktrees``,
-``worktree_notes`` and ``clones`` row deltas. Every case runs in its own temporary checkout.
+``worktree_notes`` and ``clones`` row deltas. Every case runs in its own temporary checkout,
+except a clone created from the daemon's own checkout, which runs on its own daemon.
 
 An item the daemon cannot reach is satisfied only by a ``cannot_record`` row of the family file
 that names it, in ``item`` or in ``rows``:
@@ -95,6 +96,10 @@ GIT_TOOLS = frozenset(
         (CLONE_SERVER, "merge_clone"),
     }
 )
+# The clone tools bind to the daemon's own project and checkout, which the harness builds, so a
+# clone created from that checkout builds no history a case seed declares. Such a success runs
+# on its own daemon, so the row it creates in the daemon's project reaches no other case.
+DAEMON_CHECKOUT_TOOLS = frozenset({(CLONE_SERVER, "create_clone")})
 GIT_ROWS = frozenset(
     {
         ("POST", "/api/source-control/worktrees"),
@@ -663,10 +668,17 @@ def test_refused_note_writes_store_no_note() -> None:
 
 
 def test_git_tool_successes_build_a_declared_history() -> None:
-    calls = _calls(_cases(), *GIT_TOOLS)
+    cases = _cases()
+    calls = _calls(cases, *(GIT_TOOLS - DAEMON_CHECKOUT_TOOLS))
     assert calls, "no worktrees case calls a tool that runs git"
     wrong = _unseeded(calls)
     assert not wrong, f"git tool successes that build no declared history: {wrong}"
+    shared = [
+        str(case["name"])
+        for case in _calls(cases, *DAEMON_CHECKOUT_TOOLS)
+        if not _refused(case) and case.get("daemon") != "own"
+    ]
+    assert not shared, f"successes in the daemon's checkout that share a daemon: {shared}"
 
 
 def test_tool_writes_compare_their_table() -> None:
@@ -833,8 +845,9 @@ def test_write_cells_reach_no_run_or_terminal() -> None:
 def test_worktrees_replay_target_in_the_time_gate() -> None:
     _cases()
     targets = tuple(getattr(pilot_time_gate, TIME_TARGETS, ()))
-    assert FAMILY in targets, "the worktrees replay target is not in the time gate"
-    assert FAMILY not in pilot_time_gate.TARGETS, "the worktrees target is in the pilot sum"
+    for target in (FAMILY, f"{FAMILY}_http"):
+        assert target in targets, f"the {target} replay target is not in the time gate"
+        assert target not in pilot_time_gate.TARGETS, f"the {target} target is in the pilot sum"
 
 
 def test_worktrees_cases_pinned() -> None:

@@ -1,0 +1,82 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_detect_stale_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "daemon_project",
+  "tags": [
+    "head:2a6241eb76f3e068be928471741bfd763a2bc6bd"
+  ],
+  "ledger_key": "MCP gobby-clones:detect_stale_clones",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "detect_stale_clones",
+    "arguments": {
+      "hours": 24
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "stale_clones": [
+        {
+          "id": "99647b0a-c49e-5f5f-a8d1-876f466972e9",
+          "branch_name": "synthetic-candidate",
+          "clone_path": "@mask@",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "task_id": null
+        }
+      ],
+      "count": 1,
+      "threshold_hours": 24
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/result/stale_clones/0/clone_path"
+  ]
+}

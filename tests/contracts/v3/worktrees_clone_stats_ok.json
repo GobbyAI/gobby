@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_stats_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "daemon_project",
+  "tags": [
+    "head:2a6241eb76f3e068be928471741bfd763a2bc6bd"
+  ],
+  "ledger_key": "MCP gobby-clones:get_clone_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "get_clone_stats",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "project_id": "00000000-0000-0000-0000-000000000e2e",
+      "counts": {
+        "active": 1
+      },
+      "total": 1
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

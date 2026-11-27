@@ -1960,7 +1960,32 @@
     "worktrees_admission_post_source_control_clones_clone_id_sync_own_session_token.json",
     "worktrees_admission_post_source_control_clones_clone_id_sync_machine_key_selector.json",
     "worktrees_admission_post_source_control_clones_clone_id_sync_api_key_selector.json",
-    "worktrees_admission_post_source_control_clones_clone_id_sync_break_glass_selector.json"
+    "worktrees_admission_post_source_control_clones_clone_id_sync_break_glass_selector.json",
+    "worktrees_clone_create_ok.json",
+    "worktrees_clone_create_outside_root.json",
+    "worktrees_clone_get_ok.json",
+    "worktrees_clone_get_unknown.json",
+    "worktrees_clone_list_ok.json",
+    "worktrees_clone_list_unknown_machine.json",
+    "worktrees_clone_claim_ok.json",
+    "worktrees_clone_claim_unknown.json",
+    "worktrees_clone_release_ok.json",
+    "worktrees_clone_release_unknown.json",
+    "worktrees_clone_by_task_ok.json",
+    "worktrees_clone_by_task_unknown.json",
+    "worktrees_clone_link_task_ok.json",
+    "worktrees_clone_link_task_unknown.json",
+    "worktrees_clone_stats_ok.json",
+    "worktrees_clone_stats_unknown_argument.json",
+    "worktrees_clone_detect_stale_ok.json",
+    "worktrees_clone_detect_stale_bad_hours.json",
+    "worktrees_clone_cleanup_stale_dry_run.json",
+    "worktrees_clone_cleanup_stale_bad_hours.json",
+    "worktrees_clone_delete_ok.json",
+    "worktrees_clone_delete_unknown.json",
+    "worktrees_clone_sync_ok.json",
+    "worktrees_clone_sync_unknown.json",
+    "worktrees_clone_merge_unknown.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -2315,6 +2340,9 @@
     },
     "agents_http": {
       "machine_wide": {}
+    },
+    "worktrees": {
+      "daemon_project": {"sql": ["worktrees_group_daemon_project.sql"]}
     }
   }
 }

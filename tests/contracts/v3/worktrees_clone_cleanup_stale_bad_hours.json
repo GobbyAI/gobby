@@ -1,0 +1,94 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_cleanup_stale_bad_hours",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:2a6241eb76f3e068be928471741bfd763a2bc6bd"
+  ],
+  "ledger_key": "MCP gobby-clones:cleanup_stale_clones",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "cleanup_stale_clones",
+    "arguments": {
+      "hours": "soon"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid type for parameter 'hours': expected integer, got string\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid type for parameter 'hours': expected integer, got string"
+    ],
+    "server_name": "gobby-clones",
+    "tool_name": "cleanup_stale_clones",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "hours": {
+          "type": "integer",
+          "description": "Hours of inactivity threshold",
+          "default": 24
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "If true, only report what would be cleaned",
+          "default": true
+        },
+        "delete_files": {
+          "type": "boolean",
+          "description": "If true, also delete clone files on disk",
+          "default": false
+        }
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

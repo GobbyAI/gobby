@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_create_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "daemon": "own",
+  "tags": [
+    "head:2a6241eb76f3e068be928471741bfd763a2bc6bd"
+  ],
+  "ledger_key": "MCP gobby-clones:create_clone",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "create_clone",
+    "arguments": {
+      "branch_name": "synthetic-cloned"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "clone": {
+        "id": "@uuid:1@",
+        "project_id": "00000000-0000-0000-0000-000000000e2e",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "branch_name": "synthetic-cloned",
+        "clone_path": "@mask@",
+        "base_branch": "@mask@",
+        "task_id": null,
+        "agent_session_id": null,
+        "status": "active",
+        "remote_url": "@mask@",
+        "last_sync_at": null,
+        "cleanup_after": null,
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "workspace_role": "task"
+      },
+      "base_commit_sha": "@mask@",
+      "index_source": "local",
+      "message": "@mask@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "00000000-0000-0000-0000-000000000e2e",
+            "task_id": null,
+            "branch_name": "synthetic-cloned",
+            "agent_session_id": null,
+            "status": "active"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/clone/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/clone/clone_path",
+    "/response/result/clone/remote_url",
+    "/response/result/clone/base_branch",
+    "/response/result/clone/created_at",
+    "/response/result/clone/updated_at",
+    "/response/result/base_commit_sha",
+    "/response/result/message"
+  ]
+}

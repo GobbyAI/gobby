@@ -30,6 +30,7 @@ SESSIONS_AGENTS_TARGETS = (
     "agents_http",
     "agents_mcp",
     "worktrees",
+    "worktrees_http",
 )
 
 
