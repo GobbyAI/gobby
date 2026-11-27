@@ -1039,7 +1039,16 @@
     "memory_mcp_record_review_lesson_ok.json",
     "memory_mcp_record_review_lesson_invalid_source_kind.json",
     "memory_mcp_retire_review_lesson_ok.json",
-    "memory_mcp_retire_review_lesson_empty_evidence.json"
+    "memory_mcp_retire_review_lesson_empty_evidence.json",
+    "memory_engines_graph_rebuild_extracts.json",
+    "memory_engines_graph_entities_rebuilt.json",
+    "memory_engines_graph_recluster.json",
+    "memory_engines_dream_run_applies_plan.json",
+    "memory_engines_dream_status_after_run.json",
+    "memory_engines_dream_revert_restores.json",
+    "memory_engines_dream_interrupted_status.json",
+    "memory_engines_dream_job_is_restart_protected.json",
+    "memory_engines_surface_index_lines.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1053,9 +1062,10 @@
     "memory": {"parity": "proxy", "origin": "python"},
     "hooks": {"parity": "proxy", "origin": "python"},
     "closure": {"parity": "proxy", "origin": "python"},
-    "closure_nodefault": {"parity": "proxy", "origin": "python"}
+    "closure_nodefault": {"parity": "proxy", "origin": "python"},
+    "memory_engines": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "memory", "hooks", "closure", "closure_nodefault"],
+  "shared_families": ["tasks_http", "tasks_mcp", "memory", "hooks", "closure", "closure_nodefault", "memory_engines"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -1253,6 +1263,15 @@
     },
     "memory": {
       "engines": {"memory": true, "graph": true, "dream": true},
+      "definitions": {
+        "agents": [
+          {"name": "synthetic-memory-seat", "definition": {"name": "synthetic-memory-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-memory-*"], "exclude": []}}}}
+        ]
+      }
+    },
+    "memory_engines": {
+      "engines": {"memory": true, "graph": true, "dream": true, "completions": true},
+      "config": {"memory.temporal_decay_half_life_days": 0, "memory.kg.max_rebuild_concurrency": 1},
       "definitions": {
         "agents": [
           {"name": "synthetic-memory-seat", "definition": {"name": "synthetic-memory-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-memory-*"], "exclude": []}}}}

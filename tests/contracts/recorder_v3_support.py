@@ -156,11 +156,17 @@ def send_seed_http(
 
     Every seed answers HTTP 200, or 201 for a create. A seed on the REST tool route must also
     answer a JSON body whose ``success`` is true, because that route answers a tool-level failure
-    with HTTP 200 as well. With a recipe ``context`` the step's credential sends its recipe's
-    headers, then the step's own headers.
+    with HTTP 200 as well. A step that declares another ``status`` (a started background job's
+    202) must answer exactly that status, and its body is not read. With a recipe ``context``
+    the step's credential sends its recipe's headers, then the step's own headers.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
+    declared = step.get("status")
+    if declared is not None and (
+        isinstance(declared, bool) or not isinstance(declared, int) or declared in (200, 201)
+    ):
+        raise RecorderError(f"seed {step['path']} declares status {declared!r}, not another int")
     path = step["path"]
     with declared_step(client, step["method"], path, step["credential"]):
         headers = case_headers(
@@ -173,6 +179,10 @@ def send_seed_http(
         response = client.request(
             step["method"], path, headers=headers, params=step.get("query"), json=step.get("body")
         )
+    if declared is not None:
+        if response.status_code != declared:
+            raise RecorderError(f"seed {path} answered {response.status_code}, not {declared}")
+        return
     if response.status_code not in (200, 201):
         raise RecorderError(f"seed {path} answered {response.status_code}")
     if not path.startswith(REST_TOOL_PREFIX):

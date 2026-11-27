@@ -488,8 +488,10 @@ def _argument_refusal(case: Mapping[str, Any]) -> bool:
     """Whether the proxy refused the call's arguments before the tool ran.
 
     The proxy's argument check answers ``INVALID_ARGUMENTS`` with the validation errors and the
-    schema. A failure the tool itself raised gets the same code, and the proxy always adds the
-    ``fallback_suggestions`` it looks up after a tool fails, so that key tells the two apart.
+    schema, and no ``fallback_suggestions``. A tool that raises is answered from the proxy's
+    exception path, which adds ``fallback_suggestions`` to every answer, even one it classifies
+    as ``INVALID_ARGUMENTS``. A failure the tool itself returns carries no error code. So only an
+    argument refusal has that code without that key.
     """
     response = case.get("response")
     return (
@@ -1057,12 +1059,12 @@ ENGINE_CONFIG: dict[str, int] = {
     "memory.kg.max_rebuild_concurrency": 1,
 }
 GRAPH_REBUILD_CASE = "memory_engines_graph_rebuild_extracts"
-GRAPH_ENTITIES_CASE = "memory_engines_graph_entities_after_rebuild"
+GRAPH_ENTITIES_CASE = "memory_engines_graph_entities_rebuilt"
 RECLUSTER_CASE = "memory_engines_graph_recluster"
 DREAM_RUN_CASE = "memory_engines_dream_run_applies_plan"
 DREAM_STATUS_CASE = "memory_engines_dream_status_after_run"
 DREAM_REVERT_CASE = "memory_engines_dream_revert_restores"
-DREAM_INTERRUPTED_CASE = "memory_engines_dream_interrupted_run_status"
+DREAM_INTERRUPTED_CASE = "memory_engines_dream_interrupted_status"
 DREAM_JOB_CASE = "memory_engines_dream_job_is_restart_protected"
 SURFACE_INDEX_CASE = "memory_engines_surface_index_lines"
 # Each required case and the ledger key of the surface it records.
@@ -1185,7 +1187,7 @@ def _norm(name: Any) -> str:
 
 
 def _malformed_relation(item: Any) -> bool:
-    """Whether the relation extractor drops ``item``: not an object, or a field not a string."""
+    """Whether ``item`` breaks the relation schema: not an object, or a field not a string."""
     return not isinstance(item, Mapping) or not all(
         isinstance(item.get(field), str) for field in RELATION_FIELDS
     )
@@ -1197,7 +1199,9 @@ def _expected_graph(
     """The entity names and typed relations the pinned pages make, with any page problems.
 
     Page ``i`` of each route belongs to the same memory, so a relation keeps only when both of
-    its endpoints are entities of its own memory's page.
+    its endpoints are entities of its own memory's page. The generation call checks each page
+    against the relation schema, so a page holding one malformed relation is refused whole and
+    keeps none of its relations.
     """
     problems: list[str] = []
     if len(entity_pages) != len(relation_pages):
@@ -1209,9 +1213,10 @@ def _expected_graph(
     for entity_page, relation_page in zip(entity_pages, relation_pages, strict=False):
         own = {_norm(item["entity"]) for item in entity_page["entities"]} - {""}
         names |= own
-        for item in relation_page.get("relations") or []:
-            if _malformed_relation(item):
-                continue
+        items = relation_page.get("relations") or []
+        if any(_malformed_relation(item) for item in items):
+            continue
+        for item in items:
             source, destination = _norm(item["source"]), _norm(item["destination"])
             if source not in own or destination not in own:
                 continue
@@ -1314,7 +1319,7 @@ def test_memory_engines_graph_records_the_pinned_extraction() -> None:
         for item in page.get("relations") or []
         if _malformed_relation(item)
     ]
-    assert malformed, "no pinned relation exercises the extractor's drop of a malformed relation"
+    assert malformed, "no pinned relation exercises the refusal of a malformed relation page"
     names, relations, problems = _expected_graph(entity_pages, relation_pages)
     assert not problems, f"the pinned graph pages are inconsistent: {problems}"
     assert relations, "the pinned pages make no relation between entities of one memory"

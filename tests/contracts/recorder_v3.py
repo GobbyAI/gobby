@@ -69,6 +69,7 @@ from tests.contracts.recorder_v3_delta import snapshot_files as snapshot_files
 from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
 from tests.contracts.recorder_v3_delta import table_delta as table_delta
 from tests.contracts.recorder_v3_isolation import role_issuer_block, role_issuers_checked
+from tests.contracts.recorder_v3_llm import LLM_EDGE_CHANNEL, LlmEdgeCapture, prime_llm_edge, settle
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -187,6 +188,8 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
+            if "settle" in step["http"]:
+                settle(run.url, step["http"]["settle"], seed_dir=seed_dir)
         elif "git" in step or next(iter(step), "") in ("project", "principal", "team"):
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
@@ -544,6 +547,7 @@ def _run_case(
                 context=context,
             )
 
+        llm_edge = prime_llm_edge(case.get("side_effects", []))
         apply_seed(run, seed, send_http=seed_http)
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
@@ -581,6 +585,12 @@ def _run_case(
                     assert edge is not None, "the case boundary above requires the edge"
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
+                    )
+                elif channel == LLM_EDGE_CHANNEL and llm_edge is not None:
+                    captures[index] = stack.enter_context(
+                        LlmEdgeCapture(
+                            llm_edge, effect["match"], run_url=run.url, seed_dir=SEED_DIR
+                        )
                     )
 
             def deliver(sent: Mapping[str, Any]) -> Any:

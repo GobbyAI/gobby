@@ -42,11 +42,12 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 4] = [
+const CHANNELS: [&str; 5] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
+    "llm_edge",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
@@ -1800,6 +1801,29 @@ mod loader_rule_tests {
         assert!(
             refusal.is_none(),
             "the loader refused a provider_edge side effect: {refusal:?}"
+        );
+    }
+
+    #[test]
+    fn a_schema_3_case_may_name_the_llm_edge_channel() {
+        // A side effect names the llm_edge channel and the script its model pages come from.
+        let value = json!({
+            "schema_version": 3,
+            "name": "rule_probe",
+            "kind": "http",
+            "family": "health",
+            "backend": "up",
+            "credential": "none",
+            "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "response": {"status": 200, "headers": {}, "body": null},
+            "side_effects": [{"channel": "llm_edge", "match": {"script": "probe.json"}}],
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused an llm_edge side effect: {refusal:?}"
         );
     }
 

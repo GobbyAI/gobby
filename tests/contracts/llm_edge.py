@@ -10,7 +10,11 @@ matching request consumes the next page and answers it as the JSON text of
 data in ``llm_edge_reply.json`` beside this module. The first route whose marker matches serves
 the request. A request no route matches and a route whose pages are used up are refused with
 HTTP 404, and a body that is not a JSON request with HTTP 400, so an unscripted model call fails
-visibly instead of being answered with invented output.
+visibly instead of being answered with invented output. A script may also pin ``embeddings``:
+groups of texts, each bound to one axis, so every text of a group answers a vector near that axis
+(``clustered_embedding``) and the groups form well-separated clusters. A group may also lean
+``toward`` a second axis, so two groups bound to one axis that lean toward different axes stay
+near that axis but apart from each other.
 
 Every request is logged in arrival order as one hit: method, path, the matched ``route`` (None
 when unmatched), the consumed ``page`` index (None for embeddings and refused requests), the HTTP
@@ -18,7 +22,7 @@ when unmatched), the consumed ``page`` index (None for embeddings and refused re
 ``response_format``. Raw bodies and headers are never logged. ``clear`` ends one generation of the
 log, so the recorder keeps one per case, as it does for the provider edge
 (``recorder_v3_support.ProviderEdgeLog``); it leaves the page cursors alone. ``script`` replaces
-the routes and restarts every cursor, for the next case's script.
+the routes and pins and restarts every cursor, for the next case's script.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import json
 import math
 import threading
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import TracebackType
@@ -40,6 +45,15 @@ REPLY_MESSAGE_PATH = Path(__file__).resolve().parent / "llm_edge_reply.json"
 LOOPBACK_HOST = "127.0.0.1"
 EMBEDDINGS_ROUTE = "embeddings"
 _ROUTE_KEYS = frozenset({"route", "marker", "pages"})
+_SCRIPT_KEYS = frozenset({"completions", "embeddings"})
+_PIN_KEYS = frozenset({"axis", "texts"})
+_PIN_OPTIONAL_KEYS = frozenset({"toward"})
+# How far a pinned text's vector leans off its group's axis: within a group the cosine stays
+# above 0.99, and across two groups it stays near zero.
+CLUSTER_JITTER = 0.05
+# The weight of a group's ``toward`` axis: its texts keep a cosine near 0.89 with their own axis,
+# and two groups leaning toward different axes keep a cosine near 0.8 with each other.
+TOWARD_WEIGHT = 0.5
 _WORD_BYTES = 4
 _WORD_SCALE = float(2**32 - 1)
 
@@ -77,6 +91,76 @@ def embedding_for_text(text: str, dim: int) -> list[float]:
     return [value / norm for value in raw]
 
 
+def clustered_embedding(text: str, axes: Sequence[int], dim: int) -> list[float]:
+    """The pinned vector of a text bound to ``axes``: its basis vectors plus a small text jitter.
+
+    The first axis has weight 1 and a second, ``toward`` axis has weight ``TOWARD_WEIGHT``. The
+    jitter is ``CLUSTER_JITTER`` times ``embedding_for_text(text, dim)``, so texts bound to the same
+    axes are distinct but close, and texts bound to different axes are nearly orthogonal. The sum
+    is divided by its exactly rounded norm.
+    """
+    if not axes or len(set(axes)) != len(axes):
+        raise LlmEdgeError(f"axes {list(axes)} are empty or repeated")
+    outside = [axis for axis in axes if not 0 <= axis < dim]
+    if outside:
+        raise LlmEdgeError(f"axis {outside[0]} is outside an embedding of {dim} components")
+    raw = [CLUSTER_JITTER * value for value in embedding_for_text(text, dim)]
+    for position, axis in enumerate(axes):
+        raw[axis] += 1.0 if position == 0 else TOWARD_WEIGHT
+    norm = math.sqrt(math.fsum(value * value for value in raw))
+    return [value / norm for value in raw]
+
+
+@dataclass(frozen=True)
+class EdgeScript:
+    """One case's script: its completion routes and the axes each pinned text is bound to."""
+
+    completions: list[dict[str, Any]]
+    embeddings: dict[str, tuple[int, ...]] = field(default_factory=dict)
+
+
+def _axis(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise LlmEdgeError(f"{label}: an embeddings axis is a non-negative integer")
+    return int(value)
+
+
+def _checked_pins(groups: Any, label: str) -> dict[str, tuple[int, ...]]:
+    """A script's ``embeddings`` groups as text to axes; each text is pinned once."""
+    if not isinstance(groups, list):
+        raise LlmEdgeError(f"{label}: embeddings must be a list of groups")
+    pins: dict[str, tuple[int, ...]] = {}
+    for group in groups:
+        if not isinstance(group, Mapping) or not (
+            _PIN_KEYS <= set(group) <= _PIN_KEYS | _PIN_OPTIONAL_KEYS
+        ):
+            raise LlmEdgeError(f"{label}: an embeddings group has axis, texts and maybe toward")
+        axes: tuple[int, ...] = (_axis(group["axis"], label),)
+        if "toward" in group:
+            axes += (_axis(group["toward"], label),)
+        if len(set(axes)) != len(axes):
+            raise LlmEdgeError(f"{label}: an embeddings group leans toward its own axis")
+        texts = group["texts"]
+        if not isinstance(texts, list) or not texts:
+            raise LlmEdgeError(f"{label}: an embeddings group needs a non-empty list of texts")
+        for text in texts:
+            if not isinstance(text, str) or not text or text in pins:
+                raise LlmEdgeError(f"{label}: pinned text {text!r} is empty, not text or repeated")
+            pins[text] = axes
+    return pins
+
+
+def _checked_script(document: Any, label: str) -> EdgeScript:
+    if not isinstance(document, Mapping) or "completions" not in document:
+        raise LlmEdgeError(f"{label}: a script is an object with completions")
+    if not set(document) <= _SCRIPT_KEYS:
+        raise LlmEdgeError(f"{label}: a script has only the keys completions and embeddings")
+    return EdgeScript(
+        completions=_checked_routes({"completions": document["completions"]}, label),
+        embeddings=_checked_pins(document.get("embeddings", []), label),
+    )
+
+
 def _checked_routes(document: Any, label: str) -> list[dict[str, Any]]:
     if not isinstance(document, Mapping) or set(document) != {"completions"}:
         raise LlmEdgeError(f"{label}: a script is an object with one key, completions")
@@ -98,21 +182,31 @@ def _checked_routes(document: Any, label: str) -> list[dict[str, Any]]:
     return [dict(route) for route in routes]
 
 
-def load_completions(path: Path) -> list[dict[str, Any]]:
-    """Read one case's completion routes from a script file (``{"completions": [...]}``)."""
+def _read_json(path: Path, what: str) -> Any:
+    """The JSON document in ``path``; bytes that are not UTF-8 or not JSON raise LlmEdgeError."""
     try:
-        document = json.loads(path.read_text())
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise LlmEdgeError(f"{path.name}: the {what} is not UTF-8") from error
+    try:
+        return json.loads(text)
     except json.JSONDecodeError as error:
-        raise LlmEdgeError(f"{path.name}: the script is not JSON") from error
-    return _checked_routes(document, path.name)
+        raise LlmEdgeError(f"{path.name}: the {what} is not JSON") from error
+
+
+def load_script(path: Path) -> EdgeScript:
+    """Read one case's script file: ``{"completions": [...]}`` with optional ``embeddings``."""
+    return _checked_script(_read_json(path, "script"), path.name)
+
+
+def load_completions(path: Path) -> list[dict[str, Any]]:
+    """Read one case's completion routes from a script file."""
+    return load_script(path).completions
 
 
 def _load_reply_message(path: Path) -> dict[str, Any]:
     """Read the wire data every completion reply message carries; it must be a JSON object."""
-    try:
-        document = json.loads(path.read_text())
-    except json.JSONDecodeError as error:
-        raise LlmEdgeError(f"{path.name}: the reply message is not JSON") from error
+    document = _read_json(path, "reply message")
     if not isinstance(document, dict):
         raise LlmEdgeError(f"{path.name}: the reply message is not a JSON object")
     return document
@@ -171,12 +265,19 @@ class _EdgeServer(ThreadingHTTPServer):
 class LlmEdge:
     """One loopback OpenAI-compatible edge with a configured embedding dimension and routes."""
 
-    def __init__(self, *, dim: int, completions: Sequence[Mapping[str, Any]] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        dim: int,
+        completions: Sequence[Mapping[str, Any]] = (),
+        embeddings: Mapping[str, Sequence[int]] | None = None,
+    ) -> None:
         self._dim = dim
         self._reply_message = _load_reply_message(REPLY_MESSAGE_PATH)
         self._lock = threading.Lock()
         self._completions = _checked_routes({"completions": list(completions)}, "edge routes")
         self._cursors = [0] * len(self._completions)
+        self._pins = self._checked_axes(embeddings or {})
         self._hits: list[dict[str, Any]] = []
         self._server: _EdgeServer | None = None
         self._thread: threading.Thread | None = None
@@ -227,12 +328,34 @@ class LlmEdge:
         with self._lock:
             self._hits = []
 
-    def script(self, completions: Sequence[Mapping[str, Any]]) -> None:
-        """Replace the completion routes and restart every page cursor."""
+    def script(
+        self,
+        completions: Sequence[Mapping[str, Any]],
+        embeddings: Mapping[str, Sequence[int]] | None = None,
+    ) -> None:
+        """Replace the completion routes and the pinned texts, and restart every page cursor."""
         routes = _checked_routes({"completions": list(completions)}, "edge routes")
+        pins = self._checked_axes(embeddings or {})
         with self._lock:
             self._completions = routes
             self._cursors = [0] * len(routes)
+            self._pins = pins
+
+    def pages_left(self) -> int:
+        """How many scripted completion pages no request has consumed yet."""
+        with self._lock:
+            return sum(
+                len(route["pages"]) - cursor
+                for route, cursor in zip(self._completions, self._cursors, strict=True)
+            )
+
+    def _checked_axes(self, pins: Mapping[str, Sequence[int]]) -> dict[str, tuple[int, ...]]:
+        outside = sorted(
+            text for text, axes in pins.items() if any(not 0 <= a < self._dim for a in axes)
+        )
+        if outside:
+            raise LlmEdgeError(f"pinned text {outside[0]!r} names an axis outside {self._dim}")
+        return {text: tuple(axes) for text, axes in pins.items()}
 
     def answer(self, method: str, path: str, body: bytes) -> Answer:
         """The status and JSON answer for one request, logged as one hit."""
@@ -278,7 +401,11 @@ class LlmEdge:
             {
                 "object": "embedding",
                 "index": index,
-                "embedding": embedding_for_text(text, self._dim),
+                "embedding": (
+                    clustered_embedding(text, self._pins[text], self._dim)
+                    if text in self._pins
+                    else embedding_for_text(text, self._dim)
+                ),
             }
             for index, text in enumerate(texts)
         ]

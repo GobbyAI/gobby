@@ -150,9 +150,10 @@ rows of that project with fixed ids and timestamps, so cases that share a daemon
 each other. The failure is always the tool's own refusal, never the proxy's argument check, which
 answers before the tool runs: an absent memory or run id, an invalid memory type or project id, a
 blank rationale, the graph turned off (the `no_graph` group), a review-learning value the service
-rejects or a review-learning call with no project to read, the backups and the dream trigger turned off (the `mcp_off` group), or a fault seeded
-state produces in the store (a memory whose `created_at` is `infinity` for the statistics, and a
-trigger refusing the rebuilt row's update for the embedding reindex). A tool none of these
+rejects or a review-learning call with no project to read, the backups and the dream trigger
+turned off (the `mcp_off` group), or a fault seeded state produces in the store (a memory whose
+`created_at` is `infinity` for the statistics, and a trigger refusing the rebuilt row's update
+for the embedding reindex). A tool none of these
 reaches has a `cannot_record` row in `tests/contracts/family_policy/memory.json`, named
 `<ledger key> failure`, with its reason: `surface_memories`, which answers empty rather than
 failing, and `search_knowledge_graph`, whose reader turns every graph error into an empty result.
@@ -173,3 +174,30 @@ embedded text (content and rationale) of the memory the case's http step creates
 search finds it at the surface score floor. `review_task_memories` is recorded on a task closed by
 the caller and by its spawned child (accepted), and by its parent, by an unrelated session of the
 project and with no recorded session (`foreign_session_closure`).
+
+## Memory engine cases
+
+The `memory_engines` family records the memory graph, dream and surfacing engines on one daemon
+whose startup turns memory, graph, dream and `completions` on. The `completions` engine switch
+writes one generation endpoint at the loopback LLM edge (`tests/contracts/llm_edge.py`), routes
+`memory.kg.candidates` and `memory.dream.candidates` to it, and syncs the bundled prompts the
+model-backed features render. The startup config pins `memory.kg.max_rebuild_concurrency` to 1, so
+one rebuild worker meets the pinned pages in memory order, and
+`memory.temporal_decay_half_life_days` to 0, so ranking reads no wall clock.
+
+A case that reaches the model declares an `llm_edge` side effect whose `match.script` names a
+script under `tests/contracts/llm_edge/`: completion routes with ordered pages, and optional
+`embeddings` groups that pin texts to an axis (optionally leaning `toward` a second axis), so
+entity names form two clean clusters and surfaced memories sit near their query without
+collapsing as duplicates. The recorder loads the script before the case's first seed step and
+records each completion request (route, page, status, response format, never a prompt digest)
+until every page is served, the optional `match.settle` predicate holds and the edge log is quiet.
+
+Every case is self-contained, because `--reverse` reverses the cases of a daemon: each seeds its
+own project, memories and, for a dream reader, a restart-interrupted run with a fixed id whose
+options cover the seeded trigger, so the trigger reopens that run instead of minting a random id.
+A seed http step may declare a `status` other than 200 or 201 (the trigger's 202) and a `settle`
+predicate in the seeds directory that the recorder polls after the answer. The pinned relation
+pages keep each malformed relation on a page with no well-formed relation, because the generation
+call refuses a page that breaks the relation schema whole. `GET /api/cron/jobs` is listed in
+`tests/contracts/family_policy/memory_engines.json`.

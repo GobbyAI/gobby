@@ -32,7 +32,7 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 # JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them.
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
-CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
+CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge", "llm_edge"})
 FIELD_NORMALIZERS = frozenset(
     {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
 )
@@ -651,6 +651,10 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         named = isinstance(hosts, list) and all(isinstance(host, str) and host for host in hosts)
         if not named or not hosts:
             raise CorpusError(f"{file_name}: a provider_edge side effect needs a hosts list")
+    if effect["channel"] == "llm_edge":
+        script, settle = effect["match"].get("script"), effect["match"].get("settle", "")
+        if not isinstance(script, str) or not script or not isinstance(settle, str):
+            raise CorpusError(f"{file_name}: an llm_edge side effect needs a script name")
 
 
 def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> None:

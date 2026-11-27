@@ -1,0 +1,219 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_dream_status_after_run",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:66fbbeb1c558481063fe8a757eb450558df2a21c"
+  ],
+  "ledger_key": "HTTP GET /memory/dream/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/memory/dream/a1e00000-0000-4000-8000-000000000500",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_engines_dream_status_after_run.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/memory/dream",
+        "credential": "operator",
+        "body": {
+          "project_id": "e7dab435-24b9-5156-9d08-340e9377be76",
+          "dry_run": false
+        },
+        "status": 202,
+        "settle": "memory_engines_dream_settled.sql"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "run": {
+        "id": "a1e00000-0000-4000-8000-000000000500",
+        "project_id": "e7dab435-24b9-5156-9d08-340e9377be76",
+        "status": "completed",
+        "dry_run": false,
+        "options": {
+          "dry_run": false,
+          "full_sweep": false,
+          "global_only": false,
+          "include_global": null,
+          "memory_type": null,
+          "project_id": "e7dab435-24b9-5156-9d08-340e9377be76",
+          "skip_consolidation": false
+        },
+        "plan": {
+          "action_counts": {
+            "delete": 1,
+            "keep": 1
+          },
+          "action_sample": [
+            {
+              "action": "keep",
+              "confidence": 0.95,
+              "content": null,
+              "memory_id": "a1e00000-0000-4000-8000-000000000501",
+              "memory_ids": [],
+              "memory_type": null,
+              "reason": "The memory is durable.",
+              "tags": null,
+              "target_id": null
+            },
+            {
+              "action": "delete",
+              "confidence": 0.95,
+              "content": null,
+              "memory_id": "a1e00000-0000-4000-8000-000000000502",
+              "memory_ids": [],
+              "memory_type": null,
+              "reason": "The memory is stale.",
+              "tags": null,
+              "target_id": null
+            }
+          ],
+          "candidate_count": 2,
+          "pages": 1,
+          "planner_errors": []
+        },
+        "summary": {
+          "actions": {
+            "delete": 1,
+            "keep": 1
+          },
+          "candidates_reviewed": 2,
+          "decision_count": 2,
+          "dry_run": false,
+          "effective_actions": {
+            "delete": 1,
+            "keep": 1
+          },
+          "error_details": [],
+          "errors": 0,
+          "mutations": 1,
+          "narrative": "One stale corpus memory is deleted and one durable memory is kept.",
+          "noops": 1,
+          "pages": 1,
+          "planner_errors": [],
+          "proposed_actions": {
+            "delete": 1,
+            "keep": 1
+          },
+          "reconcile": "@mask@",
+          "report_path": "@mask@",
+          "skipped": 0,
+          "snapshots": 2
+        },
+        "checkpoint": {
+          "actions": 2,
+          "backlog": {},
+          "batch_number": 1,
+          "channels": {},
+          "completed": 2,
+          "last_dependency_failure": null,
+          "mutations": 1,
+          "pass_number": 1,
+          "phase": "sweep",
+          "planned": 2,
+          "remaining": null,
+          "scope": "project:e7dab435-24b9-5156-9d08-340e9377be76",
+          "selected": 0,
+          "skipped_fence": 0,
+          "stop_reason": "drained",
+          "totals": {
+            "action_counts": {
+              "delete": 1,
+              "keep": 1
+            },
+            "action_sample": [
+              {
+                "action": "keep",
+                "confidence": 0.95,
+                "content": null,
+                "memory_id": "a1e00000-0000-4000-8000-000000000501",
+                "memory_ids": [],
+                "memory_type": null,
+                "reason": "The memory is durable.",
+                "tags": null,
+                "target_id": null
+              },
+              {
+                "action": "delete",
+                "confidence": 0.95,
+                "content": null,
+                "memory_id": "a1e00000-0000-4000-8000-000000000502",
+                "memory_ids": [],
+                "memory_type": null,
+                "reason": "The memory is stale.",
+                "tags": null,
+                "target_id": null
+              }
+            ],
+            "candidates_reviewed": 2,
+            "error_details": [],
+            "errors": 0,
+            "mutations": 1,
+            "narrative": "One stale corpus memory is deleted and one durable memory is kept.",
+            "noops": 1,
+            "pages": 1,
+            "planner_errors": [],
+            "proposed_actions": {
+              "delete": 1,
+              "keep": 1
+            },
+            "reconcile": null,
+            "skipped": 0,
+            "snapshots": 2
+          }
+        },
+        "error": null,
+        "started_at": "2026-01-01T00:00:00Z",
+        "completed_at": "@mask@",
+        "reverted_at": null,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "@mask@"
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_engines_dream_status.json"
+      },
+      "recorded": [
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "dream_planner",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/run/summary/report_path",
+    "/response/body/run/summary/reconcile",
+    "/response/body/run/completed_at",
+    "/response/body/run/updated_at"
+  ]
+}

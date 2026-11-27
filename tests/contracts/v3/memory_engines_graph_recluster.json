@@ -1,0 +1,168 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_graph_recluster",
+  "kind": "mcp",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:66fbbeb1c558481063fe8a757eb450558df2a21c"
+  ],
+  "ledger_key": "MCP gobby-memory:recluster_knowledge_graph_entities",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "recluster_knowledge_graph_entities",
+    "arguments": {
+      "project_id": "e86c6eee-231a-53fa-9617-b1dcea347960"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_engines_graph_queue_settled.sql"
+    },
+    {
+      "sql": "memory_engines_graph_recluster.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/memories/graph/rebuild",
+        "credential": "operator",
+        "query": {
+          "project_id": "e86c6eee-231a-53fa-9617-b1dcea347960"
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "project_id": "e86c6eee-231a-53fa-9617-b1dcea347960",
+      "entity_count": 10,
+      "valid_entity_count": 10,
+      "clustered_entity_count": 10,
+      "cluster_count": 2,
+      "noise_count": 0,
+      "invalid_count": 0,
+      "clusters": [
+        {
+          "cluster_id": 0,
+          "entity_count": 5
+        },
+        {
+          "cluster_id": 1,
+          "entity_count": 5
+        }
+      ],
+      "quality_metrics": {
+        "silhouette": 0.9495489694932676,
+        "clustered_ratio": 1.0,
+        "noise_ratio": 0.0,
+        "invalid_ratio": 0.0,
+        "valid_ratio": 1.0
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_engines_graph.json"
+      },
+      "recorded": [
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 1,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 1,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 2,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 2,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 3,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 3,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

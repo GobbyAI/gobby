@@ -1,0 +1,155 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_graph_rebuild_extracts",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:66fbbeb1c558481063fe8a757eb450558df2a21c"
+  ],
+  "ledger_key": "HTTP POST /api/memories/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/rebuild",
+    "query": {
+      "project_id": "29be1895-0851-50fa-b65e-af3730f8ca97"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_engines_graph_queue_settled.sql"
+    },
+    {
+      "sql": "memory_engines_graph_rebuild_extracts.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "memories_processed": 4,
+      "memories_marked_pending": 4,
+      "memories_marked_processed": 3,
+      "status_counts": {
+        "success": 3,
+        "noop_no_entities": 0,
+        "partial_failure": 1,
+        "retryable_failure": 0,
+        "deterministic_failure": 0
+      },
+      "memories_extracted": 3,
+      "noop_no_entities": 0,
+      "errors": 1,
+      "failed_memories": [
+        {
+          "memory_id": "a1e00000-0000-4000-8000-000000000103",
+          "project_id": "29be1895-0851-50fa-b65e-af3730f8ca97",
+          "status": "partial_failure",
+          "errors": [
+            "relationship_extraction:JSON generation output failed schema validation: 'Lisbon is south of Porto' is not of type 'object'"
+          ]
+        }
+      ]
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_engines_graph.json"
+      },
+      "recorded": [
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 1,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 1,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 2,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 2,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 3,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 3,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,107 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_dream_revert_restores",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:66fbbeb1c558481063fe8a757eb450558df2a21c"
+  ],
+  "ledger_key": "HTTP POST /memory/dream/{run_id}/revert",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream/a1e00000-0000-4000-8000-000000000600/revert",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_engines_dream_revert_restores.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/memory/dream",
+        "credential": "operator",
+        "body": {
+          "project_id": "415a5ec7-505e-57f8-a64b-2f6445185421",
+          "dry_run": false
+        },
+        "status": 202,
+        "settle": "memory_engines_dream_settled.sql"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "run_id": "a1e00000-0000-4000-8000-000000000600",
+      "restored": 2,
+      "deleted_created_memories": 0,
+      "conflicts": [],
+      "reconcile": "@mask@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "memories",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "dream_action"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "dream_action",
+            "before": "delete",
+            "after": null
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_engines_dream_revert.json"
+      },
+      "recorded": [
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "dream_planner",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/reconcile"
+  ]
+}

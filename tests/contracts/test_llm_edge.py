@@ -209,6 +209,84 @@ def test_edge_refuses_a_reply_template_that_is_not_a_json_object(
         LlmEdge(dim=DIM)
 
 
+def test_edge_refuses_a_reply_template_that_is_not_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reply = tmp_path / "llm_edge_reply.json"
+    reply.write_bytes(b'{"role": "\xff\xfe"}')
+    monkeypatch.setattr(llm_edge, "REPLY_MESSAGE_PATH", reply)
+    with pytest.raises(LlmEdgeError, match="llm_edge_reply.json: the reply message is not UTF-8"):
+        LlmEdge(dim=DIM)
+
+
+def _cosine(first: list[float], second: list[float]) -> float:
+    return math.fsum(a * b for a, b in zip(first, second, strict=True))
+
+
+def test_pinned_texts_answer_clustered_vectors_and_others_stay_text_derived() -> None:
+    pins = {"lisbon": (0,), "porto": (0,), "redis": (1,), "leaning": (0, 2), "other": (0, 3)}
+    with LlmEdge(dim=DIM, embeddings=pins) as running, _client(running) as client:
+        texts = [*pins, "unpinned"]
+        response = client.post(EMBEDDINGS_PATH, json={"model": EMBED_MODEL, "input": texts})
+    assert response.status_code == 200, f"the edge answered HTTP {response.status_code}"
+    vectors = dict(zip(texts, (row["embedding"] for row in response.json()["data"]), strict=True))
+    assert vectors["unpinned"] == embedding_for_text("unpinned", DIM)
+    assert vectors["lisbon"] == llm_edge.clustered_embedding("lisbon", (0,), DIM)
+    assert math.isclose(math.fsum(v * v for v in vectors["lisbon"]), 1.0, rel_tol=1e-9)
+    assert _cosine(vectors["lisbon"], vectors["porto"]) > 0.99, "one group is not one cluster"
+    assert abs(_cosine(vectors["lisbon"], vectors["redis"])) < 0.2, "two groups share a cluster"
+    leaning, other = vectors["leaning"], vectors["other"]
+    assert 0.85 < _cosine(leaning, vectors["lisbon"]) < 0.92, "a leaning text left its axis"
+    assert _cosine(leaning, other) < 0.85, "groups leaning toward different axes stay together"
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ('{"completions": [], "embeddings": [{"axis": 0}]}', "has axis, texts and maybe toward"),
+        ('{"completions": [], "embeddings": [{"axis": -1, "texts": ["a"]}]}', "non-negative"),
+        ('{"completions": [], "embeddings": [{"axis": 1, "toward": 1, "texts": ["a"]}]}', "own"),
+        ('{"completions": [], "embeddings": [{"axis": 0, "texts": ["a", "a"]}]}', "repeated"),
+        ('{"completions": [], "extra": 1}', "only the keys completions and embeddings"),
+        ('{"embeddings": []}', "an object with completions"),
+    ],
+    ids=["no-texts", "negative-axis", "toward-own-axis", "repeated-text", "extra-key", "no-routes"],
+)
+def test_script_file_refuses_a_malformed_document(tmp_path: Path, text: str, message: str) -> None:
+    script = tmp_path / "case.json"
+    script.write_text(text)
+    with pytest.raises(LlmEdgeError, match=message):
+        llm_edge.load_script(script)
+
+
+def test_script_file_refuses_bytes_that_are_not_utf8(tmp_path: Path) -> None:
+    script = tmp_path / "case.json"
+    script.write_bytes(b'{"completions": ["\xff"]}')
+    with pytest.raises(LlmEdgeError, match="case.json: the script is not UTF-8"):
+        llm_edge.load_script(script)
+
+
+def test_script_file_loads_routes_and_pinned_groups(tmp_path: Path) -> None:
+    script = tmp_path / "case.json"
+    groups = [{"axis": 1, "texts": ["a", "b"]}, {"axis": 1, "toward": 2, "texts": ["c"]}]
+    script.write_text(json.dumps({"completions": list(ROUTES), "embeddings": groups}))
+    loaded = llm_edge.load_script(script)
+    assert loaded.completions == list(ROUTES)
+    assert loaded.embeddings == {"a": (1,), "b": (1,), "c": (1, 2)}
+    with LlmEdge(dim=DIM) as running:
+        with pytest.raises(LlmEdgeError, match="names an axis outside 8"):
+            running.script([], {"far": (DIM,)})
+
+
+def test_pages_left_counts_the_unserved_pages_and_script_resets_them(edge: LlmEdge) -> None:
+    assert edge.pages_left() == len(EXTRACTION_PAGES) + 1
+    with _client(edge) as client:
+        client.post(COMPLETIONS_PATH, content=_chat_body(DREAM_MARKER, "text"))
+    assert edge.pages_left() == len(EXTRACTION_PAGES)
+    edge.script([])
+    assert edge.pages_left() == 0
+
+
 def test_a_route_whose_pages_are_used_up_is_refused(edge: LlmEdge) -> None:
     with _client(edge) as client:
         statuses = [
@@ -240,6 +318,29 @@ def test_engine_startup_entry_maps_each_switch_on_its_own() -> None:
     with pytest.raises(recorder_v3_stores.EngineStartupError, match="the engines own"):
         recorder_v3_stores.engine_startup_entry(
             owned, stores=stores, edge_base_url="http://127.0.0.1:47012/v1", embedding_dim=DIM
+        )
+
+
+def test_completions_switch_routes_the_memory_features_to_one_edge_endpoint() -> None:
+    stores = recorder_v3_stores.run_stores("run_c5")
+    base = "http://127.0.0.1:47012/v1"
+    block = {"engines": {"memory": True, "completions": True}}
+    entry = recorder_v3_stores.engine_startup_entry(
+        block, stores=stores, edge_base_url=base, embedding_dim=DIM
+    )
+    run = entry[recorder_v3_stores.ENGINE_RUN_KEY]
+    assert run["completions"] == {"api_base": base, "model": recorder_v3_stores.EDGE_CHAT_MODEL}
+    assert not any(key.startswith("ai.generation.") for key in entry["config"]), (
+        "the endpoint is written at run time, not in the family config"
+    )
+    without = recorder_v3_stores.engine_startup_entry(
+        {"engines": {"memory": True}}, stores=stores, edge_base_url=base, embedding_dim=DIM
+    )
+    assert "completions" not in without[recorder_v3_stores.ENGINE_RUN_KEY]
+    owned = {"engines": {"completions": True}, "config": {"memory.kg.candidates": ["x"]}}
+    with pytest.raises(recorder_v3_stores.EngineStartupError, match="the engines own"):
+        recorder_v3_stores.engine_startup_entry(
+            owned, stores=stores, edge_base_url=base, embedding_dim=DIM
         )
 
 
@@ -412,3 +513,41 @@ def test_engine_startup_turns_on_memory_graph_dream_code_index_and_sandbox_switc
         stores.memory_collection,
         stores.tool_collection,
     )
+
+
+def test_completions_startup_writes_the_edge_endpoint_candidates_and_bundled_prompts(
+    postgres_db: PostgresHubDatabase, tmp_path: Path
+) -> None:
+    from gobby.prompts.loader import PromptLoader
+
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    e2e.build_e2e_project(project_root, git=False)
+    e2e._seed_e2e_runtime_state(postgres_db, project_root)
+    assert not PromptLoader(postgres_db).exists("memory/extract_entities")
+    edge_url = "http://127.0.0.1:47013/v1"
+    entry: dict[str, Any] = recorder_v3_stores.engine_startup_entry(
+        {"engines": {"memory": True, "completions": True}},
+        stores=recorder_v3_stores.run_stores("run_c6"),
+        edge_base_url=edge_url,
+        embedding_dim=DIM,
+    )
+    recorder_v3_stores.apply_engine_startup(
+        entry,
+        database=postgres_db,
+        home=home,
+        project_root=project_root,
+        machine_id=E2E_MACHINE_ID,
+    )
+    config, _ = _resolved_config(postgres_db, home)
+
+    endpoint = config.ai.generation.endpoints[recorder_v3_stores.EDGE_ENDPOINT]
+    assert (endpoint.api_base, endpoint.model) == (edge_url, recorder_v3_stores.EDGE_CHAT_MODEL)
+    candidate = recorder_v3_stores.EDGE_CANDIDATE
+    for feature in (config.memory.kg, config.memory.dream):
+        chosen = [getattr(item, "candidate", item) for item in feature.candidates]
+        assert chosen == [candidate]
+    loader = PromptLoader(postgres_db)
+    assert all(loader.exists(f"memory/{name}") for name in ("extract_entities", "dream"))

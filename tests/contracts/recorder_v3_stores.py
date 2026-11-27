@@ -2,8 +2,10 @@
 
 A family that records memory, graph, dream, code-index or web chat cases declares an ``engines``
 startup key in the manifest, a map from switch to the value the family needs:
-``memory``, ``graph``, ``dream`` and ``code_index`` (true turns the engine on) and
-``web_chat_sandbox`` (false turns the web chat sandbox off). The manifest holds only these
+``memory``, ``graph``, ``dream`` and ``code_index`` (true turns the engine on),
+``web_chat_sandbox`` (false turns the web chat sandbox off) and ``completions`` (true routes the
+memory graph extraction and the dream planner to the edge's chat completions, through one named
+generation endpoint whose ``api_base`` is the edge). The manifest holds only these
 switches. Every value that differs per run is added at run time by ``engine_startup_entry``:
 memory embeddings at the loopback LLM edge, FalkorDB and Qdrant on the docker test stack (FalkorDB
 on 26379, Qdrant on 26333) with names unique to the run, and the store password the test stack
@@ -51,11 +53,16 @@ TEST_STACK_HOST = "127.0.0.1"
 FALKOR_TEST_PORT = 26379
 QDRANT_TEST_PORT = 26333
 ENGINES_KEY = "engines"
-ENGINE_SWITCHES = ("memory", "graph", "dream", "code_index", "web_chat_sandbox")
+ENGINE_SWITCHES = ("memory", "graph", "dream", "code_index", "web_chat_sandbox", "completions")
 # The run-time values ``engine_startup_entry`` adds; never in a manifest, stripped before the
 # family's own startup keys are applied.
 ENGINE_RUN_KEY = "engine_run"
 EDGE_EMBEDDING_MODEL = "corpus-embed"
+EDGE_CHAT_MODEL = "corpus-chat"
+EDGE_ENDPOINT = "corpus-edge"
+EDGE_CANDIDATE = f"endpoint:{EDGE_ENDPOINT}/{EDGE_CHAT_MODEL}"
+# The model-backed memory features the completions switch routes to the edge endpoint.
+COMPLETION_FEATURE_KEYS = ("memory.kg.candidates", "memory.dream.candidates")
 # The test stack's FalkorDB password: docker-compose.test.yml's default, or the override the
 # stack was started with (CONTRIBUTING.md, isolated test services).
 FALKOR_PASSWORD_VARIABLES = ("GOBBY_TEST_FALKOR_PASSWORD", "GOBBY_FALKORDB_TEST_PASSWORD")
@@ -73,7 +80,9 @@ _ENGINE_CONFIG_PREFIXES = (
     "ai.embeddings.",
     "databases.falkordb.",
     "databases.qdrant.",
+    f"ai.generation.endpoints.{EDGE_ENDPOINT}.",
     *_SWITCH_CONFIG.values(),
+    *COMPLETION_FEATURE_KEYS,
 )
 
 
@@ -187,6 +196,8 @@ def engine_startup_entry(
         config["databases.falkordb.port"] = stores.falkor_port
         config["databases.falkordb.graph_name"] = stores.graph_name
         run["falkordb_password"] = falkor_test_password()
+    if switches.get("completions"):
+        run["completions"] = {"api_base": edge_base_url, "model": EDGE_CHAT_MODEL}
     entry["config"] = config
     if run:
         entry[ENGINE_RUN_KEY] = run
@@ -219,6 +230,25 @@ def _apply_engine_run(run: Mapping[str, Any], *, database: PostgresHubDatabase, 
                     "target_query_prefix": current.get(AI_EMBEDDING_QUERY_PREFIX_KEY),
                     "target_api_base": embeddings["api_base"],
                 },
+            }
+        )
+    completions = run.get("completions")
+    if isinstance(completions, Mapping):
+        from gobby.prompts.sync import sync_bundled_prompts
+
+        # The model-backed features render bundled prompts, which the e2e seed leaves unsynced.
+        synced = sync_bundled_prompts(database)
+        if synced.get("errors"):
+            raise EngineStartupError(f"the bundled prompts did not sync: {synced['errors']}")
+        endpoint = f"ai.generation.endpoints.{EDGE_ENDPOINT}"
+        values.update(
+            {
+                f"{endpoint}.protocol": "openai-compatible",
+                f"{endpoint}.wire_api": "chat-completions",
+                f"{endpoint}.api_base": completions["api_base"],
+                f"{endpoint}.model": completions["model"],
+                # The candidates name the endpoint, so they are written in its revision.
+                **{key: [EDGE_CANDIDATE] for key in COMPLETION_FEATURE_KEYS},
             }
         )
     password = run.get("falkordb_password")
