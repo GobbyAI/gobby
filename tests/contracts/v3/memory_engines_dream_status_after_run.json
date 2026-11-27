@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:797471ed5753ddc33e4a8fea36b42c0ee048d2be"
+    "head:b77717082861f56c7e2ed1e6c4ef2c22e19bef80"
   ],
   "ledger_key": "HTTP GET /memory/dream/{run_id}",
   "request": {
@@ -33,7 +33,7 @@
           "dry_run": false
         },
         "status": 202,
-        "settle": "memory_engines_dream_settled.sql"
+        "settle": "memory_engines_dream_status_after_run_settled.sql"
       }
     }
   ],
