@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_class_e_break_glass",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "break_glass",
+  "target": "backend",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "missing_grant"
+    }
+  },
+  "mask": []
+}

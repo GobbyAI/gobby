@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_tools_call_bearer_garbage",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "target": "backend",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "gobby-tasks",
+      "tool_name": "list_tasks",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "invalid_token"
+    }
+  },
+  "mask": []
+}

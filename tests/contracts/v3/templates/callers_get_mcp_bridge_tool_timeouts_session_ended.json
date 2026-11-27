@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_mcp_bridge_tool_timeouts_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP GET /api/mcp/bridge/tool-timeouts",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/bridge/tool-timeouts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

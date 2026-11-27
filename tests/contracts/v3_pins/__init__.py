@@ -4,7 +4,9 @@ The family modules are written by the recorder's ``--pins``; ``ALL`` is the mani
 """
 
 from tests.contracts.v3_pins.agents_http import AGENTS_HTTP as AGENTS_HTTP
+from tests.contracts.v3_pins.callers import CALLERS as CALLERS
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
+from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
 from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
 from tests.contracts.v3_pins.landed import LANDED as LANDED
 from tests.contracts.v3_pins.sessions_http import SESSIONS_HTTP as SESSIONS_HTTP
@@ -18,6 +20,8 @@ ALL: tuple[str, ...] = (
     *TASKS_MCP,
     *HOOKS,
     *CLOSURE,
+    *GATEWAY,
+    *CALLERS,
     *SESSIONS_HTTP,
     *SESSIONS_MCP,
     *AGENTS_HTTP,

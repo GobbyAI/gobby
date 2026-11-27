@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "callers_files_home_put_browser",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP PUT /api/files/user-md",
+  "request": {
+    "method": "PUT",
+    "path": "/api/files/user-md",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Synthetic profile."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "mask": []
+}

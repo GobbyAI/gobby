@@ -40,6 +40,7 @@ _SCHEME_LABEL = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)*-v[0-9]+")
 BOOTSTRAP_NAME = "bootstrap.yaml"
 CAPABILITY_KEY_NAME = "capability_signing_key"
 KEK_NAME = ".secret_kek"
+GRANT_FILE_NAME = "grant.json"
 ANY_ROUTE = "*"
 PASSWORD_COMPONENT = "password"
 _KIND_SEPARATORS = re.compile(r"[^a-z0-9]+")
@@ -305,6 +306,23 @@ def capture_grant_file(
     for leaf in leaves:
         _register_field(registry, _leaf(document, leaf), grant_leaf_kind(leaf))
     return {"path": str(path), "present": True}
+
+
+def capture_grant_files(
+    registry: SecretRegistry, run_home: Path, *, leaves: Sequence[str]
+) -> list[dict[str, Any]]:
+    """Register the declared secret leaves of every grant file under the run home.
+
+    The daemon writes a grant file wherever it materializes an execution, so every file of that
+    name under the run home is read; each capture is path-only.
+    """
+    if not run_home.is_dir():
+        return []
+    return [
+        capture_grant_file(registry, path, leaves=leaves)
+        for path in sorted(run_home.rglob(GRANT_FILE_NAME))
+        if path.is_file()
+    ]
 
 
 def _read_bytes(path: Path) -> bytes | None:

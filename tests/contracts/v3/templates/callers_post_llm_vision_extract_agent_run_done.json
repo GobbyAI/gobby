@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_llm_vision_extract_agent_run_done",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:done",
+  "ledger_key": "HTTP POST /api/llm/vision/extract",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/vision/extract",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "done",
+        "agent": "synthetic-caller",
+        "status": "completed"
+      }
+    }
+  ],
+  "mask": []
+}
