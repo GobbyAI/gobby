@@ -533,6 +533,10 @@ class FakeEdge:
         with self._fields_lock:
             return dict(self._kept.get(host, {}))
 
+    def serve_reply(self, host: str, method: str, path: str, body: Any) -> None:
+        """Answer ``method path`` on ``host`` with the JSON ``body`` from now on, in place of any
+        script; a run sets what it generated, such as a key set, without writing it to a script."""
+
     def _keep_fields(self, host: str, headers: dict[str, str], body: bytes) -> None:
         """Keep the string at each of ``host``'s declared pointers that this body is first to hold.
 
