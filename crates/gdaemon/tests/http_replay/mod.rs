@@ -13,6 +13,7 @@
 //! recording (the full-daemon leg owns those observers, a found line).
 
 mod adapters;
+mod b64_json;
 mod backend;
 mod cited_fixture;
 #[cfg(test)]

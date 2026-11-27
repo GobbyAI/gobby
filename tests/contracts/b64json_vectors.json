@@ -1,0 +1,276 @@
+{
+  "schema_version": 1,
+  "description": "Send-time base64url-JSON placeholder vectors, replayed by tests/contracts/b64json_placeholder.py and by crates/gdaemon/tests/http_replay/b64_json.rs. The encoded form is the bytes Python's json.dumps(sort_keys=True, separators=(',', ':')) writes, base64url without padding. This file is not a corpus file: it holds encoded values on purpose and lies outside the scanned corpus directories.",
+  "vectors": [
+    {
+      "id": "RT_CURSOR",
+      "kind": "round_trip",
+      "note": "a cursor-shaped object whose 64-hex hash stays clear",
+      "placeholder": {"@b64json": {"kind": "synthetic", "view": "brief", "subject": "synthetic-subject", "path": null, "level": null, "content_hash": "96e689146a7c03975181cf1adf4097d1d2e6e68d154ffd498c0193a32097218d", "offset": 12, "version": 1}},
+      "encoded": "eyJjb250ZW50X2hhc2giOiI5NmU2ODkxNDZhN2MwMzk3NTE4MWNmMWFkZjQwOTdkMWQyZTZlNjhkMTU0ZmZkNDk4YzAxOTNhMzIwOTcyMThkIiwia2luZCI6InN5bnRoZXRpYyIsImxldmVsIjpudWxsLCJvZmZzZXQiOjEyLCJwYXRoIjpudWxsLCJzdWJqZWN0Ijoic3ludGhldGljLXN1YmplY3QiLCJ2ZXJzaW9uIjoxLCJ2aWV3IjoiYnJpZWYifQ"
+    },
+    {
+      "id": "RT_PREFIX",
+      "kind": "round_trip",
+      "note": "a literal prefix before the encoded part, with nested array and object",
+      "placeholder": {"@b64json": {"names": ["synthetic-alpha", "synthetic-beta"], "levels": {"synthetic-beta": "deep", "synthetic-alpha": "brief"}, "index": 1, "offset": 0, "content_hash": "a88180d2cf866ed15103213f9af7f91ed1f26ce288cf8f88669aebd35e903985", "version": 1}, "prefix": "b."},
+      "encoded": "b.eyJjb250ZW50X2hhc2giOiJhODgxODBkMmNmODY2ZWQxNTEwMzIxM2Y5YWY3ZjkxZWQxZjI2Y2UyODhjZjhmODg2NjlhZWJkMzVlOTAzOTg1IiwiaW5kZXgiOjEsImxldmVscyI6eyJzeW50aGV0aWMtYWxwaGEiOiJicmllZiIsInN5bnRoZXRpYy1iZXRhIjoiZGVlcCJ9LCJuYW1lcyI6WyJzeW50aGV0aWMtYWxwaGEiLCJzeW50aGV0aWMtYmV0YSJdLCJvZmZzZXQiOjAsInZlcnNpb24iOjF9"
+    },
+    {
+      "id": "RT_PAD0",
+      "kind": "round_trip",
+      "note": "canonical length 9 (mod 3 = 0): no padding",
+      "placeholder": {"@b64json": {"p": "x"}},
+      "encoded": "eyJwIjoieCJ9"
+    },
+    {
+      "id": "RT_PAD1",
+      "kind": "round_trip",
+      "note": "canonical length 10 (mod 3 = 1): no padding",
+      "placeholder": {"@b64json": {"p": "xx"}},
+      "encoded": "eyJwIjoieHgifQ"
+    },
+    {
+      "id": "RT_PAD2",
+      "kind": "round_trip",
+      "note": "canonical length 11 (mod 3 = 2): no padding",
+      "placeholder": {"@b64json": {"p": "xxx"}},
+      "encoded": "eyJwIjoieHh4In0"
+    },
+    {
+      "id": "RT_KEY_ORDER",
+      "kind": "round_trip",
+      "note": "keys written out of order encode sorted",
+      "placeholder": {"@b64json": {"zeta": 1, "mid": "m", "alpha": true}},
+      "encoded": "eyJhbHBoYSI6dHJ1ZSwibWlkIjoibSIsInpldGEiOjF9"
+    },
+    {
+      "id": "RT_NON_ASCII",
+      "kind": "round_trip",
+      "note": "BMP and astral characters encode as lowercase \\u escapes",
+      "placeholder": {"@b64json": {"name": "café ☃ 😀", "note": "über"}},
+      "encoded": "eyJuYW1lIjoiY2FmXHUwMGU5IFx1MjYwMyBcdWQ4M2RcdWRlMDAiLCJub3RlIjoiXHUwMGZjYmVyIn0"
+    },
+    {
+      "id": "RT_ESCAPES",
+      "kind": "round_trip",
+      "note": "quote, backslash, slash and control characters escape as Python writes them",
+      "placeholder": {"@b64json": {"text": "quote\" backslash\\ slash/ nl\n tab\t cr\r bs\b ff\f nul\u0000 us\u001f del\u007f"}},
+      "encoded": "eyJ0ZXh0IjoicXVvdGVcIiBiYWNrc2xhc2hcXCBzbGFzaC8gbmxcbiB0YWJcdCBjclxyIGJzXGIgZmZcZiBudWxcdTAwMDAgdXNcdTAwMWYgZGVsXHUwMDdmIn0"
+    },
+    {
+      "id": "RT_TYPES",
+      "kind": "round_trip",
+      "note": "booleans, null, a negative integer, u64 max and nested empty containers",
+      "placeholder": {"@b64json": {"flag": true, "off": false, "none": null, "count": -3, "u64_max": 18446744073709551615, "list": [1, "two", {"z": 0, "y": 1}], "nested": {"b": "", "a": [], "c": {}}}},
+      "encoded": "eyJjb3VudCI6LTMsImZsYWciOnRydWUsImxpc3QiOlsxLCJ0d28iLHsieSI6MSwieiI6MH1dLCJuZXN0ZWQiOnsiYSI6W10sImIiOiIiLCJjIjp7fX0sIm5vbmUiOm51bGwsIm9mZiI6ZmFsc2UsInU2NF9tYXgiOjE4NDQ2NzQ0MDczNzA5NTUxNjE1fQ"
+    },
+    {
+      "id": "RAW_TRUNCATED",
+      "kind": "raw",
+      "note": "truncated JSON text",
+      "placeholder": {"@b64json_raw": "{\"kind\":\"synthetic\""},
+      "encoded": "eyJraW5kIjoic3ludGhldGljIg"
+    },
+    {
+      "id": "RAW_TEXT",
+      "kind": "raw",
+      "note": "plain text that is not JSON",
+      "placeholder": {"@b64json_raw": "synthetic not json"},
+      "encoded": "c3ludGhldGljIG5vdCBqc29u"
+    },
+    {
+      "id": "RAW_UNSORTED",
+      "kind": "raw",
+      "note": "valid JSON whose keys are not sorted never contracts",
+      "placeholder": {"@b64json_raw": "{\"b\":1,\"a\":2}"},
+      "encoded": "eyJiIjoxLCJhIjoyfQ"
+    },
+    {
+      "id": "RAW_PREFIX",
+      "kind": "raw",
+      "note": "a raw value after a literal prefix",
+      "placeholder": {"@b64json_raw": "synthetic raw", "prefix": "b."},
+      "encoded": "b.c3ludGhldGljIHJhdw"
+    },
+    {
+      "id": "PT_PADDED",
+      "kind": "passthrough",
+      "note": "a padded form is not the canonical bytes",
+      "value": "eyJwIjoieHkifQ=="
+    },
+    {
+      "id": "PT_STANDARD_ALPHABET",
+      "kind": "passthrough",
+      "note": "the standard alphabet's + and / are refused",
+      "value": "eyJwIjoiPz8+In0"
+    },
+    {
+      "id": "PT_UNSORTED",
+      "kind": "passthrough",
+      "note": "an object whose keys are not sorted",
+      "value": "eyJiIjoxLCJhIjoyfQ"
+    },
+    {
+      "id": "PT_SPACED",
+      "kind": "passthrough",
+      "note": "separators with spaces",
+      "value": "eyJhIjogMX0"
+    },
+    {
+      "id": "PT_RAW_UTF8",
+      "kind": "passthrough",
+      "note": "non-ASCII written as raw UTF-8, not escaped",
+      "value": "eyJhIjoiY2Fmw6kifQ"
+    },
+    {
+      "id": "PT_UPPER_ESCAPE",
+      "kind": "passthrough",
+      "note": "an uppercase \\u escape",
+      "value": "eyJhIjoiXHUwMEU5In0"
+    },
+    {
+      "id": "PT_DUPLICATE_KEY",
+      "kind": "passthrough",
+      "note": "a duplicated key",
+      "value": "eyJhIjoxLCJhIjoxfQ"
+    },
+    {
+      "id": "PT_FLOAT",
+      "kind": "passthrough",
+      "note": "a float field",
+      "value": "eyJhIjoxLjV9"
+    },
+    {
+      "id": "PT_BIG_INT",
+      "kind": "passthrough",
+      "note": "an integer past u64",
+      "value": "eyJhIjoxODQ0Njc0NDA3MzcwOTU1MTYxNn0"
+    },
+    {
+      "id": "PT_LONE_SURROGATE",
+      "kind": "passthrough",
+      "note": "a lone surrogate escape",
+      "value": "eyJhIjoiXHVkODAwIn0"
+    },
+    {
+      "id": "PT_ARRAY",
+      "kind": "passthrough",
+      "note": "a JSON array is not an object",
+      "value": "WzFd"
+    },
+    {
+      "id": "PT_NULL",
+      "kind": "passthrough",
+      "note": "JSON null is not an object",
+      "value": "bnVsbA"
+    },
+    {
+      "id": "PT_NOT_UTF8",
+      "kind": "passthrough",
+      "note": "bytes that are not UTF-8",
+      "value": "__4"
+    },
+    {
+      "id": "PT_NOT_JSON",
+      "kind": "passthrough",
+      "note": "base64url of text that is not JSON",
+      "value": "c3ludGhldGljIHRleHQ"
+    },
+    {
+      "id": "PT_NOT_BASE64",
+      "kind": "passthrough",
+      "note": "characters outside base64url",
+      "value": "not a cursor!"
+    },
+    {
+      "id": "PT_BAD_LENGTH",
+      "kind": "passthrough",
+      "note": "a base64url length that cannot occur",
+      "value": "eyJhIjoxe"
+    },
+    {
+      "id": "PT_EMPTY",
+      "kind": "passthrough",
+      "note": "the empty string",
+      "value": ""
+    },
+    {
+      "id": "PT_PREFIX_ONLY",
+      "kind": "passthrough",
+      "note": "a prefix with nothing after it",
+      "value": "b."
+    },
+    {
+      "id": "PT_NUMBER",
+      "kind": "passthrough",
+      "note": "a number is never a cursor",
+      "value": 7
+    },
+    {
+      "id": "PT_JSON_NULL",
+      "kind": "passthrough",
+      "note": "null is never a cursor",
+      "value": null
+    },
+    {
+      "id": "PT_OBJECT",
+      "kind": "passthrough",
+      "note": "an object is left alone",
+      "value": {"next": "synthetic"}
+    },
+    {
+      "id": "DOC_WILDCARD",
+      "kind": "document",
+      "note": "a * token matches every array item and object member; malformed and absent stay",
+      "pointers": ["/response/body/items/*/cursor", "/response/body/pages/*"],
+      "document": {"response": {"body": {"items": [{"cursor": "eyJjb250ZW50X2hhc2giOiI5NmU2ODkxNDZhN2MwMzk3NTE4MWNmMWFkZjQwOTdkMWQyZTZlNjhkMTU0ZmZkNDk4YzAxOTNhMzIwOTcyMThkIiwia2luZCI6InN5bnRoZXRpYyIsImxldmVsIjpudWxsLCJvZmZzZXQiOjEyLCJwYXRoIjpudWxsLCJzdWJqZWN0Ijoic3ludGhldGljLXN1YmplY3QiLCJ2ZXJzaW9uIjoxLCJ2aWV3IjoiYnJpZWYifQ"}, {"cursor": "not a cursor!"}, {"other": 1}], "pages": {"first": "b.eyJjb250ZW50X2hhc2giOiJhODgxODBkMmNmODY2ZWQxNTEwMzIxM2Y5YWY3ZjkxZWQxZjI2Y2UyODhjZjhmODg2NjlhZWJkMzVlOTAzOTg1IiwiaW5kZXgiOjEsImxldmVscyI6eyJzeW50aGV0aWMtYWxwaGEiOiJicmllZiIsInN5bnRoZXRpYy1iZXRhIjoiZGVlcCJ9LCJuYW1lcyI6WyJzeW50aGV0aWMtYWxwaGEiLCJzeW50aGV0aWMtYmV0YSJdLCJvZmZzZXQiOjAsInZlcnNpb24iOjF9", "second": null}}}},
+      "contracted": {"response": {"body": {"items": [{"cursor": {"@b64json": {"kind": "synthetic", "view": "brief", "subject": "synthetic-subject", "path": null, "level": null, "content_hash": "96e689146a7c03975181cf1adf4097d1d2e6e68d154ffd498c0193a32097218d", "offset": 12, "version": 1}}}, {"cursor": "not a cursor!"}, {"other": 1}], "pages": {"first": {"@b64json": {"names": ["synthetic-alpha", "synthetic-beta"], "levels": {"synthetic-beta": "deep", "synthetic-alpha": "brief"}, "index": 1, "offset": 0, "content_hash": "a88180d2cf866ed15103213f9af7f91ed1f26ce288cf8f88669aebd35e903985", "version": 1}, "prefix": "b."}, "second": null}}}}
+    },
+    {
+      "id": "DOC_UNDECLARED",
+      "kind": "document",
+      "note": "only declared pointers contract; escaped tokens and an absent pointer",
+      "pointers": ["/response/body/a~1b", "/response/body/absent/deeper"],
+      "document": {"response": {"body": {"a/b": "eyJjb250ZW50X2hhc2giOiI5NmU2ODkxNDZhN2MwMzk3NTE4MWNmMWFkZjQwOTdkMWQyZTZlNjhkMTU0ZmZkNDk4YzAxOTNhMzIwOTcyMThkIiwia2luZCI6InN5bnRoZXRpYyIsImxldmVsIjpudWxsLCJvZmZzZXQiOjEyLCJwYXRoIjpudWxsLCJzdWJqZWN0Ijoic3ludGhldGljLXN1YmplY3QiLCJ2ZXJzaW9uIjoxLCJ2aWV3IjoiYnJpZWYifQ", "kept": "eyJjb250ZW50X2hhc2giOiI5NmU2ODkxNDZhN2MwMzk3NTE4MWNmMWFkZjQwOTdkMWQyZTZlNjhkMTU0ZmZkNDk4YzAxOTNhMzIwOTcyMThkIiwia2luZCI6InN5bnRoZXRpYyIsImxldmVsIjpudWxsLCJvZmZzZXQiOjEyLCJwYXRoIjpudWxsLCJzdWJqZWN0Ijoic3ludGhldGljLXN1YmplY3QiLCJ2ZXJzaW9uIjoxLCJ2aWV3IjoiYnJpZWYifQ"}}},
+      "contracted": {"response": {"body": {"a/b": {"@b64json": {"kind": "synthetic", "view": "brief", "subject": "synthetic-subject", "path": null, "level": null, "content_hash": "96e689146a7c03975181cf1adf4097d1d2e6e68d154ffd498c0193a32097218d", "offset": 12, "version": 1}}, "kept": "eyJjb250ZW50X2hhc2giOiI5NmU2ODkxNDZhN2MwMzk3NTE4MWNmMWFkZjQwOTdkMWQyZTZlNjhkMTU0ZmZkNDk4YzAxOTNhMzIwOTcyMThkIiwia2luZCI6InN5bnRoZXRpYyIsImxldmVsIjpudWxsLCJvZmZzZXQiOjEyLCJwYXRoIjpudWxsLCJzdWJqZWN0Ijoic3ludGhldGljLXN1YmplY3QiLCJ2ZXJzaW9uIjoxLCJ2aWV3IjoiYnJpZWYifQ"}}}
+    },
+    {
+      "id": "EXP_NESTED",
+      "kind": "expand",
+      "note": "placeholders expand anywhere in a request; an object with other keys is no placeholder",
+      "template": {"body": {"cursor": {"@b64json": {"kind": "synthetic", "view": "brief", "subject": "synthetic-subject", "path": null, "level": null, "content_hash": "96e689146a7c03975181cf1adf4097d1d2e6e68d154ffd498c0193a32097218d", "offset": 12, "version": 1}}, "list": [{"@b64json_raw": "synthetic raw"}, {"@b64json": {"names": ["synthetic-alpha", "synthetic-beta"], "levels": {"synthetic-beta": "deep", "synthetic-alpha": "brief"}, "index": 1, "offset": 0, "content_hash": "a88180d2cf866ed15103213f9af7f91ed1f26ce288cf8f88669aebd35e903985", "version": 1}, "prefix": "b."}], "other": {"@b64json": {"a": 1}, "extra": true}}},
+      "expanded": {"body": {"cursor": "eyJjb250ZW50X2hhc2giOiI5NmU2ODkxNDZhN2MwMzk3NTE4MWNmMWFkZjQwOTdkMWQyZTZlNjhkMTU0ZmZkNDk4YzAxOTNhMzIwOTcyMThkIiwia2luZCI6InN5bnRoZXRpYyIsImxldmVsIjpudWxsLCJvZmZzZXQiOjEyLCJwYXRoIjpudWxsLCJzdWJqZWN0Ijoic3ludGhldGljLXN1YmplY3QiLCJ2ZXJzaW9uIjoxLCJ2aWV3IjoiYnJpZWYifQ", "list": ["c3ludGhldGljIHJhdw", "b.eyJjb250ZW50X2hhc2giOiJhODgxODBkMmNmODY2ZWQxNTEwMzIxM2Y5YWY3ZjkxZWQxZjI2Y2UyODhjZjhmODg2NjlhZWJkMzVlOTAzOTg1IiwiaW5kZXgiOjEsImxldmVscyI6eyJzeW50aGV0aWMtYWxwaGEiOiJicmllZiIsInN5bnRoZXRpYy1iZXRhIjoiZGVlcCJ9LCJuYW1lcyI6WyJzeW50aGV0aWMtYWxwaGEiLCJzeW50aGV0aWMtYmV0YSJdLCJvZmZzZXQiOjAsInZlcnNpb24iOjF9"], "other": {"@b64json": {"a": 1}, "extra": true}}}
+    },
+    {
+      "id": "REF_NOT_OBJECT",
+      "kind": "refused",
+      "note": "the clear form must be an object",
+      "template": {"value": {"@b64json": [1]}}
+    },
+    {
+      "id": "REF_FLOAT",
+      "kind": "refused",
+      "note": "a float cannot be encoded byte-exact in both engines",
+      "template": {"value": {"@b64json": {"a": 1.5}}}
+    },
+    {
+      "id": "REF_RAW_NOT_TEXT",
+      "kind": "refused",
+      "note": "a raw form must be text",
+      "template": {"value": {"@b64json_raw": 5}}
+    },
+    {
+      "id": "REF_PREFIX_NOT_TEXT",
+      "kind": "refused",
+      "note": "a prefix must be text",
+      "template": {"value": {"@b64json": {"a": 1}, "prefix": 5}}
+    },
+    {
+      "id": "REF_BIG_INT",
+      "kind": "refused",
+      "note": "an integer past u64 cannot be read by both engines",
+      "template": {"value": {"@b64json": {"a": 18446744073709551616}}}
+    }
+  ]
+}
