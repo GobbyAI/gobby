@@ -756,7 +756,8 @@ fn ensure_dir_opens_a_directory_a_concurrent_caller_created_and_refuses_a_plante
 
     let raced_dir = root.join("raced");
     let made = ensure_dir_raced(&root, "raced/deeper", move || {
-        let _ = fs::create_dir(&raced_dir);
+        fs::create_dir(&raced_dir)
+            .unwrap_or_else(|error| panic!("plant {}: {error}", raced_dir.display()));
     });
     let link = root.join("linked");
     let link_target = outside.clone();
