@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_delete_source_control_clones_clone_id_machine_key_selector",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a8998a0ec075537a41a1a277e80492e47dd8af1a"
+  ],
+  "ledger_key": "HTTP DELETE /api/source-control/clones/{clone_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/source-control/clones/587975a9-9808-59cc-ac93-898077781cc1",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "587975a9-9808-59cc-ac93-898077781cc1"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_admission_delete_source_control_clones_clone_id_machine_key_selector/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_admission_delete_source_control_clones_clone_id_machine_key_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

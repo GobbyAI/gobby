@@ -1,0 +1,101 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_cleanup_dry_run",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a8998a0ec075537a41a1a277e80492e47dd8af1a"
+  ],
+  "ledger_key": "HTTP POST /api/source-control/worktrees/cleanup",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/worktrees/cleanup",
+    "query": {
+      "project_id": "0dab7edc-d938-5111-9f69-7921594e884c",
+      "hours": "24"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_http_cleanup_dry_run/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_http_cleanup_dry_run.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "candidates": [
+        {
+          "id": "8b0f087c-f34d-5962-949a-6b37f839ca1a",
+          "project_id": "0dab7edc-d938-5111-9f69-7921594e884c",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "task_id": null,
+          "branch_name": "synthetic-candidate",
+          "worktree_path": "@mask@",
+          "base_branch": "trunk",
+          "agent_session_id": null,
+          "status": "active",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "last_activity_at": null,
+          "merged_at": null,
+          "merge_state": null,
+          "cleanup_after": null,
+          "workspace_role": "task"
+        }
+      ],
+      "cleaned": 0,
+      "dry_run": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/candidates/0/worktree_path"
+  ]
+}

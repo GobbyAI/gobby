@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_clone_sync_ok",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a8998a0ec075537a41a1a277e80492e47dd8af1a"
+  ],
+  "ledger_key": "HTTP POST /api/source-control/clones/{clone_id}/sync",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/clones/fe831b0d-8b58-54e7-927e-33936cb959f0/sync",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_http_clone_sync_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ],
+      "dirty": {
+        ".git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\tautocrlf = false\n\tabbrev = 12\n[commit]\n\tgpgsign = false\n[user]\n\tname = Corpus\n\temail = corpus@example.test\n[remote \"origin\"]\n\turl = .\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"synthetic-candidate\"]\n\tremote = origin\n\tmerge = refs/heads/synthetic-candidate\n"
+      }
+    },
+    {
+      "sql": "worktrees_http_clone_sync_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "message": "Synced clone fe831b0d-8b58-54e7-927e-33936cb959f0 (pull)",
+      "id": "fe831b0d-8b58-54e7-927e-33936cb959f0"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

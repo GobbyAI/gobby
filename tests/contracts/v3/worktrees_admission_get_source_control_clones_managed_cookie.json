@@ -1,0 +1,104 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_get_source_control_clones_managed_cookie",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:a8998a0ec075537a41a1a277e80492e47dd8af1a"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/clones",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/clones",
+    "query": {
+      "project_id": "2001b85f-c76f-53a9-9a4c-eac8ef4305c0"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_admission_get_source_control_clones_managed_cookie/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_admission_get_source_control_clones_managed_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "clones": [
+        {
+          "id": "b81eec86-77b9-577c-9ba8-98680d1f2f6d",
+          "project_id": "2001b85f-c76f-53a9-9a4c-eac8ef4305c0",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "branch_name": "synthetic-candidate",
+          "clone_path": "@mask@",
+          "base_branch": "trunk",
+          "task_id": null,
+          "agent_session_id": null,
+          "status": "active",
+          "remote_url": null,
+          "last_sync_at": null,
+          "cleanup_after": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "workspace_role": "task"
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/clones/0/clone_path"
+  ]
+}

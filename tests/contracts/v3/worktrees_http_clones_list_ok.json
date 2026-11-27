@@ -1,0 +1,96 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_clones_list_ok",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a8998a0ec075537a41a1a277e80492e47dd8af1a"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/clones",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/clones",
+    "query": {
+      "project_id": "b60e426a-f5d9-5bec-9cfe-59c2aa4fbb2a"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_http_clones_list_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_http_clones_list_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "clones": [
+        {
+          "id": "a604046f-72c5-5c17-bc67-204576c9cb85",
+          "project_id": "b60e426a-f5d9-5bec-9cfe-59c2aa4fbb2a",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "branch_name": "synthetic-candidate",
+          "clone_path": "@mask@",
+          "base_branch": "trunk",
+          "task_id": null,
+          "agent_session_id": null,
+          "status": "active",
+          "remote_url": null,
+          "last_sync_at": null,
+          "cleanup_after": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "workspace_role": "task"
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/clones/0/clone_path"
+  ]
+}

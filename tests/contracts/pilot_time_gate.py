@@ -24,7 +24,13 @@ TARGETS = ("tasks_http", "tasks_mcp", "hooks_closure", "gateway", "callers", "a1
 # The sessions, agents and worktree corpora's replay targets: a second set with the same limits,
 # checked apart from the pilot's six by passing it to junit_files and check_times. main() still
 # gates only the pilot's six; no script entry point reads this set yet.
-SESSIONS_AGENTS_TARGETS = ("sessions_http", "sessions_mcp", "agents_http", "agents_mcp")
+SESSIONS_AGENTS_TARGETS = (
+    "sessions_http",
+    "sessions_mcp",
+    "agents_http",
+    "agents_mcp",
+    "worktrees",
+)
 
 
 @dataclass(frozen=True)
