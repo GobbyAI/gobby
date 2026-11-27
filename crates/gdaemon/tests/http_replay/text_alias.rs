@@ -30,6 +30,13 @@
 //! left over: a span an earlier pass aliased still shows its own characters to its neighbours. So
 //! a token run that starts right after, or ends right before, an aliased span is bounded by that
 //! span's characters, and a run that would reach into an aliased span stays literal.
+//!
+//! A case's captured stub calls ([`alias_external_argv`]) are a unit of their own: every argv
+//! string of every call, in call order, apart from the case's stdout and stderr. Before the passes
+//! run, an argument that starts with launchctl's per-user domain `gui/<uid>` or `user/<uid>`,
+//! whose maximal run of digits is the account uid in decimal and is followed by the argument's end
+//! or a `/`, has those digits aliased as `@account:uid@`; the rest of that argument still goes
+//! through the passes. The uid anywhere else stays literal, and tool names are kept.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -67,6 +74,8 @@ const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
 const SHA_LENGTHS: [usize; 2] = [40, 64];
 /// The length of a printed token, `secrets.token_urlsafe(32)`'s 43 characters of `[A-Za-z0-9_-]`.
 const TOKEN_LENGTH: usize = 43;
+/// launchctl's per-user domains, whose uid an argv string's leading domain names.
+const ACCOUNT_DOMAINS: [&str; 2] = ["gui/", "user/"];
 const MAX_FRACTION_DIGITS: usize = 6;
 const MICROS: i64 = 1_000_000;
 /// Each field of `YYYY-MM-DD?HH:MM:SS`: its offset, its width, and the separators that may
@@ -522,16 +531,21 @@ fn joined(text: &str, pieces: Unit) -> String {
 
 /// Alias one unit's texts, in order, with one set of counters and ranks.
 pub fn alias_texts(texts: &[String], run: &RunText) -> Vec<String> {
-    let mut units: Vec<Unit> = texts
-        .iter()
-        .map(|text| {
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![Piece::Text(0..text.len())]
-            }
-        })
-        .collect();
+    let units: Vec<Unit> = texts.iter().map(|text| literal(text, 0)).collect();
+    alias_units(texts, units, run)
+}
+
+/// The rest of `text` from `start` as one literal piece, or no piece when nothing is left.
+fn literal(text: &str, start: usize) -> Unit {
+    if start < text.len() {
+        vec![Piece::Text(start..text.len())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Run every pass over `units`, the pieces each text starts with, and join the results.
+fn alias_units(texts: &[String], mut units: Vec<Unit>, run: &RunText) -> Vec<String> {
     let mut roots: Vec<&(String, String)> = run.roots.iter().collect();
     roots.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     for (name, path) in roots {
@@ -619,12 +633,65 @@ pub fn alias_response(response: &Value, run: &RunText) -> Value {
     Value::Object(aliased)
 }
 
-/// The account uid a declaration names, which must be a non-negative integer.
-pub fn account_uid(_value: &Value) -> Result<u32, TextAliasError> {
-    Ok(0)
+/// The account uid a declaration names, which must be a non-negative integer (a `u32`).
+pub fn account_uid(value: &Value) -> Result<u32, TextAliasError> {
+    value
+        .as_u64()
+        .and_then(|uid| u32::try_from(uid).ok())
+        .ok_or_else(|| TextAliasError("account uid must be a non-negative integer".to_owned()))
 }
 
-/// Alias one case's captured stub calls (`{"tool", "argv"}`) for `_run` and `_account_uid`.
-pub fn alias_external_argv(calls: &[Value], _run: &RunText, _account_uid: u32) -> Vec<Value> {
-    calls.to_vec()
+/// The pieces an argv string starts with: the uid of a leading launchctl per-user domain
+/// (`gui/<uid>` or `user/<uid>`, its maximal digit run exactly the uid, then the end or a `/`)
+/// already aliased as `@account:uid@`, and the rest literal.
+fn argv_pieces(text: &str, uid: &str) -> Unit {
+    let bytes = text.as_bytes();
+    for prefix in ACCOUNT_DOMAINS {
+        if !text.starts_with(prefix) {
+            continue;
+        }
+        let start = prefix.len();
+        let end = start
+            + bytes[start..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+        if &text[start..end] == uid && matches!(at(bytes, end), 0 | b'/') {
+            let mut pieces = vec![
+                Piece::Text(0..start),
+                Piece::Alias("@account:uid@".to_owned()),
+            ];
+            pieces.extend(literal(text, end));
+            return pieces;
+        }
+    }
+    literal(text, 0)
+}
+
+/// Alias one case's captured stub calls (`{"tool", "argv"}`) for `run`, as one unit: every
+/// string of every call's argv, in call order, with one set of counters and ranks, and the
+/// account uid of a leading launchctl per-user domain as `@account:uid@`. Other keys, and argv
+/// items that are not strings, are kept as they are.
+pub fn alias_external_argv(calls: &[Value], run: &RunText, account_uid: u32) -> Vec<Value> {
+    let uid = account_uid.to_string();
+    let mut out = calls.to_vec();
+    let texts: Vec<String> = out
+        .iter()
+        .filter_map(|call| call["argv"].as_array())
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    let units = texts.iter().map(|text| argv_pieces(text, &uid)).collect();
+    let mut aliased = alias_units(&texts, units, run).into_iter();
+    for call in &mut out {
+        let Some(argv) = call.get_mut("argv").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in argv.iter_mut().filter(|item| item.is_string()) {
+            if let Some(text) = aliased.next() {
+                *item = Value::String(text);
+            }
+        }
+    }
+    out
 }

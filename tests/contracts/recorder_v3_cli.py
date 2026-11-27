@@ -12,9 +12,10 @@ under the account's real home.
 
 The child's PATH leads with the sandbox's stub directory. Each external tool a CLI verb shells
 out to resolves there, to a stub that appends its argv to the sandbox's capture file; a case's
-``external_argv`` side effect is the captured calls of the tools it names. A run is refused when
-any of those tools resolves anywhere else. The one native binary the home holds is the checkout's
-own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
+``external_argv`` side effect is the captured calls of the tools it names, their argv aliased as
+the response is, with the account uid of a launchctl per-user domain as ``@account:uid@``. A run
+is refused when any of those tools resolves anywhere else. The one native binary the home holds
+is the checkout's own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
 binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
 The home's machine_id file (mode 0600) holds a fixed synthetic id, so every case runs as one
 machine for which a family seed can register a project checkout.
@@ -48,6 +49,7 @@ from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.cli_text_aliases import (
     RunText,
     alias_cli_response,
+    alias_external_argv,
     run_text,
     with_run_database,
 )
@@ -119,14 +121,24 @@ class CliRun:
 
 @dataclass
 class ExternalArgvCapture:
-    """One case's view of the stubs' argv captures, for the tools its side effect names."""
+    """One case's view of the stubs' argv captures, for the tools its side effect names.
+
+    A cli case's send arms the view with the case's run text before its child starts
+    (``send_cli_case``), and an armed view aliases the captured argv as the response is aliased.
+    """
 
     root: Path
     tools: tuple[str, ...]
     offset: int = 0
+    run: RunText | None = None
 
     def drain(self) -> list[dict[str, Any]]:
-        """Each named tool's ``{"tool", "argv"}`` call since the view opened, in call order."""
+        """Each named tool's ``{"tool", "argv"}`` call since the view opened, in call order.
+
+        An armed view aliases every call since it opened as one unit (``alias_external_argv``,
+        with this account's uid) before it keeps the named tools' calls, so the aliases do not
+        depend on which tools a case names.
+        """
         capture = self.root / CAPTURE_FILE_NAME
         if not capture.is_file():
             return []
@@ -134,7 +146,13 @@ class ExternalArgvCapture:
             handle.seek(self.offset)
             lines = handle.read().decode("utf-8").splitlines()
         calls = [json.loads(line) for line in lines if line]
+        if self.run is not None:
+            calls = alias_external_argv(calls, self.run, account_uid=os.getuid())
         return [call for call in calls if call.get("tool") in self.tools]
+
+
+# The capture views open under each sandbox root, which a cli case's send arms with its run text.
+_OPEN_ARGV_CAPTURES: dict[Path, list[ExternalArgvCapture]] = {}
 
 
 @contextmanager
@@ -142,10 +160,19 @@ def external_argv_capture(root: Path, tools: Sequence[str]) -> Iterator[External
     """Open a capture view of the stubs under the family sandbox ``root`` for ``tools``.
 
     The view starts at the capture file's current end, so an earlier case's calls never reach it.
+    While it is open, a cli case sent in that sandbox arms it with the case's run text.
     """
     capture = root / CAPTURE_FILE_NAME
     offset = capture.stat().st_size if capture.is_file() else 0
-    yield ExternalArgvCapture(root=root, tools=tuple(tools), offset=offset)
+    view = ExternalArgvCapture(root=root, tools=tuple(tools), offset=offset)
+    views = _OPEN_ARGV_CAPTURES.setdefault(root, [])
+    views.append(view)
+    try:
+        yield view
+    finally:
+        views.remove(view)
+        if not views:
+            del _OPEN_ARGV_CAPTURES[root]
 
 
 def cli_sandbox_root(scratch: Path, family: str) -> Path:
@@ -468,8 +495,9 @@ def send_cli_case(
     and SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
     clocks compare equal. The CLI send policy (``cli_send_policy``) checks the case before its
     child starts and expands the run placeholders in its argv; a refused case runs nothing. Each
-    ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts.
-    A timeout notice names the case's raw argv, never the expanded one.
+    ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts,
+    and so is each open external argv capture view of the sandbox, with the same run text the
+    response is aliased with. A timeout notice names the case's raw argv, never the expanded one.
     """
     from tests.contracts.recorder_v3_cli_fixtures import (
         archive_path,
@@ -492,6 +520,9 @@ def send_cli_case(
         case, home=sandbox.home, cwd=sandbox.cwd, database_url=sandbox.database_url
     )
     arm_cli_files(cli_files, sandbox)
+    run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
+    for view in _OPEN_ARGV_CAPTURES.get(sandbox.root, ()):
+        view.run = run_roots
     result = run_cli(
         sent.argv,
         sandbox=sandbox,
@@ -499,5 +530,4 @@ def send_cli_case(
         timeout_s=invocation_timeout(invocation),
         shown_argv=invocation["argv"],
     )
-    run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
     return alias_cli_response(result.response, run_roots)
