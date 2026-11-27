@@ -370,12 +370,14 @@ async fn break_glass_header_passes_through_when_resolver_fails() {
 }
 
 #[tokio::test]
-async fn invalid_keys_skip_resolver_and_revoked_keys_refuse() {
+async fn unparsable_keys_skip_resolver_and_are_forwarded_while_revoked_keys_refuse() {
     let resolver = Arc::new(FixedResolver {
         calls: Mutex::new(Vec::new()),
         identity: None,
     });
     let front_door = authenticated_front_door(refused_addr().await, resolver.clone());
+    // A bearer that is not a parsable API key is left for the backend to answer, so each
+    // reaches the forwarding step and gets its typed 503 for the refused backend.
     for key in [
         "gobby_invalid",
         "gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hQ",
@@ -390,7 +392,7 @@ async fn invalid_keys_skip_resolver_and_revoked_keys_refuse() {
         let response = front_door
             .handle(request, "127.0.0.1:1234".parse().expect("peer"), false)
             .await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{key}");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{key}");
         let body = response
             .into_body()
             .collect()
@@ -398,7 +400,8 @@ async fn invalid_keys_skip_resolver_and_revoked_keys_refuse() {
             .expect("body")
             .to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(body["code"], "missing_auth");
+        assert_eq!(body["status"], "unavailable", "{key}");
+        assert_eq!(body["backend"]["state"], "down", "{key}");
     }
     assert!(resolver.calls.lock().expect("calls").is_empty());
     let request = Request::builder()
@@ -410,6 +413,16 @@ async fn invalid_keys_skip_resolver_and_revoked_keys_refuse() {
         .handle(request, "127.0.0.1:1234".parse().expect("peer"), false)
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(
+        body.as_ref(),
+        br#"{"error":"Authentication required","code":"missing_auth"}"#
+    );
     assert_eq!(resolver.calls.lock().expect("calls").len(), 1);
 }
 
@@ -537,21 +550,32 @@ async fn valid_key_forwards_identity_headers() {
         .expect("auth"),
     );
     let address = start_authenticated_front_door(refused_addr().await, auth).await;
-    for key in ["unknown", "gobby_bad-checksum"] {
+    // A bearer that does not parse as an API key resolves nothing and earns no front-door
+    // refusal: the upgrade is answered as one with no Authorization at all.
+    let mut status_lines = Vec::new();
+    for authorization in [
+        String::new(),
+        "authorization: Bearer unknown\r\n".to_owned(),
+        "authorization: Bearer gobby_bad-checksum\r\n".to_owned(),
+    ] {
         let mut client = TcpStream::connect(address).await.expect("client");
         let (response, _) = tokio::time::timeout(
             TIMEOUT,
-            ws_upgrade(
-                &mut client,
-                address,
-                "/ws",
-                &format!("authorization: Bearer {key}\r\n"),
-            ),
+            ws_upgrade(&mut client, address, "/ws", &authorization),
         )
         .await
-        .expect("refusal");
-        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        .expect("upgrade answer");
+        status_lines.push(response.lines().next().unwrap_or_default().to_owned());
     }
+    assert!(
+        !status_lines[0].starts_with("HTTP/1.1 401"),
+        "{status_lines:?}"
+    );
+    assert_eq!(
+        status_lines,
+        vec![status_lines[0].clone(); 3],
+        "unparsable bearers are answered as no Authorization"
+    );
     assert_eq!(resolver.calls.lock().expect("calls").len(), 2);
 }
 

@@ -461,10 +461,11 @@ async fn after_claim_waits_for_authenticate() {
     let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [fixture];
     let state = FrontDoorState::new(common::refused_addr().await, BackendState::Down, auth(None));
     let door = door(state, &families, &BTreeMap::new());
+    // A bare Authorization word that names no bearer is refused by authentication itself.
     let request = Request::get("/fixture/after")
-        .header("authorization", "Bearer not-a-key")
+        .header("authorization", "Token")
         .body(Body::empty())
-        .expect("malformed bearer request");
+        .expect("refused authorization request");
 
     let response = send(&door, request, loopback_peer()).await;
 

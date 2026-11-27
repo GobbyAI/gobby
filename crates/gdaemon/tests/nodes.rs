@@ -806,14 +806,22 @@ async fn machines_api_fallbacks_reject_invalid_keys() -> Result<()> {
                         assert_eq!(status, StatusCode::UNAUTHORIZED, "{context}");
                         assert_eq!(headers["content-type"], "application/json", "{context}");
                         let body: serde_json::Value = serde_json::from_slice(&body)?;
-                        assert_eq!(
-                            body,
+                        // A key that does not parse is no API key to the front door, so
+                        // native admission reads it as Python does: an invalid token.
+                        let expected = if key_case == "malformed" {
+                            serde_json::json!({
+                                "error": "Authentication required. CLI clients need an API key \
+                                          in bootstrap.yaml and gdaemon (run 'gobby auth \
+                                          login'). Browsers: log in.",
+                                "code": "invalid_token",
+                            })
+                        } else {
                             serde_json::json!({
                                 "code": "missing_auth",
                                 "error": "Authentication required",
-                            }),
-                            "{context}"
-                        );
+                            })
+                        };
+                        assert_eq!(body, expected, "{context}");
                     }
                 }
             }

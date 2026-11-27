@@ -128,6 +128,10 @@ impl AuthState {
     /// Resolves the request's API key and stamps the identity and proof headers, after
     /// removing any a client sent.
     ///
+    /// Any other bearer, an agent token, the scheme alone or a credential that does not
+    /// parse as an API key, goes on with no identity and no proof, so Python, or native
+    /// admission, answers it as Python does.
+    ///
     /// A class B candidate skips bearer resolution: Python reads the class B cookie before
     /// it looks at Authorization, so only the stamped headers are stripped, and
     /// Authorization reaches Python, or the native class B decision, unchanged.
@@ -146,16 +150,19 @@ impl AuthState {
         };
         let authorization = authorization.to_str().map_err(|_| missing_auth())?;
         let Some((scheme, bearer)) = authorization.split_once(' ') else {
-            return Err(missing_auth());
+            // The bearer scheme alone is Python's to answer; any other bare word is refused.
+            return if authorization.eq_ignore_ascii_case("bearer") {
+                Ok(())
+            } else {
+                Err(missing_auth())
+            };
         };
         if !scheme.eq_ignore_ascii_case("bearer") {
             return Ok(());
         }
-        let bearer = bearer.trim();
-        if bearer.starts_with("gobby-agent-v1.") {
+        let Some(key) = api_key_format::parse(bearer.trim()) else {
             return Ok(());
-        }
-        let key = api_key_format::parse(bearer).ok_or_else(missing_auth)?;
+        };
         let resolver = self.resolver.as_ref().ok_or_else(resolver_unavailable)?;
         let identity = resolver
             .resolve(&api_key_format::hash(key))

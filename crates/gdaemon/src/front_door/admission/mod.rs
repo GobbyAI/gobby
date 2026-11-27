@@ -264,14 +264,18 @@ async fn legacy(
 
 /// The admission for a bearer that is not a resolved API key, which Python reads as an
 /// agent token: verified with the signing key in the credential home, then held to the
-/// capability matrix, the liveness of its capability and its identity headers. Without
-/// an agent authority or a credential home no token can be checked, so every bearer is
-/// refused with `invalid_token`.
+/// capability matrix, the liveness of its capability and its identity headers. The bearer
+/// scheme with no credential after it is refused with `missing_auth`, as Python refuses it
+/// before any token check. Without an agent authority or a credential home no token can
+/// be checked, so every other bearer is refused with `invalid_token`.
 async fn agent_bearer(
     state: &FrontDoorState,
     request: &AdmissionRequest<'_>,
     token: Option<String>,
 ) -> Admission {
+    let Some(token) = token else {
+        return Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")));
+    };
     let (Some(authority), Some(home)) = (
         state.agent_authority.as_deref(),
         state.credential_home.as_deref(),
@@ -280,10 +284,6 @@ async fn agent_bearer(
             StatusCode::UNAUTHORIZED,
             Some("invalid_token"),
         ));
-    };
-    // Python refuses the bearer scheme with no credential after it as `missing_auth`.
-    let Some(token) = token else {
-        return Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")));
     };
     let agent_request = agent::AgentRequest {
         method: request.method,

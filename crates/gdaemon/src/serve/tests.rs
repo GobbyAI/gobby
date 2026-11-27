@@ -189,13 +189,14 @@ fn cors_epoch(revision: i64, origin: &str) -> gobby_core::family::ConfigEpoch {
 }
 
 /// The `Access-Control-Allow-Origin` a served door answers a refused request from `origin`
-/// with, if any.
+/// with, if any. The request's Authorization is a bare word that names no bearer, which
+/// the front door refuses itself.
 async fn echoed_origin(addr: SocketAddr, origin: &str) -> Result<Option<String>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let request = format!(
         "GET /api/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\n\
-         Authorization: Bearer\r\nConnection: close\r\n\r\n"
+         Authorization: Token\r\nConnection: close\r\n\r\n"
     );
     let mut client = TcpStream::connect(addr).await?;
     client.write_all(request.as_bytes()).await?;
@@ -203,7 +204,7 @@ async fn echoed_origin(addr: SocketAddr, origin: &str) -> Result<Option<String>>
     client.read_to_string(&mut response).await?;
     anyhow::ensure!(
         response.starts_with("HTTP/1.1 401 "),
-        "the malformed bearer is refused: {response}"
+        "the bare Authorization word is refused: {response}"
     );
     Ok(response.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;

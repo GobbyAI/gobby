@@ -462,7 +462,8 @@ fn class_b_cookie() -> String {
     format!("gobby_session={BROWSER_COOKIE_PREFIX}payload.signature")
 }
 
-/// An Authorization value with no space, which bearer parsing refuses.
+/// The bearer scheme with no credential, which Python, and native admission, refuse with
+/// `missing_auth`.
 const MALFORMED: &str = "Bearer";
 
 /// A loopback Host, which a native class B decision requires.
@@ -608,8 +609,9 @@ async fn a_forged_class_b_cookie_with_a_valid_api_key_reaches_python_on_a_native
     );
 }
 
-/// The three Authorization values bearer resolution rejects, each with the resolver that
-/// rejects it: no space, a key that resolves to no identity, and no resolver at all.
+/// Three refused Authorization values, each with its resolver: the bearer scheme alone,
+/// which native admission refuses, and a key that resolves to no identity or meets no
+/// resolver at all, which bearer resolution refuses.
 fn rejected_authorizations(
     backend: SocketAddr,
     families: &[&'static dyn RouteFamily<FrontDoorState>],
@@ -997,9 +999,9 @@ async fn a_failing_class_b_candidate_on_a_proxied_path_is_refused_only_under_the
 
 /// Bearer resolution itself skips a class B candidate, so every caller of
 /// `AuthState::authenticate` gets Python's cookie-first order: only the identity and proof
-/// headers are stripped, and a malformed Authorization is left for the class B decision.
-/// A request that is not a candidate, including one under `/api/internal/` in any spelling
-/// Python decodes to it, is refused.
+/// headers are stripped, and an API key that resolves to no identity is left for the class B
+/// decision. A request that is not a candidate, including one under `/api/internal/` in any
+/// spelling Python decodes to it, is refused.
 #[tokio::test]
 async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_decision() {
     let auth = AuthState::new(
@@ -1012,6 +1014,7 @@ async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_d
         .map(|name| (name, "spoofed"))
         .collect();
     let class_b_cookie = class_b_cookie();
+    let key = format!("Bearer {}", api_key_format::generate());
     let mut actual = Vec::new();
     for (path, cookie) in [
         ("/api/class-b-table/item", class_b_cookie.as_str()),
@@ -1019,7 +1022,7 @@ async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_d
         ("/api/%69nternal/class-b", class_b_cookie.as_str()),
         ("/api/class-b-table/item", "theme=dark"),
     ] {
-        let mut pairs = vec![("authorization", MALFORMED), ("cookie", cookie)];
+        let mut pairs = vec![("authorization", key.as_str()), ("cookie", cookie)];
         pairs.extend(spoofed.iter().copied());
         let mut candidate = request(Method::GET, path, &pairs);
         let answer = match auth.authenticate(&mut candidate).await {
@@ -1041,7 +1044,7 @@ async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_d
             authorization,
         ));
     }
-    let malformed = Some(MALFORMED.to_owned());
+    let unresolved = Some(key.clone());
     assert_eq!(
         actual,
         [
@@ -1049,25 +1052,25 @@ async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_d
                 format!("/api/class-b-table/item [{class_b_cookie}]"),
                 "ok".to_owned(),
                 Vec::<&str>::new(),
-                malformed.clone(),
+                unresolved.clone(),
             ),
             (
                 format!("/api/internal/class-b [{class_b_cookie}]"),
                 "401".to_owned(),
                 Vec::new(),
-                malformed.clone(),
+                unresolved.clone(),
             ),
             (
                 format!("/api/%69nternal/class-b [{class_b_cookie}]"),
                 "401".to_owned(),
                 Vec::new(),
-                malformed.clone(),
+                unresolved.clone(),
             ),
             (
                 "/api/class-b-table/item [theme=dark]".to_owned(),
                 "401".to_owned(),
                 Vec::new(),
-                malformed,
+                unresolved,
             ),
         ]
     );

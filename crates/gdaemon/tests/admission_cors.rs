@@ -60,8 +60,8 @@ const PREFLIGHT_VARY: &str = "Origin, Access-Control-Request-Method, Access-Cont
 /// The `Access-Control-Allow-Origin` the stub backend answers with, distinct from every
 /// request origin, so a second decoration of a proxied response shows.
 const BACKEND_ORIGIN: &str = "http://backend.example";
-/// An Authorization value with no space, which bearer parsing refuses with 401.
-const MALFORMED: &str = "Bearer";
+/// A bare Authorization word that names no bearer, which authentication refuses with 401.
+const MALFORMED: &str = "Token";
 /// A class B cookie no registry minted.
 fn forged_class_b() -> String {
     format!("gobby_session={BROWSER_COOKIE_PREFIX}forged.signature")
@@ -642,7 +642,11 @@ async fn an_owned_preflight_is_answered_natively_before_authentication() {
             ("no requested headers", Vec::new(), None),
             // Python never authenticates a preflight, so a rejected credential does not
             // change the answer.
-            ("malformed bearer", vec![("authorization", MALFORMED)], None),
+            (
+                "malformed authorization",
+                vec![("authorization", MALFORMED)],
+                None,
+            ),
             (
                 "unresolvable key",
                 vec![("authorization", key.as_str())],
@@ -1141,7 +1145,7 @@ async fn a_preflight_the_front_door_does_not_own_reaches_python_unauthenticated(
     // the front door would refuse reaches Python as it was sent.
     let cases: [(&str, Request<Body>, &str); 6] = [
         (
-            "malformed bearer, python path",
+            "malformed authorization, python path",
             preflight("/api/tasks", "GET", ORIGIN, &[("authorization", MALFORMED)]),
             MALFORMED,
         ),
@@ -1156,7 +1160,7 @@ async fn a_preflight_the_front_door_does_not_own_reaches_python_unauthenticated(
             key.as_str(),
         ),
         (
-            "malformed bearer, sibling of a claimed method",
+            "malformed authorization, sibling of a claimed method",
             preflight(
                 "/cors/after-unchecked",
                 "GET",
@@ -1166,7 +1170,7 @@ async fn a_preflight_the_front_door_does_not_own_reaches_python_unauthenticated(
             MALFORMED,
         ),
         (
-            "malformed bearer, route-table default",
+            "malformed authorization, route-table default",
             preflight(
                 "/cors-table/item",
                 "GET",
@@ -1176,7 +1180,7 @@ async fn a_preflight_the_front_door_does_not_own_reaches_python_unauthenticated(
             MALFORMED,
         ),
         (
-            "malformed bearer, unparsable method",
+            "malformed authorization, unparsable method",
             preflight(
                 "/api/tasks",
                 "GE T",
