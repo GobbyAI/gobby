@@ -6,29 +6,38 @@ what the child saw (stdin, cwd, home and daemon URL) and never dial the URL they
 
 from __future__ import annotations
 
+import json
 import os
+import secrets
 import shutil
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import httpx
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 from gobby.config.bootstrap import load_bootstrap
+from gobby.install.bin_generations import read_state
 from gobby.utils.daemon_url import resolve_daemon_url
 from gobby.utils.local_token import read_local_api_token
-from tests.contracts import corpus_v3, recorder_v3, recorder_v3_cli
+from tests.contracts import corpus_v3, pilot_writer, recorder_v3, recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError
+from tests.contracts.cli_text_aliases import alias_texts
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3 import RunDatabase
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
 from tests.contracts.recorder_v3_cli_fixtures import SYNTHETIC_ONLY_KEY
-from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
-from tests.fixtures.hub_guard import harness_database_name
+from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS, real_home
+from tests.contracts.recorder_v3_redact import SecretRegistry
+from tests.fixtures.gdaemon_binary import build_checkout_gdaemon, checkout_debug_dir
+from tests.fixtures.hub_guard import TEST_HUB_PORT, harness_database_name
 
 pytestmark = pytest.mark.unit
 
@@ -58,7 +67,7 @@ exit 3
 SLEEPER = """#!/bin/sh
 exec /bin/sleep 30
 """
-# Every external tool a CLI verb shells out to (R4, plus the local-model services of R16).
+# Every external tool a CLI verb shells out to, the local-model services among them.
 REQUIRED_STUB_TOOLS = (
     "launchctl",
     "docker",
@@ -126,6 +135,14 @@ printf 'checkout=%s\\n' '@CHECKOUT@/src/gobby/cli/app.py'
 printf 'venv=%s\\n' '@CHECKOUT@/.venv/bin/gobby'
 printf 'interpreter=%s\\n' '@PREFIX@/lib/subprocess.py' >&2
 exit 0
+"""
+# The base prefix a stand-in venv interpreter reports, unlike any real interpreter's.
+VENV_BASE_PREFIX = "/opt/gobby-venv-base-prefix"
+# Stands in for gdaemon: logs the path it was run as, the database a schema action names and its
+# argv, then runs the real build.
+LOGGING_GDAEMON = """#!/bin/sh
+printf '%s\\t%s\\t%s\\n' "$0" "$GOBBY_DATABASE_URL" "$*" >> '{log}'
+exec '{real}' "$@"
 """
 # Names each argument it was given, and whether it is an existing directory.
 ARGV_PROBE = """#!/bin/sh
@@ -571,7 +588,8 @@ def test_a_recorded_cli_cases_output_aliases_the_checkout_its_venv_and_the_inter
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probe = HOST_TEXT_PROBE.replace("@CHECKOUT@", str(recorder_v3_cli.REPO_ROOT))
-    _venv_entry_point(tmp_path, monkeypatch, probe.replace("@PREFIX@", sys.base_prefix))
+    prefix = recorder_v3_cli.venv_base_prefix(recorder_v3_cli.CHECKOUT_VENV)
+    _venv_entry_point(tmp_path, monkeypatch, probe.replace("@PREFIX@", prefix))
     daemon = SimpleNamespace(
         http_url=FAMILY_DAEMON_URL,
         ws_port=61235,
@@ -597,8 +615,100 @@ def test_a_recorded_cli_cases_output_aliases_the_checkout_its_venv_and_the_inter
     }
 
 
+def test_the_interpreter_root_is_the_checkout_venvs_base_prefix_not_the_recorders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = tmp_path / "checkout-venv"
+    (venv / "bin").mkdir(parents=True)
+    _script(venv / "bin", "python", f"#!/bin/sh\nprintf '%s\\n' '{VENV_BASE_PREFIX}'\n")
+    monkeypatch.setattr(recorder_v3_cli, "CHECKOUT_VENV", venv)
+    sandbox, _credential_value = _sandbox(tmp_path)
+    printed = f"{VENV_BASE_PREFIX}/lib/subprocess.py {sys.base_prefix}/lib/subprocess.py\n"
+    aliased = alias_texts([printed], recorder_v3_cli.cli_run_text(sandbox))
+    assert aliased == [
+        f"@root:interpreter@/lib/subprocess.py {sys.base_prefix}/lib/subprocess.py\n"
+    ]
+
+
+def _hold_token_template(argv: list[str]) -> dict[str, Any]:
+    return {
+        "name": "cli_probe_hold_token",
+        "kind": "cli",
+        "family": "cli_probe",
+        "credential": "none",
+        "invocation": {"argv": argv, "stdin": None},
+        "response": {"exit": 0, "stdout": "", "stderr": ""},
+        "mask": [],
+    }
+
+
+def _record_and_write(tmp_path: Path, template: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    """Record ``template`` as the recorder does and write it through the committed-case writer."""
+    daemon = SimpleNamespace(
+        http_url=FAMILY_DAEMON_URL,
+        ws_port=61235,
+        operator_token=_credential,
+        home=tmp_path / "daemon-home",
+    )
+    case, _tags = recorder_v3.observe_template(
+        _run_database(), daemon, template, operator={}, scratch=tmp_path
+    )
+    out = tmp_path / "recorded"
+    target = out / f"{case['name']}.json"
+    pilot_writer.write_committed(target, case, registry=SecretRegistry(), scratch_root=out)
+    return case, target.read_text(encoding="utf-8")
+
+
+def test_a_recorded_hold_set_case_carries_no_raw_hold_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built = _built_gdaemon(tmp_path)
+    monkeypatch.setattr(recorder_v3_cli, "build_checkout_gdaemon", lambda *_args: built)
+    template = _hold_token_template(["rollback", "hold", "set", "--task", "#1", "--until", "+1h"])
+    case, recorded = _record_and_write(tmp_path, template)
+    bin_dir = tmp_path.resolve() / "cli" / "cli_probe" / "home" / ".gobby" / "bin"
+    token = read_state(bin_dir)["hold"]["token"]
+    assert len(token) == 43, "the sandbox's generation store holds no minted hold token"
+    assert token not in recorded, "the recorded case file carries the raw hold token"
+    assert case["response"]["exit"] == 0, case["response"]
+    assert _lines(case["response"]["stdout"], "hold token: ") == ["@token:1@"], case["response"]
+
+
+def test_a_recorded_case_masks_hold_tokens_in_json_output_on_stdout_and_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    stdout = json.dumps({"hold_token": first, "note": f"set\n{second}\t{first}"})
+    stderr = json.dumps({"error": f"held by\r{second}", "again": f"é{first}"})
+    probe = f"#!/bin/sh\nprintf '%s\\n' '{stdout}'\nprintf '%s\\n' '{stderr}' >&2\nexit 4\n"
+    built = _built_gdaemon(tmp_path)
+    monkeypatch.setattr(recorder_v3_cli, "build_checkout_gdaemon", lambda *_args: built)
+    _venv_entry_point(tmp_path, monkeypatch, probe)
+    case, recorded = _record_and_write(tmp_path, _hold_token_template(["status"]))
+    assert first not in recorded and second not in recorded, "a raw token reached the case file"
+    response = case["response"]
+    assert response["exit"] == 4, response
+    assert json.loads(response["stdout"]) == {
+        "hold_token": "@token:1@",
+        "note": "set\n@token:2@\t@token:1@",
+    }
+    assert json.loads(response["stderr"]) == {"error": "held by\r@token:2@", "again": "é@token:1@"}
+
+
 @pytest.mark.e2e
-def test_a_test_hub_cli_case_opens_the_hub_with_the_checkout_gdaemon(tmp_path: Path) -> None:
+def test_a_test_hub_cli_case_applies_schema_to_the_run_database_with_the_checkout_gdaemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = tmp_path / "gdaemon-calls.log"
+    built: list[Path] = []
+
+    def logging_build(repo_root: Path, env: Mapping[str, str], binary_name: str) -> Path:
+        # The checkout build, behind a wrapper that logs each call's database and argv.
+        real = build_checkout_gdaemon(repo_root, env, binary_name)
+        built.append(real)
+        return _script(tmp_path, "logging-gdaemon", LOGGING_GDAEMON.format(log=calls, real=real))
+
+    monkeypatch.setattr(recorder_v3_cli, "build_checkout_gdaemon", logging_build)
     case = {
         "name": "cli_probe_opens_hub",
         "kind": "cli",
@@ -619,6 +729,26 @@ def test_a_test_hub_cli_case_opens_the_hub_with_the_checkout_gdaemon(tmp_path: P
         response = recorder_v3_cli.send_cli_case(case, run=run, daemon=daemon, scratch=tmp_path)
     assert "gdaemon is required" not in response["stderr"], response
     assert response["exit"] == 0, response
+    # The gdaemon the CLI ran is the worktree's own build, never one under the real ~/.gobby/bin.
+    assert built == [checkout_debug_dir(recorder_v3_cli.REPO_ROOT, os.environ) / "gdaemon"]
+    assert not built[0].resolve().is_relative_to(real_home().resolve() / ".gobby" / "bin")
+    home = tmp_path.resolve() / "cli" / "cli_probe" / "home"
+    logged = [line.split("\t") for line in calls.read_text(encoding="utf-8").splitlines()]
+    applies = [(invoked, url) for invoked, url, argv in logged if argv.startswith("schema apply")]
+    assert applies, f"the CLI ran no gdaemon schema apply: {logged}"
+    # Every schema apply ran the sandbox's installed copy against the run's own database, which
+    # lies on the isolated test hub.
+    assert {invoked for invoked, _url in applies} == {str(home / ".gobby" / "bin" / "gdaemon")}
+    run_database = ("127.0.0.1", str(TEST_HUB_PORT), run.name)
+    assert _database(run.url) == run_database
+    assert {_database(url) for _invoked, url in applies} == {run_database}
+    assert [url for _invoked, url, _argv in logged if url and _database(url) != run_database] == []
+
+
+def _database(dsn: str) -> tuple[str | None, str | None, str | None]:
+    """The host, port and database name a connection string (URL or keywords) names."""
+    parts = conninfo_to_dict(dsn)
+    return parts.get("host"), parts.get("port"), parts.get("dbname")
 
 
 def _argv_case(argv: list[str]) -> dict[str, object]:

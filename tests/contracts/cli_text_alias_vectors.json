@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Vectors for the order-preserving text aliases of CLI stdout and stderr. Python replays them in tests/contracts/test_cli_text_aliases.py through tests/contracts/cli_text_aliases.py; Rust replays them in crates/gdaemon/tests/http_replay/text_alias_tests.rs through text_alias.rs. Each vector declares a run's roots and ports and one unit of texts (stdout, then stderr). A pass vector pins the aliased texts exactly; a fail vector pins a substring of the error the run's declarations raise. The token_vectors pin the token alias: a maximal run of exactly 43 characters of [A-Za-z0-9_-], the shape of the hold token `gobby rollback hold set` prints, becomes @token:<n>@ by first appearance; that pass runs after the timestamps and before the ports.",
+  "description": "Vectors for the order-preserving text aliases of CLI stdout and stderr. Python replays them in tests/contracts/test_cli_text_aliases.py through tests/contracts/cli_text_aliases.py; Rust replays them in crates/gdaemon/tests/http_replay/text_alias_tests.rs through text_alias.rs. Each vector declares a run's roots and ports and one unit of texts (stdout, then stderr). A pass vector pins the aliased texts exactly; a fail vector pins a substring of the error the run's declarations raise. The token_vectors pin the token alias: a maximal run of exactly 43 characters of [A-Za-z0-9_-], the shape of the hold token `gobby rollback hold set` prints, becomes @token:<n>@ by first appearance, and a JSON string escape (\\b, \\f, \\n, \\r, \\t or \\uXXXX behind an odd number of backslashes) bounds a run on its left, so a token in JSON output is masked too; that pass runs after the timestamps and before the ports.",
   "vectors": [
     {
       "id": "T01",
@@ -250,6 +250,20 @@
       "expect": "pass",
       "aliased": [
         "home @root:home@/files\ntoken @token:1@\n"
+      ]
+    },
+    {
+      "id": "K04",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "{\"hold_token\": \"Hold-Token-One_for-the-CLI-alias-vectors-01\", \"note\": \"set\\nHold-Token-Two_for-the-CLI-alias-vectors-02\\tHold-Token-One_for-the-CLI-alias-vectors-01\", \"tab\": \"\\u00e9Hold-Token-Two_for-the-CLI-alias-vectors-02\\fHold-Token-One_for-the-CLI-alias-vectors-01\"}\n",
+        "{\"error\": \"held by\\rHold-Token-Two_for-the-CLI-alias-vectors-02\\bHold-Token-One_for-the-CLI-alias-vectors-01\", \"literal\": \"\\\\nHold-Token-One_for-the-CLI-alias-vectors-01\"}\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "{\"hold_token\": \"@token:1@\", \"note\": \"set\\n@token:2@\\t@token:1@\", \"tab\": \"\\u00e9@token:2@\\f@token:1@\"}\n",
+        "{\"error\": \"held by\\r@token:2@\\b@token:1@\", \"literal\": \"\\\\nHold-Token-One_for-the-CLI-alias-vectors-01\"}\n"
       ]
     }
   ]

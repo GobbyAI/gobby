@@ -1,4 +1,4 @@
-//! The sealed CLI observer runs a case in R4's sandbox, as the Python recorder runs it.
+//! The sealed CLI observer runs a case in the CLI sandbox, as the Python recorder runs it.
 //!
 //! Each probe is a POSIX `sh` script standing in for the gobby entry point. The stub probe uses
 //! only shell builtins and the stubs themselves; the hung probe runs `sleep` from the system
@@ -43,7 +43,7 @@ fn every_stubbed_tool_resolves_to_its_argv_capturing_stub_first_on_the_path() {
         ["launchctl", "docker", "security", "psql"]
             .iter()
             .all(|tool| tools.iter().any(|listed| listed == tool)),
-        "the shared stub tool list lost an R4 tool: {tools:?}"
+        "the shared stub tool list lost a sandbox tool: {tools:?}"
     );
     let checks: String = tools
         .iter()

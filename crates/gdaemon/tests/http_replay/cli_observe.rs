@@ -14,7 +14,7 @@
 //! refuses it, and so is every database URL or DSN argument. A refused case starts no child and
 //! is a shape error that names the case and the reason.
 //!
-//! The child runs in R4's sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
+//! The child runs in the CLI sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
 //! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
 //! expiry kills the child's process group and comes back as a timed-out run. The home holds the
 //! checkout's own gdaemon at `.gobby/bin/gdaemon`, and the checkout, its venv and the interpreter

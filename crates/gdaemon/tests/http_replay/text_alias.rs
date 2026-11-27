@@ -11,7 +11,10 @@
 //! exactly 43 `[A-Za-z0-9_-]` characters (the hold token `gobby rollback hold set` prints) become
 //! `@token:<n>@` by first appearance, and declared ports become `@port:<name>@`. The UUID, SHA,
 //! timestamp and port passes match only where no ASCII letter or digit directly precedes or
-//! follows the span; a token run is maximal when no `[A-Za-z0-9_-]` character touches it.
+//! follows the span; a token run is maximal when no `[A-Za-z0-9_-]` character touches it, or
+//! when the characters before it end a JSON string escape (`\b`, `\f`, `\n`, `\r`, `\t` or
+//! `\uXXXX`, behind an odd number of backslashes), so a token JSON output prints straight after an
+//! escape is masked too.
 //!
 //! Each pass scans left to right and never backtracks: at each position it reads the longest span
 //! of its shape, and a span whose boundary check or validation fails stays literal while the scan
@@ -244,8 +247,32 @@ fn is_token_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
+/// Whether an odd number of backslashes ends just before `index`.
+fn escaped(text: &[u8], index: usize) -> bool {
+    text[..index]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// Whether a JSON string escape (`\b \f \n \r \t` or `\uXXXX`) ends at `index`.
+fn json_escape_ends_at(text: &[u8], index: usize) -> bool {
+    let letter = index.checked_sub(1);
+    if letter.is_some_and(|at| b"bfnrt".contains(&text[at]) && escaped(text, at)) {
+        return true;
+    }
+    index.checked_sub(5).is_some_and(|at| {
+        text[at] == b'u'
+            && text[at + 1..index].iter().all(u8::is_ascii_hexdigit)
+            && escaped(text, at)
+    })
+}
+
 fn token_at(text: &[u8], index: usize) -> Option<usize> {
-    if is_token_char(before(text, index)) {
+    if is_token_char(before(text, index)) && !json_escape_ends_at(text, index) {
         return None;
     }
     let mut end = index;

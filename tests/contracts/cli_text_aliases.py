@@ -25,7 +25,10 @@ The passes run in this order, and a later pass never scans the text an earlier p
 5. Tokens. A maximal run of exactly 43 characters of ``[A-Za-z0-9_-]`` (the shape of
    ``secrets.token_urlsafe(32)``, the hold token ``gobby rollback hold set`` prints) becomes
    ``@token:<n>@``, ``n`` its first-appearance index. A run is maximal when no character of that
-   class directly precedes or follows it, so longer and shorter runs stay literal.
+   class directly precedes or follows it, so longer and shorter runs stay literal. A JSON string
+   escape (``\\b``, ``\\f``, ``\\n``, ``\\r``, ``\\t`` or ``\\uXXXX``, behind an odd number of
+   backslashes) also bounds a run on its left, so a token that JSON output prints straight after
+   an escape is masked too.
 6. Ports. Each declared port (a name and a number) becomes ``@port:<name>@`` where its digits
    stand alone.
 
@@ -88,6 +91,9 @@ _UUID_DASHES = frozenset({8, 13, 18, 23})
 _SHA_LENGTHS = frozenset({40, 64})
 _TOKEN_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
 _TOKEN_LENGTH = 43
+# The letters of the one-letter JSON string escapes, each also a token character.
+_JSON_ESCAPE_LETTERS = frozenset("bfnrt")
+_JSON_HEX = frozenset(string.hexdigits)
 _MAX_FRACTION_DIGITS = 6
 _MICROS = 1_000_000
 
@@ -206,9 +212,30 @@ def _sha_matcher(seen: dict[str, int]) -> _Matcher:
     return match
 
 
+def _escaped(text: str, index: int) -> bool:
+    """Whether an odd number of backslashes ends just before ``index``."""
+    slashes = 0
+    while _char(text, index - 1 - slashes) == "\\":
+        slashes += 1
+    return slashes % 2 == 1
+
+
+def _json_escape_ends_at(text: str, index: int) -> bool:
+    """Whether a JSON string escape (``\\b \\f \\n \\r \\t`` or ``\\uXXXX``) ends at ``index``."""
+    letter = index - 1
+    if _char(text, letter) in _JSON_ESCAPE_LETTERS and _escaped(text, letter):
+        return True
+    unicode = index - 5
+    return (
+        _char(text, unicode) == "u"
+        and all(_char(text, at) in _JSON_HEX for at in range(unicode + 1, index))
+        and _escaped(text, unicode)
+    )
+
+
 def _token_matcher(seen: dict[str, int]) -> _Matcher:
     def match(text: str, index: int) -> tuple[int, _Alias] | None:
-        if _char(text, index - 1) in _TOKEN_CHARS:
+        if _char(text, index - 1) in _TOKEN_CHARS and not _json_escape_ends_at(text, index):
             return None
         end = index
         while _char(text, end) in _TOKEN_CHARS:

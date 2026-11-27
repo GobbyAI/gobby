@@ -17,13 +17,14 @@ any of those tools resolves anywhere else. The one native binary the home holds 
 own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
 binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
 
-Output that names the checkout, its venv or the interpreter's base prefix is aliased as
+Output that names the checkout, its venv or the venv interpreter's base prefix is aliased as
 ``@root:checkout@``, ``@root:venv@`` and ``@root:interpreter@``, so a recording made in one
 worktree replays in another.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shlex
@@ -65,7 +66,8 @@ OPERATOR_PORTS = frozenset({60887, 60888, 60889})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Each family's sandbox root is <scratch>/cli/<family>.
 CLI_ROOT_NAME = "cli"
-# The external tools a CLI case may reach (R4, plus the local-model services of R16), listed in
+# The external tools a CLI case may reach (the service, container, database, build and keychain
+# tools, plus the local-model services), listed in
 # cli_stubs/tools.json, which the Rust replay's sealed CLI observer reads too. Each resolves into
 # the sandbox's stub directory, whose stub writes its argv to the sandbox's capture file and
 # touches nothing else.
@@ -318,9 +320,36 @@ def cli_run_text(sandbox: CliSandbox) -> RunText:
         "cwd": str(sandbox.cwd),
         "checkout": str(REPO_ROOT),
         "venv": str(CHECKOUT_VENV),
-        "interpreter": sys.base_prefix,
+        "interpreter": venv_base_prefix(CHECKOUT_VENV),
     }
     return run_text(roots, {name: port for name, port in ports.items() if port})
+
+
+@functools.cache
+def venv_base_prefix(venv: Path) -> str:
+    """The ``sys.base_prefix`` of ``venv``'s interpreter, the one the CLI entry point runs under.
+
+    The interpreter is asked, with an empty environment, rather than read from this process,
+    because pytest may run under another interpreter. The Rust replay asks it the same way, so
+    both alias the same prefix.
+    """
+    python = venv / "bin" / "python"
+    try:
+        result = subprocess.run(
+            [str(python), "-I", "-c", "import sys; print(sys.base_prefix)"],
+            env={},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CliSandboxError(f"the venv interpreter {python}: {exc}") from exc
+    prefix = result.stdout.rstrip()
+    if result.returncode != 0 or not prefix:
+        raise CliSandboxError(f"the venv interpreter {python} reports no base prefix")
+    return prefix
 
 
 def cli_env(sandbox: CliSandbox) -> dict[str, str]:
