@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_delete_system_row",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:delete_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "delete_cron_job",
+    "arguments": {
+      "job_id": "fb24fc5e-f98d-5ed6-a4d9-5e0018649df7"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_delete_system_row.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Cron row fb24fc5e-f98d-5ed6-a4d9-5e0018649df7 is a gobby-managed system-managed row; operator delete rejected."
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_runs_list_hydrates_child",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs/{job_id}/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs/1342dc4f-ae2e-5688-adb1-9438ec2adc25/runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_runs_list_hydrates_child.sql"
+    }
+  ],
+  "mask": []
+}

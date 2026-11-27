@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_list_jobs_enabled_filter",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:list_cron_jobs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "list_cron_jobs",
+    "arguments": {
+      "project_id": "9dcde726-a42c-5859-8609-15889059e5d0",
+      "enabled": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_list_jobs_enabled_filter.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "jobs": [
+        {
+          "id": "3ee68652-d1f3-5799-822c-fcb68b1d3143",
+          "name": "catalog-cron-mcp_list_jobs_enabled_filter.off",
+          "display_name": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "action_type": "shell",
+          "enabled": false,
+          "is_system": false,
+          "next_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0
+        }
+      ],
+      "count": 1
+    }
+  },
+  "mask": []
+}

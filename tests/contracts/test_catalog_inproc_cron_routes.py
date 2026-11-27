@@ -29,7 +29,7 @@ ROUTE_CASE_IDS = (
     "route_protected_runs_no_scheduler",
     "route_protected_runs_own_protected_run",
     "route_protected_runs_own_unprotected_run_excluded",
-    "route_protected_runs_expired_lease_excluded",
+    "route_protected_runs_expired_lease_is_excluded",
     "route_run_now_scheduler_unavailable",
     "tool_run_cron_job_scheduler_unavailable",
 )

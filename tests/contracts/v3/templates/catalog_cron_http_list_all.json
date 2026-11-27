@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_list_all",
+  "kind": "http",
+  "family": "catalog_cron",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_list_all.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/jobs/0/id": "uuid_ordinal",
+    "/response/body/jobs/1/id": "uuid_ordinal",
+    "/response/body/jobs/2/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/jobs/0/next_run_at",
+    "/response/body/jobs/0/timezone",
+    "/response/body/jobs/0/created_at",
+    "/response/body/jobs/0/updated_at",
+    "/response/body/jobs/1/next_run_at",
+    "/response/body/jobs/1/timezone",
+    "/response/body/jobs/1/created_at",
+    "/response/body/jobs/1/updated_at",
+    "/response/body/jobs/2/next_run_at",
+    "/response/body/jobs/2/timezone",
+    "/response/body/jobs/2/created_at",
+    "/response/body/jobs/2/updated_at"
+  ]
+}

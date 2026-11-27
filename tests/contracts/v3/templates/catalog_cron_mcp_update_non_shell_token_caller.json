@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_update_non_shell_token_caller",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-cron:update_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "update_cron_job",
+    "arguments": {
+      "job_id": "e32b4f97-dde4-59bf-9d8b-7dcc59568dcb",
+      "name": "catalog-cron-mcp_update_non_shell_token_caller.renamed"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-cron-caller"
+      }
+    },
+    {
+      "sql": "catalog_cron_mcp_update_non_shell_token_caller.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/result/job/updated_at": "timestamp"
+  },
+  "mask": []
+}

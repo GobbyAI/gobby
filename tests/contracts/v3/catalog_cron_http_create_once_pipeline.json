@@ -1,0 +1,117 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_create_once_pipeline",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP POST /api/cron/jobs",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "catalog-cron-http_create_once_pipeline.job",
+      "project_id": "0ec93bb1-5384-54b4-abb7-723ed9ca7b9f",
+      "timezone": "UTC",
+      "schedule_type": "once",
+      "run_at": "2030-01-01T00:00:00Z",
+      "action_type": "pipeline",
+      "action_config": {
+        "pipeline_name": "synthetic-pipeline"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "job": {
+        "id": "@uuid:1@",
+        "project_id": "0ec93bb1-5384-54b4-abb7-723ed9ca7b9f",
+        "name": "catalog-cron-http_create_once_pipeline.job",
+        "display_name": "catalog-cron-http_create_once_pipeline.job",
+        "description": null,
+        "schedule_type": "once",
+        "cron_expr": null,
+        "interval_seconds": null,
+        "run_at": "2030-01-01T00:00:00+00:00",
+        "timezone": "UTC",
+        "action_type": "pipeline",
+        "action_config": {
+          "pipeline_name": "synthetic-pipeline"
+        },
+        "enabled": true,
+        "is_system": false,
+        "next_run_at": "2030-01-01T00:00:00+00:00",
+        "last_run_at": null,
+        "last_status": null,
+        "consecutive_failures": 0,
+        "created_at": "@ts@",
+        "updated_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "0ec93bb1-5384-54b4-abb7-723ed9ca7b9f",
+            "name": "catalog-cron-http_create_once_pipeline.job",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "once",
+            "cron_expr": null,
+            "interval_seconds": null,
+            "action_type": "pipeline",
+            "enabled": true,
+            "is_system": false
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/job/id": "uuid_ordinal",
+    "/response/body/job/created_at": "timestamp",
+    "/response/body/job/updated_at": "timestamp"
+  },
+  "mask": []
+}

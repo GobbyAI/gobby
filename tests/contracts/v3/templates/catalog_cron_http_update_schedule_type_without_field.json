@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_update_schedule_type_without_field",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/cron/jobs/50cef98c-892e-5ef2-8b55-c5c3c0957689",
+    "query": {},
+    "headers": {},
+    "body": {
+      "schedule_type": "interval"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_update_schedule_type_without_field.sql"
+    }
+  ],
+  "mask": []
+}

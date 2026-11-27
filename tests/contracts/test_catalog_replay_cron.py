@@ -54,6 +54,8 @@ CRON_ROUTES = (
     ("GET", f"{JOB}/runs"),
     ("GET", "/api/cron/runs/{run_id}"),
 )
+PROTECTED_ROUTE = ("GET", "/api/admin/cron/protected-runs")
+ABSENT_ROUTE = ("GET", "/api/admin/cron/active-run-count")
 # Each HTTP case of the family: (case name, ledger key, recorded status).
 EXPECTED_HTTP: tuple[tuple[str, str, int], ...] = (
     ("catalog_cron_http_list_all", LIST, 200),
@@ -70,7 +72,8 @@ EXPECTED_HTTP: tuple[tuple[str, str, int], ...] = (
     ("catalog_cron_http_create_display_name_whitespace_is_none", CREATE, 200),
     ("catalog_cron_http_create_timezone_invalid_falls_back", CREATE, 200),
     ("catalog_cron_http_create_unknown_project", CREATE, 404),
-    ("catalog_cron_http_create_no_project_context", CREATE, 400),
+    # With no project_id, Python resolves the daemon's own checkout project, not a 400.
+    ("catalog_cron_http_create_without_project_context", CREATE, 200),
     ("catalog_cron_http_create_invalid_cron_expr", CREATE, 400),
     ("catalog_cron_http_create_missing_cron_expr", CREATE, 422),
     ("catalog_cron_http_create_blank_cron_expr", CREATE, 422),
@@ -107,7 +110,7 @@ EXPECTED_HTTP: tuple[tuple[str, str, int], ...] = (
     ("catalog_cron_http_run_retired_job", RUN, 429),
     ("catalog_cron_http_run_missing", RUN, 404),
     ("catalog_cron_http_runs_list", RUNS, 200),
-    ("catalog_cron_http_runs_list_child_hydration", RUNS, 200),
+    ("catalog_cron_http_runs_list_hydrates_child", RUNS, 200),
     ("catalog_cron_http_runs_empty", RUNS, 200),
     ("catalog_cron_http_runs_limit_max", RUNS, 200),
     ("catalog_cron_http_runs_limit_zero", RUNS, 422),
@@ -258,8 +261,17 @@ def test_family_policy_lists_the_cron_routes_and_tools() -> None:
         for block in policy.get("routes", {}).values()
         for pair in block
     }
-    missing_routes = [pair for pair in CRON_ROUTES if pair not in pairs]
+    missing_routes = [pair for pair in (*CRON_ROUTES, ABSENT_ROUTE) if pair not in pairs]
     assert not missing_routes, f"family_policy/{FAMILY}.json omits {missing_routes}"
+    # The pilot inventory already lists the protected-runs read, so the family file may not
+    # repeat it; the effective inventory both are merged into must carry it.
+    effective = pilot_policy.effective_policy(POLICY, pilot_policy.load_family_policies())
+    inventory = {
+        (str(pair.get("method")), str(pair.get("route")))
+        for block in effective.get("routes", {}).values()
+        for pair in block
+    }
+    assert PROTECTED_ROUTE in inventory, f"no policy inventory lists {PROTECTED_ROUTE}"
     tools = {
         str(entry.get("tool"))
         for block in policy.get("tools", {}).values()

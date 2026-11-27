@@ -1,0 +1,96 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_handler_action_refused",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_handler_action_refused.job",
+      "action_type": "handler",
+      "action_config": {
+        "handler": "synthetic-handler"
+      },
+      "project_id": "06519672-5ae8-5e17-880c-ab7fbe020155",
+      "cron_expr": "0 3 * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid value for parameter 'action_type': expected one of 'agent_spawn', 'pipeline', 'shell'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid value for parameter 'action_type': expected one of 'agent_spawn', 'pipeline', 'shell'"
+    ],
+    "server_name": "gobby-cron",
+    "tool_name": "create_cron_job",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "action_type": {
+          "type": "string",
+          "enum": [
+            "agent_spawn",
+            "pipeline",
+            "shell"
+          ]
+        },
+        "action_config": {
+          "type": "object"
+        },
+        "project_id": {
+          "type": "string",
+          "default": ""
+        },
+        "schedule_type": {
+          "type": "string",
+          "enum": [
+            "cron",
+            "interval",
+            "once"
+          ],
+          "default": "cron"
+        },
+        "cron_expr": {
+          "type": "string"
+        },
+        "interval_seconds": {
+          "type": "integer"
+        },
+        "run_at": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "action_type",
+        "action_config"
+      ]
+    }
+  },
+  "mask": []
+}

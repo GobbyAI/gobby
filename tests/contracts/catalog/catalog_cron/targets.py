@@ -18,12 +18,22 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import Any, Literal, cast
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Literal, cast
 
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
+
+from gobby.mcp_proxy.tools.cron import create_cron_registry
+from gobby.scheduler import scheduler as scheduler_module
+from gobby.scheduler.executor import CronExecutor
+from gobby.scheduler.scheduler import CronScheduler
+from gobby.servers.routes.admin._lifecycle import register_lifecycle_routes
+from gobby.servers.routes.cron import create_cron_router
 from gobby.storage.cron import CronJobStorage
 from gobby.storage.cron_display import default_cron_display_name
 from gobby.storage.cron_job_policy import (
@@ -35,6 +45,9 @@ from gobby.storage.cron_schedule import compute_next_run
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.utils.machine_id import require_machine_id
 from tests.contracts.catalog.corpus import jsonable
+
+if TYPE_CHECKING:
+    from gobby.servers.http import HTTPServer
 
 VECTOR_CREATED_AT = datetime(2027, 1, 1, tzinfo=UTC)
 LIST_CREATED_AT = datetime(2026, 6, 1, tzinfo=UTC)
@@ -368,4 +381,124 @@ def service_targets(db: HubDatabase) -> dict[str, Callable[..., Any]]:
         name: partial(_scenario_target, body, db) for name, body in SCENARIOS.items()
     }
     bound["default_cron_display_name"] = _display_name
+    return bound
+
+
+class _StandInRunner:
+    """The runner attribute the protected-runs route reads, holding a scheduler or none."""
+
+    def __init__(self, cron_scheduler: CronScheduler | None) -> None:
+        self.cron_scheduler = cron_scheduler
+
+
+class _StandInServer:
+    """The server surface the protected-runs route and the cron router read."""
+
+    def __init__(
+        self, runner: _StandInRunner | None, storage: CronJobStorage | None = None
+    ) -> None:
+        self._runner = runner
+        self.services = SimpleNamespace(cron_storage=storage, cron_scheduler=None)
+
+    def get_runner(self) -> _StandInRunner | None:
+        return self._runner
+
+    async def run_db(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return func(*args, **kwargs)
+
+
+def _answer(response: Any) -> dict[str, Any]:
+    return {"status": response.status_code, "body": response.json()}
+
+
+def _protected_runs_answer(server: _StandInServer) -> dict[str, Any]:
+    router = APIRouter(prefix="/api/admin")
+    register_lifecycle_routes(router, cast("HTTPServer", server))
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        return _answer(client.get("/api/admin/cron/protected-runs"))
+
+
+def _no_bundle() -> Any:
+    raise LookupError("the protected-runs read captures no runtime bundle")
+
+
+def _protected_runs(s: _Scenario, *, runner: str, runs: Sequence[Mapping[str, Any]] = ()) -> Any:
+    """The protected-runs route with no runner, no scheduler or this scheduler's own runs.
+
+    Each run is ``{"label", "protected", "started_seconds_ago"}``: a running row of a job of its
+    own, owned by this scheduler and started that many seconds before the case's fixed instant.
+    """
+    if runner == "none":
+        return _protected_runs_answer(_StandInServer(None))
+    if runner == "no_scheduler":
+        return _protected_runs_answer(_StandInServer(_StandInRunner(None)))
+    scheduler = CronScheduler(s.storage, CronExecutor(s.storage), capture_bundle=_no_bundle)
+    owner = scheduler._scheduler_owner
+    s.labels[owner] = "scheduler:own"
+    project_id = s.project("main")
+    # The scheduler module's own clock, which the case's fixed instant patches.
+    instant: datetime = vars(scheduler_module)["utc_now"]()
+    for run in runs:
+        label = str(run["label"])
+        config: dict[str, Any] = {"command": "printf", "args": ["ok"]}
+        if run["protected"]:
+            config["restart_protected"] = True
+        job = s.job(
+            label,
+            project_id,
+            schedule_type="cron",
+            cron_expr="0 2 * * *",
+            action_type="shell",
+            action_config=config,
+            timezone="UTC",
+        )
+        started = instant - timedelta(seconds=int(run["started_seconds_ago"]))
+        run_id = _fixed_id(f"run:{label}")
+        s.labels[run_id] = f"run:{label}"
+        s.db.execute(
+            "INSERT INTO cron_runs (id, cron_job_id, machine_id, triggered_at, started_at,"
+            " status, scheduler_owner, created_at)"
+            " VALUES (%s, %s, %s, %s, %s, 'running', %s, %s)",
+            (run_id, job.id, require_machine_id(), started, started, owner, started),
+        )
+    return s.label(_protected_runs_answer(_StandInServer(_StandInRunner(scheduler))))
+
+
+def _run_now_without_scheduler(s: _Scenario) -> Any:
+    """The run route on a daemon whose cron scheduler is not built."""
+    job = s.job(
+        "unscheduled",
+        s.project("main"),
+        schedule_type="cron",
+        cron_expr="0 2 * * *",
+        action_type="shell",
+        action_config={"command": "printf"},
+        timezone="UTC",
+    )
+    app = FastAPI()
+    app.include_router(create_cron_router(cast("HTTPServer", _StandInServer(None, s.storage))))
+    with TestClient(app) as client:
+        return s.label(_answer(client.post(f"/api/cron/jobs/{job.id}/run")))
+
+
+async def _run_tool_without_scheduler(db: HubDatabase, *, job_id: str) -> Any:
+    """The run tool of a registry built with no cron scheduler."""
+    registry = create_cron_registry(CronJobStorage(db), None)
+    return await registry.call("run_cron_job", {"job_id": job_id})
+
+
+ROUTE_SCENARIOS: dict[str, Callable[..., Any]] = {
+    "protected_runs": _protected_runs,
+    "run_now_without_scheduler": _run_now_without_scheduler,
+}
+
+
+def route_targets(db: HubDatabase) -> dict[str, Callable[..., Any]]:
+    """The targets ``routes.json`` names, each bound to ``db``, keyed by target name."""
+    bound: dict[str, Callable[..., Any]] = {
+        name: partial(_scenario_target, body, db) for name, body in ROUTE_SCENARIOS.items()
+    }
+    bound["run_tool_without_scheduler"] = partial(_run_tool_without_scheduler, db)
     return bound

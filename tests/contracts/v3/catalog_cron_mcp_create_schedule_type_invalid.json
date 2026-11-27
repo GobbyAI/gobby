@@ -1,0 +1,100 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_schedule_type_invalid",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_schedule_type_invalid.job",
+      "action_type": "shell",
+      "action_config": {
+        "command": "printf",
+        "args": [
+          "ok"
+        ]
+      },
+      "project_id": "692625f7-228b-5cd2-9110-5a5bc166c06a",
+      "schedule_type": "weekly",
+      "cron_expr": "0 3 * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid value for parameter 'schedule_type': expected one of 'cron', 'interval', 'once'\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid value for parameter 'schedule_type': expected one of 'cron', 'interval', 'once'"
+    ],
+    "server_name": "gobby-cron",
+    "tool_name": "create_cron_job",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "action_type": {
+          "type": "string",
+          "enum": [
+            "agent_spawn",
+            "pipeline",
+            "shell"
+          ]
+        },
+        "action_config": {
+          "type": "object"
+        },
+        "project_id": {
+          "type": "string",
+          "default": ""
+        },
+        "schedule_type": {
+          "type": "string",
+          "enum": [
+            "cron",
+            "interval",
+            "once"
+          ],
+          "default": "cron"
+        },
+        "cron_expr": {
+          "type": "string"
+        },
+        "interval_seconds": {
+          "type": "integer"
+        },
+        "run_at": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "action_type",
+        "action_config"
+      ]
+    }
+  },
+  "mask": []
+}

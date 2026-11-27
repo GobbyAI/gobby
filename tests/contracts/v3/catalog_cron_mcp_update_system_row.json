@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_update_system_row",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:update_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "update_cron_job",
+    "arguments": {
+      "job_id": "4e784849-3fd6-5ad3-b037-ab32f169b471",
+      "name": "catalog-cron-mcp_update_system_row.renamed"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_update_system_row.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Cron row 4e784849-3fd6-5ad3-b037-ab32f169b471 is a gobby-managed system-managed row; operator update rejected for field 'name'. Use update_system_job_bookkeeping for scheduler state or reconcile_system_job_definition for bundled action repair."
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

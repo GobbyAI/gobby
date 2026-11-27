@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_agent_spawn",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_agent_spawn.job",
+      "action_type": "agent_spawn",
+      "action_config": {
+        "prompt": "Synthetic prompt."
+      },
+      "project_id": "3125ea43-86e0-5551-976d-ecb839f7879b",
+      "cron_expr": "0 3 * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/result/job/id": "uuid_ordinal",
+    "/response/result/job/created_at": "timestamp",
+    "/response/result/job/updated_at": "timestamp"
+  },
+  "mask": [
+    "/response/result/job/next_run_at"
+  ]
+}

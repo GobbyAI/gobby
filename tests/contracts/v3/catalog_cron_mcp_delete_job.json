@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_delete_job",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:delete_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "delete_cron_job",
+    "arguments": {
+      "job_id": "6be20d7e-a701-5402-a652-b0482b2e2243"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_delete_job.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {}
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "6c7247f9-dbe8-5db5-8da3-e94aa7c8ad2d",
+            "name": "catalog-cron-mcp_delete_job.job",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "action_type": "shell",
+            "enabled": true,
+            "is_system": false
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

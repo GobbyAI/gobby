@@ -30,9 +30,15 @@ pytestmark = [
 
 def test_record_catalog_cron(request: pytest.FixtureRequest) -> None:
     db = request.getfixturevalue("temp_db")
-    every_target = {**targets.schedule_targets(), **targets.service_targets(db)}
+    every_target = {
+        **targets.schedule_targets(),
+        **targets.service_targets(db),
+        **targets.route_targets(db),
+    }
     written = recorder.record_family(FAMILY, registry=SecretRegistry(), targets=every_target)
-    assert {path.name for path in written} == {"schedules.json", "services.json"}, written
+    assert {path.name for path in written} == {"routes.json", "schedules.json", "services.json"}, (
+        written
+    )
     scratch = os.environ.get(SCRATCH_ENV)
     if scratch:
         check = recorder.forward_reverse_check(

@@ -1,0 +1,2 @@
+-- One seeded agent_spawn job.
+INSERT INTO cron_jobs (id, project_id, name, display_name, description, schedule_type, cron_expr, interval_seconds, run_at, timezone, action_type, action_config, enabled, is_system, next_run_at, created_at, updated_at) VALUES ('e24a953e-f1cc-5a86-a6d6-6e5f60583462', '6728115e-b1a8-5e78-a0a9-3a614d5c78ad', 'catalog-cron-mcp_run_job_token_caller.job', NULL, NULL, 'cron', '0 2 * * *', NULL, NULL, 'UTC', 'agent_spawn', '{"prompt": "Synthetic prompt."}'::jsonb, true, false, '2027-01-01T02:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

@@ -155,7 +155,11 @@ def test_forward_and_reverse_recordings_agree(
         FAMILY,
         registry=SecretRegistry(),
         scratch_root=tmp_path,
-        targets={**targets.schedule_targets(), **targets.service_targets(db)},
+        targets={
+            **targets.schedule_targets(),
+            **targets.service_targets(db),
+            **targets.route_targets(db),
+        },
     )
     assert named <= set(check.files), f"the recordings hold {check.files}"
     assert check.differing == (), f"forward and reverse recordings differ in {check.differing}"

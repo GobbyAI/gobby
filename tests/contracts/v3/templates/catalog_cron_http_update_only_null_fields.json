@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_update_only_null_fields",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/cron/jobs/3c1f3863-17b5-56b8-99a8-5e019cd1f4e0",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": null,
+      "description": null
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_update_only_null_fields.sql"
+    }
+  ],
+  "mask": []
+}
