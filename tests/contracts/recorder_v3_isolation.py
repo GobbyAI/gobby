@@ -102,6 +102,10 @@ class NativeBuildError(RuntimeError):
     """The checkout's native members could not be built."""
 
 
+class PathBinReusedError(RuntimeError):
+    """The run's PATH directory already holds an entry this run did not link there."""
+
+
 def real_home() -> Path:
     """The account's home directory, read from the password database, never from ``HOME``."""
     return Path(pwd.getpwuid(os.getuid()).pw_dir)

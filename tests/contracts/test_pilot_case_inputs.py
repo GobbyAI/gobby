@@ -996,6 +996,79 @@ def test_replay_groups_start_one_edge_for_every_group_daemon(
     assert lifecycle, "the replay groups do not start the edge once and stop it at close"
 
 
+class _GroupStartFailed(RuntimeError):
+    """The synthetic failure of a group daemon's start."""
+
+
+def test_a_failed_group_start_leaves_the_next_group_a_fresh_run_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots: list[Path] = []
+    left_behind: list[list[str]] = []
+
+    class _Group:
+        def __init__(
+            self,
+            group: str,
+            family: str,
+            manifest: Mapping[str, Any],
+            run_root: Path,
+            **options: Any,
+        ) -> None:
+            left_behind.append(sorted(entry.name for entry in run_root.glob("**/*")))
+            roots.append(run_root)
+            if len(roots) == 1:
+                stub = run_root / recorder_v3_isolation.PATH_BIN_NAME / "synthetic-stub"
+                stub.parent.mkdir(parents=True)
+                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.chmod(0o755)
+                raise _GroupStartFailed("the synthetic group start failed")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(pilot_replay, "FakeEdge", _edge_factory([]))
+    monkeypatch.setattr(pilot_replay, "GroupDaemon", _Group)
+    monkeypatch.setattr(corpus_v3, "load_manifest", lambda directory: MANIFEST)
+    groups = pilot_replay.ReplayGroups((FAMILY,), scratch=tmp_path / "replay")
+    first, second = _probe_templates()
+    failed = False
+    try:
+        groups.daemon_for(first)
+    except _GroupStartFailed:
+        failed = True
+    try:
+        groups.daemon_for(second)
+    finally:
+        groups.close()
+    assert failed, "the first group's start did not fail as the fake scripted it"
+    started_twice = len(roots) == 2
+    assert started_twice, "the second group daemon was not started"
+    distinct = roots[0] != roots[1]
+    assert distinct, "the next group reuses the run root of the group whose start failed"
+    fresh = left_behind[1] == []
+    assert fresh, "the next group's run root holds what the failed start left behind"
+
+
+def test_a_path_bin_holding_a_foreign_entry_is_refused(tmp_path: Path) -> None:
+    run_root = tmp_path / "run"
+    home = run_root / recorder_v3_isolation.HOME_NAME
+    home.mkdir(parents=True)
+    recorder_v3_isolation.isolated_daemon_env(home)
+    stub = run_root / recorder_v3_isolation.PATH_BIN_NAME / "synthetic-stub"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    refusal: str | None = None
+    try:
+        recorder_v3_isolation.isolated_daemon_env(home)
+    except recorder_v3_isolation.PathBinReusedError as error:
+        refusal = str(error)
+    refused = refusal is not None
+    assert refused, "a path-bin holding an entry the run did not link is accepted"
+    named = refusal is not None and "synthetic-stub" in refusal
+    assert named, "the path-bin refusal does not name the foreign entry"
+
+
 # A missing provider edge is refused before anything starts.
 
 EDGE_OMISSIONS = pytest.mark.parametrize(
