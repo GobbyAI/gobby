@@ -35,7 +35,7 @@
     {
       "name": "string_member_on_a_fielded_list_key",
       "config": {"hook_extensions.webhooks.endpoints": ["https://hook.example/vector"]},
-      "error": "startup vector_family config hook_extensions.webhooks.endpoints item 0 must be an object with the fields the config registry declares"
+      "error": "startup 'vector_family' config 'hook_extensions.webhooks.endpoints' item 0 must be an object with the fields the config registry declares"
     }
   ]
 }

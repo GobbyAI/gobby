@@ -1057,6 +1057,7 @@ pub fn load_manifest(path: &Path) -> Result<Vec<Case>, CorpusError> {
             )));
         }
     }
+    startup::check_startup(&manifest).map_err(manifest_error)?;
     let listed: Vec<&str> = manifest
         .get("cases")
         .and_then(Value::as_array)

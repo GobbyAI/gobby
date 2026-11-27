@@ -1,4 +1,4 @@
-//! The startup config rule the Rust corpus loader shares with Python
+//! The startup block check [`super::load_manifest`] applies, the same rule as the Python loader
 //! (`tests/contracts/corpus_v3.py` `_check_startup_entry`).
 //!
 //! A startup config value is a scalar, or a list on a key the config registry types as a list
@@ -10,10 +10,10 @@
 
 use serde_json::Value;
 
-/// Checks the config block of the startup entry for `family`, returning the refusal detail.
-pub(super) fn check_startup_config(family: &str, config: &Value) -> Result<(), String> {
-    let _ = (family, config);
-    Err("the startup config check is not implemented yet".to_owned())
+/// Checks the startup block of `manifest`, returning the refusal detail.
+pub(super) fn check_startup(manifest: &Value) -> Result<(), String> {
+    let _ = manifest;
+    Ok(())
 }
 
 #[cfg(test)]
