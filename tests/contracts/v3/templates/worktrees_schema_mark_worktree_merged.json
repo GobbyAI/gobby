@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_mark_worktree_merged",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "mark_worktree_merged",
+      "project_id": "0d034d94-b5cb-5ff5-abbc-21336a3f180e"
+    }
+  },
+  "mask": []
+}

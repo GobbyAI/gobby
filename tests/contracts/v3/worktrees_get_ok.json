@@ -1,0 +1,114 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_get_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+  ],
+  "ledger_key": "MCP gobby-worktrees:get_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-worktrees",
+    "tool": "get_worktree",
+    "arguments": {
+      "worktree_id": "8e9faebf-669c-5579-a3a2-30b5e3a0f183"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_get_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_get_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "worktree": {
+        "id": "8e9faebf-669c-5579-a3a2-30b5e3a0f183",
+        "project_id": "abeb5c2b-df87-5ee6-950b-6c21b192ad07",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "task_id": null,
+        "branch_name": "synthetic-candidate",
+        "worktree_path": "@mask@",
+        "base_branch": "trunk",
+        "agent_session_id": null,
+        "status": "active",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "last_activity_at": null,
+        "merged_at": null,
+        "merge_state": null,
+        "cleanup_after": null,
+        "workspace_role": "task",
+        "git_merge_state": {
+          "source_branch": "synthetic-candidate",
+          "target_branch": "trunk",
+          "stored_status": "active",
+          "git_merged": false,
+          "consistent": true
+        }
+      },
+      "git_status": {
+        "has_uncommitted_changes": false,
+        "commits_ahead": 1,
+        "commits_behind": 0,
+        "current_branch": "synthetic-candidate"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "project_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/result/worktree/worktree_path"
+  ]
+}

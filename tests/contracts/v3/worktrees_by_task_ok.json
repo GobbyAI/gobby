@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_by_task_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+  ],
+  "ledger_key": "MCP gobby-worktrees:get_worktree_by_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-worktrees",
+    "tool": "get_worktree_by_task",
+    "arguments": {
+      "task_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_by_task_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_by_task_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "worktree": {
+        "id": "edc79038-13d1-5cad-9dc3-a94518885d59",
+        "project_id": "7b708f7f-1b5e-570e-be64-542a5f587f28",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "task_id": "501721db-e804-5f5b-8f7b-01eedb0e1715",
+        "branch_name": "synthetic-candidate",
+        "worktree_path": "@mask@",
+        "base_branch": "trunk",
+        "agent_session_id": null,
+        "status": "active",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "last_activity_at": null,
+        "merged_at": null,
+        "merge_state": null,
+        "cleanup_after": null,
+        "workspace_role": "task",
+        "git_merge_state": {
+          "source_branch": "synthetic-candidate",
+          "target_branch": "trunk",
+          "stored_status": "active",
+          "git_merged": false,
+          "consistent": true
+        }
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "project_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/result/worktree/worktree_path"
+  ]
+}

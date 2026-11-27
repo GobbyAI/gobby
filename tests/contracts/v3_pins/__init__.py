@@ -14,6 +14,7 @@ from tests.contracts.v3_pins.sessions_http import SESSIONS_HTTP as SESSIONS_HTTP
 from tests.contracts.v3_pins.sessions_mcp import SESSIONS_MCP as SESSIONS_MCP
 from tests.contracts.v3_pins.tasks_http import TASKS_HTTP as TASKS_HTTP
 from tests.contracts.v3_pins.tasks_mcp import TASKS_MCP as TASKS_MCP
+from tests.contracts.v3_pins.worktrees import WORKTREES as WORKTREES
 
 ALL: tuple[str, ...] = (
     *LANDED,
@@ -27,4 +28,5 @@ ALL: tuple[str, ...] = (
     *SESSIONS_MCP,
     *AGENTS_HTTP,
     *AGENTS_MCP,
+    *WORKTREES,
 )

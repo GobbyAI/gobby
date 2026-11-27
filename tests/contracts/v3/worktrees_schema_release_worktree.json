@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_release_worktree",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "release_worktree",
+      "project_id": "d7a0cf0b-2ac0-5055-bc19-ff077c7302c5"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"release_worktree\",\n    \"description\": \"Release ownership of a worktree.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"worktree_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"worktree_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "release_worktree",
+          "description": "Release ownership of a worktree.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "worktree_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "worktree_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

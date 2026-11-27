@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_get_clone",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-clones",
+      "tool_name": "get_clone",
+      "project_id": "6d284a79-7990-5a09-ab9b-3fa318e722c9"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_clone\",\n    \"description\": \"Get clone by ID\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"clone_id\": {\n          \"type\": \"string\",\n          \"description\": \"Clone ID\"\n        }\n      },\n      \"required\": [\n        \"clone_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_clone",
+          "description": "Get clone by ID",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "clone_id": {
+                "type": "string",
+                "description": "Clone ID"
+              }
+            },
+            "required": [
+              "clone_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

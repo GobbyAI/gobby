@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_create_worktree",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "create_worktree",
+      "project_id": "2b9f2e9c-8b61-5d93-a66a-0a701ef819fe"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"create_worktree\",\n    \"description\": \"Create a new git worktree for isolated development.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"branch_name\": {\n          \"type\": \"string\"\n        },\n        \"base_branch\": {\n          \"type\": \"string\"\n        },\n        \"task_id\": {\n          \"type\": \"string\"\n        },\n        \"worktree_path\": {\n          \"type\": \"string\"\n        },\n        \"create_branch\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        },\n        \"project_path\": {\n          \"type\": \"string\"\n        },\n        \"provider\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"claude\",\n            \"codex\",\n            \"droid\"\n          ]\n        }\n      },\n      \"required\": [\n        \"branch_name\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "create_worktree",
+          "description": "Create a new git worktree for isolated development.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "branch_name": {
+                "type": "string"
+              },
+              "base_branch": {
+                "type": "string"
+              },
+              "task_id": {
+                "type": "string"
+              },
+              "worktree_path": {
+                "type": "string"
+              },
+              "create_branch": {
+                "type": "boolean",
+                "default": true
+              },
+              "project_path": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "claude",
+                  "codex",
+                  "droid"
+                ]
+              }
+            },
+            "required": [
+              "branch_name"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

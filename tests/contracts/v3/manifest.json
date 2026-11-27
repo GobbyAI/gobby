@@ -1783,7 +1783,76 @@
     "agents_mcp_wait_owner_is_caller.json",
     "agents_mcp_wait_owner_unknown.json",
     "agents_mcp_admit_team_rerun.json",
-    "agents_mcp_seats_team_scoped.json"
+    "agents_mcp_seats_team_scoped.json",
+    "worktrees_schema_create_worktree.json",
+    "worktrees_schema_get_worktree.json",
+    "worktrees_schema_list_worktrees.json",
+    "worktrees_schema_get_worktree_stats.json",
+    "worktrees_schema_get_worktree_by_task.json",
+    "worktrees_schema_claim_worktree.json",
+    "worktrees_schema_release_worktree.json",
+    "worktrees_schema_delete_worktree.json",
+    "worktrees_schema_mark_worktree_merged.json",
+    "worktrees_schema_abandon_worktree.json",
+    "worktrees_schema_reactivate_worktree.json",
+    "worktrees_schema_link_task_to_worktree.json",
+    "worktrees_schema_set_worktree_note.json",
+    "worktrees_schema_sync_worktree.json",
+    "worktrees_schema_merge_worktree.json",
+    "worktrees_schema_push_branch.json",
+    "worktrees_schema_detect_stale_worktrees.json",
+    "worktrees_schema_cleanup_stale_worktrees.json",
+    "worktrees_schema_create_clone.json",
+    "worktrees_schema_get_clone.json",
+    "worktrees_schema_list_clones.json",
+    "worktrees_schema_claim_clone.json",
+    "worktrees_schema_release_clone.json",
+    "worktrees_schema_get_clone_by_task.json",
+    "worktrees_schema_link_task_to_clone.json",
+    "worktrees_schema_get_clone_stats.json",
+    "worktrees_schema_detect_stale_clones.json",
+    "worktrees_schema_cleanup_stale_clones.json",
+    "worktrees_schema_delete_clone.json",
+    "worktrees_schema_sync_clone.json",
+    "worktrees_schema_merge_clone.json",
+    "worktrees_create_ok.json",
+    "worktrees_create_branch_conflict.json",
+    "worktrees_create_branch_not_found.json",
+    "worktrees_create_target_is_source.json",
+    "worktrees_get_ok.json",
+    "worktrees_get_unknown.json",
+    "worktrees_list_ok.json",
+    "worktrees_list_unknown_machine.json",
+    "worktrees_stats_ok.json",
+    "worktrees_stats_absent_path.json",
+    "worktrees_by_task_ok.json",
+    "worktrees_by_task_unknown.json",
+    "worktrees_detect_stale_ok.json",
+    "worktrees_detect_stale_bad_hours.json",
+    "worktrees_claim_ok.json",
+    "worktrees_claim_unknown.json",
+    "worktrees_release_ok.json",
+    "worktrees_release_unknown.json",
+    "worktrees_abandon_ok.json",
+    "worktrees_abandon_unknown.json",
+    "worktrees_reactivate_ok.json",
+    "worktrees_reactivate_unknown.json",
+    "worktrees_link_task_ok.json",
+    "worktrees_link_task_unknown_task.json",
+    "worktrees_mark_merged_ok.json",
+    "worktrees_mark_merged_unmerged.json",
+    "worktrees_delete_ok.json",
+    "worktrees_delete_path_not_a_tree.json",
+    "worktrees_note_ok.json",
+    "worktrees_note_no_capability.json",
+    "worktrees_sync_ok.json",
+    "worktrees_sync_bad_strategy.json",
+    "worktrees_merge_reconciled.json",
+    "worktrees_merge_stash_refused.json",
+    "worktrees_push_ok.json",
+    "worktrees_push_unknown.json",
+    "worktrees_cleanup_stale_dry_run.json",
+    "worktrees_cleanup_stale_absent_path.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1802,9 +1871,10 @@
     "sessions_http": {"parity": "proxy", "origin": "python"},
     "sessions_mcp": {"parity": "proxy", "origin": "python"},
     "agents_http": {"parity": "proxy", "origin": "python"},
-    "agents_mcp": {"parity": "proxy", "origin": "python"}
+    "agents_mcp": {"parity": "proxy", "origin": "python"},
+    "worktrees": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "sessions_http", "sessions_mcp", "agents_http", "agents_mcp"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "sessions_http", "sessions_mcp", "agents_http", "agents_mcp", "worktrees"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -2079,6 +2149,19 @@
         "pipelines": [
           {"name": "synthetic-team-flow", "definition": {"name": "synthetic-team-flow", "steps": [{"id": "synthetic-seat", "prompt": "Synthetic seat."}]}}
         ]
+      }
+    },
+    "worktrees": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-worktrees-*"], "exclude": []}}}},
+          {"name": "synthetic-worktree-noter", "definition": {"name": "synthetic-worktree-noter", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-worktrees-*"], "exclude": []}}, "capabilities": ["manage_worktree_notes"]}}
+        ]
+      },
+      "git_histories": {
+        "base": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]},
+        "candidate": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b"]},
+        "follow": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}, {"branch": "synthetic-candidate", "message": "synthetic-candidate", "files": {"synthetic/change.txt": "Synthetic candidate change.\n"}}, {"branch": "synthetic-follow", "message": "synthetic-follow", "files": {"synthetic/follow.txt": "Synthetic follow change.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "427e27558468e475b080b5455c10a46e38c1733b", "f7deb39133f2f9215b03396f1218e1e6a8f776e9"]}
       }
     }
   },

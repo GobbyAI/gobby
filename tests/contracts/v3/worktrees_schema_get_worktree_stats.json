@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_get_worktree_stats",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "get_worktree_stats",
+      "project_id": "3fc06d32-d0a3-5766-bcc8-f9813fb5b041"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_worktree_stats\",\n    \"description\": \"Get worktree statistics for the project.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"project_path\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_worktree_stats",
+          "description": "Get worktree statistics for the project.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "project_path": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

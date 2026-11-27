@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_merge_worktree",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "merge_worktree",
+      "project_id": "0eb1fc7e-1398-5303-b048-e3eed7a1568c"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"merge_worktree\",\n    \"description\": \"Merge a worktree's branch into its base branch (or a specified target), reporting any required schema cutover without executing it.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"worktree_id\": {\n          \"type\": \"string\"\n        },\n        \"source_branch\": {\n          \"type\": \"string\"\n        },\n        \"target_branch\": {\n          \"type\": \"string\"\n        },\n        \"push\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"prefer_remote\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"project_path\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"worktree_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "merge_worktree",
+          "description": "Merge a worktree's branch into its base branch (or a specified target), reporting any required schema cutover without executing it.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "worktree_id": {
+                "type": "string"
+              },
+              "source_branch": {
+                "type": "string"
+              },
+              "target_branch": {
+                "type": "string"
+              },
+              "push": {
+                "type": "boolean",
+                "default": false
+              },
+              "prefer_remote": {
+                "type": "boolean",
+                "default": false
+              },
+              "project_path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "worktree_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

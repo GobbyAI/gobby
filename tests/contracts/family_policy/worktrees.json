@@ -1,6 +1,12 @@
 {
   "family": "worktrees",
-  "cannot_record": [],
+  "cannot_record": [
+    {
+      "item": "delete_worktree worktree_removal_in_progress",
+      "reason": "The refusal answers only while another remover holds the worktree row (SELECT ... FOR UPDATE, src/gobby/storage/isolation_cleanup.py lock_isolation_for_removal) or the tree's removal flock (src/gobby/worktrees/removal_lock.py hold_tree_removal) during the call; a daemon case's seeds finish before its call and hold neither lock, so no daemon case can reach it",
+      "owner": "AG-4 native tests"
+    }
+  ],
   "admits": [],
   "routes": {
     "http": [

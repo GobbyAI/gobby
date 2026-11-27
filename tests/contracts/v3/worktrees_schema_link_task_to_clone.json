@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_link_task_to_clone",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:05aacc620e9e02712f206d2c9d57c0516a0933d0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-clones",
+      "tool_name": "link_task_to_clone",
+      "project_id": "07eaca6c-05d1-5642-9773-c3b18b43b226"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"link_task_to_clone\",\n    \"description\": \"Link a task to an existing clone\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"clone_id\": {\n          \"type\": \"string\",\n          \"description\": \"Clone ID\"\n        },\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task ID to link\"\n        }\n      },\n      \"required\": [\n        \"clone_id\",\n        \"task_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "link_task_to_clone",
+          "description": "Link a task to an existing clone",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "clone_id": {
+                "type": "string",
+                "description": "Clone ID"
+              },
+              "task_id": {
+                "type": "string",
+                "description": "Task ID to link"
+              }
+            },
+            "required": [
+              "clone_id",
+              "task_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}
