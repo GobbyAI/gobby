@@ -10,7 +10,7 @@
     "argv": [
       "cron",
       "run",
-      "cli-v5a-job"
+      "cli-v5a-run"
     ],
     "stdin": null,
     "sandbox": "test_hub"

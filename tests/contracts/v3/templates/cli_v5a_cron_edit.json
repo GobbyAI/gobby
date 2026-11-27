@@ -10,7 +10,7 @@
     "argv": [
       "cron",
       "edit",
-      "cli-v5a-job",
+      "cli-v5a-edit",
       "-d",
       "Synthetic job."
     ],

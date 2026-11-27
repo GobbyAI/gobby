@@ -3,7 +3,10 @@
 Every ledger row the V5A selector names has a recorded cli_v5a case. A group row has a ``--help``
 case and a case that names an unknown subcommand. A leaf row runs (not only its ``--help``) with
 a refusal case, and with a success case unless the family policy file lists its success path as
-one the sandbox cannot record. ``cron add`` of the handler kind records its success. Every case
+one the sandbox cannot record (a row still pending a ruling is not exempt). ``cron add`` of the
+handler kind records its success. Every cron case that names a job names one the family seed
+inserts or an absent one, and the family shares one daemon, so each job a successful cron write
+changes is named by that case alone. Every case
 that lists, shows, exports or checks rule or pipeline definitions is scoped to the synthetic
 definitions the family startup declares, and that startup is synthetic-only. Every case passes
 the CLI send policy and names no bundled definition, and the family's pin module lists its case
@@ -81,6 +84,13 @@ LEAF_ROWS = (
 )
 ROWS = tuple(sorted((*GROUP_ROWS, *LEAF_ROWS)))
 SUCCESS_SUFFIX = " success path"
+PENDING_OWNER = "pending"
+SEED = "cli_v5a_fixtures.sql"
+# Cron rows whose argument names one job, and the rows whose success writes that job.
+CRON_JOB_ROWS = tuple(
+    f"CLI gobby cron {verb}" for verb in ("edit", "park", "remove", "run", "runs", "toggle", "wake")
+)
+CRON_WRITER_ROWS = tuple(f"CLI gobby cron {verb}" for verb in ("edit", "remove", "run", "toggle"))
 RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v5a_probe"
 # Rows that read definitions by a group or tag filter: the option each must pass.
 SCOPED_LISTINGS = {
@@ -140,10 +150,23 @@ def _startup_values(kind: str, field: str) -> set[str]:
 
 
 def _unrecordable_successes() -> set[str]:
-    """The rows whose success path the family policy file lists as one it cannot record."""
+    """The rows whose success path the family policy file lists as one it cannot record.
+
+    A row whose owner is still pending a ruling is not exempt: its success case stays required.
+    """
     document = pilot_policy.load_family_policies().get(FAMILY, {})
-    items = [str(row.get("item")) for row in document.get("cannot_record", [])]
+    items = [
+        str(row.get("item"))
+        for row in document.get("cannot_record", [])
+        if not str(row.get("owner", "")).startswith(PENDING_OWNER)
+    ]
     return {item.removesuffix(SUCCESS_SUFFIX) for item in items if item.endswith(SUCCESS_SUFFIX)}
+
+
+def _seeded_cron_jobs() -> set[str]:
+    """The cron job names the family seed inserts."""
+    text = (pilot_family.V3_DIR / "seeds" / SEED).read_text()
+    return set(re.findall(r"'(cli-v5a-[a-z-]+)', 'interval'", text))
 
 
 def test_every_v5a_ledger_row_has_a_recorded_case() -> None:
@@ -195,6 +218,30 @@ def test_cron_add_of_the_handler_kind_records_its_success() -> None:
         and _exit(case) == 0
     ]
     assert handler_adds, "no case records a successful cron add of the handler kind"
+
+
+def test_cron_cases_name_seeded_jobs_and_each_write_its_own_job() -> None:
+    cases = _cases()
+    seeded = _seeded_cron_jobs()
+    named: dict[str, list[str]] = {}
+    unseeded: list[str] = []
+    for case in cases:
+        key = str(case.get("ledger_key"))
+        argv = _argv(case)
+        if key not in CRON_JOB_ROWS or not _runs(case) or len(argv) < 3:
+            continue
+        job = argv[2]
+        named.setdefault(job, []).append(str(case["name"]))
+        if job not in seeded and "absent" not in job:
+            unseeded.append(str(case["name"]))
+    assert not unseeded, f"cron cases that name a job the seed does not insert: {unseeded}"
+    shared: list[str] = []
+    for case in cases:
+        if case.get("ledger_key") in CRON_WRITER_ROWS and _runs(case) and _exit(case) == 0:
+            job = _argv(case)[2]
+            if named.get(job) != [str(case["name"])]:
+                shared.append(f"{case['name']} writes {job}, also named by {named.get(job)}")
+    assert not shared, f"cron writes another case reads: {shared}"
 
 
 def test_definition_reads_are_scoped_to_the_familys_synthetic_definitions() -> None:

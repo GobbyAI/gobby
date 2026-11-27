@@ -1,9 +1,7 @@
 {
   "family": "cli_v5a",
   "cannot_record": [
-    {"item": "CLI gobby pipelines approve success path", "reason": "Needs the random approval token a waiting run prints, which no argv can name", "owner": "V5A native tests"},
-    {"item": "CLI gobby pipelines reject success path", "reason": "Needs the random approval token a waiting run prints, which no argv can name", "owner": "V5A native tests"},
-    {"item": "CLI gobby webhooks test success path", "reason": "Sends a test event to a configured endpoint, and no loopback listener answers plain HTTP in the sandbox", "owner": "V5A native tests"}
+    {"item": "CLI gobby webhooks test success path", "reason": "The success path posts to a configured HTTPS endpoint, which the loopback provider edge must answer, and the harness cannot yet build it: family recording and replay start their daemons with no provider edge, a startup config value must be a scalar so no webhook endpoint list can be declared, and the response time the verb prints has no text alias. Not a cannot-record row until the port session rules; the family pin still requires the success case.", "owner": "pending the port session"}
   ],
   "admits": []
 }

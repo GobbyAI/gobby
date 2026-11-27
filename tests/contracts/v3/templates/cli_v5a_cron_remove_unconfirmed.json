@@ -10,7 +10,7 @@
     "argv": [
       "cron",
       "remove",
-      "cli-v5a-job"
+      "cli-v5a-user"
     ],
     "stdin": "n\n",
     "sandbox": "test_hub"

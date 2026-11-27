@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_reject",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby pipelines reject",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "reject",
+      "cli-v5a-reject-token"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "pipeline_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "pipeline_name",
+        "status"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

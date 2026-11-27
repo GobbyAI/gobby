@@ -10,7 +10,7 @@
     "argv": [
       "rules",
       "disable",
-      "cli-v5a-rule"
+      "cli-v5a-disable-target"
     ],
     "stdin": null
   },

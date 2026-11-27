@@ -10,7 +10,7 @@
     "argv": [
       "cron",
       "toggle",
-      "cli-v5a-job"
+      "cli-v5a-toggle"
     ],
     "stdin": null,
     "sandbox": "test_hub"

@@ -928,7 +928,9 @@
       "synthetic_only": true,
       "definitions": {
         "rules": [
-          {"name": "cli-v5a-rule", "definition": {"event": "stop", "when": "False", "group": "cli-v5a", "effects": [{"type": "block", "reason": "cli-v5a"}]}}
+          {"name": "cli-v5a-rule", "definition": {"event": "stop", "when": "False", "group": "cli-v5a", "effects": [{"type": "block", "reason": "cli-v5a"}]}},
+          {"name": "cli-v5a-enable-target", "enabled": false, "definition": {"event": "stop", "when": "False", "group": "cli-v5a-toggles", "effects": [{"type": "block", "reason": "cli-v5a-enable-target"}]}},
+          {"name": "cli-v5a-disable-target", "enabled": true, "definition": {"event": "stop", "when": "False", "group": "cli-v5a-toggles", "effects": [{"type": "block", "reason": "cli-v5a-disable-target"}]}}
         ],
         "pipelines": [
           {"name": "cli-v5a-pipeline", "definition": {"name": "cli-v5a-pipeline", "description": "Synthetic pipeline.", "tags": ["cli-v5a"], "steps": [{"id": "skipped", "exec": "true", "condition": "False"}]}}

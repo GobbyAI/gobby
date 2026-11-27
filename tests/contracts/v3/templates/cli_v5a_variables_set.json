@@ -10,7 +10,7 @@
     "argv": [
       "variables",
       "set",
-      "cli_v5a_flag",
+      "cli_v5a_written",
       "true",
       "--session",
       "c5a00000-0000-4000-8000-000000000002"
