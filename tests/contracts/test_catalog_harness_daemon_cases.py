@@ -5,14 +5,16 @@ replayed through ``pilot_replay`` on a fresh one, as a committed replay target d
 cover a ``git_delta`` capture over a seeded git checkout, ``provider_loopback`` requests to a
 loopback fake the daemon's config points at, a run-local stub executable on the daemon's PATH,
 and file and symlink seeds. They also cover a ``git_delta`` that hashes the tracked files a case
-names, a group whose daemon writes to a disposable docker Qdrant, and a group whose model call
-the fake holds until the case boundary. Each daemon group records
+names, a group whose daemon writes to a disposable docker Qdrant, a group whose model call the
+fake holds until the case boundary, and an http seed step that uploads a multipart body through
+the send policy before the case's request. Each daemon group records
 in one daemon and replays in another, and each case's outcome is kept apart, so one case's
 failure names that case alone.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -22,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 
 from gobby.config.embedding_keys import MCP_SCOPED_PAYLOAD_VERSION_KEY
@@ -73,7 +76,23 @@ TRACKED = "README.md"
 SEEDED_TEXT = "Synthetic edit one.\n"
 WRITTEN_TEXT = "Synthetic edit two.\n"
 OTHER_TEXT = "Synthetic edit 2nd.\n"
-MAIN_GROUP_CASES = (*MAIN_CASES, GIT_PATHS_CASE)
+# An http seed step uploads a multipart file before the case's own request. Its file part is a
+# text part, so the send policy checks its name, file name and content as strings.
+UPLOAD_CASE = f"{FAMILY}_multipart_seed"
+UPLOAD_DRAFT = "synthetic-draft"
+UPLOAD_FILENAME = "probe-upload.txt"
+UPLOAD_TEXT = b"synthetic upload\n"
+UPLOAD_PARTS = [
+    {
+        "name": "file",
+        "filename": UPLOAD_FILENAME,
+        "content_type": "text/plain",
+        "content_base64": base64.b64encode(UPLOAD_TEXT).decode(),
+    },
+    {"name": "draft_id", "value": UPLOAD_DRAFT},
+]
+# The upload case comes last, so its failure leaves the group's other cases recorded.
+MAIN_GROUP_CASES = (*MAIN_CASES, GIT_PATHS_CASE, UPLOAD_CASE)
 QDRANT_GROUP = "qdrant"
 QDRANT_CASE = f"{FAMILY}_qdrant_memory"
 QDRANT_CASES = (QDRANT_CASE,)
@@ -96,6 +115,8 @@ PROBE_ROUTES = (
     "GET /api/providers",
     "POST /api/files/write",
     "POST /api/memories",
+    "POST /api/chat/attachments",
+    "GET /api/chat/attachments/limits",
 )
 # A route the pilot holds as refusal-only: the probe family admits its success.
 PROBE_ADMITS = ("POST /api/embeddings", "POST /api/llm/generate")
@@ -362,7 +383,24 @@ def _templates() -> list[dict[str, Any]]:
         side_effects=[{"channel": "provider_loopback", "match": {"fakes": [HELD_FAKE]}}],
         mask=[],
     )
-    return [git, files, stub, *loopback, git_paths, vector, held]
+    upload = _http(
+        UPLOAD_CASE,
+        "GET",
+        "/api/chat/attachments/limits",
+        seed=[
+            {
+                "http": {
+                    "method": "POST",
+                    "path": "/api/chat/attachments",
+                    "credential": "operator",
+                    "query": {},
+                    "multipart": UPLOAD_PARTS,
+                }
+            }
+        ],
+        mask=[],
+    )
+    return [git, files, stub, *loopback, git_paths, vector, held, upload]
 
 
 ALL_CASES = (*MAIN_GROUP_CASES, *LOOPBACK_CASES, *QDRANT_CASES)
@@ -400,6 +438,16 @@ def _described(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _uploaded_rows(run: Any, daemon: Any) -> list[list[Any]]:
+    """The attachment rows the multipart seed left in the run database, by draft."""
+    with psycopg.connect(run.url) as connection:
+        rows = connection.execute(
+            "SELECT filename, size_bytes FROM chat_attachments WHERE draft_id = %s",
+            (UPLOAD_DRAFT,),
+        ).fetchall()
+    return [list(row) for row in rows]
+
+
 def _qdrant_traffic(run: Any, daemon: Any) -> dict[str, Any]:
     """The disposable container's name and every request its proxy forwarded so far."""
     container = getattr(daemon, "qdrant_container", None)
@@ -425,6 +473,7 @@ def _held_traffic(run: Any, daemon: Any) -> HeldTraffic:
 
 # Each watched case's watch runs in the open run right after the case is recorded.
 WATCHES: dict[str, Callable[[Any, Any], Any]] = {
+    UPLOAD_CASE: _uploaded_rows,
     QDRANT_CASE: _qdrant_traffic,
     HELD_CASE: _held_traffic,
 }
@@ -836,6 +885,23 @@ def test_a_git_delta_replay_fails_when_the_replayed_content_differs(
     assert "/delta/files" in refusal, f"the replay names no file hash: {refusal}"
     replayed = replayed_main[GIT_PATHS_CASE]
     assert replayed.error is None, f"{GIT_PATHS_CASE} does not replay: {replayed.error}"
+
+
+def test_a_multipart_seed_step_uploads_its_file_before_the_case(recorded_main: GroupRun) -> None:
+    outcome = recorded_main.outcomes[UPLOAD_CASE]
+    assert outcome.error is None, f"{UPLOAD_CASE} was not recorded: {outcome.error}"
+    assert outcome.observed == [[UPLOAD_FILENAME, len(UPLOAD_TEXT)]], (
+        f"the seeded upload left {outcome.observed}"
+    )
+
+
+def test_a_multipart_seed_case_replays_on_a_fresh_daemon(
+    recorded_main: GroupRun, replayed_main: Mapping[str, Outcome]
+) -> None:
+    recorded = recorded_main.outcomes[UPLOAD_CASE]
+    assert recorded.error is None, f"{UPLOAD_CASE} was not recorded: {recorded.error}"
+    outcome = replayed_main[UPLOAD_CASE]
+    assert outcome.error is None, f"{UPLOAD_CASE} does not replay: {outcome.error}"
 
 
 def _points_writes(observed: Any) -> list[dict[str, Any]]:
