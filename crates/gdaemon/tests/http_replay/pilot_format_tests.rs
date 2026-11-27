@@ -586,6 +586,54 @@ fn a_case_level_pattern_rule_points_under_the_response() {
     );
 }
 
+/// `/responsefoo` and `/responses` are not under `/response`, so a pattern rule there is refused.
+#[test]
+fn a_pointer_that_only_shares_the_response_text_prefix_is_refused() {
+    let file = pattern_vector_file();
+    let rules = file["rules"].as_array().expect("rules");
+    let lookalikes: Vec<&Value> = file["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| {
+            row["at"] == "response"
+                && matches!(row["kind"].as_str(), Some("http" | "mcp"))
+                && row["pointer"].as_str().is_some_and(|pointer| {
+                    pointer.starts_with("/response")
+                        && pointer != "/response"
+                        && !pointer.starts_with("/response/")
+                })
+        })
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> = lookalikes
+        .iter()
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["http", "mcp"].into_iter().collect(),
+        "the placements list needs an http and an mcp row that only shares the /response prefix"
+    );
+    let problems: Vec<String> = lookalikes
+        .iter()
+        .filter_map(|row| {
+            let spec = rules
+                .iter()
+                .find(|rule| rule["id"] == row["rule"])
+                .map(|rule| rule["spec"].clone())
+                .expect("a placement names a declared rule");
+            let refusal = parse_case(&placed_case(row, &spec))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(row, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "a pointer sharing only the /response prefix is admitted: {problems:?}"
+    );
+}
+
 #[test]
 fn a_later_seed_step_cannot_capture_into_a_bound_placeholder() {
     let step = |header: &str, placeholder: &str| {
