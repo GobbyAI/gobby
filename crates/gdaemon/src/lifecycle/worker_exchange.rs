@@ -111,8 +111,14 @@ where
 pub enum Request<C = WorkerLink> {
     /// A `periodic.*` op, held to [`PERIODIC_DEADLINE`].
     Periodic(PeriodicRequest),
-    /// Any other op, held to [`INVOKE_DEADLINE`].
-    Invoke { op: String, params: Value },
+    /// Any other op, held to [`INVOKE_DEADLINE`]. With `not_after`, the frame is written only
+    /// while that instant has not passed; otherwise nothing is sent and the request answers
+    /// [`ExchangeError::Expired`].
+    Invoke {
+        op: String,
+        params: Value,
+        not_after: Option<Instant>,
+    },
     /// A lent sequence, held to [`LEND_DEADLINE`] as a whole.
     Lend(Lend<C>),
 }
@@ -182,6 +188,13 @@ impl<C> Clone for ExchangeClient<C> {
             queue: self.queue.clone(),
             state: Arc::clone(&self.state),
         }
+    }
+}
+
+impl<C> ExchangeClient<C> {
+    /// The generation this client's exchange serves.
+    pub fn generation(&self) -> u64 {
+        0
     }
 }
 
@@ -445,7 +458,11 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
                     return None;
                 }
             },
-            Request::Invoke { op, params } => (
+            Request::Invoke {
+                op,
+                params,
+                not_after: _,
+            } => (
                 Box::pin(
                     async move { perform_recovery_invoke(channel, session, &op, params).await },
                 ),

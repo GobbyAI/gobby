@@ -38,6 +38,7 @@ use tokio::{
 #[cfg(unix)]
 mod handshake;
 mod monitor;
+mod periodic;
 mod spawn;
 
 use handshake::HandshakeStep;
@@ -143,6 +144,8 @@ pub struct BackendSupervisor {
     /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
     /// reaches it, through `recovery_driver`.
     recovery: Option<Arc<RecoveryDriver>>,
+    /// The lease's periodic and exchange drivers and the current-client watch.
+    lease_work: periodic::LeaseWork,
 }
 
 impl BackendSupervisor {
@@ -179,6 +182,7 @@ impl BackendSupervisor {
             exit_read_hold: None,
             spawns: true,
             recovery: None,
+            lease_work: periodic::LeaseWork::new(),
         }
     }
 
@@ -285,10 +289,12 @@ impl BackendSupervisor {
             }
             let loss = guard.loss();
             scoped.admit()?;
+            self.start_lease_work()?;
             drop(guard);
             self.loss = Some(loss);
         } else {
             scoped.admit()?;
+            self.start_lease_work()?;
         }
         let result = {
             let mut pulse = Pulse::new(self);
@@ -296,6 +302,7 @@ impl BackendSupervisor {
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
             let exit = result.as_ref().ok().copied();
             pulse.through(exit, scoped.end(exit)).await;
+            pulse.through(exit, self.end_lease_work(exit)).await;
             // No heartbeat is left in flight past this point, on any exit.
             if let Err(error) = pulse.settle().await {
                 tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
