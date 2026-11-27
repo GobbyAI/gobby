@@ -3,9 +3,11 @@
 The family modules are written by the recorder's ``--pins``; ``ALL`` is the manifest's case list.
 """
 
+from tests.contracts.v3_pins.callers import CALLERS as CALLERS
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
 from tests.contracts.v3_pins.code_index import CODE_INDEX as CODE_INDEX
 from tests.contracts.v3_pins.comms_ext import COMMS_EXT as COMMS_EXT
+from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
 from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
 from tests.contracts.v3_pins.landed import LANDED as LANDED
 from tests.contracts.v3_pins.tasks_http import TASKS_HTTP as TASKS_HTTP
@@ -17,6 +19,8 @@ ALL: tuple[str, ...] = (
     *TASKS_MCP,
     *HOOKS,
     *CLOSURE,
+    *GATEWAY,
+    *CALLERS,
     *CODE_INDEX,
     *COMMS_EXT,
 )

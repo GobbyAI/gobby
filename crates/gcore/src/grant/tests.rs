@@ -155,7 +155,7 @@ const PROJECT: &str = "project-test";
 const NOW: i64 = 1_700_000_100;
 /// Discard port. `AcquireCtx::from_request` falls back to the default dial URL
 /// when the harness home has no `bootstrap.yaml`, and that default is the port a
-/// developer's own daemon listens on, so a bare `request(None)` would probe it
+/// local user's own daemon listens on, so a bare `request(None)` would probe it
 /// and take live-daemon branches. Every test that does not stand up its own
 /// server dials here instead and stays isolated.
 const UNREACHABLE_DAEMON_URL: &str = "http://127.0.0.1:9";

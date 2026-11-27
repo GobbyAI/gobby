@@ -1,0 +1,116 @@
+{
+  "schema_version": 3,
+  "name": "gateway_rest_cli_internal_message_gate",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/corpus-stdio/tools/blocked_tool",
+    "query": {},
+    "headers": {
+      "X-Gobby-CLI-Internal": "1"
+    },
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "Rule enforced by Gobby: [synthetic-gw-message-gate]\nSynthetic message gate",
+      "error_code": "TOOL_BLOCKED",
+      "server_name": "corpus-stdio",
+      "tool_name": "blocked_tool"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "61e8afad-3b63-53f8-8186-ea9d35273172"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-caller"
+            },
+            "after": {
+              "project": {
+                "id": "af72e7d3-944a-5ea8-8c62-1b409fa5a24b",
+                "name": "gateway_rest_cli_internal_message_gate",
+                "path": "@mask@"
+              },
+              "_agent_type": "synthetic-caller",
+              "_skill_format": null,
+              "active_task_id": null,
+              "is_spawned_agent": true,
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_last_blocked_tool": "corpus-stdio:blocked_tool",
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "_block_reasons_shown": [
+                "synthetic-gw-message-gate:6c0d74136332f2f5"
+              ],
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-gw-message-gate]\nSynthetic message gate",
+              "session_edited_files": [],
+              "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+              "_agent_definition_keys": [],
+              "_last_blocked_rule_name": "synthetic-gw-message-gate",
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_variable_defaults_loaded": true,
+              "_agent_workspace_definition": "synthetic-caller",
+              "_agent_workspace_persistent": false,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "_agent_definition_explicit_keys": [],
+              "_last_blocked_recovery_conditions": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/project/path",
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names"
+  ]
+}

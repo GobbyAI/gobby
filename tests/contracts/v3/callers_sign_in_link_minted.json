@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "callers_sign_in_link_minted",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/auth/sign-in-link",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/sign-in-link",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "body": {
+      "url": "@redacted:sign_in_url@",
+      "expires_in": 120
+    }
+  },
+  "mask": []
+}
