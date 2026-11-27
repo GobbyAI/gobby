@@ -619,86 +619,6 @@ def test_terminal_poison_memory_does_not_starve_newer_pending_memory(memory_mana
     assert [memory.id for memory in pending] == [newer.id]
 
 
-def test_held_pending_memories_do_not_fill_the_queue_batch(
-    memory_manager: LocalMemoryManager, db: HubDatabase
-) -> None:
-    """Held rows are excluded before the batch limit, so older held rows starve nothing."""
-    held_oldest = memory_manager.create_memory("Held oldest", PERSONAL_PROJECT_ID)
-    held_older = memory_manager.create_memory("Held older", PERSONAL_PROJECT_ID)
-    unheld = memory_manager.create_memory("Unheld newest", PERSONAL_PROJECT_ID)
-    for age_hours, memory in ((2, held_oldest), (1, held_older)):
-        db.execute(
-            "UPDATE memories SET created_at = created_at - make_interval(hours => %s) "
-            "WHERE id = %s",
-            (age_hours, memory.id),
-        )
-    for memory in (held_oldest, held_older, unheld):
-        memory_manager.mark_pending_graph(memory.id)
-
-    with memory_manager.hold_graph_memories([held_oldest.id, held_older.id]):
-        held_batch = memory_manager.get_pending_graph_memories(limit=1)
-    released_batch = memory_manager.get_pending_graph_memories(limit=3)
-
-    assert [memory.id for memory in held_batch] == [unheld.id]
-    assert [memory.id for memory in released_batch] == [held_oldest.id, held_older.id, unheld.id]
-
-
-def test_overlapping_holds_release_only_their_own_memories(
-    memory_manager: LocalMemoryManager,
-) -> None:
-    """A memory two rebuilds hold stays hidden until the second rebuild releases it."""
-    shared = memory_manager.create_memory("Held by both rebuilds", PERSONAL_PROJECT_ID)
-    first_only = memory_manager.create_memory("Held by the first rebuild", PERSONAL_PROJECT_ID)
-    memory_manager.mark_pending_graph(shared.id)
-    memory_manager.mark_pending_graph(first_only.id)
-
-    with memory_manager.hold_graph_memories([shared.id]):
-        with memory_manager.hold_graph_memories([shared.id, first_only.id, first_only.id]):
-            both_held = memory_manager.get_pending_graph_memories()
-        one_released = memory_manager.get_pending_graph_memories()
-    all_released = memory_manager.get_pending_graph_memories()
-
-    assert both_held == []
-    assert [memory.id for memory in one_released] == [first_only.id]
-    assert {memory.id for memory in all_released} == {shared.id, first_only.id}
-
-
-def test_queue_claim_is_refused_while_a_rebuild_holds_the_memory(
-    memory_manager: LocalMemoryManager,
-) -> None:
-    """A memory selected before a rebuild's hold is not claimed until the hold ends."""
-    memory = memory_manager.create_memory("Selected, then held", PERSONAL_PROJECT_ID)
-
-    with memory_manager.hold_graph_memories([memory.id]):
-        with memory_manager.claim_graph_memory(memory.id) as claimed_while_held:
-            pass
-    with memory_manager.claim_graph_memory(memory.id) as claimed_after_release:
-        with memory_manager.claim_graph_memory(memory.id) as claimed_twice:
-            pass
-
-    assert claimed_while_held is False
-    assert claimed_after_release is True
-    assert claimed_twice is False
-
-
-def test_hold_yields_the_queue_extraction_it_must_wait_for(
-    memory_manager: LocalMemoryManager,
-) -> None:
-    """A hold taken mid-claim reports that claim, which ends when the queue releases it."""
-    claimed = memory_manager.create_memory("The queue is extracting this", PERSONAL_PROJECT_ID)
-    idle = memory_manager.create_memory("Nobody is extracting this", PERSONAL_PROJECT_ID)
-
-    with memory_manager.claim_graph_memory(claimed.id) as queue_claimed:
-        with memory_manager.hold_graph_memories([claimed.id, idle.id]) as in_flight:
-            assert queue_claimed is True
-            assert len(in_flight) == 1
-            assert in_flight[0].is_set() is False
-    assert in_flight[0].is_set() is True
-
-    with memory_manager.hold_graph_memories([claimed.id, idle.id]) as nothing_in_flight:
-        assert nothing_in_flight == []
-
-
 def test_graph_pending_check_follows_the_row_state(memory_manager: LocalMemoryManager) -> None:
     """A stale queue batch sees a row that a rebuild completed meanwhile as no longer pending."""
     memory = memory_manager.create_memory("Pending, then completed", PERSONAL_PROJECT_ID)
@@ -710,18 +630,6 @@ def test_graph_pending_check_follows_the_row_state(memory_manager: LocalMemoryMa
     assert pending_before is True
     assert memory_manager.is_graph_pending(memory.id) is False
     assert memory_manager.is_graph_pending(UNKNOWN_MEMORY_ID) is False
-
-
-def test_hold_is_released_when_the_holder_fails(memory_manager: LocalMemoryManager) -> None:
-    """A rebuild that raises mid-run leaves its memories pending for the queue."""
-    memory = memory_manager.create_memory("Rebuild fails while holding this", PERSONAL_PROJECT_ID)
-    memory_manager.mark_pending_graph(memory.id)
-
-    with pytest.raises(RuntimeError, match="extraction outage"):
-        with memory_manager.hold_graph_memories([memory.id]):
-            raise RuntimeError("extraction outage")
-
-    assert [item.id for item in memory_manager.get_pending_graph_memories()] == [memory.id]
 
 
 def test_transient_graph_failure_stays_pending_without_consuming_attempt(

@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,18 +27,6 @@ pytestmark = pytest.mark.unit
 BACKGROUND_TASK_CLEANUP_TIMEOUT = 1.0
 BACKGROUND_TASK_CLEANUP_INTERVAL = 0.01
 _RunDbResult = TypeVar("_RunDbResult")
-
-
-class _RebuildStorageStub:
-    """The storage hold a rebuild takes over its memories, recorded per rebuild."""
-
-    def __init__(self) -> None:
-        self.holds: list[list[str]] = []
-
-    @contextmanager
-    def hold_graph_memories(self, memory_ids: Iterable[str]) -> Iterator[list[asyncio.Event]]:
-        self.holds.append(list(memory_ids))
-        yield []
 
 
 def _mock_llm_service() -> MagicMock:
@@ -458,9 +445,8 @@ class TestKnowledgeGraphRebuildService:
     async def test_rebuild_marks_pending_and_processed_memories(self) -> None:
         """The rebuild service owns pending and processed graph bookkeeping."""
 
-        class Storage(_RebuildStorageStub):
+        class Storage:
             def __init__(self) -> None:
-                super().__init__()
                 self.pending: list[str] = []
 
             def mark_pending_graph(self, memory_id: str) -> None:
@@ -506,7 +492,6 @@ class TestKnowledgeGraphRebuildService:
         assert result["memories_marked_pending"] == 1
         assert result["memories_marked_processed"] == 1
         assert result["noop_no_entities"] == 1
-        assert storage.holds == [["mem-1"]]
         assert storage.pending == ["mem-1"]
         assert processed == ["mem-1"]
         kg_service.add_to_graph.assert_awaited_once_with(
@@ -520,7 +505,7 @@ class TestKnowledgeGraphRebuildService:
     async def test_rebuild_applies_failure_policy_and_survives_state_error(self) -> None:
         """Rebuild jobs apply the queue policy without dying on a state-write outage."""
 
-        class Storage(_RebuildStorageStub):
+        class Storage:
             def mark_pending_graph(self, memory_id: str) -> None:
                 assert memory_id == "mem-poison"
 
@@ -578,7 +563,7 @@ class TestKnowledgeGraphRebuildService:
     async def test_rebuild_concurrency_one_prevents_overlapping_add_to_graph(self) -> None:
         """Configured rebuild concurrency gates concurrent add_to_graph calls."""
 
-        class Storage(_RebuildStorageStub):
+        class Storage:
             def mark_pending_graph(self, memory_id: str) -> None:
                 pass
 

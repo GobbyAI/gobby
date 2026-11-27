@@ -6,7 +6,6 @@ import asyncio
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -26,7 +25,6 @@ from gobby.sessions.lifecycle import SessionLifecycleManager
 from gobby.storage.executor import DatabaseExecutor
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.memories import LocalMemoryManager, Memory
-from gobby.storage.memories_graph_ownership import reset_graph_ownership
 from gobby.storage.projects import PERSONAL_PROJECT_ID
 from tests.config_runtime_helpers import static_session_capture
 
@@ -46,18 +44,6 @@ _RunDb = Callable[..., Awaitable[Any]]
 
 def _scripted_failure(memory_id: str) -> str:
     return f"scripted extraction failure for {memory_id}"
-
-
-@pytest.fixture(autouse=True)
-def _fresh_graph_ownership() -> Iterator[None]:
-    """Reset process-wide graph ownership around each test.
-
-    Memory ids here are deterministic, so a hold or claim one test leaked would
-    otherwise refuse or stall the next test's ownership of the same id.
-    """
-    reset_graph_ownership()
-    yield
-    reset_graph_ownership()
 
 
 @pytest.fixture(autouse=True)
@@ -154,11 +140,6 @@ class QueueMemoryManager:
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
         return self.storage.get_pending_graph_memories(limit=limit)
 
-    @contextmanager
-    def claim_graph_memory(self, memory_id: str) -> Iterator[bool]:
-        with self.storage.claim_graph_memory(memory_id) as claimed:
-            yield claimed
-
     def is_graph_pending(self, memory_id: str) -> bool:
         return self.storage.is_graph_pending(memory_id)
 
@@ -200,12 +181,6 @@ class RecordingQueueManager(QueueMemoryManager):
         if self._on_select is not None:
             self._on_select()
         return pending
-
-    @contextmanager
-    def claim_graph_memory(self, memory_id: str) -> Iterator[bool]:
-        self.served.append("claim_graph_memory")
-        with super().claim_graph_memory(memory_id) as claimed:
-            yield claimed
 
     def is_graph_pending(self, memory_id: str) -> bool:
         self.served.append("is_graph_pending")
@@ -438,139 +413,18 @@ _REBUILD_EXITS = {
 }
 
 
-async def test_queue_pass_during_rebuild_extracts_each_memory_once(temp_db: HubDatabase) -> None:
-    """A queue pass that runs mid-rebuild leaves the rebuild's memories to the rebuild."""
-    storage = LocalMemoryManager(temp_db)
-    held_first = storage.create_memory("Rebuild holds this first memory", PERSONAL_PROJECT_ID)
-    held_second = storage.create_memory("Rebuild holds this second memory", PERSONAL_PROJECT_ID)
-    unheld = storage.create_memory("A fresh write waits for the queue", PERSONAL_PROJECT_ID)
-    storage.mark_graph_processed(held_first.id)
-    storage.mark_graph_processed(held_second.id)
-    storage.mark_pending_graph(unheld.id)
-
-    extraction = ScriptedExtraction(park=[held_first.id])
-    rebuild = _rebuild_service(storage, extraction, [held_first, held_second])
-    lifecycle = _queue_lifecycle(storage, extraction)
-
-    rebuild_task = asyncio.create_task(
-        rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
-    )
-    try:
-        await asyncio.wait_for(extraction.started[held_first.id].wait(), timeout=_STEP_TIMEOUT)
-        queue_processed = await asyncio.wait_for(
-            lifecycle._process_pending_graph_memories(_QUEUE_CONFIG), timeout=_STEP_TIMEOUT
-        )
-        extraction.release_all()
-        report = await asyncio.wait_for(rebuild_task, timeout=_STEP_TIMEOUT)
-    finally:
-        await _settle_test_tasks(extraction)
-
-    assert extraction.calls == {held_first.id: 1, held_second.id: 1, unheld.id: 1}
-    assert extraction.overlaps == []
-    assert queue_processed == 1
-    assert report["success"] is True
-    assert report["memories_processed"] == 2
-    assert report["memories_marked_pending"] == 2
-    assert report["memories_marked_processed"] == 2
-    assert report["status_counts"] == _status_counts(success=2)
-    assert report["errors"] == 0
-    assert report["failed_memories"] == []
-    for memory in (held_first, held_second, unheld):
-        assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
-
-
-async def test_rebuild_after_queue_selection_keeps_its_memories(temp_db: HubDatabase) -> None:
-    """A rebuild that starts after a queue pass chose its batch still owns its memories."""
-    storage = LocalMemoryManager(temp_db)
-    queue_first = storage.create_memory("The queue is extracting this one", PERSONAL_PROJECT_ID)
-    rebuilt = storage.create_memory("A rebuild takes this one mid-pass", PERSONAL_PROJECT_ID)
-    storage.mark_pending_graph(queue_first.id)
-    storage.mark_pending_graph(rebuilt.id)
-
-    extraction = ScriptedExtraction(park=[queue_first.id])
-    rebuild = _rebuild_service(storage, extraction, [rebuilt])
-    lifecycle = _queue_lifecycle(storage, extraction)
-
-    queue_task = asyncio.create_task(lifecycle._process_pending_graph_memories(_QUEUE_CONFIG))
-    try:
-        await asyncio.wait_for(extraction.started[queue_first.id].wait(), timeout=_STEP_TIMEOUT)
-        report = await asyncio.wait_for(
-            rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID),
-            timeout=_STEP_TIMEOUT,
-        )
-    finally:
-        extraction.release_all()
-    queue_processed = await asyncio.wait_for(queue_task, timeout=_STEP_TIMEOUT)
-
-    assert extraction.calls == {queue_first.id: 1, rebuilt.id: 1}
-    assert extraction.overlaps == []
-    assert queue_processed == 1
-    assert report["memories_processed"] == 1
-    assert report["memories_marked_processed"] == 1
-    assert report["status_counts"] == _status_counts(success=1)
-    assert report["failed_memories"] == []
-    for memory in (queue_first, rebuilt):
-        assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
-
-
-async def test_rebuild_waits_for_the_queue_extraction_already_in_flight(
+async def test_a_rebuild_pause_outlives_a_memory_services_swap(
     temp_db: HubDatabase,
 ) -> None:
-    """A rebuild never extracts a memory while the queue's extraction of it is in flight.
-
-    The queue started first, so it finishes its own extraction; the rebuild then
-    extracts the memory again and its result is the one the row and report keep.
-    """
-    storage = LocalMemoryManager(temp_db)
-    in_flight = storage.create_memory("The queue is mid-extraction here", PERSONAL_PROJECT_ID)
-    unheld = storage.create_memory("Only the queue wants this one", PERSONAL_PROJECT_ID)
-    storage.mark_pending_graph(in_flight.id)
-    storage.mark_pending_graph(unheld.id)
-
-    extraction = ScriptedExtraction(
-        park=[in_flight.id], repeat_status=KnowledgeGraphStatus.NOOP_NO_ENTITIES
-    )
-    rebuild = _rebuild_service(storage, extraction, [in_flight])
-    lifecycle = _queue_lifecycle(storage, extraction)
-
-    queue_task = asyncio.create_task(lifecycle._process_pending_graph_memories(_QUEUE_CONFIG))
-    rebuild_task: asyncio.Task[dict[str, Any]] | None = None
-    try:
-        await asyncio.wait_for(extraction.started[in_flight.id].wait(), timeout=_STEP_TIMEOUT)
-        rebuild_task = asyncio.create_task(
-            rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
-        )
-        await _turn_loop()
-        calls_while_queue_in_flight = dict(extraction.calls)
-    finally:
-        extraction.release_all()
-    queue_processed = await asyncio.wait_for(queue_task, timeout=_STEP_TIMEOUT)
-    assert rebuild_task is not None
-    report = await asyncio.wait_for(rebuild_task, timeout=_STEP_TIMEOUT)
-
-    assert calls_while_queue_in_flight == {in_flight.id: 1}
-    assert extraction.overlaps == []
-    assert extraction.calls == {in_flight.id: 2, unheld.id: 1}
-    assert queue_processed == 2
-    assert report["memories_marked_processed"] == 1
-    assert report["status_counts"] == _status_counts(noop_no_entities=1)
-    assert report["failed_memories"] == []
-    for memory in (in_flight, unheld):
-        assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
-
-
-async def test_queue_pass_after_a_service_swap_leaves_the_rebuild_its_memories(
-    temp_db: HubDatabase,
-) -> None:
-    """A rebuild's hold outlives a memory-services swap that gives the queue new storage."""
+    """A rebuild's pause outlives a memory-services swap that gives the queue new storage."""
     old_storage = LocalMemoryManager(temp_db)
-    held = old_storage.create_memory(
-        "A rebuild on the old services holds this", PERSONAL_PROJECT_ID
+    rebuilt = old_storage.create_memory(
+        "A rebuild on the old services is extracting this", PERSONAL_PROJECT_ID
     )
-    old_storage.mark_graph_processed(held.id)
+    old_storage.mark_graph_processed(rebuilt.id)
 
-    extraction = ScriptedExtraction(park=[held.id])
-    rebuild = _rebuild_service(old_storage, extraction, [held])
+    extraction = ScriptedExtraction(park=[rebuilt.id])
+    rebuild = _rebuild_service(old_storage, extraction, [rebuilt])
     services: dict[str, object] = {
         "memory_services": _memory_services(QueueMemoryManager(old_storage, extraction))
     }
@@ -580,7 +434,7 @@ async def test_queue_pass_after_a_service_swap_leaves_the_rebuild_its_memories(
         rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
     )
     try:
-        await asyncio.wait_for(extraction.started[held.id].wait(), timeout=_STEP_TIMEOUT)
+        await asyncio.wait_for(extraction.started[rebuilt.id].wait(), timeout=_STEP_TIMEOUT)
         # A config change or embedding re-preparation rebuilds the services bundle,
         # and the new bundle carries its own storage instance.
         services["memory_services"] = _memory_services(
@@ -595,13 +449,13 @@ async def test_queue_pass_after_a_service_swap_leaves_the_rebuild_its_memories(
     finally:
         await _settle_test_tasks(extraction)
 
-    assert calls_during_rebuild == {held.id: 1}
+    assert calls_during_rebuild == {rebuilt.id: 1}
     assert extraction.overlaps == []
     assert queue_processed == 0
     assert report["memories_marked_processed"] == 1
     assert report["status_counts"] == _status_counts(success=1)
     assert report["failed_memories"] == []
-    assert _graph_row(temp_db, held.id) == (True, 0, "completed")
+    assert _graph_row(temp_db, rebuilt.id) == (True, 0, "completed")
 
 
 async def test_queue_pass_uses_one_memory_manager_from_selection_to_state_write(
@@ -636,7 +490,7 @@ async def test_queue_pass_uses_one_memory_manager_from_selection_to_state_write(
     assert _graph_row(temp_db, pending.id) == (True, 0, "completed")
 
 
-async def test_cancelling_a_rebuild_stops_its_workers_before_releasing_its_memories(
+async def test_cancelling_a_rebuild_stops_its_workers_before_lifting_the_pause(
     temp_db: HubDatabase,
 ) -> None:
     """A cancelled rebuild leaves no extraction running, and the queue may then take the memory."""
@@ -673,7 +527,7 @@ async def test_cancelling_a_rebuild_stops_its_workers_before_releasing_its_memor
     assert _graph_row(temp_db, parked.id) == (True, 0, "completed")
 
 
-async def test_a_raising_rebuild_worker_cancels_its_siblings_and_releases_the_memories(
+async def test_a_raising_rebuild_worker_cancels_its_siblings_and_lifts_the_pause(
     temp_db: HubDatabase,
 ) -> None:
     """One worker's error ends the rebuild within the bound, with no sibling left extracting."""
@@ -722,48 +576,10 @@ async def test_a_raising_rebuild_worker_cancels_its_siblings_and_releases_the_me
         assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
 
 
-async def test_a_second_rebuild_waits_for_the_first_rebuilds_memory(temp_db: HubDatabase) -> None:
-    """Two rebuilds of one memory extract it one after the other, never at once."""
-    first_storage = LocalMemoryManager(temp_db)
-    shared = first_storage.create_memory("Two rebuilds both want this", PERSONAL_PROJECT_ID)
-    first_storage.mark_graph_processed(shared.id)
-
-    extraction = ScriptedExtraction(
-        park=[shared.id], repeat_status=KnowledgeGraphStatus.NOOP_NO_ENTITIES
-    )
-    first_rebuild = _rebuild_service(first_storage, extraction, [shared])
-    second_rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [shared])
-
-    first_task = asyncio.create_task(
-        first_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
-    )
-    second_task: asyncio.Task[dict[str, Any]] | None = None
-    try:
-        await asyncio.wait_for(extraction.started[shared.id].wait(), timeout=_STEP_TIMEOUT)
-        second_task = asyncio.create_task(
-            second_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
-        )
-        await _turn_loop()
-        calls_while_first_in_flight = dict(extraction.calls)
-        extraction.release_all()
-        first_report = await asyncio.wait_for(first_task, timeout=_STEP_TIMEOUT)
-        second_report = await asyncio.wait_for(second_task, timeout=_STEP_TIMEOUT)
-    finally:
-        await _settle_test_tasks(extraction)
-
-    assert calls_while_first_in_flight == {shared.id: 1}
-    assert extraction.overlaps == []
-    assert extraction.calls == {shared.id: 2}
-    assert first_report["status_counts"] == _status_counts(success=1)
-    assert second_report["status_counts"] == _status_counts(noop_no_entities=1)
-    assert second_report["failed_memories"] == []
-    assert _graph_row(temp_db, shared.id) == (True, 0, "completed")
-
-
 async def test_a_cancelled_queue_state_write_lands_before_a_rebuild_takes_the_memory(
     temp_db: HubDatabase,
 ) -> None:
-    """The queue keeps its claim until its submitted state write lands, even when cancelled.
+    """A queue extraction stays in flight until its state write lands, even when cancelled.
 
     A rebuild that starts meanwhile waits, so the queue's late write never
     overwrites the state the rebuild's extraction leaves.
@@ -815,7 +631,7 @@ async def test_a_cancelled_queue_state_write_lands_before_a_rebuild_takes_the_me
 async def test_a_cancelled_rebuild_keeps_its_memories_until_its_pending_write_lands(
     temp_db: HubDatabase,
 ) -> None:
-    """A rebuild cancelled while marking pending holds the memory until that write lands."""
+    """A rebuild cancelled while marking pending keeps the pause until that write lands."""
     rebuild_storage = LocalMemoryManager(temp_db)
     memory = rebuild_storage.create_memory(
         "The rebuild's mark is on a DB thread", PERSONAL_PROJECT_ID
@@ -908,100 +724,97 @@ async def test_a_failed_pending_lookup_skips_only_that_memory(
         assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
 
 
-async def test_cancelling_a_queue_extraction_releases_its_claim_to_a_waiting_rebuild(
+async def test_cancelling_a_queue_extraction_lets_a_waiting_rebuild_start(
     temp_db: HubDatabase,
 ) -> None:
-    """A rebuild on newer services waits on the queue's claim and proceeds once it is cancelled."""
+    """A rebuild on newer services waits on the queue's extraction until it is cancelled."""
     queue_storage = LocalMemoryManager(temp_db)
-    claimed = queue_storage.create_memory(
-        "The queue on old services claimed this", PERSONAL_PROJECT_ID
+    in_flight = queue_storage.create_memory(
+        "The queue on old services is extracting this", PERSONAL_PROJECT_ID
     )
-    queue_storage.mark_pending_graph(claimed.id)
+    queue_storage.mark_pending_graph(in_flight.id)
 
     extraction = ScriptedExtraction(
-        park=[claimed.id], repeat_status=KnowledgeGraphStatus.NOOP_NO_ENTITIES
+        park=[in_flight.id], repeat_status=KnowledgeGraphStatus.NOOP_NO_ENTITIES
     )
     lifecycle = _queue_lifecycle(queue_storage, extraction)
-    rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [claimed])
+    rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [in_flight])
 
     queue_task = asyncio.create_task(lifecycle._process_pending_graph_memories(_QUEUE_CONFIG))
     rebuild_task: asyncio.Task[dict[str, Any]] | None = None
     try:
-        await asyncio.wait_for(extraction.started[claimed.id].wait(), timeout=_STEP_TIMEOUT)
+        await asyncio.wait_for(extraction.started[in_flight.id].wait(), timeout=_STEP_TIMEOUT)
         rebuild_task = asyncio.create_task(
             rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
         )
         await _turn_loop()
-        calls_while_claimed = dict(extraction.calls)
+        calls_while_in_flight = dict(extraction.calls)
         queue_task.cancel()
         queue_done, _ = await asyncio.wait({queue_task}, timeout=_STEP_TIMEOUT)
         report = await asyncio.wait_for(rebuild_task, timeout=_STEP_TIMEOUT)
     finally:
         await _settle_test_tasks(extraction)
 
-    assert calls_while_claimed == {claimed.id: 1}
+    assert calls_while_in_flight == {in_flight.id: 1}
     assert extraction.overlaps == []
     assert queue_done == {queue_task}
     assert queue_task.cancelled()
-    assert extraction.cancelled == [claimed.id]
-    assert extraction.calls == {claimed.id: 2}
+    assert extraction.cancelled == [in_flight.id]
+    assert extraction.calls == {in_flight.id: 2}
     assert report["status_counts"] == _status_counts(noop_no_entities=1)
     assert report["failed_memories"] == []
-    assert _graph_row(temp_db, claimed.id) == (True, 0, "completed")
+    assert _graph_row(temp_db, in_flight.id) == (True, 0, "completed")
 
 
-async def test_a_raising_queue_extraction_releases_its_claim_to_a_waiting_rebuild(
+async def test_a_raising_queue_extraction_lets_a_waiting_rebuild_start(
     temp_db: HubDatabase,
 ) -> None:
-    """A rebuild on newer services waits on the queue's claim until the extraction raises.
+    """A rebuild on newer services waits on the queue's extraction until it raises.
 
-    The queue records the failure and returns; its claim is released on that
-    exception path, so the waiting rebuild extracts the memory and nothing is
-    left owning it afterwards.
+    The queue records the failure and returns; the extraction leaves flight on
+    that exception path, so the waiting rebuild then extracts the memory.
     """
     queue_storage = LocalMemoryManager(temp_db)
-    claimed = queue_storage.create_memory(
-        "The queue on old services claimed this and its extraction raises", PERSONAL_PROJECT_ID
+    in_flight = queue_storage.create_memory(
+        "The queue on old services is extracting this and it raises", PERSONAL_PROJECT_ID
     )
-    queue_storage.mark_pending_graph(claimed.id)
+    queue_storage.mark_pending_graph(in_flight.id)
 
     extraction = ScriptedExtraction(
-        park=[claimed.id],
+        park=[in_flight.id],
         repeat_status=KnowledgeGraphStatus.NOOP_NO_ENTITIES,
-        raise_on=[claimed.id],
+        raise_on=[in_flight.id],
     )
     lifecycle = _queue_lifecycle(queue_storage, extraction)
-    rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [claimed])
+    rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [in_flight])
 
     queue_task = asyncio.create_task(lifecycle._process_pending_graph_memories(_QUEUE_CONFIG))
     rebuild_task: asyncio.Task[dict[str, Any]] | None = None
     try:
-        await asyncio.wait_for(extraction.started[claimed.id].wait(), timeout=_STEP_TIMEOUT)
+        await asyncio.wait_for(extraction.started[in_flight.id].wait(), timeout=_STEP_TIMEOUT)
         rebuild_task = asyncio.create_task(
             rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
         )
         await _turn_loop()
-        calls_while_claimed = dict(extraction.calls)
-        extraction.release[claimed.id].set()
+        calls_while_in_flight = dict(extraction.calls)
+        extraction.release[in_flight.id].set()
         queue_done, _ = await asyncio.wait({queue_task}, timeout=_STEP_TIMEOUT)
         rebuild_done, _ = await asyncio.wait({rebuild_task}, timeout=_STEP_TIMEOUT)
     finally:
         await _settle_test_tasks(extraction)
 
-    assert calls_while_claimed == {claimed.id: 1}
+    assert calls_while_in_flight == {in_flight.id: 1}
     assert extraction.overlaps == []
     assert queue_done == {queue_task}, "the queue pass did not return after its extraction raised"
     assert queue_task.exception() is None
     assert queue_task.result() == 0
     assert rebuild_task is not None
-    assert rebuild_done == {rebuild_task}, "the rebuild was still waiting on the queue's claim"
+    assert rebuild_done == {rebuild_task}, "the rebuild was still waiting on the queue's extraction"
     report = rebuild_task.result()
-    assert extraction.calls == {claimed.id: 2}
+    assert extraction.calls == {in_flight.id: 2}
     assert report["status_counts"] == _status_counts(noop_no_entities=1)
     assert report["failed_memories"] == []
-    assert _graph_row(temp_db, claimed.id) == (True, 0, "completed")
-    with LocalMemoryManager(temp_db).claim_graph_memory(claimed.id) as claimed_afterwards:
-        assert claimed_afterwards is True
+    assert _graph_row(temp_db, in_flight.id) == (True, 0, "completed")
 
 
 async def test_a_background_pass_during_a_rebuild_extracts_nothing(temp_db: HubDatabase) -> None:

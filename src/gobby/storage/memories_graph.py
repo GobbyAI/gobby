@@ -1,8 +1,3 @@
-import asyncio
-from collections.abc import Iterable
-from contextlib import AbstractContextManager
-
-from gobby.storage import memories_graph_ownership as graph_ownership
 from gobby.storage.memories_base import MemoryStoreBase
 from gobby.storage.memories_models import Memory
 from gobby.storage.memories_scope import ALL_MEMORIES, MemoryScope, memory_scope_predicate
@@ -119,27 +114,6 @@ class MemoryGraphMixin(MemoryStoreBase):
             rows = self.db.fetchall("SELECT id FROM memories WHERE deleted_at IS NULL ORDER BY id")
         return [row["id"] for row in rows]
 
-    def hold_graph_memories(
-        self, memory_ids: Iterable[str]
-    ) -> AbstractContextManager[list[asyncio.Event]]:
-        """Hold memories for a rebuild in the process-wide graph ownership registry.
-
-        The queue neither selects nor claims held memories. Yields the release
-        events of the queue claims and earlier rebuild holds on these ids, which
-        the holder awaits before its own extraction.
-        """
-        return graph_ownership.hold_graph_memories(memory_ids)
-
-    def claim_graph_memory(self, memory_id: str) -> AbstractContextManager[bool]:
-        """Claim one selected memory for a queue extraction.
-
-        Yields False when a rebuild holds the memory, including one still waiting
-        for its turn, or when another queue extraction already claimed it.
-        Otherwise the claim lasts until the block exits, and a rebuild that holds
-        the memory meanwhile waits for it.
-        """
-        return graph_ownership.claim_graph_memory(memory_id)
-
     def is_graph_pending(self, memory_id: str) -> bool:
         """Whether a memory still waits for queue extraction."""
         row = self.db.fetchone(
@@ -155,18 +129,16 @@ class MemoryGraphMixin(MemoryStoreBase):
         return row is not None
 
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
-        """Get memories pending KG graph processing that no rebuild holds."""
-        held = graph_ownership.held_graph_memory_ids()
+        """Get memories pending KG graph processing."""
         rows = self.db.fetchall(
             """
             SELECT * FROM memories
             WHERE graph_processed IS FALSE
               AND graph_status = 'pending'
               AND deleted_at IS NULL
-              AND NOT (id = ANY(%s::uuid[]))
             ORDER BY created_at ASC
             LIMIT %s
             """,
-            (held, limit),
+            (limit,),
         )
         return [Memory.from_row(row) for row in rows]

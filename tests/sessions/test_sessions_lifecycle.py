@@ -4,8 +4,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -1117,7 +1116,6 @@ class TestSessionLifecycleManager:
                     )
                 ]
                 self.marked: list[str] = []
-                self.claimed: list[str] = []
                 self.run_db_calls: list[
                     tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]
                 ] = []
@@ -1130,13 +1128,8 @@ class TestSessionLifecycleManager:
                 assert limit == 3
                 return self.pending
 
-            @contextmanager
-            def claim_graph_memory(self, memory_id: str) -> Iterator[bool]:
-                self.claimed.append(memory_id)
-                yield True
-
             def is_graph_pending(self, memory_id: str) -> bool:
-                return memory_id in self.claimed
+                return memory_id == "mem-1"
 
             def mark_graph_processed(self, memory_id: str) -> None:
                 self.marked.append(memory_id)
@@ -1166,7 +1159,6 @@ class TestSessionLifecycleManager:
 
         assert processed == 1
         assert memory_manager.marked == ["mem-1"]
-        assert memory_manager.claimed == ["mem-1"]
         assert [call[0] for call in memory_manager.run_db_calls] == [
             memory_manager.get_pending_graph_memories,
             memory_manager.is_graph_pending,
@@ -1214,11 +1206,6 @@ class TestSessionLifecycleManager:
 
             def get_pending_graph_memories(self, limit: int = 20) -> list[SimpleNamespace]:
                 return [self.memory]
-
-            @contextmanager
-            def claim_graph_memory(self, memory_id: str) -> Iterator[bool]:
-                assert memory_id == self.memory.id
-                yield True
 
             def is_graph_pending(self, memory_id: str) -> bool:
                 return memory_id == "mem-failure"

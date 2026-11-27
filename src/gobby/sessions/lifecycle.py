@@ -22,12 +22,15 @@ from gobby.config.features import KnowledgeGraphQueueConfig
 from gobby.config.persistence import MemoryDreamConfig
 from gobby.config.runtime import RuntimeActiveBundle
 from gobby.config.sessions import SessionLifecycleConfig
+from gobby.memory.services.knowledge_graph.rebuild import (
+    background_graph_extraction,
+    finish_before_release,
+)
 from gobby.sessions.handoff_shutdown import HANDOFF_IN_FLIGHT_MINUTES
 from gobby.sessions.transcript_processing import TranscriptProcessingMixin
 from gobby.storage.codex_thread_hosts import prune_thread_hosts
 from gobby.storage.hook_receipts import retire_expired_session_hook_effects
 from gobby.storage.hub.protocol import HubDatabase
-from gobby.storage.memories_graph_ownership import finish_before_release
 from gobby.storage.session_startup_marks import prune_startup_marks
 from gobby.storage.sessions import SessionManager
 from gobby.storage.sessions._constants import SESSION_REVIVAL_HORIZON_HOURS
@@ -269,13 +272,13 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
 
         processed = 0
         for memory in pending:
-            # The batch may be stale by now. A rebuild holding the memory refuses
-            # the claim, and one that already finished it left the row completed;
-            # either way the queue leaves the memory to that rebuild. A rebuild
-            # starting after the claim waits for it.
-            with memory_manager.claim_graph_memory(memory.id) as claimed:
-                if not claimed:
-                    continue
+            # While a rebuild runs the pass stops and leaves the rest of the batch
+            # pending. A rebuild starting after this point waits for this memory.
+            # The batch may be stale by now: a rebuild that finished since the
+            # selection left the row completed, so the row is read again first.
+            with background_graph_extraction() as allowed:
+                if not allowed:
+                    break
                 try:
                     still_pending = await self._run_db_on(
                         memory_manager, memory_manager.is_graph_pending, memory.id
@@ -306,11 +309,11 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
         memory: Any,
         max_deterministic_attempts: int,
     ) -> bool:
-        """Extract one claimed memory and persist its queue state; True when completed.
+        """Extract one memory and persist its queue state; True when completed.
 
         Each state write lands before this returns, even when the pass is
-        cancelled meanwhile, so the claim is never released under a write that
-        could overwrite the next owner's state.
+        cancelled meanwhile, so a waiting rebuild never starts under a write
+        that could overwrite the state its extraction leaves.
         """
         try:
             result = await kg_service.add_to_graph(

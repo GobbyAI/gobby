@@ -6,7 +6,6 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from gobby.memory.protocol import MemoryRecord
@@ -128,9 +127,6 @@ class MemoryManagerFacadeMethods:
 
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
         return self._lifecycle_service.get_pending_graph_memories(limit=limit)
-
-    def claim_graph_memory(self, memory_id: str) -> AbstractContextManager[bool]:
-        return self._lifecycle_service.claim_graph_memory(memory_id)
 
     def is_graph_pending(self, memory_id: str) -> bool:
         return self._lifecycle_service.is_graph_pending(memory_id)
