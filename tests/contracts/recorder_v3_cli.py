@@ -16,6 +16,8 @@ out to resolves there, to a stub that appends its argv to the sandbox's capture 
 any of those tools resolves anywhere else. The one native binary the home holds is the checkout's
 own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
 binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
+The home's machine_id file (mode 0600) holds a fixed synthetic id, so every case runs as one
+machine for which a family seed can register a project checkout.
 
 Output that names the checkout, its venv or the venv interpreter's base prefix is aliased as
 ``@root:checkout@``, ``@root:venv@`` and ``@root:interpreter@``, so a recording made in one
@@ -80,6 +82,8 @@ CAPTURE_FILE_NAME = "external-argv.jsonl"
 ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
 # Where the CLI's native binary resolver looks first, under the sandbox home.
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
+# The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too.
+SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
 
 
 class CliSandboxError(RecorderError):
@@ -205,15 +209,20 @@ def _check_run_database(run: RunDatabase) -> None:
         raise CliSandboxError(f"the CLI database URL is not the run's own database: {exc}") from exc
 
 
-def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
+def _write_private(path: Path, text: str) -> None:
     """Write ``path`` at mode 0600 through a sibling file, so no reader sees a partial file."""
     staged = path.with_name(f".{path.name}.staged")
     staged.unlink(missing_ok=True)
     descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as handle:
-        handle.write(yaml.safe_dump(dict(values), sort_keys=False))
+        handle.write(text)
     staged.chmod(0o600)
     os.replace(staged, path)
+
+
+def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
+    """Write the bootstrap ``values`` to ``path`` at mode 0600."""
+    _write_private(path, yaml.safe_dump(dict(values), sort_keys=False))
 
 
 def checkout_gdaemon() -> Path:
@@ -256,7 +265,8 @@ def open_cli_sandbox(
     Refuses a daemon URL that is not loopback or names an operator port, a database other than
     the run's own derived harness database, and a root at or under the account's real home. The
     checks run before anything is written. Reopening a family's root rewrites its bootstrap.yaml
-    for the daemon and database it is bound to now; the home's other files are kept. The
+    for the daemon and database it is bound to now and its machine_id file with
+    ``SANDBOX_MACHINE_ID``; the home's other files are kept. The
     websocket and UI ports are the family daemon's or free ones, never an operator default.
     ``gdaemon`` is the binary the home's managed bin directory is to hold as its gdaemon.
     """
@@ -276,6 +286,7 @@ def open_cli_sandbox(
     _write_stubs(resolved)
     if gdaemon is not None:
         _install_gdaemon(home, gdaemon)
+    _write_private(home / "machine_id", SANDBOX_MACHINE_ID)
     websocket = websocket_port or e2e.find_free_port()
     ui = e2e.find_free_port()
     _write_bootstrap(

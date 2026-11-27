@@ -55,6 +55,7 @@ HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
 FIXTURES = json.loads(recorder_v3_cli_fixtures.FIXTURES_FILE.read_text(encoding="utf-8"))
 GIT_FIXTURE = FIXTURES["git"]
 ARCHIVE_FIXTURE = FIXTURES["archive"]
+PLAN_FIXTURE = FIXTURES["plan"]
 # The system definitions code may name, read from the gate's data, never spelled here.
 GATE_FILE = Path(__file__).resolve().parents[1] / "ci" / "rust_bundled_definition_gate.json"
 SYSTEM_DEFINITIONS = frozenset(
@@ -83,6 +84,15 @@ exit 0
 ARCHIVE_PROBE = f"""#!/bin/sh
 printf 'archive=%s\\n' "$(pwd)/{ARCHIVE_FIXTURE["file"]}"
 if [ -f '{ARCHIVE_FIXTURE["file"]}' ]; then printf 'exists=yes\\n'; else printf 'exists=no\\n'; fi
+case "$(pwd)" in "$HOME"/*) printf 'under=home\\n' ;; *) printf 'under=elsewhere\\n' ;; esac
+exit 0
+"""
+# Reports the plan fixture's path beside the cwd, whether it and the project file are there, and
+# where the cwd is.
+PLAN_PROBE = f"""#!/bin/sh
+printf 'plan=%s\\n' "$(pwd)/{PLAN_FIXTURE["file"]}"
+if [ -f '{PLAN_FIXTURE["file"]}' ]; then printf 'exists=yes\\n'; else printf 'exists=no\\n'; fi
+if [ -f .gobby/project.json ]; then printf 'project=yes\\n'; else printf 'project=no\\n'; fi
 case "$(pwd)" in "$HOME"/*) printf 'under=home\\n' ;; *) printf 'under=elsewhere\\n' ;; esac
 exit 0
 """
@@ -482,6 +492,112 @@ def test_an_archive_cwd_is_refused_when_the_cli_home_holds_a_daemon_pid_file(
     case = _case("cli_probe_archive_pid", cwd="archive")
     with pytest.raises(CliSandboxError, match="gobby.pid"):
         recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+
+
+def _text(path: Path) -> str:
+    """The text of the file at ``path``, or "" when it is no file."""
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def _plan_case(name: str, variant: str | None = None) -> dict[str, Any]:
+    """A ``plan`` cwd case, naming the plan file ``variant`` when one is given."""
+    case = _case(name, cwd="plan")
+    if variant is not None:
+        case["invocation"][cli_send_policy.PLAN_KEY] = variant
+    return case
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("variant", sorted(PLAN_FIXTURE["variants"]))
+def test_a_plan_cwd_is_a_fresh_project_directory_under_the_cli_home_holding_its_plan_file(
+    tmp_path: Path, variant: str
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    case = _plan_case("cli_probe_plan_cwd", variant)
+    cwd = recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    expected = sandbox.home / PLAN_FIXTURE["dir"] / case["name"]
+    assert cwd == expected, f"the plan cwd {cwd} is not {expected}, under the CLI home"
+    written = {name: _text(cwd / name) for name in PLAN_FIXTURE["files"]}
+    assert written == PLAN_FIXTURE["files"], "the plan cwd does not hold the fixture's files"
+    assert _text(cwd / PLAN_FIXTURE["file"]) == PLAN_FIXTURE["variants"][variant]["text"], (
+        f"the plan cwd does not hold the {variant} plan file"
+    )
+    (cwd / "left-over.txt").write_text("an earlier run's write\n")
+    again = recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    assert again == cwd
+    assert not (again / "left-over.txt").exists(), "a reopened plan cwd kept an earlier write"
+    assert _text(again / PLAN_FIXTURE["file"]) == PLAN_FIXTURE["variants"][variant]["text"]
+
+
+@pytest.mark.unit
+def test_a_plan_cwd_without_a_variant_holds_the_default_plan_file(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    cwd = recorder_v3_cli_fixtures.open_case_cwd(
+        sandbox, _plan_case("cli_probe_plan_default"), project_dir=None
+    )
+    default = PLAN_FIXTURE["variants"][PLAN_FIXTURE["default_variant"]]["text"]
+    assert _text(cwd / PLAN_FIXTURE["file"]) == default, "the plan cwd lacks the default plan"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "variant", ["draft", ["valid"], None], ids=["unlisted", "non-string", "null"]
+)
+def test_a_plan_cwd_naming_no_listed_variant_is_refused_before_it_is_built(
+    tmp_path: Path, variant: Any
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    case = _case("cli_probe_plan_variant", cwd="plan")
+    case["invocation"][cli_send_policy.PLAN_KEY] = variant
+    with pytest.raises(CliSandboxError, match="plan variant"):
+        recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=None)
+    built = sandbox.home / PLAN_FIXTURE["dir"] / case["name"]
+    assert not built.exists(), f"a refused plan variant {variant!r} still built {built}"
+
+
+@pytest.mark.unit
+def test_the_recorder_runs_a_plan_cwd_case_beside_its_plan_file_in_its_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _venv_entry_point(tmp_path, monkeypatch, PLAN_PROBE)
+    case = _plan_case("cli_probe_plan_run")
+    with _no_http_client() as client:
+        response = recorder_v3._send(
+            "cli",
+            case,
+            client,
+            _daemon(tmp_path),
+            operator={},
+            scratch=tmp_path,
+            run=_run_database(),
+        )
+    assert response["exit"] == 0, response
+    assert _lines(response["stdout"], "plan=") == [f"@root:cwd@/{PLAN_FIXTURE['file']}"], response
+    assert _lines(response["stdout"], "exists=") == ["yes"], response
+    assert _lines(response["stdout"], "project=") == ["yes"], response
+    assert _lines(response["stdout"], "under=") == ["home"], response
+
+
+@pytest.mark.e2e
+def test_a_real_plans_validate_in_the_sandbox_accepts_the_default_plan_file(
+    tmp_path: Path,
+) -> None:
+    # plans validate reads the plan relative to its cwd and resolves completed sections through
+    # the cwd's project, so the plan cwd carries its own project file. The run opens the run's
+    # own database with the checkout gdaemon; no daemon is started.
+    case = _plan_case("cli_probe_plans_validate")
+    case["ledger_key"] = "CLI gobby plans validate"
+    case["invocation"].update(
+        {"argv": ["plans", "validate", PLAN_FIXTURE["file"]], "stdin": "", "sandbox": "test_hub"}
+    )
+    with recorder_v3.open_run_database() as run, _no_http_client() as client:
+        response = recorder_v3._send(
+            "cli", case, client, _daemon(tmp_path), operator={}, scratch=tmp_path, run=run
+        )
+    assert response["exit"] == 0, response
+    assert response["stdout"] == (
+        f"Plan: @root:cwd@/{PLAN_FIXTURE['file']}\nPhases: 1\n  1: Setup\n"
+    ), response
 
 
 @pytest.mark.unit

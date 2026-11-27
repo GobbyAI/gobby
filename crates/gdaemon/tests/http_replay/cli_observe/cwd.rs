@@ -6,12 +6,15 @@
 //! `git` (a fresh one-commit repository under the sealed home, at the file's pinned `head`), or
 //! `archive` (a fresh directory under the sealed home holding the synthetic pack archive of the
 //! variant the invocation's `archive` key names, whose bytes have that variant's pinned `sha256`;
-//! the Python module's docstring gives its byte layout).
+//! the Python module's docstring gives its byte layout), or `plan` (a fresh directory under the
+//! sealed home holding the fixture's `files`, a `.gobby/project.json` naming a fixed synthetic
+//! project, and the plan file of the variant the invocation's `plan` key names).
 //!
 //! An `archive` cwd is refused before it is built when the invocation's `archive` key is not a
 //! string the fixture file lists as a variant, or when the sealed home holds a daemon pid file
 //! (`gobby.pid`): `gobby unpack` stops the daemon that file names and starts a detached daemon
-//! process when it finishes.
+//! process when it finishes. A `plan` cwd is refused before it is built when the invocation's
+//! `plan` key is not a string the fixture file lists as a variant.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +23,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub(super) use super::super::cli_send_policy::CWD_FIXTURES_PATH;
-use super::super::cli_send_policy::{ARCHIVE_KEY, archive_variant_names};
+use super::super::cli_send_policy::{
+    ARCHIVE_KEY, PLAN_KEY, archive_variant_names, plan_variant_names,
+};
 use super::super::corpus::Case;
 use super::archive::archive_bytes;
 
@@ -28,6 +33,8 @@ use super::archive::archive_bytes;
 const DEFAULT_CWD: &str = "scratch";
 /// The cwd fixture that holds a synthetic pack archive.
 const ARCHIVE_CWD: &str = "archive";
+/// The cwd fixture that holds a synthetic plan file in its own project directory.
+const PLAN_CWD: &str = "plan";
 /// The file under the sealed home that names a live daemon.
 const DAEMON_PID_FILE: &str = "gobby.pid";
 
@@ -90,6 +97,67 @@ pub(super) fn archive_fixture(
     }
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(dir.join(file), blob).map_err(io)?;
+    Ok(dir)
+}
+
+/// Build `case_name`'s `plan` fixture of `variant` afresh under `home`, and return its directory.
+///
+/// The directory holds the fixture's `files` (each a relative path under it) and the variant's
+/// plan file. Refused before anything is written when the fixture lists no such variant or a
+/// file path leaves the directory.
+pub(super) fn plan_fixture(home: &Path, case_name: &str, variant: &str) -> Result<PathBuf, String> {
+    let variants = plan_variant_names()?;
+    if !variants.iter().any(|name| name == variant) {
+        return Err(format!(
+            "cli case {case_name:?} names the plan variant {variant:?}, which the plan fixture \
+             does not list ({variants:?})"
+        ));
+    }
+    let spec = fixture_spec(PLAN_CWD)?;
+    let dir = spec["dir"]
+        .as_str()
+        .ok_or_else(|| "the plan fixture gives no dir".to_owned())?;
+    let file = spec["file"]
+        .as_str()
+        .ok_or_else(|| "the plan fixture gives no file".to_owned())?;
+    let text = spec["variants"][variant]["text"]
+        .as_str()
+        .ok_or_else(|| format!("the plan variant {variant:?} gives no text"))?;
+    let mut files: Vec<(&str, &str)> = vec![(file, text)];
+    for (relative, text) in spec["files"]
+        .as_object()
+        .ok_or_else(|| "the plan fixture gives no files".to_owned())?
+    {
+        let text = text
+            .as_str()
+            .ok_or_else(|| format!("the plan fixture file {relative} is not text"))?;
+        files.push((relative, text));
+    }
+    for (relative, _) in &files {
+        let path = Path::new(relative);
+        let inside = path.components().next().is_some()
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !inside {
+            return Err(format!(
+                "the plan fixture file {relative:?} leaves its directory"
+            ));
+        }
+    }
+    let dir = home.join(dir).join(case_name);
+    let io = |error: std::io::Error| format!("the plan fixture {}: {error}", dir.display());
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(io)?;
+    }
+    std::fs::create_dir_all(&dir).map_err(io)?;
+    for (relative, text) in files {
+        let target = dir.join(relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        std::fs::write(&target, text).map_err(io)?;
+    }
     Ok(dir)
 }
 
@@ -251,6 +319,33 @@ pub(super) fn case_cwd(case: &Case, home: &Path, scratch: &Path) -> Result<PathB
                 }
             };
             archive_fixture(home, &case.name, &variant)
+        }
+        PLAN_CWD => {
+            if !is_directory_name(&case.name) {
+                return Err(format!(
+                    "cli case {:?} is not a plan fixture directory name",
+                    case.name
+                ));
+            }
+            let named = case
+                .invocation
+                .as_ref()
+                .and_then(|invocation| invocation.get(PLAN_KEY));
+            let variant = match named {
+                None => fixture_spec(PLAN_CWD)?["default_variant"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "the plan fixture names no default variant".to_owned())?,
+                Some(Value::String(variant)) => variant.clone(),
+                Some(other) => {
+                    return Err(format!(
+                        "cli case {:?} names the plan variant {other}, which is not a variant \
+                         name",
+                        case.name
+                    ));
+                }
+            };
+            plan_fixture(home, &case.name, &variant)
         }
         other => Err(format!(
             "cli case {:?} names the cwd {other:?}, which is not a cwd fixture",

@@ -1,0 +1,17 @@
+name: supabase
+description: Supabase projects, database queries, logs and docs, read-only (set the supabase_access_token secret)
+version: 1
+enabled: true
+transport: stdio
+command: npx
+args: ["-y", "@supabase/mcp-server-supabase", "--read-only"]
+params:
+  - name: access_token
+    env: SUPABASE_ACCESS_TOKEN
+    required: true
+    secret: true
+    default_secret: supabase_access_token
+    description: Supabase personal access token
+  - name: project_ref
+    arg_flag: --project-ref
+    description: Limit the server to one Supabase project by its project ref

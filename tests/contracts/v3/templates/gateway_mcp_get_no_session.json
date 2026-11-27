@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_get_no_session",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP * /mcp",
+  "request": {
+    "method": "GET",
+    "path": "/mcp",
+    "query": {},
+    "headers": {
+      "Accept": "text/event-stream"
+    },
+    "body": null
+  },
+  "mask": []
+}

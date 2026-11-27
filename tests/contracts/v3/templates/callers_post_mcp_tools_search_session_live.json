@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_tools_search_session_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:live",
+  "ledger_key": "HTTP POST /api/mcp/tools/search",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/search",
+    "query": {},
+    "headers": {},
+    "body": {
+      "query": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}

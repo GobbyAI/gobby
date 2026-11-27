@@ -1,5 +1,5 @@
 {
-  "fixtures": ["scratch", "project", "git", "archive"],
+  "fixtures": ["scratch", "project", "git", "archive", "plan"],
   "git": {
     "dir": "git",
     "branch": "main",
@@ -27,6 +27,16 @@
     "variants": {
       "with_manifest": {"manifest": true, "sha256": "877aeefae8080e6454f4c7f53e07e30a3dac5c03ab9a05eb9e5262b686c9ff9e"},
       "without_manifest": {"manifest": false, "sha256": "44cb11c01c00c9beeae5c0f15dfb40a7feb4435fea510a152289c17657a27c8c"}
+    }
+  },
+  "plan": {
+    "dir": "plan",
+    "file": "cli-fixture-plan.md",
+    "files": {".gobby/project.json": "{\"id\": \"5a4db0c5-0000-4000-8000-00000000c11b\", \"name\": \"cli-plan-fixture\"}\n"},
+    "default_variant": "valid",
+    "variants": {
+      "valid": {"text": "> **Plan ID:** cli-plan-fixture\n\n# CLI Plan Fixture\n\n## P1: Setup\n`kind: framing`\n\n### 1.1 Fixture behavior [category: code]\n`kind: deliverable`\n\nTarget: `src/fixture.py`\n\nImplement the fixture behavior.\n\n**Acceptance:**\n- 1.1.1 - The fixture behavior exists. file: `src/fixture.py`\n"},
+      "no_deliverable": {"text": "> **Plan ID:** cli-plan-fixture\n\n# CLI Plan Fixture\n\n## P1: Setup\n`kind: framing`\n\nNothing is delivered yet.\n"}
     }
   }
 }

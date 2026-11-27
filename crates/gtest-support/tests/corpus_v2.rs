@@ -1,0 +1,85 @@
+//! The request target the v2 sender writes for a case request's query values.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+
+use gobby_test_support::corpus_v2::{read_json, request_target};
+use serde_json::json;
+
+/// Shared with the harness recorder: each row's query and the pairs its HTTP client puts on the
+/// wire for it.
+const VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/contracts/query_value_vectors.json"
+);
+
+/// Percent-decode one query component; `+` is a space, as a form decoder reads it.
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).expect("ascii escape");
+                out.push(u8::from_str_radix(hex, 16).expect("hex escape"));
+                index += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).expect("utf-8 query")
+}
+
+/// The decoded (key, value) pairs of a target's query, in order.
+fn query_pairs(target: &str) -> Vec<(String, String)> {
+    let Some((_, query)) = target.split_once('?') else {
+        return Vec::new();
+    };
+    query
+        .split('&')
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (decode(key), decode(value))
+        })
+        .collect()
+}
+
+#[test]
+fn request_target_takes_scalar_and_list_query_values() {
+    let file = read_json(Path::new(VECTORS));
+    let vectors = file["vectors"].as_array().expect("vectors list");
+    assert!(
+        !vectors.is_empty(),
+        "the shared query vector file holds no rows"
+    );
+    for vector in vectors {
+        let name = vector["name"].as_str().expect("row name");
+        let request = json!({"path": "/probe", "query": vector["query"]});
+        let Ok(target) = catch_unwind(AssertUnwindSafe(|| request_target(&request))) else {
+            panic!("row {name}: request_target refused a query value the recorder sends");
+        };
+        let expected: Vec<(String, String)> = vector["pairs"]
+            .as_array()
+            .expect("row pairs")
+            .iter()
+            .map(|pair| {
+                let text = |index: usize| pair[index].as_str().expect("pair text").to_owned();
+                (text(0), text(1))
+            })
+            .collect();
+        assert!(target.starts_with("/probe"), "row {name}: target {target}");
+        assert_eq!(
+            query_pairs(&target),
+            expected,
+            "row {name}: target {target}"
+        );
+    }
+}
