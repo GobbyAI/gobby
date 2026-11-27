@@ -2,9 +2,11 @@
 //!
 //! Each call is one lent sequence on the generation's [`ExchangeClient`], so R4's driver stays
 //! the one owner of the link. A call checks its generation's [`StopFlag`] before it is queued and
-//! again at dispatch, with no await between that check and the frame's write, so no frame is
-//! written once a stop has begun. A call's own deadline never cancels a write in progress: a
-//! call that began and missed its deadline asks the supervisor to replace the worker.
+//! again at dispatch, with no await between that check and the frame's write, so no call
+//! dispatched after a stop began writes a frame. A call already dispatched when the stop begins
+//! is the stop's in-flight call; the stop drains it. A call's own deadline never cancels a write
+//! in progress: a call that began and missed its deadline asks the supervisor to replace the
+//! worker.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -143,6 +145,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             Err(ExchangeError::Refused(body)) => Err(match body.code.as_str() {
                 "unknown_command" => OpError::UnknownCommand,
                 "not_ready" => OpError::NotServing,
+                // Only an abandoned call is refused this way, and its caller no longer reads
+                // the reply; the arm keeps the mapping total.
                 CALLER_GONE => OpError::Deadline,
                 _ => OpError::Channel,
             }),
