@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:66fbbeb1c558481063fe8a757eb450558df2a21c"
+    "head:797471ed5753ddc33e4a8fea36b42c0ee048d2be"
   ],
   "ledger_key": "HTTP POST /memory/dream",
   "request": {
