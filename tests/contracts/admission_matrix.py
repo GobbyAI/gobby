@@ -40,6 +40,8 @@ _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 # A ``{name}`` (or ``{name:converter}``) template segment; the policy also spells one as ``*``.
 _NAMED = re.compile(r"\{[^{}/]+\}")
 _PREFLIGHT = "OPTIONS"
+# The length the corpus redaction reads as a minted proof value (pilot ruling O41 item 11).
+PROOF_VALUE_LENGTH = 43
 
 
 @dataclass(frozen=True)
@@ -72,7 +74,7 @@ def build_cells(
         seen.add((method, route))
         stem = f"{family}_admission_{method.lower()}_{_slug(route)}"
         for caller in callers:
-            case_name = f"{stem}_{caller}"
+            case_name = _case_name(f"{stem}_{caller}")
             earlier = named.get(case_name)
             if earlier is not None:
                 raise ValueError(
@@ -124,6 +126,15 @@ def _callers(extra: Sequence[str]) -> tuple[str, ...]:
     if len(set(extra)) != len(extra):
         raise ValueError("admission matrix: an extra repeats")
     return (*CALLER_CLASSES, *extra)
+
+
+def _case_name(name: str) -> str:
+    """``name``, with ``_case`` appended when it is exactly the proof-value length.
+
+    A 43-character run of ``[A-Za-z0-9_-]`` is what the corpus redaction reads as a minted key,
+    so pilot ruling O41 item 11 gives such a case name the suffix; every other name is unchanged.
+    """
+    return f"{name}_case" if len(name) == PROOF_VALUE_LENGTH else name
 
 
 def _is_variable(part: str) -> bool:

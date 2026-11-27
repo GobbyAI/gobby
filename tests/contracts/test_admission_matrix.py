@@ -252,7 +252,8 @@ def test_caller_classes_and_extras_are_the_ruled_tuples() -> None:
 
 
 def test_build_cells_orders_rows_then_callers_then_extras() -> None:
-    rows = [("POST", "/api/synthetic/{item_id}/close"), ("GET", "/api/synthetic")]
+    # Route slugs long enough that no cell name is 43 characters (that one length is suffixed).
+    rows = [("POST", "/api/synthetic/{item_id}/close"), ("GET", "/api/synthetic-items")]
     cells = build_cells("synthetic_http", rows, extra=SESSIONS_EXTRA)
     expected = [
         Cell(
@@ -262,7 +263,7 @@ def test_build_cells_orders_rows_then_callers_then_extras() -> None:
             case_name=f"synthetic_http_admission_{method.lower()}_{slug}_{caller}",
         )
         for (method, route), slug in zip(
-            rows, ("synthetic_item_id_close", "synthetic"), strict=True
+            rows, ("synthetic_item_id_close", "synthetic_items"), strict=True
         )
         for caller in (*RULED_CALLERS, "cors_preflight")
     ]
@@ -281,6 +282,18 @@ def test_build_cells_slugs_hyphens_and_named_segments_into_the_case_name() -> No
         f"{prefix}{caller}"
         for caller in (*RULED_CALLERS, "cors_preflight", "forged_identity", "wrong_break_glass")
     ], "the case names do not carry the method, the route slug and the caller"
+
+
+def test_build_cells_suffixes_only_a_43_character_case_name() -> None:
+    # "synthetic_http_admission_get_" is 29 characters and the slug "abcdefg" 7, so only the
+    # "cookie" cell (6) reaches the proof-value length of 43 that the redaction pattern reads.
+    cells = build_cells("synthetic_http", [("GET", "/api/abcdefg")])
+    names = {cell.caller: cell.case_name for cell in cells}
+    stem = "synthetic_http_admission_get_abcdefg"
+    assert names["cookie"] == f"{stem}_cookie_case", "a 43-character name carries no _case"
+    assert names["none"] == f"{stem}_none", "a 41-character name changed"
+    assert names["api_key"] == f"{stem}_api_key", "a 44-character name changed"
+    assert all(len(name) != 43 for name in names.values()), "a cell name is 43 characters long"
 
 
 @pytest.mark.parametrize(
@@ -356,7 +369,9 @@ def test_the_pilot_loader_accepts_every_family_file() -> None:
         families = pilot_policy.load_family_policies()
     except pilot_policy.FamilyPolicyError as error:
         pytest.fail(f"the pilot loader refuses a family policy file: {error}")
-    assert sorted(families) == sorted(FAMILIES), "the loader read another set of family files"
+    # The pilot keeps its own family files (gateway) in the same directory.
+    missing = sorted(set(FAMILIES) - set(families))
+    assert not missing, f"the loader did not read these family files: {missing}"
 
 
 def test_agents_mcp_synthetic_definitions_are_synthetic_with_sender_capabilities() -> None:
