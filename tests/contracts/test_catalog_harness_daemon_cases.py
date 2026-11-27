@@ -353,7 +353,9 @@ def _templates() -> list[dict[str, Any]]:
             "prompt": "Synthetic held prompt.",
             "provider": f"endpoint:{HELD_ENDPOINT}",
             "model": "probe-llm",
-            "total_timeout_seconds": 2,
+            # Wide enough that a fresh daemon's first case still sends the held call before the
+            # budget runs out: the held call never answers, so the case always waits it out.
+            "total_timeout_seconds": 10,
         },
         group=HOLD_GROUP,
         # The route takes a runtime grant; the bearer alone is refused with missing_grant.
@@ -894,11 +896,14 @@ def test_a_held_model_call_answers_its_case_before_the_reply_is_released(
     traffic = _held_traffic_of(outcome)
     assert outcome.case is not None
     # The case answered while its model call waited at the fake: the candidate timed out, and
-    # the capture, drained before the boundary, holds that one call.
+    # the capture, drained before the boundary, holds that one call. The daemon's model listing
+    # probe, unscripted and answered 404, comes before it and is not held.
     response = outcome.case.get("response") or {}
     assert response.get("status") == 500, f"the held call did not time out: {response}"
     hits = _effect(outcome.case, "provider_loopback") or []
-    assert [[hit.get("method"), hit.get("path")] for hit in hits] == [["POST", HELD_COMPLETIONS]]
+    calls = [[hit.get("method"), hit.get("path")] for hit in hits]
+    completions = [call for call in calls if call[1] == HELD_COMPLETIONS]
+    assert completions == [["POST", HELD_COMPLETIONS]], f"the captured calls: {calls}"
     arrivals = [
         entry["arrival"] for entry in traffic.fake.requests() if entry["path"] == HELD_COMPLETIONS
     ]

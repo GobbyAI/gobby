@@ -12,6 +12,12 @@ A request is logged before its reply is written, so a client that has its answer
 request in the log. A query key given once logs as a string and a repeated key as a list of
 strings. A body that is not UTF-8 logs as ``{"content_base64": <text>}``.
 
+A ``hold`` reply is kept back: its request is logged and parked on a ``Hold`` (the holdable
+proxy's pin and release) until ``release_held`` runs. The capture of a case's
+``provider_loopback`` effect runs it when it closes, the case scope when the case ends, and
+``stop`` before it stops serving. ``reply_events`` say ``held`` and ``released`` for a held
+request and ``replied`` once a reply is written; a reply whose client is gone is not written.
+
 ``ProviderLoopbackCapture`` is the recorder's view of those logs for a case's
 ``provider_loopback`` side effect (``{"channel": "provider_loopback", "match": {"fakes":
 [<name>, ...]}}``).
@@ -28,8 +34,11 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import parse_qs, urlsplit
+
+if TYPE_CHECKING:
+    from tests.contracts.catalog.fakes.qdrant import Hold
 
 LOOPBACK_HOST = "127.0.0.1"
 UNSCRIPTED_STATUS = 404
@@ -85,6 +94,14 @@ def _logged_query(query: str) -> dict[str, str | list[str]]:
     return {key: values[0] if len(values) == 1 else values for key, values in parsed.items()}
 
 
+def _new_hold(method: str, path: str) -> Hold:
+    """A hold that pins this one request, from the holdable proxy's pin and release."""
+    # Imported here: the module that defines it imports this one.
+    from tests.contracts.catalog.fakes.qdrant import Hold
+
+    return Hold(method, path, 1)
+
+
 class LoopbackProvider:
     """A provider fake on loopback; ``port`` is 0 until it is started."""
 
@@ -96,6 +113,9 @@ class LoopbackProvider:
         self._lock = threading.Lock()
         self._log: list[dict[str, Any]] = []
         self._served: dict[tuple[str, str], int] = {}
+        self._held: dict[int, Hold] = {}
+        self._events: list[dict[str, Any]] = []
+        self._stopping = False
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
 
@@ -108,6 +128,11 @@ class LoopbackProvider:
     def base_url(self) -> str:
         """The fake's origin, for a provider configuration to point at."""
         return f"http://{LOOPBACK_HOST}:{self.port}"
+
+    @property
+    def holds(self) -> bool:
+        """Whether any of the fake's scripted replies is held."""
+        return any(reply.hold for reply in self._replies)
 
     def start(self) -> LoopbackProvider:
         """Bind and serve; a busy fixed port raises ``PortBusyError``."""
@@ -122,6 +147,8 @@ class LoopbackProvider:
                     " the port is busy"
                 ) from error
             raise
+        with self._lock:
+            self._stopping = False
         self._server = server
         self.port = server.server_address[1]
         self._thread = threading.Thread(
@@ -131,7 +158,13 @@ class LoopbackProvider:
         return self
 
     def stop(self) -> None:
-        """Stop serving and release the port."""
+        """Release every held reply, then stop serving and release the port.
+
+        A request that arrives while the fake stops is answered at once, never held.
+        """
+        with self._lock:
+            self._stopping = True
+        self.release_held()
         server, thread = self._server, self._thread
         self._server = self._thread = None
         if server is None:
@@ -155,28 +188,53 @@ class LoopbackProvider:
         return copied
 
     def clear(self) -> None:
-        """Drop the request log and restart every route's reply sequence."""
+        """Drop the request log and restart every route's reply sequence.
+
+        A held request stays held and the reply events are kept, so a hold taken before the
+        case boundary is still released, and seen released, when the case ends.
+        """
         with self._lock:
             self._log.clear()
             self._served.clear()
 
     def pending(self) -> list[int]:
         """The arrival numbers of the held requests whose replies are not yet released."""
-        return []
+        with self._lock:
+            return sorted(self._held)
 
     def reply_events(self) -> list[dict[str, Any]]:
         """``{arrival, event}`` items in order: ``held`` and ``released`` for a held request,
         and ``replied`` once any request's reply is written."""
-        return []
+        with self._lock:
+            return [dict(item) for item in self._events]
 
     def release_held(self) -> None:
         """Release every held reply, so each held request is answered now."""
+        with self._lock:
+            released = sorted(self._held.items())
+            self._held.clear()
+            self._events.extend(
+                {"arrival": arrival, "event": "released"} for arrival, _ in released
+            )
+        for _, hold in released:
+            hold.release()
 
-    def _answer(self, method: str, target: str, content_type: str | None, raw: bytes) -> Any:
-        """Log one request and return the reply that answers it, or ``None`` when unscripted."""
+    def _replied(self, arrival: int) -> None:
+        with self._lock:
+            self._events.append({"arrival": arrival, "event": "replied"})
+
+    def _answer(
+        self, method: str, target: str, content_type: str | None, raw: bytes
+    ) -> tuple[int, ScriptedReply | None]:
+        """Log one request; return its arrival and its reply, ``None`` when unscripted.
+
+        A held reply returns once its hold is released. One kept past the hold limit leaves
+        ``pending`` and is answered then.
+        """
         parts = urlsplit(target)
         key = (method, parts.path)
         route = [reply for reply in self._replies if (reply.method, reply.path) == key]
+        hold: Hold | None = None
         with self._lock:
             with _ARRIVAL_LOCK:
                 arrival = next(_ARRIVALS)
@@ -191,10 +249,18 @@ class LoopbackProvider:
                 }
             )
             if not route:
-                return None
+                return arrival, None
             served = self._served.get(key, 0)
             self._served[key] = served + 1
-        return route[min(served, len(route) - 1)]
+            reply = route[min(served, len(route) - 1)]
+            if reply.hold and not self._stopping:
+                hold = _new_hold(method, parts.path)
+                self._held[arrival] = hold
+                self._events.append({"arrival": arrival, "event": "held"})
+        if hold is not None and not hold.pin():
+            with self._lock:
+                self._held.pop(arrival, None)
+        return arrival, reply
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         fake = self
@@ -203,21 +269,30 @@ class LoopbackProvider:
             def _serve(self) -> None:
                 length = int(self.headers.get("content-length") or 0)
                 raw = self.rfile.read(length) if length else b""
-                reply = fake._answer(self.command, self.path, self.headers.get("content-type"), raw)
+                arrival, reply = fake._answer(
+                    self.command, self.path, self.headers.get("content-type"), raw
+                )
                 if reply is None:
                     status, body, headers = UNSCRIPTED_STATUS, UNSCRIPTED_BODY, {}
                 else:
                     status, body, headers = reply.status, reply.body, dict(reply.headers)
                 payload = b"" if body is None else json.dumps(body).encode()
-                self.send_response(status)
-                if body is not None and "content-type" not in {k.lower() for k in headers}:
-                    self.send_header("content-type", "application/json")
-                for name, value in headers.items():
-                    self.send_header(name, value)
-                self.send_header("content-length", str(len(payload)))
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(payload)
+                try:
+                    self.send_response(status)
+                    if body is not None and "content-type" not in {k.lower() for k in headers}:
+                        self.send_header("content-type", "application/json")
+                    for name, value in headers.items():
+                        self.send_header(name, value)
+                    self.send_header("content-length", str(len(payload)))
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(payload)
+                    self.wfile.flush()
+                except OSError:
+                    # The client is gone (a held reply's caller gave up): nothing is written.
+                    self.close_connection = True
+                    return
+                fake._replied(arrival)
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _serve
 
@@ -228,15 +303,20 @@ class LoopbackProvider:
 
 
 class RequestLog(Protocol):
-    """A loopback fake's request log: entries in arrival order, each with its ``arrival``."""
+    """A loopback fake's request log: entries in arrival order, each with its ``arrival``, and
+    the release of its held replies."""
 
     def requests(self) -> list[dict[str, Any]]: ...
+
+    def release_held(self) -> None: ...
 
 
 class ProviderLoopbackCapture:
     """The ``provider_loopback`` side effect: the listed fakes' requests during one case.
 
-    Entering the capture marks each listed fake's log; ``drain`` returns the entries logged
+    Entering the capture marks each listed fake's log; leaving it, however the case ends,
+    releases every listed fake's held replies, so the case answers before them and none
+    outlives the case. ``drain`` returns the entries logged
     after the mark once the logs have been quiet for the capture quiet period, or at the cap.
     Each item is ``{"fake": <name>, "method", "path", "query", "content_type", "body"}``,
     ordered by arrival; the arrival number itself is not kept. A fake not listed is not
@@ -256,7 +336,9 @@ class ProviderLoopbackCapture:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        """The logs are left as the case left them, for ``drain`` to read."""
+        """Release the listed fakes' held replies; the logs stay as the case left them."""
+        for name in self._names:
+            self._fakes[name].release_held()
 
     def _last_arrival(self, name: str) -> int:
         return max((entry["arrival"] for entry in self._fakes[name].requests()), default=0)
