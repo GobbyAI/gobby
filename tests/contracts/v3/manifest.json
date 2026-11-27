@@ -1097,7 +1097,127 @@
     "callers_files_home_get.json",
     "callers_files_home_hop_header_local.json",
     "callers_files_home_put_browser.json",
-    "callers_sign_in_link_minted.json"
+    "callers_sign_in_link_minted.json",
+    "catalog_ai_embeddings_auth_none.json",
+    "catalog_ai_embeddings_auth_bootstrap_key.json",
+    "catalog_ai_embeddings_auth_cookie.json",
+    "catalog_ai_embeddings_auth_cookie_revoked.json",
+    "catalog_ai_embeddings_auth_browser.json",
+    "catalog_ai_embeddings_auth_invalid_bearer_garbage.json",
+    "catalog_ai_embeddings_auth_session.json",
+    "catalog_ai_embeddings_auth_session_mismatched.json",
+    "catalog_ai_embeddings_auth_session_unbound.json",
+    "catalog_ai_embeddings_auth_agent_run.json",
+    "catalog_ai_embeddings_auth_agent_run_unbound.json",
+    "catalog_ai_embeddings_auth_agent_expired_bound.json",
+    "catalog_ai_embeddings_auth_agent_expired_unbound.json",
+    "catalog_ai_embeddings_status_auth_none.json",
+    "catalog_ai_embeddings_status_auth_bootstrap_key.json",
+    "catalog_ai_embeddings_status_auth_cookie.json",
+    "catalog_ai_embeddings_status_auth_cookie_revoked.json",
+    "catalog_ai_embeddings_status_auth_browser.json",
+    "catalog_ai_embeddings_status_auth_invalid_bearer_garbage.json",
+    "catalog_ai_embeddings_status_auth_session.json",
+    "catalog_ai_embeddings_status_auth_session_mismatched.json",
+    "catalog_ai_embeddings_status_auth_session_unbound.json",
+    "catalog_ai_embeddings_status_auth_agent_run_case.json",
+    "catalog_ai_embeddings_status_auth_agent_run_unbound.json",
+    "catalog_ai_embeddings_status_auth_agent_expired_bound.json",
+    "catalog_ai_embeddings_status_auth_agent_expired_unbound.json",
+    "catalog_ai_embeddings_doctor_auth_none.json",
+    "catalog_ai_embeddings_doctor_auth_bootstrap_key.json",
+    "catalog_ai_embeddings_doctor_auth_cookie.json",
+    "catalog_ai_embeddings_doctor_auth_cookie_revoked.json",
+    "catalog_ai_embeddings_doctor_auth_browser.json",
+    "catalog_ai_embeddings_doctor_auth_invalid_bearer_garbage.json",
+    "catalog_ai_embeddings_doctor_auth_session.json",
+    "catalog_ai_embeddings_doctor_auth_session_mismatched.json",
+    "catalog_ai_embeddings_doctor_auth_session_unbound.json",
+    "catalog_ai_embeddings_doctor_auth_agent_run_case.json",
+    "catalog_ai_embeddings_doctor_auth_agent_run_unbound.json",
+    "catalog_ai_embeddings_doctor_auth_agent_expired_bound.json",
+    "catalog_ai_embeddings_doctor_auth_agent_expired_unbound.json",
+    "catalog_ai_providers_auth_none.json",
+    "catalog_ai_providers_auth_bootstrap_key.json",
+    "catalog_ai_providers_auth_cookie.json",
+    "catalog_ai_providers_auth_cookie_revoked.json",
+    "catalog_ai_providers_auth_browser.json",
+    "catalog_ai_providers_auth_invalid_bearer_garbage.json",
+    "catalog_ai_providers_auth_session.json",
+    "catalog_ai_providers_auth_session_mismatched.json",
+    "catalog_ai_providers_auth_session_unbound.json",
+    "catalog_ai_providers_auth_agent_run.json",
+    "catalog_ai_providers_auth_agent_run_unbound_case.json",
+    "catalog_ai_providers_auth_agent_expired_bound.json",
+    "catalog_ai_providers_auth_agent_expired_unbound.json",
+    "catalog_ai_providers_models_auth_none.json",
+    "catalog_ai_providers_models_auth_bootstrap_key.json",
+    "catalog_ai_providers_models_auth_cookie.json",
+    "catalog_ai_providers_models_auth_cookie_revoked.json",
+    "catalog_ai_providers_models_auth_browser.json",
+    "catalog_ai_providers_models_auth_invalid_bearer_garbage.json",
+    "catalog_ai_providers_models_auth_session.json",
+    "catalog_ai_providers_models_auth_session_mismatched.json",
+    "catalog_ai_providers_models_auth_session_unbound.json",
+    "catalog_ai_providers_models_auth_agent_run.json",
+    "catalog_ai_providers_models_auth_agent_run_unbound.json",
+    "catalog_ai_providers_models_auth_agent_expired_bound.json",
+    "catalog_ai_providers_models_auth_agent_expired_unbound.json",
+    "catalog_ai_providers_usage_auth_none.json",
+    "catalog_ai_providers_usage_auth_bootstrap_key.json",
+    "catalog_ai_providers_usage_auth_cookie.json",
+    "catalog_ai_providers_usage_auth_cookie_revoked.json",
+    "catalog_ai_providers_usage_auth_browser.json",
+    "catalog_ai_providers_usage_auth_invalid_bearer_garbage.json",
+    "catalog_ai_providers_usage_auth_session.json",
+    "catalog_ai_providers_usage_auth_session_mismatched.json",
+    "catalog_ai_providers_usage_auth_session_unbound.json",
+    "catalog_ai_providers_usage_auth_agent_run.json",
+    "catalog_ai_providers_usage_auth_agent_run_unbound.json",
+    "catalog_ai_providers_usage_auth_agent_expired_bound.json",
+    "catalog_ai_providers_usage_auth_agent_expired_unbound.json",
+    "catalog_ai_embeddings_string.json",
+    "catalog_ai_embeddings_list_reorder.json",
+    "catalog_ai_embeddings_query_prefix_nomic.json",
+    "catalog_ai_embeddings_default_model.json",
+    "catalog_ai_embeddings_reserved_fields.json",
+    "catalog_ai_embeddings_count_mismatch.json",
+    "catalog_ai_embeddings_no_config.json",
+    "catalog_ai_embeddings_capability_unavailable.json",
+    "catalog_ai_embeddings_provider_400.json",
+    "catalog_ai_embeddings_provider_auth_failed.json",
+    "catalog_ai_embeddings_rate_limit_once.json",
+    "catalog_ai_embeddings_lmstudio_no_models_reload.json",
+    "catalog_ai_embeddings_grant_insufficient_capability.json",
+    "catalog_ai_embeddings_status_configured.json",
+    "catalog_ai_embeddings_status_unconfigured.json",
+    "catalog_ai_embeddings_status_cloud_default.json",
+    "catalog_ai_embeddings_doctor_ok.json",
+    "catalog_ai_embeddings_doctor_no_config.json",
+    "catalog_ai_embeddings_status_grant_missing_grant.json",
+    "catalog_ai_embeddings_status_grant_forged_identity.json",
+    "catalog_ai_embeddings_status_grant_insufficient_capability.json",
+    "catalog_ai_embeddings_doctor_grant_missing_grant.json",
+    "catalog_ai_embeddings_doctor_grant_forged_identity.json",
+    "catalog_ai_embeddings_doctor_grant_insufficient_capability.json",
+    "catalog_ai_providers_all_installed.json",
+    "catalog_ai_providers_missing_binaries.json",
+    "catalog_ai_providers_agy_version_below_gate_case.json",
+    "catalog_ai_providers_health_available.json",
+    "catalog_ai_providers_health_error.json",
+    "catalog_ai_providers_endpoint_rows.json",
+    "catalog_ai_providers_models_snapshot.json",
+    "catalog_ai_providers_models_pending_no_snapshot.json",
+    "catalog_ai_providers_models_lmstudio_group.json",
+    "catalog_ai_providers_models_ollama_group.json",
+    "catalog_ai_providers_models_vllm_group.json",
+    "catalog_ai_providers_models_codex_responses_case.json",
+    "catalog_ai_providers_models_context_precedence.json",
+    "catalog_ai_providers_usage_agy_fresh.json",
+    "catalog_ai_providers_usage_agy_stale.json",
+    "catalog_ai_providers_usage_no_reporter_persisted.json",
+    "catalog_ai_providers_usage_no_reporter_empty.json",
+    "catalog_ai_providers_usage_transient_failure.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1112,9 +1232,10 @@
     "closure": {"parity": "proxy", "origin": "python"},
     "closure_nodefault": {"parity": "proxy", "origin": "python"},
     "gateway": {"parity": "proxy", "origin": "python"},
-    "callers": {"parity": "proxy", "origin": "python"}
+    "callers": {"parity": "proxy", "origin": "python"},
+    "catalog_ai": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "catalog_ai"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -1347,6 +1468,111 @@
         ]
       },
       "break_glass": true
+    },
+    "catalog_ai": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-ai-caller",
+            "definition": {
+              "name": "synthetic-ai-caller",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      },
+      "config": {
+        "databases.qdrant.url": "@loopback:vectors@",
+        "mcp.tool_embeddings.scoped_payload_version": 4
+      },
+      "loopback_fakes": {
+        "vectors": {
+          "replies": [
+            {
+              "method": "GET",
+              "path": "/",
+              "body": {
+                "title": "qdrant",
+                "version": "1.19.0"
+              }
+            },
+            {
+              "method": "GET",
+              "path": "/collections/memories/exists",
+              "body": {
+                "result": {
+                  "exists": false
+                },
+                "status": "ok",
+                "time": 0.0
+              }
+            },
+            {
+              "method": "PUT",
+              "path": "/collections/memories",
+              "body": {
+                "result": true,
+                "status": "ok",
+                "time": 0.0
+              }
+            },
+            {
+              "method": "GET",
+              "path": "/collections/tool_embeddings/exists",
+              "body": {
+                "result": {
+                  "exists": false
+                },
+                "status": "ok",
+                "time": 0.0
+              }
+            },
+            {
+              "method": "PUT",
+              "path": "/collections/tool_embeddings",
+              "body": {
+                "result": true,
+                "status": "ok",
+                "time": 0.0
+              }
+            },
+            {
+              "method": "POST",
+              "path": "/collections/memories/points/count",
+              "body": {
+                "result": {
+                  "count": 0
+                },
+                "status": "ok",
+                "time": 0.0
+              }
+            }
+          ]
+        }
+      }
     }
   },
   "groups": {
@@ -1388,6 +1614,2110 @@
     },
     "callers": {
       "configured_origins": {"keep_cors_origins": true}
+    },
+    "catalog_ai": {
+      "embed_one": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:embed@/v1",
+          "ai.embeddings.model": "synthetic-embed",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "embed": {
+            "replies": [
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "status": 200,
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "object": "embedding",
+                      "index": 0,
+                      "embedding": [
+                        0.25,
+                        0.5
+                      ]
+                    }
+                  ],
+                  "model": "synthetic-embed",
+                  "usage": {
+                    "prompt_tokens": 1,
+                    "total_tokens": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "embed_pair": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:embed@/v1",
+          "ai.embeddings.model": "synthetic-embed",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "embed": {
+            "replies": [
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "status": 200,
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "object": "embedding",
+                      "index": 1,
+                      "embedding": [
+                        0.75,
+                        1.0
+                      ]
+                    },
+                    {
+                      "object": "embedding",
+                      "index": 0,
+                      "embedding": [
+                        0.25,
+                        0.5
+                      ]
+                    }
+                  ],
+                  "model": "synthetic-embed",
+                  "usage": {
+                    "prompt_tokens": 1,
+                    "total_tokens": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "embed_400": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:embed@/v1",
+          "ai.embeddings.model": "synthetic-embed",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "embed": {
+            "replies": [
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "status": 400,
+                "body": {
+                  "error": {
+                    "message": "synthetic bad request",
+                    "type": "invalid_request_error"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "embed_401": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:embed@/v1",
+          "ai.embeddings.model": "synthetic-embed",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "embed": {
+            "replies": [
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "status": 401,
+                "body": {
+                  "error": {
+                    "message": "synthetic invalid key",
+                    "type": "invalid_api_key"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "embed_429": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:embed@/v1",
+          "ai.embeddings.model": "synthetic-embed",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "embed": {
+            "replies": [
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "status": 429,
+                "body": {
+                  "error": {
+                    "message": "synthetic rate limit",
+                    "type": "rate_limit"
+                  }
+                },
+                "headers": {
+                  "retry-after-ms": "10"
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "status": 200,
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "object": "embedding",
+                      "index": 0,
+                      "embedding": [
+                        0.25,
+                        0.5
+                      ]
+                    }
+                  ],
+                  "model": "synthetic-embed",
+                  "usage": {
+                    "prompt_tokens": 1,
+                    "total_tokens": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "embed_ungranted": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.model": ""
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        }
+      },
+      "embed_cloud_nokey": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.model": "text-embedding-3-small"
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        }
+      },
+      "lms_reload": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:lmstudio@/v1",
+          "ai.embeddings.model": "synthetic-embed",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "lmstudio": {
+            "replies": [
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "status": 400,
+                "body": {
+                  "error": {
+                    "message": "No models loaded. Please load a model first.",
+                    "type": "invalid_request_error"
+                  }
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "status": 200,
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "object": "embedding",
+                      "index": 0,
+                      "embedding": [
+                        0.25,
+                        0.5
+                      ]
+                    }
+                  ],
+                  "model": "synthetic-embed",
+                  "usage": {
+                    "prompt_tokens": 1,
+                    "total_tokens": 1
+                  }
+                }
+              }
+            ],
+            "port": 1234
+          }
+        },
+        "stubs": [
+          {
+            "name": "lms",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          }
+        ]
+      },
+      "cli_all": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "claude",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "codex",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "droid",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "grok",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "agy",
+            "replies": [
+              {
+                "argv": [
+                  "--version"
+                ],
+                "stdout": "1.1.18\n",
+                "stderr": "",
+                "exit_code": 0
+              },
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              },
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          }
+        ]
+      },
+      "agy_probe_error": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "claude",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "codex",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "droid",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "grok",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "agy",
+            "replies": [
+              {
+                "argv": [
+                  "--version"
+                ],
+                "stdout": "",
+                "stderr": "synthetic version probe failure",
+                "exit_code": 1
+              },
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          }
+        ]
+      },
+      "models_matrix": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        }
+      },
+      "models_snapshot": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        }
+      },
+      "agy_old": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "agy",
+            "replies": [
+              {
+                "argv": [
+                  "--version"
+                ],
+                "stdout": "1.0.0\n",
+                "stderr": "",
+                "exit_code": 0
+              },
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          }
+        ]
+      },
+      "endpoints": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-chat.protocol": "openai-compatible",
+          "ai.generation.endpoints.synthetic-chat.wire_api": "chat-completions",
+          "ai.generation.endpoints.synthetic-chat.api_base": "http://127.0.0.1:9/v1",
+          "ai.generation.endpoints.synthetic-chat.model": "synthetic-chat-model"
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        }
+      },
+      "models_pending": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        }
+      },
+      "models_context": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        }
+      },
+      "models_lms": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-lms.protocol": "lmstudio",
+          "ai.generation.endpoints.synthetic-lms.api_base": "@loopback:lmsmodels@/v1",
+          "ai.generation.endpoints.synthetic-lms.model": "synthetic-lms-chat"
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "lmsmodels": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/api/v1/models",
+                "status": 200,
+                "body": {
+                  "data": [
+                    {
+                      "id": "synthetic-lms-chat",
+                      "type": "llm",
+                      "max_context_length": 8192
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      "models_ollama": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-ollama.protocol": "ollama",
+          "ai.generation.endpoints.synthetic-ollama.api_base": "@loopback:ollamamodels@/v1",
+          "ai.generation.endpoints.synthetic-ollama.model": "synthetic-ollama-chat:latest"
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "ollamamodels": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/api/tags",
+                "status": 200,
+                "body": {
+                  "models": [
+                    {
+                      "name": "synthetic-ollama-chat:latest",
+                      "model": "synthetic-ollama-chat:latest",
+                      "details": {
+                        "family": "synthetic"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/api/ps",
+                "status": 200,
+                "body": {
+                  "models": []
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/api/show",
+                "status": 200,
+                "body": {
+                  "capabilities": [
+                    "completion"
+                  ],
+                  "model_info": {
+                    "synthetic.context_length": 4096
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "models_vllm": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-vllm.protocol": "vllm",
+          "ai.generation.endpoints.synthetic-vllm.api_base": "@loopback:vllmmodels@/v1",
+          "ai.generation.endpoints.synthetic-vllm.model": "synthetic-vllm-chat"
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          },
+          "vllmmodels": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/health",
+                "status": 200,
+                "body": null
+              },
+              {
+                "method": "GET",
+                "path": "/v1/models",
+                "status": 200,
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "id": "synthetic-vllm-chat",
+                      "object": "model",
+                      "max_model_len": 4096
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      "models_responses": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-responses.protocol": "openai-compatible",
+          "ai.generation.endpoints.synthetic-responses.wire_api": "responses",
+          "ai.generation.endpoints.synthetic-responses.api_base": "http://127.0.0.1:9/v1",
+          "ai.generation.endpoints.synthetic-responses.model": "synthetic-responses-model"
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "codex",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          }
+        ]
+      },
+      "usage_agy": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "agy",
+            "replies": [
+              {
+                "argv": [
+                  "--version"
+                ],
+                "stdout": "1.1.18\n",
+                "stderr": "",
+                "exit_code": 0
+              },
+              {
+                "argv": [
+                  "-p",
+                  "/usage",
+                  "--output-format",
+                  "json"
+                ],
+                "stdout": "{\"status\": \"SUCCESS\", \"num_turns\": 0, \"command\": {\"name\": \"usage\", \"data\": {\"groups\": [{\"name\": \"Synthetic\", \"buckets\": [{\"name\": \"daily\", \"remaining_fraction\": 0.75, \"reset_time\": null}]}]}}}",
+                "stderr": "",
+                "exit_code": 0
+              },
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          }
+        ]
+      },
+      "usage_agy_fail": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0.0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0.0
+                }
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "agy",
+            "replies": [
+              {
+                "argv": [
+                  "--version"
+                ],
+                "stdout": "1.1.18\n",
+                "stderr": "",
+                "exit_code": 0
+              },
+              {
+                "argv": [
+                  "-p",
+                  "/usage",
+                  "--output-format",
+                  "json"
+                ],
+                "stdout": "",
+                "stderr": "synthetic usage failure",
+                "exit_code": 1
+              },
+              {
+                "argv": null,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          }
+        ]
+      }
     }
   }
 }

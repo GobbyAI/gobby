@@ -1,0 +1,17 @@
+{
+  "family": "catalog_ai",
+  "cannot_record": [
+    {
+      "item": "Daemon case: catalog_ai_providers_usage_single_flight, two concurrent GET /api/providers/agy/usage requests sharing one in-flight refresh",
+      "reason": "one request per case (recorder_v3.py:607-620); two concurrent GETs sharing one refresh are not expressible; the in-process case capacity_single_flight (catalog/catalog_ai) is the evidence",
+      "owner": "Rust AI chunk (AI-1C, #25983 successors): prove single flight over the route with its own concurrency test"
+    }
+  ],
+  "admits": ["POST /api/embeddings"],
+  "routes": {
+    "providers": [
+      {"method": "GET", "route": "/api/providers"},
+      {"method": "GET", "route": "/api/providers/{provider}/usage"}
+    ]
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_query_prefix_nomic",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_pair",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": [
+        "catalog ai query one",
+        "catalog ai query two"
+      ],
+      "is_query": true,
+      "model": "synthetic-nomic-embed"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embed"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

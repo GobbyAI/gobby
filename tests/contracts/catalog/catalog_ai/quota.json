@@ -1,0 +1,430 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "quota_alerts_after_commit",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:quota_alerts",
+      "kwargs": {
+        "start": "2026-11-04T12:00:00+00:00",
+        "sink": "record",
+        "steps": [
+          {
+            "at": "2026-11-04T12:00:00+00:00",
+            "provider": "agy",
+            "windows": [
+              {
+                "limit_id": "weekly",
+                "used": 95,
+                "resets_at": "2026-11-11T12:00:00+00:00"
+              }
+            ]
+          },
+          {
+            "at": "2026-11-04T12:01:00+00:00",
+            "provider": "agy",
+            "windows": [
+              {
+                "limit_id": "weekly",
+                "used": 100,
+                "resets_at": "2026-11-11T12:00:00+00:00"
+              }
+            ]
+          },
+          {
+            "at": "2026-11-04T12:02:00+00:00",
+            "provider": "agy",
+            "windows": [
+              {
+                "limit_id": "weekly",
+                "used": 100,
+                "resets_at": "2026-11-11T12:00:00+00:00"
+              }
+            ]
+          },
+          {
+            "at": "2026-11-04T12:03:00+00:00",
+            "provider": "agy",
+            "windows": [
+              {
+                "limit_id": "weekly",
+                "used": 0,
+                "resets_at": "2026-11-18T12:00:00+00:00"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "at": "2026-11-04T12:00:00+00:00",
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "available",
+                "observed_at": "2026-11-04T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 95.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-11-11T12:00:00+00:00"
+                  }
+                ],
+                "reason": null,
+                "source_version": "1.0.0",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-11-04T12:00:00+00:00",
+                      "resets_at": "2026-11-11T12:00:00+00:00"
+                    }
+                  }
+                }
+              },
+              "row_observed_at_after_observe": "2026-11-04T12:00:00+00:00",
+              "delivered": [
+                {
+                  "edge": {
+                    "provider": "agy",
+                    "kind": "warn",
+                    "window": "weekly",
+                    "percent": 95,
+                    "resets_at": null,
+                    "credit_balance": null
+                  },
+                  "row_observed_at": "2026-11-04T12:00:00+00:00"
+                }
+              ]
+            },
+            {
+              "at": "2026-11-04T12:01:00+00:00",
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "exhausted",
+                "observed_at": "2026-11-04T12:01:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-11-11T12:00:00+00:00"
+                  }
+                ],
+                "reason": "one or more usage windows exhausted",
+                "source_version": "1.0.0",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-11-04T12:01:00+00:00",
+                      "resets_at": "2026-11-11T12:00:00+00:00"
+                    }
+                  }
+                }
+              },
+              "row_observed_at_after_observe": "2026-11-04T12:01:00+00:00",
+              "delivered": [
+                {
+                  "edge": {
+                    "provider": "agy",
+                    "kind": "exhausted",
+                    "window": "weekly",
+                    "percent": 100,
+                    "resets_at": null,
+                    "credit_balance": null
+                  },
+                  "row_observed_at": "2026-11-04T12:01:00+00:00"
+                }
+              ]
+            },
+            {
+              "at": "2026-11-04T12:02:00+00:00",
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "exhausted",
+                "observed_at": "2026-11-04T12:02:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-11-11T12:00:00+00:00"
+                  }
+                ],
+                "reason": "one or more usage windows exhausted",
+                "source_version": "1.0.0",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-11-04T12:02:00+00:00",
+                      "resets_at": "2026-11-11T12:00:00+00:00"
+                    }
+                  }
+                }
+              },
+              "row_observed_at_after_observe": "2026-11-04T12:02:00+00:00",
+              "delivered": []
+            },
+            {
+              "at": "2026-11-04T12:03:00+00:00",
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "available",
+                "observed_at": "2026-11-04T12:03:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 0.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-11-18T12:00:00+00:00"
+                  }
+                ],
+                "reason": null,
+                "source_version": "1.0.0",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-11-04T12:03:00+00:00",
+                      "resets_at": "2026-11-18T12:00:00+00:00"
+                    }
+                  }
+                }
+              },
+              "row_observed_at_after_observe": "2026-11-04T12:03:00+00:00",
+              "delivered": [
+                {
+                  "edge": {
+                    "provider": "agy",
+                    "kind": "reset",
+                    "window": "weekly",
+                    "percent": null,
+                    "resets_at": null,
+                    "credit_balance": null
+                  },
+                  "row_observed_at": "2026-11-04T12:03:00+00:00"
+                }
+              ]
+            }
+          ],
+          "warnings": []
+        }
+      }
+    },
+    {
+      "id": "quota_alerts_sink_failure",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:quota_alerts",
+      "kwargs": {
+        "start": "2026-11-04T12:00:00+00:00",
+        "sink": "fail",
+        "steps": [
+          {
+            "at": "2026-11-04T12:00:00+00:00",
+            "provider": "agy",
+            "windows": [
+              {
+                "limit_id": "weekly",
+                "used": 100,
+                "resets_at": "2026-11-11T12:00:00+00:00"
+              },
+              {
+                "limit_id": "five_hour",
+                "used": 92,
+                "resets_at": "2026-11-04T17:00:00+00:00"
+              }
+            ]
+          },
+          {
+            "at": "2026-11-04T12:01:00+00:00",
+            "provider": "agy",
+            "windows": [
+              {
+                "limit_id": "five_hour",
+                "used": 100,
+                "resets_at": "2026-11-04T17:00:00+00:00"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "at": "2026-11-04T12:00:00+00:00",
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "exhausted",
+                "observed_at": "2026-11-04T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "five_hour",
+                    "used": 92.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-11-04T17:00:00+00:00"
+                  },
+                  {
+                    "label": "weekly",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-11-11T12:00:00+00:00"
+                  }
+                ],
+                "reason": "one or more usage windows exhausted",
+                "source_version": "1.0.0",
+                "details": {
+                  "components": {
+                    "agy|provider|five_hour|window:percent": {
+                      "limit_id": "five_hour",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-11-04T12:00:00+00:00",
+                      "resets_at": "2026-11-04T17:00:00+00:00"
+                    },
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-11-04T12:00:00+00:00",
+                      "resets_at": "2026-11-11T12:00:00+00:00"
+                    }
+                  }
+                }
+              },
+              "row_observed_at_after_observe": "2026-11-04T12:00:00+00:00",
+              "delivered": [
+                {
+                  "edge": {
+                    "provider": "agy",
+                    "kind": "exhausted",
+                    "window": "weekly",
+                    "percent": 100,
+                    "resets_at": null,
+                    "credit_balance": null
+                  },
+                  "row_observed_at": "2026-11-04T12:00:00+00:00"
+                },
+                {
+                  "edge": {
+                    "provider": "agy",
+                    "kind": "warn",
+                    "window": "five_hour",
+                    "percent": 92,
+                    "resets_at": null,
+                    "credit_balance": null
+                  },
+                  "row_observed_at": "2026-11-04T12:00:00+00:00"
+                }
+              ]
+            },
+            {
+              "at": "2026-11-04T12:01:00+00:00",
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "exhausted",
+                "observed_at": "2026-11-04T12:01:00+00:00",
+                "windows": [
+                  {
+                    "label": "five_hour",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-11-04T17:00:00+00:00"
+                  },
+                  {
+                    "label": "weekly",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-11-11T12:00:00+00:00"
+                  }
+                ],
+                "reason": "one or more usage windows exhausted",
+                "source_version": "1.0.0",
+                "details": {
+                  "components": {
+                    "agy|provider|five_hour|window:percent": {
+                      "limit_id": "five_hour",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-11-04T12:01:00+00:00",
+                      "resets_at": "2026-11-04T17:00:00+00:00"
+                    },
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-11-04T12:00:00+00:00",
+                      "resets_at": "2026-11-11T12:00:00+00:00"
+                    }
+                  }
+                }
+              },
+              "row_observed_at_after_observe": "2026-11-04T12:01:00+00:00",
+              "delivered": [
+                {
+                  "edge": {
+                    "provider": "agy",
+                    "kind": "exhausted",
+                    "window": "five_hour",
+                    "percent": 100,
+                    "resets_at": null,
+                    "credit_balance": null
+                  },
+                  "row_observed_at": "2026-11-04T12:01:00+00:00"
+                }
+              ]
+            }
+          ],
+          "warnings": [
+            "quota alert sink failed: RuntimeError",
+            "quota alert sink failed: RuntimeError",
+            "quota alert sink failed: RuntimeError"
+          ]
+        }
+      }
+    }
+  ]
+}

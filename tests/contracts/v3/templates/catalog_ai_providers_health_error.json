@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_health_error",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "agy_probe_error",
+  "ledger_key": "HTTP GET /api/providers",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/providers/0/path",
+    "/response/body/providers/1/path",
+    "/response/body/providers/2/path",
+    "/response/body/providers/3/path",
+    "/response/body/providers/4/path"
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_count_mismatch",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_pair",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "catalog ai mismatch"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Embedding API returned an unexpected number of results: model=synthetic-embed, api_base=@pattern@/v1, expected=1, actual=2"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embed"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "embed",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "catalog ai mismatch"
+            ],
+            "model": "synthetic-embed",
+            "encoding_format": "base64"
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/detail": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_lmstudio_no_models_reload",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "lms_reload",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "catalog ai lmstudio reload"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "lmstudio"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

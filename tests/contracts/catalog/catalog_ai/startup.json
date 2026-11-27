@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "model_metadata_refresh",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.refresh_targets:model_metadata_refresh",
+      "kwargs": {
+        "payload": {
+          "data": [
+            {
+              "id": "openai/model-large",
+              "name": "Model Large",
+              "context_length": 200000,
+              "top_provider": {
+                "max_completion_tokens": 32000
+              },
+              "reasoning": {
+                "supported_efforts": [
+                  "Low",
+                  "high",
+                  "low"
+                ],
+                "default_effort": "High",
+                "default_enabled": true,
+                "mandatory": false
+              }
+            },
+            {
+              "id": "google/model-large",
+              "name": "Model Large Mirror",
+              "context_length": 128000,
+              "top_provider": {
+                "max_completion_tokens": 16000
+              }
+            },
+            {
+              "id": "custom/model-small",
+              "name": "Model Small",
+              "context_length": 32768,
+              "top_provider": {
+                "max_completion_tokens": null
+              },
+              "reasoning": {
+                "supported_efforts": null
+              }
+            }
+          ]
+        }
+      },
+      "expect": {
+        "result": {
+          "refreshed": true,
+          "requests": [
+            "GET https://openrouter.ai/api/v1/models"
+          ],
+          "registry_url": "https://openrouter.ai/api/v1/models",
+          "rows": [
+            [
+              "model-large",
+              200000,
+              32000,
+              true,
+              [
+                "low",
+                "high"
+              ],
+              "high",
+              true,
+              false,
+              "registry"
+            ],
+            [
+              "custom/model-small",
+              32768,
+              null,
+              true,
+              null,
+              null,
+              null,
+              null,
+              "registry"
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "embeddings_lmstudio_cli_missing_reason",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.embedding_targets:ensure_ready",
+      "kwargs": {
+        "model": "text-embedding-sample-v1",
+        "api_base": "http://127.0.0.1:1234/v1"
+      },
+      "expect": {
+        "result": {
+          "ready": false,
+          "reason": "LM Studio CLI not found on PATH"
+        }
+      }
+    }
+  ]
+}

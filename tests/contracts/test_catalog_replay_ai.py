@@ -138,6 +138,53 @@ EXPECTED: dict[str, str] = {
 }
 
 
+STALE_EPOCH_REASON = (
+    "harness pair 6w/6x: the invalid:stale_epoch credential form (mint a grant, bump the fencing"
+    " epoch, present the earlier grant) is not built yet"
+)
+# Named cases that cannot be recorded until their harness pair lands, each with its reason. A
+# case leaves this mapping in the commit that records it.
+DEFERRED: dict[str, str] = {
+    f"{FAMILY}_embeddings_ollama_not_found_reload": (
+        "a later AI pair records it against a fake on [::1]:11434: Python recognises Ollama by"
+        " port 11434 on a loopback host (services.py:285-312), and the host's own Ollama holds"
+        " 127.0.0.1:11434"
+    ),
+    f"{FAMILY}_embeddings_lmstudio_down_recover": (
+        "harness pair 6u/6v: a loopback fake that refuses connections until a named stub call"
+        " brings it up; records in the commit after 6v"
+    ),
+    f"{FAMILY}_embeddings_lmstudio_down_cooldown": (
+        "pair 6u/6v: two connection failures in one case need a 200-answering seed and a"
+        " down-until-stub fake to make a skipped recovery observable; records in the commit"
+        " after 6v"
+    ),
+    f"{FAMILY}_embeddings_grant_stale_epoch": STALE_EPOCH_REASON,
+    f"{FAMILY}_embeddings_status_grant_stale_epoch": STALE_EPOCH_REASON,
+    f"{FAMILY}_embeddings_doctor_grant_stale_epoch": STALE_EPOCH_REASON,
+}
+# Named cases the daemon recorder cannot express; each is a cannot_record row with an owner in
+# tests/contracts/family_policy/catalog_ai.json, and its in-process twin is the evidence.
+CANNOT_RECORD: dict[str, str] = {
+    f"{FAMILY}_providers_usage_single_flight": "capacity_single_flight",
+}
+# A case name of exactly 43 characters is refused by the pilot corpus rules, so it is recorded
+# with the suffix ``_case`` and nothing else changes.
+REFUSED_NAME_LENGTH = 43
+
+
+def recorded_name(name: str) -> str:
+    """The file name a named case is recorded under."""
+    return f"{name}_case" if len(name) == REFUSED_NAME_LENGTH else name
+
+
+RECORDED: dict[str, str] = {
+    recorded_name(name): key
+    for name, key in EXPECTED.items()
+    if name not in DEFERRED and name not in CANNOT_RECORD
+}
+
+
 @pytest.fixture(scope="module")
 def groups(tmp_path_factory: pytest.TempPathFactory) -> Iterator[pilot_replay.ReplayGroups]:
     replay = pilot_replay.ReplayGroups(FAMILIES, scratch=tmp_path_factory.mktemp("replay"))
@@ -166,11 +213,37 @@ def test_pin_lists_the_recorded_files() -> None:
     ), "v3_pins/catalog_ai.py does not pin the recorded catalog_ai case files"
 
 
-@pytest.mark.parametrize("name", sorted(EXPECTED))
+def test_split_names_only_named_cases() -> None:
+    unknown = sorted((set(DEFERRED) | set(CANNOT_RECORD)) - set(EXPECTED))
+    assert not unknown, f"deferred or cannot-record names that no surface names: {unknown}"
+    assert len(RECORDED) == len(EXPECTED) - len(DEFERRED) - len(CANNOT_RECORD), (
+        "a recorded name collides after the 43-character rename"
+    )
+
+
+@pytest.mark.parametrize("name", sorted(RECORDED))
 def test_named_case_is_recorded(name: str) -> None:
     assert name in CASES, f"{name} is not recorded"
-    assert CASES[name].get("ledger_key") == EXPECTED[name], (
-        f"{name} records ledger key {CASES[name].get('ledger_key')!r}, not {EXPECTED[name]!r}"
+    assert CASES[name].get("ledger_key") == RECORDED[name], (
+        f"{name} records ledger key {CASES[name].get('ledger_key')!r}, not {RECORDED[name]!r}"
+    )
+
+
+@pytest.mark.parametrize("name", sorted(DEFERRED))
+def test_deferred_case_is_not_recorded(name: str) -> None:
+    assert recorded_name(name) not in CASES, f"{name} is recorded, so it leaves DEFERRED"
+    assert DEFERRED[name], f"{name} is deferred without a reason"
+
+
+@pytest.mark.parametrize("name", sorted(CANNOT_RECORD))
+def test_cannot_record_case_has_an_owned_row(name: str) -> None:
+    assert recorded_name(name) not in CASES, f"{name} is recorded, so it is not cannot_record"
+    rows = pilot_policy.load_family_policies()[FAMILY]["cannot_record"]
+    owned = [row for row in rows if name in str(row.get("item", ""))]
+    assert len(owned) == 1, f"{name} has no single cannot_record row in the family policy"
+    assert owned[0].get("owner"), f"{name}'s cannot_record row names no owner"
+    assert CANNOT_RECORD[name] in str(owned[0].get("reason", "")), (
+        f"{name}'s cannot_record row does not name its in-process twin {CANNOT_RECORD[name]}"
     )
 
 

@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_provider_auth_failed",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_401",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "catalog ai auth failed"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Authentication failed: Error code: 401 - {'error': {'message': 'synthetic invalid key', 'type': 'invalid_api_key'}}"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embed"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "embed",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "catalog ai auth failed"
+            ],
+            "model": "synthetic-embed",
+            "encoding_format": "base64"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_default_model",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_pair",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": [
+        "catalog ai default one",
+        "catalog ai default two"
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "embeddings": [
+        [
+          0.25,
+          0.5
+        ],
+        [
+          0.75,
+          1.0
+        ]
+      ],
+      "model": "synthetic-embed",
+      "dim": 2
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embed"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "embed",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "catalog ai default one",
+              "catalog ai default two"
+            ],
+            "model": "synthetic-embed",
+            "encoding_format": "base64"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}
