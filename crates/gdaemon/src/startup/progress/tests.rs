@@ -322,8 +322,9 @@ fn a_credential_shaped_name_is_not_in_the_public_set() {
 }
 
 #[test]
-fn public_step_names_are_the_hub_step_then_the_five_init_phases() {
-    // The hub step, then the five INIT_PHASES ids of lifecycle/worker_handshake.rs in order.
+fn public_step_names_are_the_hub_step_the_five_init_phases_then_the_two_recovery_records() {
+    // The hub step, the five INIT_PHASES ids of lifecycle/worker_handshake.rs in order, then
+    // the two recovery record names the worker's tracker reports.
     assert_eq!(
         PUBLIC_STEP_NAMES,
         [
@@ -333,6 +334,8 @@ fn public_step_names_are_the_hub_step_then_the_five_init_phases() {
             "startup_content",
             "config_runtime",
             "runtime_services",
+            "Agent lifecycle monitor",
+            "Pipeline recovery",
         ],
         "a name enters the public set only by a reviewed edit of this list"
     );
