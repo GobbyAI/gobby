@@ -70,7 +70,12 @@ TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
-    ("host_path", re.compile(r"/Users/|/home/|/private/|(?<![A-Za-z0-9])[A-Za-z]:\\\\?[A-Za-z]")),
+    (
+        "host_path",
+        re.compile(
+            r"/Users/|/home/|/private/|/var/folders/|(?<![A-Za-z0-9])[A-Za-z]:\\\\?[A-Za-z]"
+        ),
+    ),
     (
         "secret_key",
         re.compile(
