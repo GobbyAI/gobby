@@ -127,6 +127,78 @@ class ScriptedExtraction:
             event.set()
 
 
+@dataclass(frozen=True)
+class GraphProjection:
+    """What the graph backend holds: entities, their vectors, relations and memory links."""
+
+    entities: frozenset[str]
+    vectors: frozenset[str]
+    relations: frozenset[tuple[str, str, str]]
+    mentions: frozenset[tuple[str, str]]
+
+
+class GraphBackendExtraction(ScriptedExtraction):
+    """Merge each memory's pinned entities and relations into an in-memory graph backend.
+
+    Every call for a memory answers the same pinned page, so extracting a memory
+    again is not a failure. Writes merge by key, as the graph service's writes
+    do: entities, entity vectors, relations, and each entity's link to the
+    memory it was extracted from. The first call for a parked memory waits
+    until released before it writes.
+    """
+
+    def __init__(self, park: Iterable[str] = ()) -> None:
+        super().__init__(park=park)
+        self._entities: set[str] = set()
+        self._vectors: set[str] = set()
+        self._relations: set[tuple[str, str, str]] = set()
+        self._mentions: set[tuple[str, str]] = set()
+
+    async def add_to_graph(
+        self,
+        content: str,
+        *,
+        memory_id: str,
+        project_id: str,
+        is_global: bool,
+    ) -> KnowledgeGraphResult:
+        assert content
+        assert project_id == PERSONAL_PROJECT_ID
+        assert is_global is False
+        caller = asyncio.current_task()
+        if caller is not None:
+            self.caller_tasks.add(caller)
+        if memory_id in self._in_flight:
+            self.overlaps.append(memory_id)
+        self._in_flight.add(memory_id)
+        try:
+            self.calls[memory_id] = self.calls.get(memory_id, 0) + 1
+            if self.calls[memory_id] == 1 and memory_id in self.started:
+                self.started[memory_id].set()
+                try:
+                    await self.release[memory_id].wait()
+                except asyncio.CancelledError:
+                    self.cancelled.append(memory_id)
+                    raise
+            subject, target = f"{memory_id}:subject", f"{memory_id}:target"
+            for entity in (subject, target):
+                self._entities.add(entity)
+                self._vectors.add(entity)
+                self._mentions.add((entity, memory_id))
+            self._relations.add((subject, "relates_to", target))
+        finally:
+            self._in_flight.discard(memory_id)
+        return KnowledgeGraphResult(KnowledgeGraphStatus.SUCCESS)
+
+    def graph(self) -> GraphProjection:
+        return GraphProjection(
+            entities=frozenset(self._entities),
+            vectors=frozenset(self._vectors),
+            relations=frozenset(self._relations),
+            mentions=frozenset(self._mentions),
+        )
+
+
 class QueueMemoryManager:
     """The memory manager surface the lifecycle queue pass reads, over real storage."""
 
@@ -1085,7 +1157,15 @@ async def test_a_rebuild_cancelled_while_waiting_for_the_in_flight_extraction_li
 async def test_overlapping_rebuilds_pause_the_background_job_until_the_last_one_ends(
     temp_db: HubDatabase,
 ) -> None:
-    """Rebuilds nest: the first one ending leaves the pause in place while the second runs."""
+    """A rebuild queued behind another keeps the background job paused until the last one ends.
+
+    The second rebuild is requested while the first runs. Rebuilds run one at a
+    time, so the second extracts only after the first releases; the background
+    job stays paused while the first runs and while the second runs, and
+    resumes once the second ends. When the second starts is pinned by its own
+    test, so this one waits for the second's extraction only after releasing
+    the first.
+    """
     storage = LocalMemoryManager(temp_db)
     first = storage.create_memory("The first rebuild covers this", PERSONAL_PROJECT_ID)
     second = storage.create_memory("The second rebuild covers this", PERSONAL_PROJECT_ID)
@@ -1102,15 +1182,20 @@ async def test_overlapping_rebuilds_pause_the_background_job_until_the_last_one_
     first_task = asyncio.create_task(
         first_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
     )
-    second_task = asyncio.create_task(
-        second_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
-    )
+    second_task: asyncio.Task[dict[str, Any]] | None = None
     try:
-        for memory in (first, second):
-            await asyncio.wait_for(extraction.started[memory.id].wait(), timeout=_STEP_TIMEOUT)
+        await asyncio.wait_for(extraction.started[first.id].wait(), timeout=_STEP_TIMEOUT)
+        second_task = asyncio.create_task(
+            second_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+        )
+        await _turn_loop()
+        processed_while_first_runs = await asyncio.wait_for(
+            lifecycle._process_pending_graph_memories(_QUEUE_CONFIG), timeout=_STEP_TIMEOUT
+        )
         extraction.release[first.id].set()
         first_done, _ = await asyncio.wait({first_task}, timeout=_STEP_TIMEOUT)
         first_outcome = _rebuild_outcome(first_task)
+        await asyncio.wait_for(extraction.started[second.id].wait(), timeout=_STEP_TIMEOUT)
         processed_while_second_runs = await asyncio.wait_for(
             lifecycle._process_pending_graph_memories(_QUEUE_CONFIG), timeout=_STEP_TIMEOUT
         )
@@ -1124,6 +1209,7 @@ async def test_overlapping_rebuilds_pause_the_background_job_until_the_last_one_
     finally:
         await _settle_test_tasks(extraction)
 
+    assert processed_while_first_runs == 0, "the background pass extracted while the first ran"
     assert calls_while_second_runs == {first.id: 1, second.id: 1}, (
         "the background pass extracted while the second rebuild still ran"
     )
@@ -1136,4 +1222,202 @@ async def test_overlapping_rebuilds_pause_the_background_job_until_the_last_one_
     assert extraction.calls == {first.id: 1, second.id: 1, waiting.id: 1}
     assert extraction.overlaps == []
     for memory in (first, second, waiting):
+        assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
+
+
+def _assert_clean_report(report: dict[str, Any]) -> None:
+    assert report["success"] is True
+    assert report["errors"] == 0
+    assert report["failed_memories"] == []
+    assert report["status_counts"] == _status_counts(success=1)
+
+
+async def test_overlapping_rebuilds_of_one_memory_leave_the_graph_one_rebuild_leaves(
+    temp_db: HubDatabase,
+) -> None:
+    """A rebuild of a memory another rebuild is mid-extracting waits, then leaves one graph.
+
+    The second rebuild extracts nothing while the first is mid-extraction. Both
+    reports are clean, the backend holds exactly what one rebuild of the memory
+    leaves, and the background job resumes once both end.
+    """
+    storage = LocalMemoryManager(temp_db)
+    memory = storage.create_memory("Both rebuilds cover this memory", PERSONAL_PROJECT_ID)
+    storage.mark_graph_processed(memory.id)
+
+    single = GraphBackendExtraction()
+    single_report = await asyncio.wait_for(
+        _rebuild_service(storage, single, [memory]).rebuild_knowledge_graph(
+            project_id=PERSONAL_PROJECT_ID
+        ),
+        timeout=_STEP_TIMEOUT,
+    )
+    one_rebuild_graph = single.graph()
+    waiting = storage.create_memory("A fresh write neither rebuild covers", PERSONAL_PROJECT_ID)
+    storage.mark_pending_graph(waiting.id)
+
+    extraction = GraphBackendExtraction(park=[memory.id])
+    first_rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [memory])
+    second_rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [memory])
+    lifecycle = _queue_lifecycle(LocalMemoryManager(temp_db), extraction)
+
+    first_task = asyncio.create_task(
+        first_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+    )
+    second_task: asyncio.Task[dict[str, Any]] | None = None
+    processed_after: int | None = None
+    try:
+        await asyncio.wait_for(extraction.started[memory.id].wait(), timeout=_STEP_TIMEOUT)
+        second_task = asyncio.create_task(
+            second_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+        )
+        await _turn_loop()
+        calls_while_first_extracts = dict(extraction.calls)
+        extraction.release_all()
+        rebuilds_done, _ = await asyncio.wait({first_task, second_task}, timeout=_STEP_TIMEOUT)
+        calls_after_rebuilds = dict(extraction.calls)
+        graph_after_rebuilds = extraction.graph()
+        if rebuilds_done == {first_task, second_task}:
+            processed_after = await asyncio.wait_for(
+                lifecycle._process_pending_graph_memories(_QUEUE_CONFIG), timeout=_STEP_TIMEOUT
+            )
+    finally:
+        await _settle_test_tasks(extraction)
+
+    assert calls_while_first_extracts == {memory.id: 1}, (
+        "the second rebuild extracted the memory while the first was mid-extraction"
+    )
+    assert extraction.overlaps == []
+    assert second_task is not None
+    assert rebuilds_done == {first_task, second_task}, "a rebuild was still running"
+    _assert_clean_report(single_report)
+    _assert_clean_report(first_task.result())
+    _assert_clean_report(second_task.result())
+    assert calls_after_rebuilds == {memory.id: 2}
+    assert graph_after_rebuilds == one_rebuild_graph
+    assert processed_after == 1, "the pause outlived the overlapping rebuilds"
+    for row_memory in (memory, waiting):
+        assert _graph_row(temp_db, row_memory.id) == (True, 0, "completed")
+
+
+async def test_rebuilds_of_different_memories_run_one_after_the_other(
+    temp_db: HubDatabase,
+) -> None:
+    """A rebuild requested while another runs starts only after the running one releases.
+
+    Until then it neither marks its memory pending nor extracts it.
+    """
+    storage = LocalMemoryManager(temp_db)
+    first = storage.create_memory("The running rebuild covers this", PERSONAL_PROJECT_ID)
+    second = storage.create_memory("The queued rebuild covers this", PERSONAL_PROJECT_ID)
+    for memory in (first, second):
+        storage.mark_graph_processed(memory.id)
+
+    extraction = ScriptedExtraction(park=[first.id, second.id])
+    first_rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [first])
+    second_rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [second])
+
+    first_task = asyncio.create_task(
+        first_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+    )
+    second_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await asyncio.wait_for(extraction.started[first.id].wait(), timeout=_STEP_TIMEOUT)
+        second_task = asyncio.create_task(
+            second_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+        )
+        await _turn_loop()
+        calls_while_first_runs = dict(extraction.calls)
+        second_row_while_first_runs = _graph_row(temp_db, second.id)
+        extraction.release[first.id].set()
+        first_done, _ = await asyncio.wait({first_task}, timeout=_STEP_TIMEOUT)
+        await asyncio.wait_for(extraction.started[second.id].wait(), timeout=_STEP_TIMEOUT)
+        extraction.release[second.id].set()
+        second_done, _ = await asyncio.wait({second_task}, timeout=_STEP_TIMEOUT)
+    finally:
+        await _settle_test_tasks(extraction)
+
+    assert calls_while_first_runs == {first.id: 1}, (
+        "the second rebuild extracted before the first released"
+    )
+    assert second_row_while_first_runs == (True, 0, "completed"), (
+        "the second rebuild marked its memory pending before the first released"
+    )
+    assert second_task is not None
+    assert first_done == {first_task}
+    assert second_done == {second_task}
+    _assert_clean_report(first_task.result())
+    _assert_clean_report(second_task.result())
+    assert extraction.calls == {first.id: 1, second.id: 1}
+    assert extraction.overlaps == []
+    for memory in (first, second):
+        assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
+
+
+async def test_a_rebuild_cancelled_while_queued_leaves_the_lock_free_and_the_job_unpaused(
+    temp_db: HubDatabase,
+) -> None:
+    """A rebuild cancelled while it waits for the running one leaves nothing held.
+
+    It never extracts. After the running rebuild ends, the background pass
+    extracts again and a later rebuild runs to completion.
+    """
+    storage = LocalMemoryManager(temp_db)
+    running = storage.create_memory("The running rebuild covers this", PERSONAL_PROJECT_ID)
+    queued = storage.create_memory("The cancelled rebuild covered this", PERSONAL_PROJECT_ID)
+    waiting = storage.create_memory("A fresh write no rebuild covers", PERSONAL_PROJECT_ID)
+    for memory in (running, queued):
+        storage.mark_graph_processed(memory.id)
+    storage.mark_pending_graph(waiting.id)
+
+    extraction = GraphBackendExtraction(park=[running.id])
+    running_rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [running])
+    queued_rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [queued])
+    later_rebuild = _rebuild_service(LocalMemoryManager(temp_db), extraction, [queued])
+    lifecycle = _queue_lifecycle(LocalMemoryManager(temp_db), extraction)
+
+    running_task = asyncio.create_task(
+        running_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+    )
+    queued_task: asyncio.Task[dict[str, Any]] | None = None
+    later_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await asyncio.wait_for(extraction.started[running.id].wait(), timeout=_STEP_TIMEOUT)
+        queued_task = asyncio.create_task(
+            queued_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+        )
+        await _turn_loop()
+        calls_before_cancel = dict(extraction.calls)
+        queued_task.cancel()
+        queued_done, _ = await asyncio.wait({queued_task}, timeout=_STEP_TIMEOUT)
+        queued_outcome = _rebuild_outcome(queued_task)
+        processed_while_running = await asyncio.wait_for(
+            lifecycle._process_pending_graph_memories(_QUEUE_CONFIG), timeout=_STEP_TIMEOUT
+        )
+        extraction.release_all()
+        running_done, _ = await asyncio.wait({running_task}, timeout=_STEP_TIMEOUT)
+        processed_after = await asyncio.wait_for(
+            lifecycle._process_pending_graph_memories(_QUEUE_CONFIG), timeout=_STEP_TIMEOUT
+        )
+        later_task = asyncio.create_task(
+            later_rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+        )
+        later_done, _ = await asyncio.wait({later_task}, timeout=_STEP_TIMEOUT)
+    finally:
+        await _settle_test_tasks(extraction)
+
+    assert calls_before_cancel == {running.id: 1}, (
+        "the queued rebuild extracted before the running one released"
+    )
+    assert queued_done == {queued_task}
+    assert queued_outcome == "cancelled"
+    assert processed_while_running == 0, "the background pass extracted while a rebuild ran"
+    assert running_done == {running_task}
+    _assert_clean_report(running_task.result())
+    assert processed_after == 1, "the cancelled rebuild left the background job paused"
+    assert later_task is not None
+    assert later_done == {later_task}, "the cancelled rebuild left the rebuild lock held"
+    _assert_clean_report(later_task.result())
+    assert extraction.overlaps == []
+    for memory in (running, queued, waiting):
         assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
