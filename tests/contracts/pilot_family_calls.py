@@ -43,9 +43,10 @@ def _entry_key(entry: Mapping[str, Any]) -> str:
 
 def _check_entry(label: str, entry: Mapping[str, Any]) -> None:
     kind = entry.get("kind")
-    if kind not in DAEMON_SIDE_FIELDS:
+    # A JSON list or object kind is unhashable, so it is refused before the membership test.
+    if not isinstance(kind, str) or kind not in DAEMON_SIDE_FIELDS:
         raise FamilyPolicyError(f"{label} has an unknown daemon-side kind {kind!r}")
-    required, optional = DAEMON_SIDE_FIELDS[str(kind)]
+    required, optional = DAEMON_SIDE_FIELDS[kind]
     if set(entry) - required - optional or required - set(entry):
         raise FamilyPolicyError(
             f"{label} must give {sorted(required)} and may give only {sorted(optional)} besides"
@@ -101,6 +102,15 @@ def _check_pipelines(
         if pipeline in listed:
             raise FamilyPolicyError(f"{name}: the pipeline {pipeline} is already listed")
         listed.add(pipeline)
+
+
+def admitted_pipelines(
+    policy: Mapping[str, Any], families: Mapping[str, Mapping[str, Any]], case: Mapping[str, Any]
+) -> list[Any]:
+    """The pipeline names the pipeline run route admits for ``case``: the pilot's, then those of
+    the case's own family; another family's names are never admitted."""
+    family = families.get(str(case.get("family"))) if case.get("family") is not None else None
+    return [*policy.get("pipelines", []), *(family or {}).get("pipelines", [])]
 
 
 def check_family_calls(

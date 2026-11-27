@@ -787,14 +787,12 @@ def _check_pipeline(
     policy: Mapping[str, Any],
     families: Mapping[str, Mapping[str, Any]],
 ) -> None:
+    from tests.contracts.pilot_family_calls import admitted_pipelines
     from tests.contracts.recorder_v3_seeds import case_project_id
 
     if not isinstance(body, Mapping) or not set(body) <= PIPELINE_BODY_KEYS:
         raise _refuse(case, "the pipeline run body holds an unlisted key")
-    # A family's pipeline names are admitted for a case of that family only.
-    family = families.get(str(case.get("family"))) if case.get("family") is not None else None
-    listed = [*policy.get("pipelines", []), *(family or {}).get("pipelines", [])]
-    if body.get("name") not in listed:
+    if body.get("name") not in admitted_pipelines(policy, families, case):
         raise _refuse(case, "the pipeline run names no listed pipeline")
     if body.get("project_id") != case_project_id(str(case.get("name"))):
         raise _refuse(case, "the pipeline run names another project")

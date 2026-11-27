@@ -28,7 +28,7 @@ import yaml
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.hub.protocol import Transaction
-from tests.contracts import pilot_policy, recorder_v3_startup
+from tests.contracts import pilot_family_calls, pilot_policy, recorder_v3_startup
 from tests.contracts.pilot_policy import FamilyPolicyError, SendRefusedError
 from tests.contracts.recorder_v3_seeds import case_project_id
 from tests.contracts.recorder_v3_startup import StartupError
@@ -184,6 +184,8 @@ def test_a_family_file_declaring_daemon_side_calls_and_pipelines_loads(tmp_path:
         ({"kind": "mcp_call", "server": SERVER, "tool": "t"}, "daemon_side must list call entries"),
         (["mcp_call"], "daemon_side must list call entries"),
         ([{"kind": "http_call", "server": SERVER, "tool": "t"}], "unknown daemon-side kind"),
+        ([{"kind": ["mcp_call"], "server": SERVER, "tool": "t"}], "unknown daemon-side kind"),
+        ([{"kind": {"mcp_call": 1}, "server": SERVER, "tool": "t"}], "unknown daemon-side kind"),
         ([{"kind": "mcp_call", "server": SERVER}], "may give only"),
         ([{"kind": "mcp_call", "server": "", "tool": "t"}], "names no server or no tool"),
         (
@@ -198,6 +200,8 @@ def test_a_family_file_declaring_daemon_side_calls_and_pipelines_loads(tmp_path:
         "not_a_list",
         "entry_not_a_mapping",
         "unknown_kind",
+        "list_kind",
+        "object_kind",
         "call_without_tool",
         "call_with_empty_server",
         "step_with_unknown_field",
@@ -293,6 +297,19 @@ def test_check_send_admits_a_declared_pipeline_for_the_declaring_family_only(
     )
     pilot = _pipeline_refusal(tmp_path / "pilot", OTHER, PILOT["pipelines"][0])
     assert pilot is None, f"the pilot's own pipeline was refused: {pilot}"
+
+
+def test_admitted_pipelines_scopes_family_names_to_the_declaring_family() -> None:
+    # The corpus checks re-check pipeline names through this function, as check_send does.
+    families = _families()
+
+    own = pilot_family_calls.admitted_pipelines(PILOT, families, {"family": FAMILY})
+
+    assert own == [*PILOT["pipelines"], PIPELINE], f"the declaring family's case admits {own}"
+    other = pilot_family_calls.admitted_pipelines(PILOT, families, {"family": OTHER})
+    assert other == PILOT["pipelines"], f"another family's case admits {other}"
+    familyless = pilot_family_calls.admitted_pipelines(PILOT, families, {"name": "synthetic"})
+    assert familyless == PILOT["pipelines"], f"a case with no family admits {familyless}"
 
 
 def test_the_effective_policy_admits_a_family_daemon_side_call() -> None:

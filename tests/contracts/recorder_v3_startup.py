@@ -233,7 +233,8 @@ def apply_pilot_startup(
     refused by those checks writes no row. A sql file that fails as it runs is refused by its
     name, after the rows and the files listed before it are written. Startup ``sql`` names files
     under ``seed_dir``, the corpus seed directory when omitted. ``families`` are the loaded
-    family policy files (read from the family policy directory when None).
+    family policy files (read from the family policy directory when None); their daemon-side
+    entries join the pilot's for the daemon-side call check.
     """
     from gobby.storage.definitions.agents import AgentDefinitionManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
