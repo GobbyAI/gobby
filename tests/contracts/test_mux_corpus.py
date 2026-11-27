@@ -55,7 +55,9 @@ FAMILY_POLICY_KEYS = frozenset({"family", "cannot_record", "admits", "routes", "
 STDIO_FIXTURE = "mux-stdio"
 HTTP_FIXTURE = "mux-http"
 REFUSING_FIXTURE = "mux-stdio-refusing"
-FIXTURES = (STDIO_FIXTURE, HTTP_FIXTURE, REFUSING_FIXTURE)
+# The stdio fixture that serves every instance of the template output repair is gated on.
+GATED_FIXTURE = "mux-gated"
+FIXTURES = (STDIO_FIXTURE, HTTP_FIXTURE, REFUSING_FIXTURE, GATED_FIXTURE)
 # The pilot's own fixture server, whose proxied rows this family never records again.
 PILOT_FIXTURE = "corpus-stdio"
 # The ledger selectors of the external MCP pool entries in docs/port/map-v2.md.

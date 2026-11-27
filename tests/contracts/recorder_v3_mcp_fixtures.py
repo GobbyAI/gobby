@@ -13,6 +13,15 @@ kept in the run's fixture directory. Every fixture is then registered as a globa
 row, so the daemon loads it at start and connects it on first use, as the pool does any lazy
 server.
 
+An entry may also name a ``template`` and its ``template_values``: a stdio instance of that
+template, served by the fixture its script names. The launcher takes the script's server name,
+so the instance's own name need not be the script's, and every instance of one template names
+the same script. The template is written as a user-owned global row whose command is that
+launcher and whose params are its instances' value names, and each instance row is expanded from
+it as the daemon's start re-expands every instance, so the start launches the fixture. A value
+that starts with ``@mcp_fixture_dir@/`` names a file in the fixture directory and is stored as
+that file's path; the server listing shows no plain template value.
+
 A case names an http fixture's URL with the send-time token ``@mcp_fixture_url:<name>@``;
 ``expand`` replaces it just before the request leaves, so the case bytes hold no port.
 ``stop_mcp_fixtures`` stops every http fixture the run started; the daemon start calls it in
@@ -31,12 +40,16 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts.pilot_family import CONTRACTS_DIR
 from tests.contracts.recorder_v3_isolation import PATH_BIN_NAME
+
+if TYPE_CHECKING:
+    from gobby.mcp_proxy.templates import MCPServerTemplate
 
 MCP_FIXTURES_KEY = "mcp_fixtures"
 FIXTURE_DIR = CONTRACTS_DIR / "fixtures" / "mcp"
@@ -44,7 +57,10 @@ STDIO_SERVER = FIXTURE_DIR / "stdio_server.py"
 HTTP_SERVER = FIXTURE_DIR / "http_server.py"
 SCRIPTS_DIR = FIXTURE_DIR / "scripts"
 ENTRY_KEYS = frozenset({"name", "transport", "script"})
+TEMPLATE_KEYS = frozenset({"template", "template_values"})
 TRANSPORTS = ("stdio", "http")
+FIXTURE_DIR_TOKEN = "@mcp_fixture_dir@/"
+NAME = re.compile(r"[a-z][a-z0-9-]*")
 # The run directory that holds the http fixtures' ready files, pids, logs and URLs.
 RUN_FIXTURE_DIR = "mcp-fixtures"
 URLS_FILE = "urls.json"
@@ -59,27 +75,90 @@ class McpFixturesError(ValueError):
     """An mcp_fixtures block is malformed, or a fixture did not start."""
 
 
-def _entries(block: Any) -> list[dict[str, str]]:
+@dataclass(frozen=True)
+class FixtureEntry:
+    """One checked entry: a fixture server, or a template instance a stdio fixture serves."""
+
+    name: str
+    transport: str
+    script: str
+    served: str
+    """The server name the script serves, which names the stdio launcher."""
+    template: str | None = None
+    values: Mapping[str, str] = field(default_factory=dict)
+
+
+def _fixture_file(name: str, value: str) -> str:
+    """``value`` with a leading fixture directory token replaced by that directory's path."""
+    if not value.startswith(FIXTURE_DIR_TOKEN):
+        return value
+    file_name = value.removeprefix(FIXTURE_DIR_TOKEN)
+    path = FIXTURE_DIR / file_name
+    if len(PurePosixPath(file_name).parts) != 1 or not path.is_file():
+        raise McpFixturesError(f"the fixture {name} value {value!r} names no fixture file")
+    return str(path)
+
+
+def _template_values(name: str, values: Any) -> dict[str, str]:
+    if not isinstance(values, Mapping) or not values:
+        raise McpFixturesError(f"the fixture {name} template_values must be a non-empty object")
+    if not all(isinstance(key, str) and isinstance(item, str) for key, item in values.items()):
+        raise McpFixturesError(f"the fixture {name} template_values must map names to strings")
+    return {key: _fixture_file(name, item) for key, item in values.items()}
+
+
+def _entry(entry: Any, names: set[str]) -> FixtureEntry:
+    keys = set(entry) if isinstance(entry, Mapping) else set()
+    if not isinstance(entry, Mapping) or keys not in (ENTRY_KEYS, ENTRY_KEYS | TEMPLATE_KEYS):
+        raise McpFixturesError(
+            f"a fixture entry takes exactly {sorted(ENTRY_KEYS)}, with both or neither of "
+            f"{sorted(TEMPLATE_KEYS)}: {entry}"
+        )
+    name, transport, script = (str(entry[key]) for key in ("name", "transport", "script"))
+    if not NAME.fullmatch(name) or name in names:
+        raise McpFixturesError(f"the fixture name {name!r} is malformed or repeated")
+    if transport not in TRANSPORTS:
+        raise McpFixturesError(f"the fixture {name} transport {transport!r} is not stdio/http")
+    path = PurePosixPath(script)
+    if len(path.parts) != 1 or path.suffix != ".json" or not (SCRIPTS_DIR / script).is_file():
+        raise McpFixturesError(f"the fixture {name} script {script!r} is not a scripts file")
+    served = str(
+        (json.loads((SCRIPTS_DIR / script).read_text(encoding="utf-8")).get("server") or {}).get(
+            "name"
+        )
+    )
+    if "template" not in entry:
+        if served != name:
+            raise McpFixturesError(f"the script {script} does not serve a server named {name}")
+        return FixtureEntry(name, transport, script, served)
+    template = entry["template"]
+    if not isinstance(template, str) or not template:
+        raise McpFixturesError(f"the fixture {name} template must be a non-empty string")
+    if transport != "stdio" or not NAME.fullmatch(served):
+        raise McpFixturesError(f"the template instance {name} needs a stdio script, not {script}")
+    values = _template_values(name, entry["template_values"])
+    return FixtureEntry(name, transport, script, served, template, values)
+
+
+def _entries(block: Any) -> list[FixtureEntry]:
     if not isinstance(block, list) or not block:
         raise McpFixturesError(f"{MCP_FIXTURES_KEY} must list fixture servers")
-    entries: list[dict[str, str]] = []
+    entries: list[FixtureEntry] = []
     names: set[str] = set()
-    for entry in block:
-        if not isinstance(entry, Mapping) or set(entry) != ENTRY_KEYS:
-            raise McpFixturesError(f"a fixture entry takes exactly {sorted(ENTRY_KEYS)}: {entry}")
-        name, transport, script = (str(entry[key]) for key in ("name", "transport", "script"))
-        if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name in names:
-            raise McpFixturesError(f"the fixture name {name!r} is malformed or repeated")
-        if transport not in TRANSPORTS:
-            raise McpFixturesError(f"the fixture {name} transport {transport!r} is not stdio/http")
-        path = PurePosixPath(script)
-        if len(path.parts) != 1 or path.suffix != ".json" or not (SCRIPTS_DIR / script).is_file():
-            raise McpFixturesError(f"the fixture {name} script {script!r} is not a scripts file")
-        served = json.loads((SCRIPTS_DIR / script).read_text(encoding="utf-8"))
-        if (served.get("server") or {}).get("name") != name:
-            raise McpFixturesError(f"the script {script} does not serve a server named {name}")
-        names.add(name)
-        entries.append({"name": name, "transport": transport, "script": script})
+    for raw in block:
+        entry = _entry(raw, names)
+        names.add(entry.name)
+        entries.append(entry)
+    # One launcher per served name and one command per template: each names a single script.
+    for label, key in (("launcher", "served"), ("template", "template")):
+        scripts: dict[str, set[str]] = {}
+        for entry in entries:
+            owner = getattr(entry, key)
+            if owner is not None and entry.transport == "stdio":
+                scripts.setdefault(owner, set()).add(entry.script)
+        shared = sorted(owner for owner, found in scripts.items() if len(found) > 1)
+        if shared:
+            raise McpFixturesError(f"each {label} must name one script: {shared}")
     return entries
 
 
@@ -126,27 +205,95 @@ def _start_http(run_dir: Path, name: str, script: Path) -> str:
     )
 
 
-def _register(database: PostgresHubDatabase, entry: Mapping[str, str], url: str | None) -> None:
+def _template(name: str, entries: list[FixtureEntry]) -> MCPServerTemplate:
+    """The template the instances named ``name`` share: their launcher and their value names."""
+    from gobby.mcp_proxy.templates import MCPServerTemplate
+
+    instances = [entry for entry in entries if entry.template == name]
+    params = sorted({key for entry in instances for key in entry.values})
+    return MCPServerTemplate.from_definition(
+        {
+            "name": name,
+            "description": f"Fixture MCP server template served by {instances[0].served}",
+            "version": 1,
+            "transport": "stdio",
+            "command": instances[0].served,
+            "args": [],
+            "params": [{"name": param} for param in params],
+        }
+    )
+
+
+def _register_templates(
+    database: PostgresHubDatabase, entries: list[FixtureEntry]
+) -> dict[str, tuple[str, MCPServerTemplate]]:
+    """Write each template the entries name as a user-owned global row; its id and model."""
     from gobby.storage.mcp import LocalMCPManager
     from gobby.storage.projects import GLOBAL_PROJECT_ID
 
-    stdio = entry["transport"] == "stdio"
+    written: dict[str, tuple[str, MCPServerTemplate]] = {}
+    for entry in entries:
+        if entry.template is None or entry.template in written:
+            continue
+        template = _template(entry.template, entries)
+        row = LocalMCPManager(database).upsert_template(
+            name=template.name,
+            project_id=GLOBAL_PROJECT_ID,
+            owner="user",
+            definition=template.to_definition(),
+        )
+        written[entry.template] = (row.id, template)
+    return written
+
+
+def _register(
+    database: PostgresHubDatabase,
+    entry: FixtureEntry,
+    url: str | None,
+    templates: Mapping[str, tuple[str, MCPServerTemplate]],
+) -> None:
+    from gobby.mcp_proxy.templates import expand_template
+    from gobby.storage.mcp import LocalMCPManager
+    from gobby.storage.projects import GLOBAL_PROJECT_ID
+
+    stdio = entry.transport == "stdio"
+    fields: dict[str, Any] = {
+        "url": None if stdio else url,
+        "command": entry.served if stdio else None,
+        "args": [] if stdio else None,
+    }
+    if entry.template is not None:
+        template_id, template = templates[entry.template]
+        expanded = expand_template(
+            template,
+            name=entry.name,
+            project_id=GLOBAL_PROJECT_ID,
+            values=entry.values,
+            description=None,
+            secret_exists=lambda _name: False,
+        ).config
+        fields = {
+            "command": expanded.command,
+            "args": expanded.args,
+            "connect_timeout": expanded.connect_timeout,
+            "description": expanded.description,
+            "template_id": template_id,
+            "template_values": expanded.template_values,
+        }
     row = LocalMCPManager(database).insert_server(
-        name=entry["name"],
-        transport=entry["transport"],
+        name=entry.name,
+        transport=entry.transport,
         project_id=GLOBAL_PROJECT_ID,
-        url=None if stdio else url,
-        command=entry["name"] if stdio else None,
-        args=[] if stdio else None,
         enabled=True,
+        **fields,
     )
     if row is None:
-        raise McpFixturesError(f"the fixture server {entry['name']} is already registered")
+        raise McpFixturesError(f"the fixture server {entry.name} is already registered")
     # The row id is fixed by the fixture's name, so a case that names it records it as it is.
     with database.transaction() as connection:
         connection.execute(
             "UPDATE mcp_servers SET id = %s WHERE id = %s",
-            (fixture_server_id(entry["name"]), row.id),
+            (fixture_server_id(entry.name), row.id),
         )
 
 
@@ -169,14 +316,15 @@ def install_mcp_fixtures(
     run_dir.mkdir(parents=True, exist_ok=True)
     urls: dict[str, str] = {}
     for entry in entries:
-        script = SCRIPTS_DIR / entry["script"]
-        if entry["transport"] == "stdio":
-            _install_launcher(path_bin, entry["name"], script)
+        script = SCRIPTS_DIR / entry.script
+        if entry.transport == "stdio":
+            _install_launcher(path_bin, entry.served, script)
         else:
-            urls[entry["name"]] = _start_http(run_dir, entry["name"], script)
+            urls[entry.name] = _start_http(run_dir, entry.name, script)
             (run_dir / URLS_FILE).write_text(json.dumps(urls, sort_keys=True), encoding="utf-8")
+    templates = _register_templates(database, entries)
     for entry in entries:
-        _register(database, entry, urls.get(entry["name"]))
+        _register(database, entry, urls.get(entry.name), templates)
     return urls
 
 

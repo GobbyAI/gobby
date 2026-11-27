@@ -1,0 +1,62 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "mux gated fixture",
+    "version": "1.0.0",
+    "description": "The response schemas output repair applies to the mux-gated fixture's tools."
+  },
+  "paths": {
+    "/items/{id}": {
+      "get": {
+        "operationId": "get_item",
+        "responses": {
+          "200": {
+            "description": "An item whose label is a required string.",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/Item"}}
+            }
+          }
+        }
+      }
+    },
+    "/items/{id}/failure": {
+      "get": {
+        "operationId": "get_item_failure",
+        "responses": {
+          "200": {
+            "description": "The same item schema; the fixture answers this tool with an error result.",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/Item"}}
+            }
+          }
+        }
+      }
+    },
+    "/loops/{id}": {
+      "get": {
+        "operationId": "get_loop",
+        "responses": {
+          "200": {
+            "description": "A schema whose allOf names itself, so repair recurses past the limit.",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/Loop"}}
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Item": {
+        "type": "object",
+        "properties": {"id": {"type": "integer"}, "label": {"type": "string"}},
+        "required": ["id", "label"]
+      },
+      "Loop": {
+        "type": "object",
+        "allOf": [{"$ref": "#/components/schemas/Loop"}]
+      }
+    }
+  }
+}

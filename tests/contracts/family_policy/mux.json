@@ -40,6 +40,16 @@
       {"server": "mux-http", "tool": "shaped"},
       {"server": "mux-http", "tool": "broken"},
       {"server": "mux-stdio-refusing", "tool": "echo"}
+    ],
+    "gated": [
+      {"server": "mux-gated-strict-drop", "tool": "get_item"},
+      {"server": "mux-gated-strict-empty", "tool": "get_item"},
+      {"server": "mux-gated-repair-drop", "tool": "get_item"},
+      {"server": "mux-gated-repair-drop", "tool": "get_loop"},
+      {"server": "mux-gated-repair-drop", "tool": "get_item_failure"},
+      {"server": "mux-gated-repair-empty", "tool": "get_item"},
+      {"server": "mux-gated-off-drop", "tool": "get_item"},
+      {"server": "mux-gated-off-empty", "tool": "get_item"}
     ]
   }
 }

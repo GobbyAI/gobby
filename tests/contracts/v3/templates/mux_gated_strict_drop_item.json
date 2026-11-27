@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_gated_strict_drop_item",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/mux-gated-strict-drop/tools/get_item",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "mask": []
+}

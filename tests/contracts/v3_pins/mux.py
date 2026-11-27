@@ -45,4 +45,12 @@ MUX: tuple[str, ...] = (
     "mux_stdio_import_mcp_server_unbound.json",
     "mux_call_refusing_failed_connect.json",
     "mux_call_refusing_breaker_open.json",
+    "mux_gated_strict_drop_item.json",
+    "mux_gated_strict_empty_item.json",
+    "mux_gated_repair_drop_item.json",
+    "mux_gated_repair_empty_item.json",
+    "mux_gated_off_drop_item.json",
+    "mux_gated_off_empty_item.json",
+    "mux_gated_repair_loop_falls_open.json",
+    "mux_gated_repair_error_skipped.json",
 )

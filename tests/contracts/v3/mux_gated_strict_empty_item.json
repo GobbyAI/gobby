@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "mux_gated_strict_empty_item",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "mux-gated-strict-empty",
+      "tool_name": "get_item",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "result": {
+        "_meta": null,
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"id\": 1, \"label\": null}",
+            "annotations": null,
+            "_meta": null
+          }
+        ],
+        "structuredContent": {
+          "id": 1,
+          "label": null
+        },
+        "isError": false,
+        "resultType": "complete"
+      }
+    }
+  },
+  "mask": []
+}

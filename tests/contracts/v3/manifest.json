@@ -787,7 +787,15 @@
     "mux_stdio_import_mcp_server.json",
     "mux_stdio_import_mcp_server_unbound.json",
     "mux_call_refusing_failed_connect.json",
-    "mux_call_refusing_breaker_open.json"
+    "mux_call_refusing_breaker_open.json",
+    "mux_gated_strict_drop_item.json",
+    "mux_gated_strict_empty_item.json",
+    "mux_gated_repair_drop_item.json",
+    "mux_gated_repair_empty_item.json",
+    "mux_gated_off_drop_item.json",
+    "mux_gated_off_empty_item.json",
+    "mux_gated_repair_loop_falls_open.json",
+    "mux_gated_repair_error_skipped.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1012,7 +1020,13 @@
       "mcp_fixtures": [
         {"name": "mux-stdio", "transport": "stdio", "script": "mux_stdio.json"},
         {"name": "mux-http", "transport": "http", "script": "mux_http.json"},
-        {"name": "mux-stdio-refusing", "transport": "stdio", "script": "mux_stdio_refusing.json"}
+        {"name": "mux-stdio-refusing", "transport": "stdio", "script": "mux_stdio_refusing.json"},
+        {"name": "mux-gated-strict-drop", "transport": "stdio", "script": "mux_gated.json", "template": "openapi", "template_values": {"spec_path": "@mcp_fixture_dir@/openapi_spec.json", "output_validation": "strict", "repair_null_policy": "drop"}},
+        {"name": "mux-gated-strict-empty", "transport": "stdio", "script": "mux_gated.json", "template": "openapi", "template_values": {"spec_path": "@mcp_fixture_dir@/openapi_spec.json", "output_validation": "strict", "repair_null_policy": "empty"}},
+        {"name": "mux-gated-repair-drop", "transport": "stdio", "script": "mux_gated.json", "template": "openapi", "template_values": {"spec_path": "@mcp_fixture_dir@/openapi_spec.json", "output_validation": "repair", "repair_null_policy": "drop"}},
+        {"name": "mux-gated-repair-empty", "transport": "stdio", "script": "mux_gated.json", "template": "openapi", "template_values": {"spec_path": "@mcp_fixture_dir@/openapi_spec.json", "output_validation": "repair", "repair_null_policy": "empty"}},
+        {"name": "mux-gated-off-drop", "transport": "stdio", "script": "mux_gated.json", "template": "openapi", "template_values": {"spec_path": "@mcp_fixture_dir@/openapi_spec.json", "output_validation": "off", "repair_null_policy": "drop"}},
+        {"name": "mux-gated-off-empty", "transport": "stdio", "script": "mux_gated.json", "template": "openapi", "template_values": {"spec_path": "@mcp_fixture_dir@/openapi_spec.json", "output_validation": "off", "repair_null_policy": "empty"}}
       ]
     }
   },
