@@ -53,6 +53,9 @@ PROXY_NO_PROXY = "127.0.0.1,localhost,::1"
 # One day between session expiry passes, longer than any recording or replay on one daemon:
 # only the start's own pass runs, so no pass idles or expires a seeded session mid-run.
 SESSION_EXPIRY_INTERVAL_MINUTES = 24 * 60
+# One day between terminal host health pings, for the same reason: every ping reconciles host
+# inventory, which would orphan a seeded live terminal row whose host epoch is synthetic.
+TERMINAL_HOST_HEALTH_INTERVAL_SECONDS = 24 * 60 * 60
 
 
 class RecorderDaemonError(RuntimeError):
@@ -134,6 +137,9 @@ session_lifecycle:
   max_sessions_per_machine: 10
   cleanup_interval_minutes: 5
   expire_check_interval_minutes: {SESSION_EXPIRY_INTERVAL_MINUTES}
+
+terminal_host:
+  health_interval_seconds: {TERMINAL_HOST_HEALTH_INTERVAL_SECONDS}
 
 gobby-tasks:
   expansion:
