@@ -1413,6 +1413,130 @@ def test_a_family_group_start_that_loses_its_port_records_in_a_fresh_run_root(
     assert kept, "the failed start's daemon writes are missing from the recording's audit"
 
 
+@dataclass
+class _PortLog:
+    """The port pairs the picker returned and the pairs each daemon start was given, in order."""
+
+    picks: list[tuple[int, int]] = field(default_factory=list)
+    launches: list[tuple[int, int]] = field(default_factory=list)
+
+
+def _launch_below_the_pick(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _PortLog:
+    """Run the isolated daemon's own start with every step below the port pick replaced.
+
+    The picker in place is wrapped, not replaced, so each pick it makes is recorded. The first
+    daemon start exits on an address-in-use bind of the ports it was given; later starts serve.
+    """
+    log = _PortLog()
+    pick = recorder_daemon_v3._free_port_pair
+
+    def recorded_pick() -> tuple[int, int]:
+        pair = pick()
+        log.picks.append(pair)
+        return pair
+
+    @contextmanager
+    def scripted_launch(root: Path, ports: tuple[Path, int, int], **options: Any) -> Iterator[Any]:
+        _config, http_port, ws_port = ports
+        log.launches.append((http_port, ws_port))
+        if len(log.launches) == 1:
+            raise _early_exit(http_port, ADDRESS_IN_USE_ERROR_LOG)
+        yield SimpleNamespace(http_url=f"http://127.0.0.1:{http_port}", ws_port=ws_port, pid=0)
+
+    class _UnusedDatabase:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def close(self) -> None:
+            return None
+
+    def socket_dir() -> Path:
+        directory = tmp_path / f"sockets-{len(log.picks)}"
+        directory.mkdir(parents=True)
+        return directory
+
+    def nothing(*args: Any, **options: Any) -> None:
+        return None
+
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    monkeypatch.setattr(recorder_daemon_v3, "_free_port_pair", recorded_pick)
+    monkeypatch.setattr(recorder_daemon_v3, "start_isolated_daemon", scripted_launch)
+    monkeypatch.setattr(recorder_daemon_v3, "worktree_override_accepted", lambda base_url: True)
+    monkeypatch.setattr(recorder_daemon_v3, "PostgresHubDatabase", _UnusedDatabase)
+    monkeypatch.setattr(recorder_daemon_v3, "hash_password", lambda password: "synthetic-hash")
+    for step in (
+        "prebuild_native_bin",
+        "_apply_schema",
+        "_seed_rows",
+        "seed_runtime_config",
+        "ensure_local_api_key",
+        "read_managed_signing_key",
+        "apply_family_startup",
+    ):
+        monkeypatch.setattr(recorder_daemon_v3, step, nothing)
+    monkeypatch.setattr(recorder_daemon_v3, "provider_edge_variables", lambda edge: {})
+    monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon_env", lambda home, **options: {})
+    monkeypatch.setattr(recorder_daemon_v3, "daemon_variables", lambda startup: {})
+    monkeypatch.setattr("tests.e2e.conftest.create_host_socket_dir", socket_dir)
+    monkeypatch.setattr("tests.e2e.conftest.build_e2e_project", nothing)
+    monkeypatch.setattr("tests.contracts.pilot_teardown.stop_run_hosts", nothing)
+    return log
+
+
+def _assert_the_second_start_got_a_fresh_pair(log: _PortLog) -> None:
+    started_twice = len(log.launches) == 2
+    assert started_twice, f"the daemon was started on {log.launches}, not twice"
+    picked_again = len(log.picks) == 2
+    assert picked_again, f"the picker returned {log.picks} for two starts, not two pairs"
+    fresh = log.launches == log.picks and log.picks[1] != log.picks[0]
+    assert fresh, (
+        f"the retried start was given {log.launches[1]} after the start on "
+        f"{log.launches[0]}, not the pair picked after it from {log.picks}"
+    )
+
+
+@contextmanager
+def _synthetic_run(**_: Any) -> Iterator[Any]:
+    yield SimpleNamespace(
+        name="gobby_harness_1_0123456789ab",
+        url="postgresql://synthetic/run",
+        base_url="postgresql://synthetic",
+    )
+
+
+def test_an_own_run_start_that_loses_its_port_starts_again_on_a_freshly_picked_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _launch_below_the_pick(monkeypatch, tmp_path)
+    monkeypatch.setattr(recorder_v3, "open_run_database", _synthetic_run)
+    # The scripted start never routes through the edge, so a counting stand-in serves.
+    edge: Any = _Edge(tmp_path / "edge")
+    with recorder_daemon_v3.own_run_daemon(edge=edge) as (_run, daemon):
+        served_port = daemon.ws_port
+    _assert_the_second_start_got_a_fresh_pair(log)
+    assert served_port == log.launches[1][1], "the own-run start did not yield the second start"
+
+
+def test_a_replay_group_start_that_loses_its_port_starts_again_on_a_freshly_picked_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _launch_below_the_pick(monkeypatch, tmp_path)
+    monkeypatch.setattr(recorder_v3, "open_run_database", _synthetic_run)
+    monkeypatch.setattr(pilot_replay, "FakeEdge", _edge_factory([]))
+    monkeypatch.setattr(pilot_replay, "_seed_registry", lambda registry, daemon, run: None)
+    monkeypatch.setattr(corpus_v3, "load_manifest", lambda directory: MANIFEST)
+    groups = pilot_replay.ReplayGroups((FAMILY,), scratch=tmp_path / "replay")
+    try:
+        daemon = groups.daemon_for(_probe_templates()[0])
+        served_port = daemon.daemon.ws_port if isinstance(daemon, pilot_replay.GroupDaemon) else 0
+    finally:
+        groups.close()
+    _assert_the_second_start_got_a_fresh_pair(log)
+    assert served_port == log.launches[1][1], "the replay group did not keep the second start"
+
+
 # A missing provider edge is refused before anything starts.
 
 EDGE_OMISSIONS = pytest.mark.parametrize(
