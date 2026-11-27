@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_mark_loop_complete",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:mark_loop_complete",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "mark_loop_complete",
+    "arguments": {
+      "session_id": "419b473c-643e-589d-891e-83abc067acc7"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_mark_loop_complete.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "session_id": "419b473c-643e-589d-891e-83abc067acc7",
+      "stop_reason": "completed",
+      "message": "Autonomous loop marked complete - session will not chain"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "session_id": "419b473c-643e-589d-891e-83abc067acc7",
+            "variables": {
+              "stop_reason": "completed"
+            }
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

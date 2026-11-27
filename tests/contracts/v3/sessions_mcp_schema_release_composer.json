@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_release_composer",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "release_composer",
+      "project_id": "8d87502a-45d0-54c2-8ede-13647fcc29b1"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"release_composer\",\n    \"description\": \"Vouch that another session's composer is empty so automatic writes resume. Use after confirming the pane holds no draft or limit menu: a seat spawned before the composer ledger, or one held after a provider usage limit. A session cannot release its own composer.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "release_composer",
+          "description": "Vouch that another session's composer is empty so automatic writes resume. Use after confirming the pane holds no draft or limit menu: a seat spawned before the composer ledger, or one held after a provider usage limit. A session cannot release its own composer.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

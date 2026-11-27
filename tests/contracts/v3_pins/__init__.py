@@ -7,7 +7,16 @@ from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
 from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
 from tests.contracts.v3_pins.landed import LANDED as LANDED
 from tests.contracts.v3_pins.sessions_http import SESSIONS_HTTP as SESSIONS_HTTP
+from tests.contracts.v3_pins.sessions_mcp import SESSIONS_MCP as SESSIONS_MCP
 from tests.contracts.v3_pins.tasks_http import TASKS_HTTP as TASKS_HTTP
 from tests.contracts.v3_pins.tasks_mcp import TASKS_MCP as TASKS_MCP
 
-ALL: tuple[str, ...] = (*LANDED, *TASKS_HTTP, *TASKS_MCP, *HOOKS, *CLOSURE, *SESSIONS_HTTP)
+ALL: tuple[str, ...] = (
+    *LANDED,
+    *TASKS_HTTP,
+    *TASKS_MCP,
+    *HOOKS,
+    *CLOSURE,
+    *SESSIONS_HTTP,
+    *SESSIONS_MCP,
+)

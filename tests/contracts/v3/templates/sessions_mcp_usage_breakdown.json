@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_usage_breakdown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:get_usage_breakdown",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_usage_breakdown",
+    "arguments": {
+      "project_id": "1aab1a35-8122-53d8-831c-f0ab00b87329",
+      "days": 1
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

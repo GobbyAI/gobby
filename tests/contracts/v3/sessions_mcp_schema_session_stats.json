@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_session_stats",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "session_stats",
+      "project_id": "60be8e26-ff07-5ab3-8465-0a71078dad8e"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"session_stats\",\n    \"description\": \"Get session statistics for a project.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"project_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "session_stats",
+          "description": "Get session statistics for a project.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

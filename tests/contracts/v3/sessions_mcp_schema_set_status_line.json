@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_set_status_line",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "set_status_line",
+      "project_id": "df0ced12-25fa-56b6-92ca-255cc9b41c30"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"set_status_line\",\n    \"description\": \"Set or clear the one-line status this session shows about its current work. Pass null or a blank line to clear it. At most 120 characters. Only the calling session's own line can be set.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"status_line\": {\n          \"type\": \"string\"\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"status_line\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "set_status_line",
+          "description": "Set or clear the one-line status this session shows about its current work. Pass null or a blank line to clear it. At most 120 characters. Only the calling session's own line can be set.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "status_line": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status_line"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

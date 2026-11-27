@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_get_current_session",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "get_current_session",
+      "project_id": "db2e36c0-4931-5aa7-902a-75f7dc1dfc0c"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_current_session\",\n    \"description\": \"Get YOUR current session ID - the CORRECT way to look up your session.\\n\\nUse this when session_id wasn't in your injected context. Pass your external_id\\n(from transcript path or GOBBY_SESSION_ID env) and source (claude, grok, codex, droid, agy).\\n\\nDO NOT use list_sessions to find your session - it won't work with multiple active sessions.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"external_id\": {\n          \"type\": \"string\"\n        },\n        \"source\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"external_id\",\n        \"source\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_current_session",
+          "description": "Get YOUR current session ID - the CORRECT way to look up your session.\n\nUse this when session_id wasn't in your injected context. Pass your external_id\n(from transcript path or GOBBY_SESSION_ID env) and source (claude, grok, codex, droid, agy).\n\nDO NOT use list_sessions to find your session - it won't work with multiple active sessions.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "external_id": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "external_id",
+              "source"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

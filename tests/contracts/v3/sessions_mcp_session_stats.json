@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_session_stats",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:session_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "session_stats",
+    "arguments": {
+      "project_id": "3e57ad3a-6f54-56c9-bb56-bd8a48a67334"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_session_stats.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "total": 1,
+      "by_status": {
+        "expired": 1
+      },
+      "by_source": {
+        "claude": 1
+      },
+      "project_id": "3e57ad3a-6f54-56c9-bb56-bd8a48a67334"
+    }
+  },
+  "mask": []
+}

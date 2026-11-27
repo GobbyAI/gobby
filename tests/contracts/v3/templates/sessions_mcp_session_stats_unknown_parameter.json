@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_session_stats_unknown_parameter",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:session_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "session_stats",
+    "arguments": {
+      "synthetic_flag": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

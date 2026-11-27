@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_transcript_status",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_transcript_status",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_transcript_status",
+    "arguments": {
+      "session_id": "6a81193e-509d-513c-8fea-5b2d85b3c557"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_transcript_status.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "exists": false,
+      "session_id": "6a81193e-509d-513c-8fea-5b2d85b3c557"
+    }
+  },
+  "mask": []
+}

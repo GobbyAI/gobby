@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_get_current_session",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_current_session",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_current_session",
+    "arguments": {
+      "external_id": "sessions_mcp_get_current_session/caller",
+      "source": "claude"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "found": true,
+      "session_id": "@uuid:1@",
+      "project_id": "04d9d102-5d8f-58db-a9fd-edc24ef4212d",
+      "status": "active",
+      "agent_run_id": null
+    }
+  },
+  "normalizers": {
+    "/response/result/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

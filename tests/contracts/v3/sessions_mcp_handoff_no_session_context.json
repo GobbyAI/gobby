@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_handoff_no_session_context",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:set_handoff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "set_handoff",
+    "arguments": {
+      "current_state": "Synthetic state.",
+      "next_steps": [
+        "Synthetic step."
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "set_handoff requires current MCP SessionContext",
+    "error_code": "session_context_required"
+  },
+  "db_delta": [
+    {
+      "table": "session_handoffs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "current_state"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_get_session_messages",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "get_session_messages",
+      "project_id": "05bc780c-6c88-5f99-84d9-e3ebe4653b27"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_session_messages\",\n    \"description\": \"Get messages for a session. Returns rendered messages with content blocks, paged by rendered group. Per-call usage and totals come from gobby-metrics:get_usage_ledger. Accepts <project>#N, local #N/N, UUID, or prefix for session_id.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 50\n        },\n        \"offset\": {\n          \"type\": \"integer\",\n          \"default\": 0\n        },\n        \"full_content\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        }\n      },\n      \"required\": [\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_session_messages",
+          "description": "Get messages for a session. Returns rendered messages with content blocks, paged by rendered group. Per-call usage and totals come from gobby-metrics:get_usage_ledger. Accepts <project>#N, local #N/N, UUID, or prefix for session_id.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 50
+              },
+              "offset": {
+                "type": "integer",
+                "default": 0
+              },
+              "full_content": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": [
+              "session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

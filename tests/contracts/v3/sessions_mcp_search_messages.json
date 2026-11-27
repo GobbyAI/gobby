@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_search_messages",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:search_session_messages",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "search_session_messages",
+    "arguments": {
+      "query": "follow-up",
+      "session_id": "8eaf614d-d321-5b67-b890-ce300288053f"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "synthetic/transcript.jsonl": "{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic question.\"}}\n{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000002\", \"parentUuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:05.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic follow-up.\"}}\n"
+      }
+    },
+    {
+      "sql": "sessions_mcp_search_messages.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "query": "follow-up",
+      "results": [
+        {
+          "session_id": "8eaf614d-d321-5b67-b890-ce300288053f",
+          "message": {
+            "id": "@alias:1@",
+            "role": "user",
+            "content": "Synthetic follow-up.",
+            "timestamp": "2026-01-01T00:00:05+00:00",
+            "content_blocks": [
+              {
+                "type": "text",
+                "content": "Synthetic follow-up.",
+                "tool_calls": null,
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 1,
+                "block_type": null
+              }
+            ],
+            "model": null,
+            "usage": null
+          },
+          "snippet": "Synthetic follow-up.\nSynthetic follow-up."
+        }
+      ],
+      "returned_count": 1,
+      "searched_sessions": 1,
+      "limit": 20,
+      "truncated": false,
+      "next_cursor": null
+    }
+  },
+  "normalizers": {
+    "/response/result/results/0/message/id": "alias"
+  },
+  "mask": []
+}

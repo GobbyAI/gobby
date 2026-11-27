@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_query_readonly_write",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:query_readonly",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "query_readonly",
+    "arguments": {
+      "sql": "DELETE FROM sessions"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Only a single SELECT or WITH statement is accepted.",
+    "error_code": "query_refused"
+  },
+  "mask": []
+}

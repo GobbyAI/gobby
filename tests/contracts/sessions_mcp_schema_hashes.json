@@ -1,0 +1,102 @@
+[
+  {
+    "tool": "gobby-hub:list_cross_project_sessions",
+    "sha256": "192c0e69dfa1d12c6cf0ef485ca0ed30a8183a265d6d628ba781182535643752"
+  },
+  {
+    "tool": "gobby-sessions:capture_output",
+    "sha256": "067c835f38bf36138e8ee10e0ae35d92700cde857bab6d78e6daa24813ebed8d"
+  },
+  {
+    "tool": "gobby-sessions:feedback",
+    "sha256": "f864fca0ad473fb380faf5cd062276ef715265d9ea65ce4316ac85545e8cb025"
+  },
+  {
+    "tool": "gobby-sessions:get_current_session",
+    "sha256": "8c16fa70cf12e87d9fe6c50215e450443871bc951616e73e2b2022990584b48a"
+  },
+  {
+    "tool": "gobby-sessions:get_handoff",
+    "sha256": "4423850d29a4e7b14390d3063ab6ad40ea440efcbdc60540e72890081fe2656b"
+  },
+  {
+    "tool": "gobby-sessions:get_session",
+    "sha256": "a393a61f30940e6d7669824761e6faa2fe382dcec23e20e2cc16afea681d6ea0"
+  },
+  {
+    "tool": "gobby-sessions:get_session_commits",
+    "sha256": "2d7f8d34edc59eb0e010b41027172e877f59d02da0dcc61bad3e1c9743409cf5"
+  },
+  {
+    "tool": "gobby-sessions:get_session_messages",
+    "sha256": "cf74114585fc90a10ad87fd54072f397c3e395fa6a5b6f15af0edbbf753ff8e4"
+  },
+  {
+    "tool": "gobby-sessions:get_transcript_status",
+    "sha256": "6fb43f954db6ee7beba7846f33b5f1e5f0f305fd97a29e39f60806e5627a3177"
+  },
+  {
+    "tool": "gobby-sessions:get_usage_breakdown",
+    "sha256": "b74453b95e9da6f1844772d6d2a64512714c8bef998cdc4685b63a33ed5e430b"
+  },
+  {
+    "tool": "gobby-sessions:hold_session_claims",
+    "sha256": "1923e33caac07378a8ea2016c3da1750f8f292238375324c94d824ee0ed2c752"
+  },
+  {
+    "tool": "gobby-sessions:list_sessions",
+    "sha256": "ace9191c43eded7b1d58a865b5d14c7eac856678720ec996165b86e950e2c10d"
+  },
+  {
+    "tool": "gobby-sessions:mark_loop_complete",
+    "sha256": "016ecad4c6dc47b0f1214c2ebf7e0f0bf3610f46486b348b845317ba13077920"
+  },
+  {
+    "tool": "gobby-sessions:query_readonly",
+    "sha256": "865d99bd92b2337d5a5b8db5d91cebb69df9ccd99db4724e1a64194441078597"
+  },
+  {
+    "tool": "gobby-sessions:register_session",
+    "sha256": "e9a37390c30effb8402ef9c32248bb259d6ddf14c2e3415215b5dfc0af8ae529"
+  },
+  {
+    "tool": "gobby-sessions:release_composer",
+    "sha256": "43bf659396c29c427323e255fe46466ae1f80218558b0ce9030af211da446254"
+  },
+  {
+    "tool": "gobby-sessions:release_session_claims_hold",
+    "sha256": "2b2a6f599309db3106f9ae63a807df1066593fec29cda08128930c212f4361e7"
+  },
+  {
+    "tool": "gobby-sessions:restore_session_transcript",
+    "sha256": "445bb71e9171918e47f0d00370868cb6783ecf77122604792b48c952c2e59ac3"
+  },
+  {
+    "tool": "gobby-sessions:search_session_messages",
+    "sha256": "d919bcd8964734f94d669c8b6c8cf611d37345e5dd4e9e820b155d80ee70cf3c"
+  },
+  {
+    "tool": "gobby-sessions:send_keys",
+    "sha256": "5c62d9c166c1c80572808329207f7b295e80985aa586daf2926f2c23e2488136"
+  },
+  {
+    "tool": "gobby-sessions:send_wake",
+    "sha256": "fbc904835338c992f165452eeff6e6abda1241d1c03f342d6ad953bec2afe079"
+  },
+  {
+    "tool": "gobby-sessions:session_stats",
+    "sha256": "bad79ceeb1a60e9b7ed128a7abd90eb3225987e9ead9bac0f5a20bd0c585dedd"
+  },
+  {
+    "tool": "gobby-sessions:set_handoff",
+    "sha256": "0ab85971f782ceff6fb2700e55bb86bb7af04ddf29009d51b03de57f1f962808"
+  },
+  {
+    "tool": "gobby-sessions:set_status_line",
+    "sha256": "1aa445d2d993d48ed727ac085b652f06280666bfada94ba085a208e5a8a0410f"
+  },
+  {
+    "tool": "gobby-sessions:terminate_terminal",
+    "sha256": "47839bf9d22499592fa632dd52a22543bcfd31fc5583e5cf199ed85be3370c74"
+  }
+]

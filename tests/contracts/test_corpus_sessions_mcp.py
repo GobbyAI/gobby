@@ -48,7 +48,9 @@ SCHEMA_ONLY = frozenset(
         ("gobby-sessions", "terminate_terminal"),
     }
 )
-# The ``set_handoff`` refusals, by error code, in the order the tool checks them.
+# Every ``set_handoff`` refusal, by error code, in the order the tool reaches them; those from
+# terminal_target_not_live on follow the live pane check. The reconcile of an expired caller
+# answers compact_identity_conflict, or compact_identity_reconciliation_failed by default.
 HANDOFF_GATES = (
     "compact_unconfirmed",
     "session_context_required",
@@ -62,6 +64,7 @@ HANDOFF_GATES = (
     "headless_agent_run",
     "terminal_target_unavailable",
     "terminal_target_not_live",
+    "compact_identity_conflict",
     "compact_identity_reconciliation_failed",
     "interrupt_observation_unavailable",
     "staging_failed",
@@ -182,10 +185,12 @@ def _called(case: Mapping[str, Any]) -> tuple[str, str] | None:
 
 
 def _answer(case: Mapping[str, Any]) -> Any:
-    """The tool answer of an MCP case: a REST body, or a JSON-RPC result's structured or text
-    content."""
+    """The tool answer of an MCP case: a REST body (the ``result`` the REST wrapper puts under a
+    success, the flat body of a failure), or a JSON-RPC result's structured or text content."""
     response = case.get("response")
     if not (isinstance(response, Mapping) and "jsonrpc" in response):
+        if isinstance(response, Mapping) and response.get("success") is True:
+            return response.get("result")
         return response
     result = response.get("result")
     if not isinstance(result, Mapping):
@@ -320,23 +325,42 @@ def test_schema_cases_precede_every_tool_call() -> None:
     assert not late, f"schema cases recorded after a tool call changed the run: {late}"
 
 
-def test_schema_hashes_cover_every_tool() -> None:
-    _cases()
+def _hash_entries() -> list[tuple[str, str]]:
+    """The hash file's ``(tool, sha256)`` pairs, in file order.
+
+    The file is a list of ``{"tool": "<server>:<tool>", "sha256": "<hex>"}`` entries, so no
+    object key holds a tool name next to its digest.
+    """
     assert HASH_FILE.is_file(), f"{HASH_FILE.name} is absent"
     document = json.loads(HASH_FILE.read_text())
-    hashes = document.get("hashes") if isinstance(document, Mapping) else None
-    assert isinstance(hashes, Mapping), f"{HASH_FILE.name} holds no hashes mapping"
+    assert isinstance(document, list), f"{HASH_FILE.name} is not a list of hash entries"
+    entries: list[tuple[str, str]] = []
+    for index, entry in enumerate(document):
+        assert isinstance(entry, Mapping) and set(entry) == {"tool", "sha256"}, (
+            f"{HASH_FILE.name} entry {index} is not exactly a tool and its sha256"
+        )
+        tool, digest = entry["tool"], entry["sha256"]
+        assert isinstance(tool, str) and isinstance(digest, str), (
+            f"{HASH_FILE.name} entry {index} holds a non-string tool or sha256"
+        )
+        entries.append((tool, digest))
+    return entries
+
+
+def test_schema_hashes_cover_every_tool() -> None:
+    _cases()
+    tools = [tool for tool, _ in _hash_entries()]
+    assert tools == sorted(set(tools)), f"{HASH_FILE.name} entries are unsorted or repeated"
     expected = {f"{server}:{tool}" for server, tool in _tools()}
-    assert set(hashes) == expected, (
-        f"schema hashes missing {sorted(expected - set(hashes))}, "
-        f"extra {sorted(set(hashes) - expected)}"
+    assert set(tools) == expected, (
+        f"schema hashes missing {sorted(expected - set(tools))}, "
+        f"extra {sorted(set(tools) - expected)}"
     )
 
 
 def test_schema_hashes_match_the_recorded_schemas() -> None:
     schemas = _schema_cases(_cases())
-    assert HASH_FILE.is_file(), f"{HASH_FILE.name} is absent"
-    hashes = json.loads(HASH_FILE.read_text()).get("hashes") or {}
+    hashes = dict(_hash_entries())
     wrong: list[str] = []
     for tool in _tools():
         case = schemas.get(tool)

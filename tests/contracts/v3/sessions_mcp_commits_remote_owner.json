@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_commits_remote_owner",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb",
+    "debt:sessions.mcp-get-session-commits.remote-owner-served"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_session_commits",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_session_commits",
+    "arguments": {
+      "session_id": "7e2a94ed-3237-5773-b7a2-8d315fd764d6"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base"
+    },
+    {
+      "sql": "sessions_mcp_commits_remote_owner.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Session 7e2a94ed-3237-5773-b7a2-8d315fd764d6 belongs to remote machine 21000000-0000-4000-8000-0000000000a7; local machine is 21000000-0000-4000-8000-000000000002"
+  },
+  "mask": []
+}

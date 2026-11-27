@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_list_sessions_unknown_parameter",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:list_sessions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "list_sessions",
+    "arguments": {
+      "synthetic_flag": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_flag'. Valid parameters: ['project_id', 'status', 'source', 'machine_id', 'limit', 'agent_type']\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_flag'. Valid parameters: ['project_id', 'status', 'source', 'machine_id', 'limit', 'agent_type']"
+    ],
+    "server_name": "gobby-sessions",
+    "tool_name": "list_sessions",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "default": 20
+        },
+        "agent_type": {
+          "type": "string"
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_send_wake",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "send_wake",
+      "project_id": "a691621b-0466-5966-a397-fba87497155c"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"send_wake\",\n    \"description\": \"Wake a session whose agent is stuck at its prompt by typing one fixed line into its terminal: `continue: check your queued Gobby messages and proceed`, then Enter. Takes only session_id; no text can be supplied. The target must admit the caller under its message_sender_capabilities, the same admission gobby-agents:send_message applies, and it passes the same terminal checks as send_keys. Use gobby-agents:send_message for any other message.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "send_wake",
+          "description": "Wake a session whose agent is stuck at its prompt by typing one fixed line into its terminal: `continue: check your queued Gobby messages and proceed`, then Enter. Takes only session_id; no text can be supplied. The target must admit the caller under its message_sender_capabilities, the same admission gobby-agents:send_message applies, and it passes the same terminal checks as send_keys. Use gobby-agents:send_message for any other message.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

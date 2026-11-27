@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_get_session_unknown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_session",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_session",
+    "arguments": {
+      "session_id": "5e55ea11-0000-4000-8000-00000000dead"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "error": "Session 5e55ea11-0000-4000-8000-00000000dead not found",
+    "found": false,
+    "success": false
+  },
+  "mask": []
+}

@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_status_line",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:set_status_line",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "set_status_line",
+    "arguments": {
+      "status_line": "Synthetic status."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "session_id": "@uuid:1@",
+      "status_line": "Synthetic status."
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "external_id",
+        "status_line"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "status_line",
+            "before": null,
+            "after": "Synthetic status."
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

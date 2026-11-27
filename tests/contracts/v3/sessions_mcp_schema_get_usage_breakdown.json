@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_get_usage_breakdown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "get_usage_breakdown",
+      "project_id": "63b12b28-1db3-5bfb-8be5-433bd40b96d9"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_usage_breakdown\",\n    \"description\": \"Get token usage breakdown by source (CLI adapter) and model over a time period.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"days\": {\n          \"type\": \"integer\",\n          \"default\": 1\n        },\n        \"project_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_usage_breakdown",
+          "description": "Get token usage breakdown by source (CLI adapter) and model over a time period.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "days": {
+                "type": "integer",
+                "default": 1
+              },
+              "project_id": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

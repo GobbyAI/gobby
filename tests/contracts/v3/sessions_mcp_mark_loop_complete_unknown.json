@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_mark_loop_complete_unknown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:mark_loop_complete",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "mark_loop_complete",
+    "arguments": {
+      "session_id": "5e55ea11-0000-4000-8000-00000000dead"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Session '5e55ea11-0000-4000-8000-00000000dead' not found",
+    "session_id": "5e55ea11-0000-4000-8000-00000000dead"
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

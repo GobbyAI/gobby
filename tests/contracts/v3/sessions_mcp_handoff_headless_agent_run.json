@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_handoff_headless_agent_run",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP gobby-sessions:set_handoff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "set_handoff",
+    "arguments": {
+      "current_state": "Synthetic state.",
+      "next_steps": [
+        "Synthetic step."
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "default",
+        "source": "droid"
+      }
+    },
+    {
+      "sql": "sessions_mcp_handoff_headless_agent_run.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "compacted": false,
+      "reason": "This droid agent run is headless: the CLI reads nothing from its terminal, so no compaction command can be delivered",
+      "error_code": "headless_agent_run",
+      "retry_guidance": "Do not call set_handoff again in this run. Continue the task with the remaining context, keep tool results small, and finish with end_agent_run."
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_handoffs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "current_state"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

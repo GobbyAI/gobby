@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_get_handoff",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "get_handoff",
+      "project_id": "d2e2fe7e-6eb7-5a1c-9fce-27723eab8515"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_handoff\",\n    \"description\": \"With no arguments, consume the current session's pending compact handoff. With agent_run_id, idempotently read that child run's final agent_end handoff as its parent session. With failed_attempt_id, explicitly read the caller's failed undelivered handoff without delivery or receipt. Set reconcile_late_compact=true with failed_attempt_id to deliver only after a matching, timely provider compact notification.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"agent_run_id\": {\n          \"type\": \"string\"\n        },\n        \"failed_attempt_id\": {\n          \"type\": \"string\"\n        },\n        \"reconcile_late_compact\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        }\n      },\n      \"additionalProperties\": false\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_handoff",
+          "description": "With no arguments, consume the current session's pending compact handoff. With agent_run_id, idempotently read that child run's final agent_end handoff as its parent session. With failed_attempt_id, explicitly read the caller's failed undelivered handoff without delivery or receipt. Set reconcile_late_compact=true with failed_attempt_id to deliver only after a matching, timely provider compact notification.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "agent_run_id": {
+                "type": "string"
+              },
+              "failed_attempt_id": {
+                "type": "string"
+              },
+              "reconcile_late_compact": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}
