@@ -1,0 +1,8 @@
+{
+  "family": "gateway",
+  "cannot_record": [],
+  "admits": [],
+  "tools": {
+    "wrapper_stale": [{"server": "corpus-stdio", "tool": "wait_for_output"}]
+  }
+}

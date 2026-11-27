@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "gateway_pipeline_big_step",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/run",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/run",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-big-step",
+      "project_id": "a03df499-d58d-5405-a15f-675bf0614048",
+      "background": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tool_results",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "session_id",
+        "server_name",
+        "tool_name",
+        "content_kind",
+        "total_chars",
+        "stored_chars"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "pipeline_executions",
+      "key": [
+        "id"
+      ],
+      "columns": "all",
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "session_id": "uuid_ordinal",
+        "created_at": "timestamp",
+        "updated_at": "timestamp",
+        "completed_at": "timestamp"
+      },
+      "order": "set"
+    },
+    {
+      "table": "step_executions",
+      "key": [
+        "id"
+      ],
+      "columns": "all",
+      "normalizers": {
+        "execution_id": "uuid_ordinal",
+        "started_at": "timestamp",
+        "completed_at": "timestamp",
+        "input_json/session_id": "uuid_ordinal",
+        "input_json/inputs/session_id": "uuid_ordinal",
+        "input_json/invocation_id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/body/execution_id": "uuid_ordinal"
+  },
+  "mask": []
+}

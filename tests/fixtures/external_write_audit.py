@@ -16,10 +16,18 @@ LOG_ENV = "GOBBY_E2E_EXTERNAL_WRITE_LOG"
 # The one E2E-owned subtree of the real ~/.gobby: fixed proof folders
 # (the handoff proof's project, #25771) live here. No production daemon writes it.
 E2E_OWNED_SUBTREE = "e2e"
+# `cache/` is a build cache, not daemon state: a test fixture that builds gdaemon
+# takes its build lock there from the pytest process, and creates the folders
+# of a target that has not been built yet. The E2E snapshot verdict exempts it too.
+BUILD_CACHE_SUBTREE = "cache"
 
 
 def is_e2e_owned(relative: str) -> bool:
     return relative == E2E_OWNED_SUBTREE or relative.startswith(f"{E2E_OWNED_SUBTREE}/")
+
+
+def is_build_cache(relative: str) -> bool:
+    return relative == BUILD_CACHE_SUBTREE or relative.startswith(f"{BUILD_CACHE_SUBTREE}/")
 
 
 @dataclass(eq=False)
@@ -107,7 +115,7 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
             if not resolved.is_relative_to(observer.root):
                 continue
             relative = resolved.relative_to(observer.root).as_posix()
-            if is_e2e_owned(relative):
+            if is_e2e_owned(relative) or is_build_cache(relative):
                 continue
             observer.writes.append(f"pid={os.getpid()} {event}: ~/.gobby/{relative}")
             if observer.log is not None:

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "gateway_tools_all",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "scope:startup-registry"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/tools",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/tools",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "mask": []
+}

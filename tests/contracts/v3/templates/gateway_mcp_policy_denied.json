@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_policy_denied",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "tool_name": "blocked_tool",
+      "arguments": {},
+      "session_id": "@session_id:caller@",
+      "project_id": "a8d36c71-ad98-52b1-a2c6-17b246e3b100"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "workflow_audit_log",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "event_type",
+        "tool_name",
+        "rule_id",
+        "result",
+        "reason"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/project/path",
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names"
+  ]
+}

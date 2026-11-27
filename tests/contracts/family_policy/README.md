@@ -10,11 +10,13 @@ loader in `tests/contracts/pilot_policy.py` beside `pilot_policy.json`. The reco
   "cannot_record": [{"item": "...", "reason": "...", "owner": "..."}],
   "admits": ["<METHOD> <route>"],
   "routes": {"<block>": [{"method": "<METHOD>", "route": "<route>"}]},
-  "tools": {"<block>": [{"server": "<server>", "tool": "<tool>"}]}
+  "tools": {"<block>": [{"server": "<server>", "tool": "<tool>"}]},
+  "role_issuers": {"<role class prefix>": ["<family>_<case>"]}
 }
 ```
 
-- `family`, `cannot_record` and `admits` are required; `routes` and `tools` are optional.
+- `family`, `cannot_record` and `admits` are required; `routes`, `tools` and
+  `role_issuers` are optional.
   Any other key is a load error.
 - `family` equals the file stem.
 - `cannot_record` rows have the shape of the pilot's rows. They join the cannot-record
@@ -31,6 +33,12 @@ loader in `tests/contracts/pilot_policy.py` beside `pilot_policy.json`. The reco
   them into the effective inventory as `<family>.<block>`. A block name already in use is
   a load error. So is a route pair or tool entry that the pilot or another family already
   lists, and a route pair that names or covers an activation route under any method.
+- `role_issuers` has the shape of the pilot's block: each role class prefix maps to the
+  cases that issue it. Every case name starts with `<family>_`; a case of another family,
+  of no family, or listed under a second class (by the pilot or another family) is a load
+  error. The recorder checks issued roles against the union of the pilot block and every
+  family block, so a listed case that issues a class it is not listed under is still
+  refused.
 - On a path the pilot's activation block covers, the send check counts only that block's
   pairs and ignores every family admit and every other block, so only a session
   credential reaches an activation route, and only with the method the block lists.
