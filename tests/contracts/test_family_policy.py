@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.contracts import pilot_policy, recorder_v3_isolation
+from tests.contracts import pilot_family, pilot_policy, recorder_v3_isolation
 from tests.contracts.pilot_policy import FamilyPolicyError, SendRefusedError
 from tests.contracts.pilot_send import PolicyTransport
 from tests.contracts.recorder_v3_isolation import RoleIssuerError
@@ -518,13 +518,18 @@ OTHER_ISSUER = f"{OTHER}_mint_ok"
 
 
 def _load_or_refusal(
-    directory: Path, policy: Mapping[str, Any] | None = None
+    directory: Path,
+    policy: Mapping[str, Any] | None = None,
+    manifest_families: list[str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """The loaded family files, or the loader's refusal as text."""
     try:
-        return pilot_policy.load_family_policies(directory, policy=policy), None
+        loaded = pilot_policy.load_family_policies(
+            directory, policy=policy, manifest_families=manifest_families
+        )
     except FamilyPolicyError as error:
         return {}, str(error)
+    return loaded, None
 
 
 def _issued_or_refusal(
@@ -657,4 +662,75 @@ def test_family_role_issuer_listed_by_the_pilot_under_another_class_is_refused(
     same, refusal = _load_or_refusal(directory, agreeing)
     assert refusal is None and set(same) == {FAMILY}, (
         f"a case listed under the same class by the pilot and its family was refused: {refusal}"
+    )
+
+
+LONGER_FAMILY = f"{FAMILY}_nodefault"
+LONGER_ISSUER = f"{LONGER_FAMILY}_mint_ok"
+
+
+def test_family_cannot_list_a_case_of_a_longer_family_it_prefixes(tmp_path: Path) -> None:
+    names = [FAMILY, LONGER_FAMILY]
+    shorter = tmp_path / "shorter"
+    _write_family(shorter, FAMILY, role_issuers={ROLE_PREFIX: [LONGER_ISSUER]})
+    families, refusal = _load_or_refusal(shorter, manifest_families=names)
+    assert refusal == (
+        f"{FAMILY}.json: role issuer {LONGER_ISSUER} is outside the family {FAMILY}"
+    ), f"{FAMILY} listed a case of {LONGER_FAMILY}: loaded {sorted(families)}, refusal {refusal}"
+    longer = tmp_path / "longer"
+    _write_family(longer, LONGER_FAMILY, role_issuers={ROLE_PREFIX: [LONGER_ISSUER]})
+    _write_family(longer, FAMILY, role_issuers={SECOND_PREFIX: [FAMILY_ISSUER]})
+    families, refusal = _load_or_refusal(longer, manifest_families=names)
+    assert refusal is None and set(families) == set(names), (
+        f"each family listing its own case was refused: {refusal}"
+    )
+
+
+def _prefixing_manifest_families() -> list[tuple[str, str]]:
+    """Each pair of committed manifest families where the first name prefixes the second."""
+    names = sorted(pilot_family.manifest().get("families", {}))
+    return [(short, long) for short in names for long in names if long.startswith(f"{short}_")]
+
+
+def test_family_membership_defaults_to_the_committed_manifest_families(tmp_path: Path) -> None:
+    pairs = _prefixing_manifest_families()
+    assert pairs, "no committed manifest family name prefixes another"
+    short, long = pairs[0]
+    case = f"{long}_synthetic_mint_ok"
+    directory = tmp_path / "family_policy"
+    _write_family(directory, short, role_issuers={ROLE_PREFIX: [case]})
+    families, refusal = _load_or_refusal(directory)
+    assert refusal == f"{short}.json: role issuer {case} is outside the family {short}", (
+        f"{short} listed a case of the manifest family {long}: loaded {sorted(families)}, "
+        f"refusal {refusal}"
+    )
+
+
+TWO_CONVERTERS = "/api/synthetic-alpha/{head:path}/mid/{tail:path}"
+
+
+def _two_converter_files(directory: Path, where: str) -> Mapping[str, Any]:
+    """A family directory and pilot policy that place the two-converter route in ``where``."""
+    pair = {"method": "POST", "route": TWO_CONVERTERS}
+    if where == "routes":
+        _write_family(directory, FAMILY, routes={"echo": [pair]})
+        return pilot_policy.load_policy()
+    if where == "admits":
+        _write_family(directory, FAMILY, admits=[f"POST {TWO_CONVERTERS}"])
+        return _pilot_restricting("POST", TWO_CONVERTERS)
+    _write_family(directory, FAMILY)
+    policy = copy.deepcopy(pilot_policy.load_policy())
+    policy["routes"]["synthetic_two_converters"] = [pair]
+    return policy
+
+
+@pytest.mark.parametrize("where", ["routes", "admits", "pilot"])
+def test_route_template_with_two_path_converters_is_a_load_error(
+    tmp_path: Path, where: str
+) -> None:
+    directory = tmp_path / "family_policy"
+    policy = _two_converter_files(directory, where)
+    families, refusal = _load_or_refusal(directory, policy)
+    assert refusal is not None and "path converter" in refusal and TWO_CONVERTERS in refusal, (
+        f"a {where} route with two path converters loaded: {sorted(families)}, refusal {refusal}"
     )

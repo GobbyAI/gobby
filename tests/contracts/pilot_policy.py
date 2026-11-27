@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote
@@ -299,10 +299,20 @@ def _check_inventory(
 
 
 def load_family_policies(
-    directory: Path | None = None, *, policy: Mapping[str, Any] | None = None
+    directory: Path | None = None,
+    *,
+    policy: Mapping[str, Any] | None = None,
+    manifest_families: Iterable[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Every ``<family>.json`` in ``directory`` (the family policy directory by default),
-    validated against the pilot policy and keyed by family."""
+    validated against the pilot policy and keyed by family.
+
+    ``manifest_families`` are the family names a case can belong to (the committed v3
+    manifest's families by default); a file's own family is always one of them. A case
+    belongs to the longest of them that prefixes its name, so a file lists only its own
+    cases. A route template in the pilot's routes or in a file's routes or admits holds at
+    most one path converter.
+    """
     directory = directory if directory is not None else FAMILY_POLICY_DIR
     policy = policy if policy is not None else load_policy()
     seen: dict[str, set[Any]] = {
