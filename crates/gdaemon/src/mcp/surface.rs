@@ -1,13 +1,78 @@
 //! The gateway surface: whether the front door mounts the native `/mcp` claim rows.
 //!
 //! The compiled default, [`GatewayMount::Proxy`], registers nothing, so every `/mcp` and
-//! cancel request takes the unchanged fallback. [`GatewayMount::Native`] registers the exact
-//! `/mcp` row and the `POST /api/mcp/tools/cancel` row, both after the refusal gate and
-//! authentication.
+//! cancel request takes the unchanged fallback. [`GatewayMount::Native`] registers exact
+//! rows for `GET`, `POST` and `DELETE /mcp` and for `POST /api/mcp/tools/cancel`, all after
+//! the refusal gate and authentication, on the backend door only. OPTIONS and every other
+//! method on `/mcp` are left to the fallback.
+//!
+//! Each path also has an upgrade-only row, which wins over its other rows. The front door
+//! carries a refused admission on an upgrade to that row, and the surface passes every
+//! upgrade on to the fallback's splice, so an upgrade answers as it does without the mount.
+//! On a request that is not an upgrade the front door answers a refused or unauthenticated
+//! admission before the surface runs, so the surface sees only admitted requests. It gives
+//! one answer of its own: the MCP SDK's 413 for a `/mcp` body above 4 MiB, for an API key or
+//! a class A cookie, whose refusals the front door adjudicates. Every other request is
+//! relayed whole through the proxy, as the fallback relays it.
+//!
+//! A CORS preflight is decided before any claim phase. The front door answers one itself
+//! when a claim row would serve the method it asks about, so a preflight for a claimed
+//! method on `/mcp` is the front door's own answer on the native mount.
 
-use gobby_core::route_family::RouteFamily;
+use std::net::SocketAddr;
 
-use crate::front_door::FrontDoorState;
+use axum::Router;
+use axum::body::{Body, HttpBody as _};
+use axum::http::header::CONTENT_LENGTH;
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use bytes::Bytes;
+use gobby_core::admission::{Admission, Caller};
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::route_family::{
+    BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
+};
+use http_body_util::{BodyExt, Limited, StreamBody};
+use hyper::body::Frame;
+
+use crate::front_door::{FrontDoorState, proxy, request_path, ws};
+
+/// The `/mcp` endpoint, matched exactly as Python registers it.
+const MCP_PATH: &str = "/mcp";
+
+/// The cancel route, which only the native mount claims.
+const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
+
+/// The MCP SDK's request body cap.
+pub const BODY_CAP: usize = 4 * 1024 * 1024;
+
+/// The SDK's answer to a body above [`BODY_CAP`].
+const TOO_LARGE: &str = "Request body too large";
+
+/// A row of the native mount: an exact path, after the refusal gate and authentication,
+/// from any peer.
+const fn row(method: Option<Method>, path: &'static str, kind: Kind) -> RouteClaim {
+    RouteClaim {
+        method,
+        path: PathMatch::Exact(path),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind,
+    }
+}
+
+/// The native mount's rows. Each path's upgrade-only row comes first, so it wins the tie
+/// with that path's other rows: a refused admission on an upgrade is then carried to the
+/// splice, as the WebSocket surface carries it without the mount. `/mcp` is claimed only
+/// for the methods the SDK serves, so OPTIONS and every other method take the fallback.
+static GATEWAY_CLAIMS: &[RouteClaim] = &[
+    row(None, MCP_PATH, Kind::UpgradeOnly),
+    row(Some(Method::GET), MCP_PATH, Kind::Any),
+    row(Some(Method::POST), MCP_PATH, Kind::Any),
+    row(Some(Method::DELETE), MCP_PATH, Kind::Any),
+    row(Some(Method::POST), CANCEL_PATH, Kind::UpgradeOnly),
+    row(Some(Method::POST), CANCEL_PATH, Kind::Any),
+];
 
 /// Which `/mcp` mount a front door is built with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -21,13 +86,189 @@ pub enum GatewayMount {
 
 impl GatewayMount {
     /// The route families a routing table is built from under this mount: `base`, with the
-    /// gateway surface appended when the mount registers one.
-    ///
-    /// Signature only: no mount registers a surface yet.
+    /// gateway surface appended for the native mount.
     pub fn families(
         self,
         base: &[&'static dyn RouteFamily<FrontDoorState>],
     ) -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
-        base.to_vec()
+        let mut families = base.to_vec();
+        if self == GatewayMount::Native {
+            families.push(&GatewaySurface);
+        }
+        families
+    }
+}
+
+/// The native mount's surface. It has no table path (empty prefixes and an empty router),
+/// so only its claim rows reach it, and it is Native by default so the claim runner
+/// consults those rows.
+pub struct GatewaySurface;
+
+impl RouteFamily<FrontDoorState> for GatewaySurface {
+    fn name(&self) -> &'static str {
+        "mcp_gateway"
+    }
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+    fn route_claims(&self) -> &'static [RouteClaim] {
+        GATEWAY_CLAIMS
+    }
+    /// The WebSocket listener door serves upgrades only; the gateway claims nothing there.
+    fn claim_enabled(&self, state: &FrontDoorState) -> bool {
+        !state.ws_listener
+    }
+    fn serve_claim<'a>(
+        &'a self,
+        state: &'a FrontDoorState,
+        _peer: SocketAddr,
+        request: Request<Body>,
+    ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
+        Box::pin(async move {
+            // An upgrade is passed on, admitted or not, to the fallback's splice, with its
+            // raw target restored, exactly as the WebSocket surface passes it on.
+            if ws::is_upgrade(request.headers()) {
+                return Ok(request);
+            }
+            Err(serve(state, request).await)
+        })
+    }
+}
+
+/// Answers one claimed request that is not an upgrade: the cancel route and every caller
+/// the front door does not adjudicate are relayed, and an API key or class A cookie gets
+/// the size check before its relay.
+async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
+    if request_path::of(&request) != MCP_PATH || !size_checked(request.extensions().get()) {
+        return proxy::forward(state, request).await;
+    }
+    match within_cap(request).await {
+        Ok(request) => proxy::forward(state, request).await,
+        Err(response) => response,
+    }
+}
+
+/// Whether the admission is one whose oversize body the SDK refuses before Python's own
+/// middleware could answer: an API key or a class A cookie.
+fn size_checked(admission: Option<&Admission>) -> bool {
+    matches!(
+        admission,
+        Some(Admission::Admitted(
+            Caller::ApiKey { .. } | Caller::Browser { .. }
+        ))
+    )
+}
+
+/// The request unchanged when its body is within [`BODY_CAP`], or the SDK's 413.
+///
+/// A declared length above the cap is refused unread. A declared length within it passes
+/// untouched, since the transport holds the body to that length. A body of unknown length
+/// is read up to the cap and sent on as a stream, so its framing stays as it arrived.
+async fn within_cap(request: Request<Body>) -> Result<Request<Body>, Response<Body>> {
+    match declared_length(request.headers()) {
+        Some(Declared::Over) => return Err(too_large()),
+        Some(Declared::Within) => return Ok(request),
+        None => {}
+    }
+    let (parts, body) = request.into_parts();
+    if let Some(len) = body.size_hint().exact() {
+        // A body whose length the transport knows without a header, such as an empty one.
+        if len > BODY_CAP as u64 {
+            return Err(too_large());
+        }
+        return Ok(Request::from_parts(parts, body));
+    }
+    match Limited::new(body, BODY_CAP).collect().await {
+        Ok(collected) => {
+            let trailers = collected.trailers().cloned();
+            let mut frames = vec![Ok::<_, axum::Error>(Frame::data(collected.to_bytes()))];
+            if let Some(trailers) = trailers {
+                frames.push(Ok(Frame::trailers(trailers)));
+            }
+            let body = Body::new(StreamBody::new(futures_util::stream::iter(frames)));
+            Ok(Request::from_parts(parts, body))
+        }
+        Err(error) if error.is::<http_body_util::LengthLimitError>() => Err(too_large()),
+        // The client's body broke before it ended. The relay meets the same failure the
+        // fallback would have met while streaming it.
+        Err(error) => {
+            let frames = [Err::<Frame<Bytes>, _>(axum::Error::new(error))];
+            let body = Body::new(StreamBody::new(futures_util::stream::iter(frames)));
+            Ok(Request::from_parts(parts, body))
+        }
+    }
+}
+
+/// What a request's `content-length` declares about the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Declared {
+    Over,
+    Within,
+}
+
+/// The declared length against the cap, read as the SDK reads it: a value that is not an
+/// integer declares nothing, and the body is counted instead.
+fn declared_length(headers: &HeaderMap) -> Option<Declared> {
+    let value = headers.get(CONTENT_LENGTH)?.to_str().ok()?.trim();
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // Digits too many for a u64 are still an integer, and far above the cap.
+    let over = digits
+        .parse::<u64>()
+        .map_or(true, |len| len > BODY_CAP as u64);
+    Some(if over {
+        Declared::Over
+    } else {
+        Declared::Within
+    })
+}
+
+/// The SDK's 413: the status and its text body, with no content type. The front door adds
+/// its CORS decoration, as for every answer it makes.
+fn too_large() -> Response<Body> {
+    let mut response = Response::new(Body::from(TOO_LARGE));
+    *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(length: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, length.parse().expect("a header value"));
+        headers
+    }
+
+    #[test]
+    fn a_declared_length_is_read_as_the_sdk_reads_it() {
+        let cap = BODY_CAP.to_string();
+        let over = (BODY_CAP + 1).to_string();
+        let cases = [
+            (cap.as_str(), Some(Declared::Within)),
+            (over.as_str(), Some(Declared::Over)),
+            ("0", Some(Declared::Within)),
+            ("+12", Some(Declared::Within)),
+            ("99999999999999999999999", Some(Declared::Over)),
+            ("-1", None),
+            ("ten", None),
+            ("", None),
+        ];
+        let observed: Vec<_> = cases
+            .iter()
+            .map(|(value, _)| (*value, declared_length(&headers(value))))
+            .collect();
+        let expected: Vec<_> = cases.iter().map(|(value, want)| (*value, *want)).collect();
+        assert_eq!(observed, expected);
+        assert_eq!(declared_length(&HeaderMap::new()), None);
     }
 }

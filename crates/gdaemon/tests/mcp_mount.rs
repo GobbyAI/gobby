@@ -3,11 +3,15 @@
 //! The compiled default mount registers no claim row, so a front door built with it answers
 //! every request byte for byte as a front door built without the gateway: preflights, auth
 //! denials, an unavailable or refused backend, SSE streams, every `/mcp` spelling and the
-//! cancel route. The native mount claims exactly `/mcp` and `POST /api/mcp/tools/cancel`,
-//! after the refusal gate and authentication, on the backend door only. It relays every
-//! admitted request whole, as the fallback does, and gives one answer of its own: the MCP
-//! SDK's 413 for a body above 4 MiB, only for an API key or a class A cookie, whose refusals
-//! the front door adjudicates. Every other admitted caller relays even when oversize.
+//! cancel route. The native mount claims exactly `GET`, `POST` and `DELETE /mcp` and
+//! `POST /api/mcp/tools/cancel`, after the refusal gate and authentication, on the backend
+//! door only. OPTIONS stays unclaimed, but a preflight asking about a claimed method is the
+//! front door's own CORS answer, which equals Python's recorded answer byte for byte. An
+//! upgrade on either path answers as it does without the mount, whatever its credential.
+//! The native mount relays every admitted request whole, as the fallback does, and gives one
+//! answer of its own: the MCP SDK's 413 for a body above 4 MiB, only for an API key or a
+//! class A cookie, whose refusals the front door adjudicates. Every other admitted caller
+//! relays even when oversize.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -23,7 +27,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response};
 use bytes::Bytes;
 use futures_util::stream;
-use gobby_core::admission::{LOGIN_GUIDANCE, REQUEST_REJECTED};
+use gobby_core::admission::LOGIN_GUIDANCE;
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::{BackendStatus, LeaseState};
@@ -39,6 +43,7 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteFamily, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::state::RuntimeState;
+use gobby_test_support::corpus_v2::RESPONSE_HEADER_ALLOWLIST;
 use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -85,25 +90,31 @@ const CLASS_B_COOKIE: &str = "gobby_session=browser-testing.fixture.token";
 
 const CANCEL: &str = "/api/mcp/tools/cancel";
 
-/// The gateway's `/mcp` row.
-const MCP_ROW: RouteClaim = RouteClaim {
-    method: None,
-    path: PathMatch::Exact("/mcp"),
-    gate: Gate::AfterRefusal,
-    credential: Credential::AfterAuthenticate,
-    peer: PeerRule::Any,
-    kind: Kind::Any,
-};
+/// A gateway row: `path` exactly, after the refusal gate and authentication, from any peer.
+const fn gateway_row(method: Option<Method>, path: &'static str, kind: Kind) -> RouteClaim {
+    RouteClaim {
+        method,
+        path: PathMatch::Exact(path),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind,
+    }
+}
+
+/// The gateway's `/mcp` upgrade row, on every method.
+const MCP_UPGRADE_ROW: RouteClaim = gateway_row(None, "/mcp", Kind::UpgradeOnly);
+
+/// The gateway's `/mcp` row for one of the methods the SDK serves.
+const fn mcp_row(method: Method) -> RouteClaim {
+    gateway_row(Some(method), "/mcp", Kind::Any)
+}
+
+/// The gateway's cancel upgrade row.
+const CANCEL_UPGRADE_ROW: RouteClaim = gateway_row(Some(Method::POST), CANCEL, Kind::UpgradeOnly);
 
 /// The gateway's cancel row.
-const CANCEL_ROW: RouteClaim = RouteClaim {
-    method: Some(Method::POST),
-    path: PathMatch::Exact(CANCEL),
-    gate: Gate::AfterRefusal,
-    credential: Credential::AfterAuthenticate,
-    peer: PeerRule::Any,
-    kind: Kind::Any,
-};
+const CANCEL_ROW: RouteClaim = gateway_row(Some(Method::POST), CANCEL, Kind::Any);
 
 /// The four claim phases in the order a request passes them.
 const PHASES: [(Gate, Credential); 4] = [
@@ -190,6 +201,24 @@ type Configure = fn(FrontDoorState) -> FrontDoorState;
 
 fn keep(state: FrontDoorState) -> FrontDoorState {
     state
+}
+
+/// Names no identity for any key, as the hub does for a well-formed key it does not hold.
+struct NoKey;
+
+impl KeyResolver for NoKey {
+    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+fn refusing_resolver(state: FrontDoorState) -> FrontDoorState {
+    let resolver: Arc<dyn KeyResolver> = Arc::new(NoKey);
+    let auth = AuthState::new("boot-secret".into(), Some(resolver), PathBuf::new());
+    FrontDoorState {
+        auth: Arc::new(auth.expect("auth state")),
+        ..state
+    }
 }
 
 fn no_resolver(state: FrontDoorState) -> FrontDoorState {
@@ -513,7 +542,7 @@ impl Probe {
 }
 
 /// A response in full: its status, every header in order, and its body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Answer {
     status: u16,
     headers: Vec<(String, String)>,
@@ -662,6 +691,18 @@ fn gateway_phases(row: Option<RouteClaim>) -> Vec<Option<RouteClaim>> {
     vec![None, None, None, row]
 }
 
+/// A WebSocket upgrade on `/mcp` with `credential`.
+fn upgrade_probe(credential: &[(&str, &str)]) -> Probe {
+    let mut pairs = vec![
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-key", "AAAAAAAAAAAAAAAAAAAAAA=="),
+    ];
+    pairs.extend_from_slice(credential);
+    Probe::new(Method::GET, "/mcp", &pairs, Payload::Empty)
+}
+
 fn rpc_headers<'a>(credential: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     let mut pairs = vec![
         ("origin", ORIGIN),
@@ -685,10 +726,11 @@ fn initialize() -> Value {
     })
 }
 
-/// Only the native mount registers rows, and exactly two: `/mcp` on every method and the
-/// cancel POST, both in the after-refusal, after-authenticate phase. The compiled default
-/// registers none, the neighbours of `/mcp` stay unclaimed, and on the WebSocket listener
-/// door the gateway claims nothing.
+/// Only the native mount registers rows, all in the after-refusal, after-authenticate
+/// phase: `/mcp` for GET, POST and DELETE, the cancel POST, and an upgrade row on each path
+/// that wins over its other rows. The compiled default registers none, OPTIONS and the
+/// neighbours of `/mcp` stay unclaimed, and on the WebSocket listener door the gateway
+/// claims nothing.
 #[tokio::test]
 async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
     let (backend, _seen) = stub_backend().await;
@@ -699,31 +741,40 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
     let probes: Vec<(Probe, Option<RouteClaim>)> = vec![
         (
             Probe::new(Method::POST, "/mcp", &[], Payload::Empty),
-            Some(MCP_ROW),
+            Some(mcp_row(Method::POST)),
         ),
         (
             Probe::new(Method::GET, "/mcp", &[], Payload::Empty),
-            Some(MCP_ROW),
+            Some(mcp_row(Method::GET)),
         ),
         (
             Probe::new(Method::DELETE, "/mcp", &[], Payload::Empty),
-            Some(MCP_ROW),
+            Some(mcp_row(Method::DELETE)),
         ),
         (
             Probe::new(Method::OPTIONS, "/mcp", &[], Payload::Empty),
-            Some(MCP_ROW),
+            None,
         ),
+        (Probe::new(Method::PUT, "/mcp", &[], Payload::Empty), None),
         (
             Probe::new(Method::POST, "/mcp?x=1", &[], Payload::Empty),
-            Some(MCP_ROW),
+            Some(mcp_row(Method::POST)),
         ),
         (
             Probe::new(Method::GET, "/mcp", &upgrade, Payload::Empty),
-            Some(MCP_ROW),
+            Some(MCP_UPGRADE_ROW),
+        ),
+        (
+            Probe::new(Method::POST, "/mcp", &upgrade, Payload::Empty),
+            Some(MCP_UPGRADE_ROW),
         ),
         (
             Probe::new(Method::POST, CANCEL, &[], Payload::Empty),
             Some(CANCEL_ROW),
+        ),
+        (
+            Probe::new(Method::POST, CANCEL, &upgrade, Payload::Empty),
+            Some(CANCEL_UPGRADE_ROW),
         ),
         (Probe::new(Method::GET, CANCEL, &[], Payload::Empty), None),
         (Probe::new(Method::POST, "/mcp/", &[], Payload::Empty), None),
@@ -778,8 +829,9 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
 
 /// The compiled default answers every dormancy row exactly as a front door built without
 /// the gateway, and Python receives the same bytes. On the native mount the same rows relay
-/// identically, except that a request with no credential on a claimed path gets the front
-/// door's own 401 and never reaches Python.
+/// identically, every upgrade included, except that a request with no credential, or a
+/// refused one, on a claimed path that is not an upgrade gets the front door's own 401 and
+/// never reaches Python. The native preflight is pinned by its own test.
 #[tokio::test]
 async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_mount() {
     let (backend, seen) = stub_backend().await;
@@ -825,6 +877,12 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             false,
         ),
         (
+            "well-formed api key the resolver refuses",
+            refusing_resolver,
+            Probe::new(Method::POST, "/mcp", &api, call.clone()),
+            false,
+        ),
+        (
             "no key resolver",
             no_resolver,
             Probe::new(Method::POST, "/mcp", &api, call.clone()),
@@ -852,6 +910,24 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             "sse stream",
             keep,
             Probe::new(Method::GET, "/mcp", &sse, Payload::Empty),
+            false,
+        ),
+        (
+            "upgrade with no credential",
+            keep,
+            upgrade_probe(&[]),
+            false,
+        ),
+        (
+            "upgrade with a malformed api key",
+            keep,
+            upgrade_probe(&[("authorization", "Bearer not-a-key")]),
+            false,
+        ),
+        (
+            "upgrade with an api key the resolver refuses",
+            refusing_resolver,
+            upgrade_probe(&[("authorization", key.as_str())]),
             false,
         ),
         (
@@ -944,11 +1020,13 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
         .await;
         dormant.push((label.to_string(), with_default));
         dormant_expected.push((label.to_string(), without.clone()));
-        // The native mount's own answers to a preflight and to an agent bearer are pinned
-        // elsewhere; every other row relays as the fallback does, or is refused natively.
+        // The native mount's answer to an agent bearer waits on front-door agent-bearer
+        // classification, so nothing pins it yet on either path. The native preflight is
+        // the front door's own answer, pinned against Python's recording by its own test.
+        // Every other row relays as the fallback does, or is refused natively.
         if matches!(
             *label,
-            "preflight with origin" | "agent bearer" | "cancel with an agent bearer"
+            "agent bearer" | "cancel with an agent bearer" | "preflight with origin"
         ) {
             continue;
         }
@@ -1029,7 +1107,12 @@ async fn the_native_mount_relays_every_landed_mcp_case_as_the_fallback_does() {
         answers.push((label.clone(), with));
         expected.push((label.clone(), without));
         let row = phase_rows(&native_table, &state, probe).pop().flatten();
-        claimed.push((label.clone(), row == Some(MCP_ROW)));
+        let wanted = if probe.upgrade() {
+            MCP_UPGRADE_ROW
+        } else {
+            mcp_row(probe.method.clone())
+        };
+        claimed.push((label.clone(), row == Some(wanted)));
     }
     // The WebSocket listener door: an upgrade falls through to the splice and a plain
     // request gets the listener's 426, as without the mount.
@@ -1218,30 +1301,165 @@ async fn the_native_mount_answers_413_above_4_mib_only_for_an_api_key() {
     );
 }
 
-/// On the native mount an agent bearer on `/mcp` is refused by the front door with the
-/// answer Python gives it there: `/mcp` has no agent capability row, so a live agent token is
-/// refused 401 `route_not_permitted` with Python's message for a capability rejection, and
-/// nothing reaches Python.
+/// The prefix of the headers a case that keeps its CORS headers adds after the corpus's
+/// response header allowlist.
+const CORS_HEADER_PREFIX: &str = "access-control-";
+
+/// The `vary` Python's CORS layer sends on a preflight, which the recorder does not keep.
+const PYTHON_PREFLIGHT_VARY: &str = "Origin, Access-Control-Request-Method, \
+     Access-Control-Request-Headers, Access-Control-Request-Private-Network";
+
+/// Python's recorded answers to a preflight on `/mcp`, one for each method a native row
+/// serves, by case name.
+fn recorded_preflights() -> Vec<(String, Value)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/v3");
+    ["post", "get", "delete"]
+        .iter()
+        .map(|method| {
+            let name = format!("mcp_http_preflight_{method}_case");
+            let path = dir.join(format!("{name}.json"));
+            let text = std::fs::read_to_string(&path).expect("a recorded preflight case");
+            (name, serde_json::from_str(&text).expect("a JSON case"))
+        })
+        .collect()
+}
+
+/// The request a recorded preflight case sent, with an API key as its credential.
+fn recorded_probe(case: &Value, key: &str) -> Probe {
+    let request = &case["request"];
+    let mut pairs: Vec<(String, String)> = request["headers"]
+        .as_object()
+        .expect("recorded request headers")
+        .iter()
+        .map(|(name, value)| {
+            let value = value.as_str().expect("a header value");
+            (name.to_ascii_lowercase(), value.to_owned())
+        })
+        .collect();
+    pairs.push(("authorization".to_owned(), key.to_owned()));
+    let borrowed: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let method = request["method"].as_str().expect("a recorded method");
+    let path = request["path"].as_str().expect("a recorded path");
+    Probe::new(
+        Method::from_bytes(method.as_bytes()).expect("a method"),
+        path,
+        &borrowed,
+        Payload::Empty,
+    )
+}
+
+/// An answer as the case recorder keeps it: the status, the kept headers (sorted by name, as
+/// a JSON object compares them), and the body.
+fn recorded_view(answer: &Answer) -> (u16, Vec<(String, String)>, String) {
+    let mut headers: Vec<(String, String)> = answer
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            RESPONSE_HEADER_ALLOWLIST.contains(&name.as_str())
+                || name.starts_with(CORS_HEADER_PREFIX)
+        })
+        .cloned()
+        .collect();
+    headers.sort();
+    (answer.status, headers, answer.body.clone())
+}
+
+/// A recorded case's response in the same shape as [`recorded_view`].
+fn recorded_response(case: &Value) -> (u16, Vec<(String, String)>, String) {
+    let response = &case["response"];
+    let mut headers: Vec<(String, String)> = response["headers"]
+        .as_object()
+        .expect("recorded response headers")
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_str().expect("a value").to_owned()))
+        .collect();
+    headers.sort();
+    let status = response["status"].as_u64().expect("a recorded status");
+    let body = response["body"].as_str().expect("a recorded text body");
+    (
+        u16::try_from(status).expect("a status"),
+        headers,
+        body.to_owned(),
+    )
+}
+
+/// Every header Python's answer carried, in its order, except the `date` and `server` its
+/// HTTP server adds: `vary`, the recorded `access-control-` headers, `content-length` and
+/// `content-type`.
+fn python_preflight_headers(case: &Value) -> Vec<(String, String)> {
+    let response = &case["response"];
+    let header = |name: &str| {
+        let value = response["headers"][name]
+            .as_str()
+            .expect("a recorded header");
+        (name.to_owned(), value.to_owned())
+    };
+    let body = response["body"].as_str().expect("a recorded text body");
+    vec![
+        ("vary".to_owned(), PYTHON_PREFLIGHT_VARY.to_owned()),
+        header("access-control-allow-methods"),
+        header("access-control-max-age"),
+        header("access-control-allow-credentials"),
+        header("access-control-allow-origin"),
+        ("content-length".to_owned(), body.len().to_string()),
+        header("content-type"),
+    ]
+}
+
+/// A preflight on `/mcp` asking about a method a native row serves is answered by the front
+/// door on the native mount, and that answer equals Python's recorded answer byte for byte,
+/// every header included, with nothing reaching Python. The compiled default relays the
+/// same preflight exactly as a front door built without the gateway.
 #[tokio::test]
-async fn an_agent_bearer_on_the_native_mount_gets_pythons_route_not_permitted_refusal() {
+async fn a_preflight_on_mcp_gets_pythons_recorded_answer_on_the_native_mount() {
     let (backend, seen) = stub_backend().await;
+    let key = bearer_key();
+    let unmounted = door(Mount::Unmounted, base_state(backend));
+    let default = door(Mount::Default, base_state(backend));
     let native = door(Mount::Native, base_state(backend));
-    let agent = agent_bearer();
-    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "probe", "arguments": {}}});
-    let probe = Probe::new(
-        Method::POST,
-        "/mcp",
-        &rpc_headers(&[("authorization", agent.as_str())]),
-        json_rpc(&call),
-    );
-    let (answer, received) = send(&native, &seen, &probe).await;
-    let body = json!({"error": REQUEST_REJECTED, "code": "route_not_permitted"}).to_string();
+    let cases = recorded_preflights();
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    let mut relayed = Vec::new();
+    let mut relayed_expected = Vec::new();
+    for (name, case) in &cases {
+        let probe = recorded_probe(case, &key);
+        let (answer, received) = send(&native, &seen, &probe).await;
+        observed.push((format!("{name} recorded"), recorded_view(&answer)));
+        expected.push((format!("{name} recorded"), recorded_response(case)));
+        observed.push((
+            format!("{name} every header"),
+            (answer.status, answer.headers, answer.body),
+        ));
+        expected.push((
+            format!("{name} every header"),
+            (
+                recorded_response(case).0,
+                python_preflight_headers(case),
+                recorded_response(case).2,
+            ),
+        ));
+        relayed.push((format!("{name} native"), (Answer::default(), received)));
+        relayed_expected.push((format!("{name} native"), (Answer::default(), Vec::new())));
+        let without = send(&unmounted, &seen, &probe).await;
+        relayed.push((
+            format!("{name} default"),
+            send(&default, &seen, &probe).await,
+        ));
+        relayed_expected.push((format!("{name} default"), without));
+    }
     assert_eq!(
-        (answer.literal(), received),
-        (
-            front_door_answer(401, Some("application/json"), &body),
-            Vec::new()
-        )
+        mismatches(&observed, &expected, |answer| format!("{answer:?}")),
+        Vec::<String>::new(),
+        "the native preflight is Python's recorded answer"
+    );
+    assert_eq!(
+        mismatches(&relayed, &relayed_expected, brief),
+        Vec::<String>::new(),
+        "nothing reaches Python on the native mount, and the default relays as no mount"
     );
 }
 

@@ -712,7 +712,10 @@
     "closure_invalid_session_blocked.json",
     "closure_task_close_scope_forbidden_blocked.json",
     "closure_task_protected_blocked.json",
-    "closure_close_state_changed_blocked.json"
+    "closure_close_state_changed_blocked.json",
+    "mcp_http_preflight_post_case.json",
+    "mcp_http_preflight_get_case.json",
+    "mcp_http_preflight_delete_case.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -725,7 +728,8 @@
     "tasks_mcp": {"parity": "proxy", "origin": "python"},
     "hooks": {"parity": "proxy", "origin": "python"},
     "closure": {"parity": "proxy", "origin": "python"},
-    "closure_nodefault": {"parity": "proxy", "origin": "python"}
+    "closure_nodefault": {"parity": "proxy", "origin": "python"},
+    "mcp_cors": {"parity": "proxy", "origin": "python"}
   },
   "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault"],
   "startup": {
