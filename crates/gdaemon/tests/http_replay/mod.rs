@@ -88,7 +88,11 @@ impl std::fmt::Display for DriverError {
             Self::Waiver(detail) => write!(f, "waiver: {detail}"),
             Self::Io(error) => write!(f, "io: {error}"),
             Self::Shape(detail) => write!(f, "shape: {detail}"),
-            Self::MissingCli { .. } => write!(f, "cli: missing entry point"),
+            Self::MissingCli { case, path } => write!(
+                f,
+                "cli: {case} needs {}, which does not exist; run `uv sync --frozen`",
+                path.display()
+            ),
         }
     }
 }
@@ -508,7 +512,9 @@ fn decode_text_frames(mut bytes: &[u8]) -> Result<Vec<String>, DriverError> {
 }
 
 /// A CLI observation: the sealed environment of `composer_proof.py` (no database URL, a temporary
-/// home), the repo's `gobby` entry point, and the recorded exit, stdout and stderr.
+/// home), the repo's `gobby` entry point run with test protection set, and the recorded exit,
+/// stdout and stderr. An absent entry point, or an absent interpreter its `#!` line names, is a
+/// [`DriverError::MissingCli`] naming the case and the absent path.
 fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, DriverError> {
     let invocation = case
         .invocation
@@ -523,6 +529,7 @@ fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, D
         .env("HOME", home)
         .env("GOBBY_HOME", home)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("GOBBY_TEST_PROTECT", "1")
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -530,7 +537,16 @@ fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, D
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(DriverError::Io)?;
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            DriverError::MissingCli {
+                case: case.name.clone(),
+                path: missing_entry_point(binary).unwrap_or_else(|| binary.to_path_buf()),
+            }
+        } else {
+            DriverError::Io(error)
+        }
+    })?;
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         std::io::Write::write_all(&mut pipe, text.as_bytes()).map_err(DriverError::Io)?;
     }
@@ -544,6 +560,23 @@ fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, D
         db_delta: Vec::new(),
         side_effects: Vec::new(),
     })
+}
+
+/// The absent path that keeps `binary` from running: `binary` itself, or the absolute interpreter
+/// its `#!` line names (a venv entry point whose interpreter is gone). `None` when neither is
+/// found absent; a not-found spawn then names `binary`.
+fn missing_entry_point(binary: &Path) -> Option<PathBuf> {
+    if !binary.exists() {
+        return Some(binary.to_path_buf());
+    }
+    let text = std::fs::read(binary).ok()?;
+    let line = text
+        .split(|byte| *byte == b'\n')
+        .next()?
+        .strip_prefix(b"#!")?;
+    let interpreter = String::from_utf8_lossy(line);
+    let interpreter = Path::new(interpreter.split_whitespace().next()?);
+    (interpreter.is_absolute() && !interpreter.exists()).then(|| interpreter.to_path_buf())
 }
 
 /// The observed `db_delta` of a self-replay: each entry's recorded rows, rebuilt as the before and
