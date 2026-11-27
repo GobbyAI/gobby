@@ -18,7 +18,7 @@ use super::super::cli_send_policy::{
 };
 use super::super::corpus::{Case, parse_case};
 use super::super::{Transports, observe, open_window, v3_case};
-use super::cwd::{CWD_FIXTURES_PATH, archive_fixture, git_fixture};
+use super::cwd::{CWD_FIXTURES_PATH, archive_fixture, case_cwd, git_fixture};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
 const TARGET_URL: &str = "http://127.0.0.1:39119";
@@ -322,6 +322,84 @@ fn an_archive_variant_outside_the_fixture_file_or_the_archive_cwd_is_refused() {
              variant: {refused:?}"
         );
     }
+}
+
+#[test]
+fn an_archive_cwd_naming_no_listed_variant_is_refused_before_it_is_built() {
+    let dir = tempfile::tempdir().expect("sandbox");
+    let (home, scratch) = (dir.path().join("home"), dir.path().join("cwd"));
+    for directory in [&home, &scratch] {
+        std::fs::create_dir_all(directory).expect("sandbox dir");
+    }
+    let archive_dir = archive_spec()["dir"]
+        .as_str()
+        .expect("the archive fixture names its directory")
+        .to_owned();
+    for variant in [json!("zip"), json!(["with_manifest"]), Value::Null] {
+        let (mut value, _) = v3_case("cli_schema_help.json");
+        value["invocation"]["cwd"] = json!("archive");
+        value["invocation"][ARCHIVE_KEY] = variant.clone();
+        let case = parse_case(&value).expect("the archive cwd case loads");
+        let refused = case_cwd(&case, &home, &scratch).err().unwrap_or_default();
+        assert!(
+            refused.contains("archive variant"),
+            "an archive cwd naming the variant {variant} is not refused as an archive variant: \
+             {refused:?}"
+        );
+        let built = home.join(&archive_dir).join(&case.name);
+        assert!(
+            !built.exists(),
+            "a refused archive variant {variant} still built {}",
+            built.display()
+        );
+    }
+}
+
+#[test]
+fn an_archive_cwd_is_refused_when_the_sealed_home_holds_a_daemon_pid_file() {
+    // unpack stops the daemon <GOBBY_HOME>/gobby.pid names and, once done, starts a detached
+    // daemon process, so the archive cwd runs only in a home with no pid file.
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let home = sandbox.path().canonicalize().expect("canonical home");
+    std::fs::write(home.join("gobby.pid"), format!("{}\n", std::process::id())).expect("pid");
+    let refused = archive_fixture(&home, "cli_probe_archive_pid", "with_manifest")
+        .err()
+        .unwrap_or_default();
+    assert!(
+        refused.contains("gobby.pid"),
+        "an archive fixture is built in a home holding a daemon pid file: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_sealed_cli_child_runs_under_test_protection_with_no_isolated_home_marker() {
+    // Under test protection with no isolated-home marker, the CLI's daemon stop returns before
+    // it reads a pid file or port, signals a process or sweeps for daemons, as the Python
+    // sandbox's child env does.
+    let (value, _) = v3_case("cli_schema_help.json");
+    let case = parse_case(&value).expect("the cli case loads");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let transports = transports_for(probe(
+        dir.path(),
+        "gobby-env-probe",
+        concat!(
+            "printf 'protect=%s\\n' \"${GOBBY_TEST_PROTECT:-unset}\"\n",
+            "printf 'marker=%s\\n' \"${GOBBY_E2E_ISOLATED_HOME:-unset}\"\n",
+        ),
+    ));
+    let home = tempfile::tempdir().expect("home");
+    let outcome = observe(&case, home.path(), &open_window(), &transports).await;
+    assert!(
+        outcome.is_ok(),
+        "the env probe is not observed: {:?}",
+        outcome.as_ref().err().map(ToString::to_string)
+    );
+    let observed = outcome.expect("checked above");
+    assert_eq!(
+        observed.response["stdout"],
+        json!("protect=1\nmarker=unset\n"),
+        "the sealed CLI child does not run under test protection without an isolated-home marker"
+    );
 }
 
 #[tokio::test]

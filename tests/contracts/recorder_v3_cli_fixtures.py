@@ -16,6 +16,11 @@ a regular file of mode 0644, uid and gid 0, empty owner names and the fixture's 
 the end-of-archive blocks padded to a 10240-byte record. It carries no PostgreSQL or Docker
 member. Output that names the archive's path aliases it as ``@root:archive@``.
 
+An archive cwd is refused before it is built when the invocation's ``archive`` key is not a
+string the fixture file lists as a variant, or when the CLI home holds a daemon pid file
+(``gobby.pid``). ``gobby unpack`` stops the daemon that file names and starts a detached daemon
+process when it finishes, so the archive cwd runs only in a home that has none.
+
 A cli case's ``cli_files_write`` side effect records the files its child created, modified or
 removed under the CLI home or the case's cwd that the effect's glob matches. The snapshots are
 taken after the sandbox and the cwd fixture are open, so only the child's writes are recorded.
@@ -121,7 +126,8 @@ def _archive_spec() -> dict[str, Any]:
 def build_archive_fixture(directory: Path, variant: str) -> Path:
     """Build the archive fixture's ``variant`` afresh at ``directory``; the directory.
 
-    Red stub: it makes the directory and writes no archive yet.
+    Red stub: it makes the directory and writes no archive yet, and the archive cwd refuses
+    neither an unlisted variant nor a home holding a daemon pid file.
     """
     directory.mkdir(parents=True, exist_ok=True)
     return directory

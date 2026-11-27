@@ -7,6 +7,11 @@
 //! `archive` (a fresh directory under the sealed home holding the synthetic pack archive of the
 //! variant the invocation's `archive` key names, whose bytes have that variant's pinned `sha256`;
 //! the Python module's docstring gives its byte layout).
+//!
+//! An `archive` cwd is refused before it is built when the invocation's `archive` key is not a
+//! string the fixture file lists as a variant, or when the sealed home holds a daemon pid file
+//! (`gobby.pid`): `gobby unpack` stops the daemon that file names and starts a detached daemon
+//! process when it finishes.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,7 +41,8 @@ fn git_spec() -> Result<Value, String> {
 /// Build `case_name`'s `archive` fixture of `variant` afresh under `home`, and return its
 /// directory.
 ///
-/// Red stub: it makes the directory and writes no archive yet.
+/// Red stub: it makes the directory and writes no archive yet, and neither it nor
+/// [`case_cwd`] refuses an unlisted variant or a home holding a daemon pid file.
 pub(super) fn archive_fixture(
     home: &Path,
     case_name: &str,
