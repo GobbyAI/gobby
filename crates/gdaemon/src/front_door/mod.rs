@@ -276,7 +276,8 @@ impl FrontDoor {
         }
         // A preflight is decided before the claim phases and authentication, as Python's
         // outermost CORS layer decides it. One a native family owns is answered here, also
-        // before the refusal gate; any other is forwarded to Python unauthenticated.
+        // before the refusal gate. Any other is forwarded to Python unauthenticated, but
+        // still meets the refusal gate's 503 and the upgrade-only listener's 426.
         let preflight = cors::is_preflight(request.method(), request.headers());
         if !refused
             && preflight

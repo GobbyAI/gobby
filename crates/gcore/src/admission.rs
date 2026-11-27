@@ -80,8 +80,9 @@ pub enum Caller {
         /// The caller the family acts for, if any.
         on_behalf: Option<Box<Caller>>,
     },
-    /// Execution the daemon owns, with no principal; never produced from a request. Built
-    /// only through [`Caller::daemon_owned`].
+    /// Execution the daemon owns, with no principal; never produced from a request. The
+    /// variant is public and constructible; [`Caller::daemon_owned`] is the constructor
+    /// that derives its launcher scope from a verified caller.
     DaemonOwned {
         /// The pipeline execution the work belongs to, if any.
         pipeline_execution_id: Option<String>,
@@ -168,7 +169,9 @@ pub struct OutboundRequest {
     pub path: String,
     /// The query string, without the `?`.
     pub query: Option<String>,
-    /// Headers that carry no identity, credential, selector or execution.
+    /// Headers that carry no identity, credential, selector or execution. The CLI-internal
+    /// marker and a runtime grant are the exceptions a family may set on purpose: they are
+    /// forwarded, and the backend checks a grant against the forwarded credential.
     pub headers: HeaderMap,
     /// The request body.
     pub body: Body,
@@ -194,7 +197,8 @@ pub enum InternalCallError {
 /// inbound request it is serving, reached through the family context.
 pub trait InternalCall: Send + Sync {
     /// Sends `outbound` to the backend with the credential the front door verified on
-    /// `inbound`, and nothing else that identifies a caller.
+    /// `inbound`, and nothing else that identifies a caller. The CLI-internal marker and a
+    /// runtime grant that the family set on `outbound` are forwarded on purpose.
     fn forward<'a>(
         &'a self,
         inbound: &'a Parts,
