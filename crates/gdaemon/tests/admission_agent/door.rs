@@ -429,14 +429,6 @@ fn login_refused(code: &str) -> Outcome {
     )
 }
 
-fn forwarded(path: &str, bearer: &str) -> Outcome {
-    (
-        (200, Value::String(BACKEND.into())),
-        vec![],
-        vec![(path.to_owned(), Some(bearer.to_owned()))],
-    )
-}
-
 /// A key home holding both the break-glass credential and the signing key.
 fn key_home() -> CredentialHome {
     let home = CredentialHome::new(BREAK_GLASS);
@@ -592,29 +584,121 @@ async fn without_an_authority_or_a_home_every_agent_bearer_is_refused_as_before(
         ("no authority", &no_authority, &no_authority_families),
         ("no credential home", &no_home, &no_home_families),
     ] {
-        let answer = send(
-            door,
-            request(Method::POST, BOUND, &with_bearer(&live, bound(RUN))),
-        )
-        .await;
-        observed.push((
-            label,
-            (answer, families.take_served(), take_forwarded(&seen)),
-        ));
+        // The bare scheme is refused before any token check, whatever is configured.
+        for (bearer, kind) in [(live.as_str(), "live token"), ("Bearer", "bare scheme")] {
+            let answer = send(
+                door,
+                request(Method::POST, BOUND, &with_bearer(bearer, bound(RUN))),
+            )
+            .await;
+            observed.push((
+                format!("{label}, {kind}"),
+                (answer, families.take_served(), take_forwarded(&seen)),
+            ));
+        }
     }
     assert_eq!(
         observed,
         vec![
-            ("no authority", login_refused("invalid_token")),
-            ("no credential home", login_refused("invalid_token")),
+            (
+                "no authority, live token".to_owned(),
+                login_refused("invalid_token")
+            ),
+            (
+                "no authority, bare scheme".to_owned(),
+                login_refused("missing_auth")
+            ),
+            (
+                "no credential home, live token".to_owned(),
+                login_refused("invalid_token")
+            ),
+            (
+                "no credential home, bare scheme".to_owned(),
+                login_refused("missing_auth")
+            ),
         ]
     );
     assert_eq!(authority.reads(), 0, "no authority read without a home");
 }
 
+/// The identity headers a bound run token presents, which a forwarded request must carry
+/// unchanged.
+const BOUND_HEADERS: [&str; 3] = [
+    "x-gobby-project-id",
+    "x-gobby-session-id",
+    "x-gobby-agent-run-id",
+];
+
+/// What the backend received of one request: the path, its `Authorization`, each bound
+/// identity header with its value, every stamped identity or front-door proof header, and
+/// the body.
+type Delivered = (
+    String,
+    Option<String>,
+    Vec<(String, String)>,
+    Vec<String>,
+    String,
+);
+type SeenDelivered = Arc<Mutex<Vec<Delivered>>>;
+
+async fn delivery_recording_backend() -> (SocketAddr, SeenDelivered) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("stub backend");
+    let addr = listener.local_addr().expect("stub backend address");
+    let seen: SeenDelivered = Arc::default();
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let record = Arc::clone(&record);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let record = Arc::clone(&record);
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let body = body.collect().await.expect("the forwarded body").to_bytes();
+                        let text = |name: &str| {
+                            parts
+                                .headers
+                                .get(name)
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned)
+                        };
+                        let bound = BOUND_HEADERS
+                            .iter()
+                            .filter_map(|name| text(name).map(|value| ((*name).to_owned(), value)))
+                            .collect();
+                        let stamped = authenticated_headers()
+                            .filter(|name| parts.headers.contains_key(*name))
+                            .map(str::to_owned)
+                            .collect();
+                        record.lock().expect("backend record").push((
+                            parts.uri.path().to_owned(),
+                            text("authorization"),
+                            bound,
+                            stamped,
+                            String::from_utf8_lossy(&body).into_owned(),
+                        ));
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                            BACKEND.as_bytes(),
+                        ))))
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// A handshake body, which a forwarded handshake must carry byte for byte.
+const HANDSHAKE_BODY: &str = r#"{"kind":"managed","nonce":"bm9uY2UtMQ=="}"#;
+
 #[tokio::test]
 async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
-    let (backend, seen) = recording_backend().await;
+    let (backend, seen) = delivery_recording_backend().await;
     let families = Families::new("agent_door_forward");
     let home = key_home();
     let authority = Arc::new(Authority::default());
@@ -673,14 +757,41 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for (label, method, path, bearer, pairs, reads) in rows {
+        // A POST carries a body, which must reach the backend unchanged.
+        let body = if method == Method::POST {
+            HANDSHAKE_BODY
+        } else {
+            ""
+        };
+        let bound: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        let mut request = request(method, path, &with_bearer(bearer, pairs));
+        *request.body_mut() = Body::from(body);
         let before = authority.reads();
-        let answer = send(&door, request(method, path, &with_bearer(bearer, pairs))).await;
+        let answer = send(&door, request).await;
+        let delivered = std::mem::take(&mut *seen.lock().expect("backend record"));
         observed.push((
             label,
-            (answer, families.take_served(), take_forwarded(&seen)),
+            answer,
+            families.take_served(),
+            delivered,
             authority.reads() - before,
         ));
-        expected.push((label, forwarded(path, bearer), reads));
+        expected.push((
+            label,
+            (200, Value::String(BACKEND.into())),
+            Vec::<String>::new(),
+            vec![(
+                path.to_owned(),
+                Some(bearer.to_owned()),
+                bound,
+                Vec::<String>::new(),
+                body.to_owned(),
+            )],
+            reads,
+        ));
     }
     assert_eq!(observed, expected);
 }
