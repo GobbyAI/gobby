@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_run_detail_unknown",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:de9b712f7abe64f15d627b18bbb08f33f4974a4c"
+  ],
+  "ledger_key": "HTTP GET /api/agents/runs/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs/5e55ea11-0000-4000-8000-00000000dead",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Agent run '5e55ea11-0000-4000-8000-00000000dead' not found"
+    }
+  },
+  "mask": []
+}

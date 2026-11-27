@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_spawn_web_chat_network",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:de9b712f7abe64f15d627b18bbb08f33f4974a4c"
+  ],
+  "ledger_key": "HTTP POST /api/agents/spawn",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn",
+    "query": {},
+    "headers": {},
+    "body": {
+      "task_id": "5e55ea11-0000-4000-8000-00000000dead",
+      "web_chat": true,
+      "network": "none"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "network requires a managed agent spawn; web_chat is unsupported"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

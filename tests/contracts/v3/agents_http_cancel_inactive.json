@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_cancel_inactive",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:de9b712f7abe64f15d627b18bbb08f33f4974a4c"
+  ],
+  "ledger_key": "HTTP POST /api/agents/runs/{run_id}/cancel",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/runs/80a8db9d-1063-56ec-9a29-f80ac9558d46/cancel",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_cancel_inactive.sql"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Agent run '80a8db9d-1063-56ec-9a29-f80ac9558d46' is not active (status=completed)"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

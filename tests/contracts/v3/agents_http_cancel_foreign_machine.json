@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_cancel_foreign_machine",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:de9b712f7abe64f15d627b18bbb08f33f4974a4c"
+  ],
+  "ledger_key": "HTTP POST /api/agents/runs/{run_id}/cancel",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/runs/036d8917-a6d0-5368-afcf-fb478e2148d7/cancel",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_cancel_foreign_machine.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "machine_not_owned"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

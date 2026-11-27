@@ -1,6 +1,22 @@
 {
   "family": "agents_http",
-  "cannot_record": [],
+  "cannot_record": [
+    {
+      "item": "success POST /api/agents/runs/{run_id}/cancel",
+      "reason": "Cancelling a running or pending run calls kill_agent, which signals the run's process and terminal; a daemon case may not launch or signal, so only the unknown, foreign-machine and inactive refusals are recorded here",
+      "owner": "the agents_launch vector family (cancel and stop on the fake launcher)"
+    },
+    {
+      "item": "The managed terminal spawn of POST /api/agents/spawn and /api/agents/spawn/batch",
+      "reason": "A spawn that is not a web chat goes past the task lookup into the terminal launch; the recorded successes are the web-chat branch, which writes one session and starts no run or terminal",
+      "owner": "the agents_launch vector family (local and remote spawn on the fake launcher)"
+    },
+    {
+      "item": "The stale transition of POST /api/agents/cleanup",
+      "reason": "A stale run's transition delivers the run and reaps its sandbox resources, which reach host processes; the recorded success is a sweep that finds no stale run",
+      "owner": "the agents_completion vector family (run lifecycle transitions)"
+    }
+  ],
   "admits": [],
   "routes": {
     "http": [

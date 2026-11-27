@@ -3,6 +3,7 @@
 The family modules are written by the recorder's ``--pins``; ``ALL`` is the manifest's case list.
 """
 
+from tests.contracts.v3_pins.agents_http import AGENTS_HTTP as AGENTS_HTTP
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
 from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
 from tests.contracts.v3_pins.landed import LANDED as LANDED
@@ -19,4 +20,5 @@ ALL: tuple[str, ...] = (
     *CLOSURE,
     *SESSIONS_HTTP,
     *SESSIONS_MCP,
+    *AGENTS_HTTP,
 )

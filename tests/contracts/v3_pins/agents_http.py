@@ -1,0 +1,25 @@
+"""Case files of the agents_http family in manifest order, written by the recorder's --pins."""
+
+AGENTS_HTTP: tuple[str, ...] = (
+    "agents_http_running_listed.json",
+    "agents_http_running_no_credential.json",
+    "agents_http_runs_project.json",
+    "agents_http_runs_limit_invalid.json",
+    "agents_http_run_detail.json",
+    "agents_http_run_detail_unknown.json",
+    "agents_http_run_name.json",
+    "agents_http_run_name_unknown.json",
+    "agents_http_cleanup_nothing_stale.json",
+    "agents_http_cleanup_timeout_invalid.json",
+    "agents_http_cancel_unknown.json",
+    "agents_http_cancel_foreign_machine.json",
+    "agents_http_cancel_inactive.json",
+    "agents_http_spawn_web_chat.json",
+    "agents_http_spawn_unknown_task.json",
+    "agents_http_spawn_unknown_field.json",
+    "agents_http_spawn_web_chat_network.json",
+    "agents_http_batch_web_chat.json",
+    "agents_http_batch_empty.json",
+    "agents_http_prompt_preview.json",
+    "agents_http_prompt_preview_unknown_task.json",
+)

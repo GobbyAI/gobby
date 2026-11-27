@@ -1,0 +1,91 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_running_listed",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:de9b712f7abe64f15d627b18bbb08f33f4974a4c"
+  ],
+  "ledger_key": "HTTP GET /api/agents/running",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/running",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_running_listed.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "agents": [
+        {
+          "child_status": null,
+          "wait_kind": null,
+          "blocked_on_parent": null,
+          "last_progress_at": "2100-01-01T00:00:00+00:00",
+          "progress_age_seconds": 0.0,
+          "stall_suspected": false,
+          "run_id": "8653a062-0bcd-5201-a532-5a5ef6709c16",
+          "id": "8653a062-0bcd-5201-a532-5a5ef6709c16",
+          "session_id": null,
+          "parent_session_id": "2bc7048c-a9b2-5ca3-8b6a-92ea06ddb143",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "child_session_id": null,
+          "claimed_session_id": null,
+          "workflow_name": null,
+          "agent_name": "synthetic-runner",
+          "provider": "claude",
+          "model": null,
+          "is_local": false,
+          "requested_reasoning_effort": null,
+          "effective_reasoning_effort": null,
+          "reasoning_required": false,
+          "reasoning_status": "not_requested",
+          "reasoning_message": null,
+          "status": "running",
+          "prompt": "Synthetic prompt.",
+          "result": null,
+          "error": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "started_at": "2100-01-01T00:00:00Z",
+          "completed_at": null,
+          "created_at": "2100-01-01T00:00:00Z",
+          "updated_at": "2100-01-01T00:00:00Z",
+          "task_id": null,
+          "pid": null,
+          "terminal_id": null,
+          "worktree_id": null,
+          "clone_id": null,
+          "timeout_seconds": null,
+          "continuation_prompt": null,
+          "terminal_reason": null,
+          "resume_metadata_json": null,
+          "capture_id": null,
+          "capture_revision": 0,
+          "pending_terminal_action": null,
+          "pending_terminal_reason": null,
+          "termination_requested_at": null,
+          "sandbox": null
+        }
+      ],
+      "count": 1
+    }
+  },
+  "mask": []
+}

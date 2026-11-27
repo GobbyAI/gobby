@@ -1,0 +1,119 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_batch_web_chat",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:de9b712f7abe64f15d627b18bbb08f33f4974a4c"
+  ],
+  "ledger_key": "HTTP POST /api/agents/spawn/batch",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn/batch",
+    "query": {},
+    "headers": {},
+    "body": {
+      "spawns": [
+        {
+          "task_id": "573a6b1d-8190-5ec7-ae38-118c06af1f08",
+          "web_chat": true,
+          "claim": false,
+          "prompt": "Synthetic prompt."
+        }
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_batch_web_chat.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "results": [
+        {
+          "success": true,
+          "claim": false,
+          "conversation_id": "@uuid:1@",
+          "prompt": "Synthetic prompt."
+        }
+      ],
+      "succeeded": 1,
+      "failed": 0
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "source",
+        "status",
+        "project_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "source": "claude",
+            "status": "active",
+            "project_id": "f3fa65e3-e7a6-5a0d-b036-b3412378cc2f"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/results/0/conversation_id": "uuid_ordinal"
+  },
+  "mask": []
+}

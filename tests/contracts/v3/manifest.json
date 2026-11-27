@@ -1116,7 +1116,28 @@
     "sessions_mcp_release_composer_unknown.json",
     "sessions_mcp_release_composer_no_terminal.json",
     "sessions_mcp_restore_transcript_unknown.json",
-    "sessions_mcp_restore_transcript_no_archive.json"
+    "sessions_mcp_restore_transcript_no_archive.json",
+    "agents_http_running_listed.json",
+    "agents_http_running_no_credential.json",
+    "agents_http_runs_project.json",
+    "agents_http_runs_limit_invalid.json",
+    "agents_http_run_detail.json",
+    "agents_http_run_detail_unknown.json",
+    "agents_http_run_name.json",
+    "agents_http_run_name_unknown.json",
+    "agents_http_cleanup_nothing_stale.json",
+    "agents_http_cleanup_timeout_invalid.json",
+    "agents_http_cancel_unknown.json",
+    "agents_http_cancel_foreign_machine.json",
+    "agents_http_cancel_inactive.json",
+    "agents_http_spawn_web_chat.json",
+    "agents_http_spawn_unknown_task.json",
+    "agents_http_spawn_unknown_field.json",
+    "agents_http_spawn_web_chat_network.json",
+    "agents_http_batch_web_chat.json",
+    "agents_http_batch_empty.json",
+    "agents_http_prompt_preview.json",
+    "agents_http_prompt_preview_unknown_task.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1131,9 +1152,10 @@
     "closure": {"parity": "proxy", "origin": "python"},
     "closure_nodefault": {"parity": "proxy", "origin": "python"},
     "sessions_http": {"parity": "proxy", "origin": "python"},
-    "sessions_mcp": {"parity": "proxy", "origin": "python"}
+    "sessions_mcp": {"parity": "proxy", "origin": "python"},
+    "agents_http": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "sessions_http", "sessions_mcp"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "sessions_http", "sessions_mcp", "agents_http"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -1347,6 +1369,13 @@
       },
       "git_histories": {
         "base": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]}
+      }
+    },
+    "agents_http": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-agents-*"], "exclude": []}}}}
+        ]
       }
     }
   },

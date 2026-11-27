@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_prompt_preview",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:de9b712f7abe64f15d627b18bbb08f33f4974a4c"
+  ],
+  "ledger_key": "HTTP POST /api/agents/spawn/prompt-preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn/prompt-preview",
+    "query": {
+      "task_id": "dd1929d0-6fa4-59e5-a015-641fd9654f72"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_prompt_preview.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "prompt": "## Task #1: Synthetic spawn task\n\nSynthetic description.\n\n---\nWork on this task. When done, validate and close it. If blocked, escalate with a clear explanation.",
+      "preamble": "Synthetic seat."
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}
