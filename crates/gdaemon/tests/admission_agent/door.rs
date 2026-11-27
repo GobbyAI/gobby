@@ -29,7 +29,9 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
-use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::auth::{
+    AuthState, KeyIdentity, KeyResolver, ResolveFuture, authenticated_headers,
+};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
@@ -661,4 +663,196 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
         0,
         "no forwarded request reads the agent authority"
     );
+}
+
+/// Python's answers to bearers the front door cannot parse, recorded from Python's own
+/// `AuthMiddleware` and `AuthService` with no front-door proof; the fixture names the
+/// capture command. Each row is a role (`public`, `proxied` or `native`), the request,
+/// and the exact status, content-type and body Python answered.
+const UNPARSABLE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/unparsable_bearer.json"
+));
+
+/// One recorded request and Python's answer to it.
+struct Recorded {
+    role: String,
+    authorization: String,
+    method: Method,
+    path: String,
+    status: u16,
+    content_type: Option<String>,
+    body: String,
+}
+
+fn recorded() -> Vec<Recorded> {
+    let document: Value = serde_json::from_str(UNPARSABLE).expect("the recorded fixture");
+    let text = |row: &Value, field: &str| {
+        row[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("a recorded {field}"))
+            .to_owned()
+    };
+    document["rows"]
+        .as_array()
+        .expect("recorded rows")
+        .iter()
+        .map(|row| Recorded {
+            role: text(row, "role"),
+            authorization: text(row, "authorization"),
+            method: Method::from_bytes(text(row, "method").as_bytes()).expect("a method"),
+            path: text(row, "path"),
+            status: u16::try_from(row["status"].as_u64().expect("a recorded status"))
+                .expect("a status code"),
+            content_type: row["content_type"].as_str().map(str::to_owned),
+            body: text(row, "body"),
+        })
+        .collect()
+}
+
+/// What the backend saw: the path, the `Authorization` it was sent, and every identity
+/// or front-door proof header it carried.
+type SeenProof = Arc<Mutex<Vec<(String, Option<String>, Vec<String>)>>>;
+
+async fn proof_recording_backend() -> (SocketAddr, SeenProof) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("stub backend");
+    let addr = listener.local_addr().expect("stub backend address");
+    let seen: SeenProof = Arc::default();
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let record = Arc::clone(&record);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let headers = request.headers();
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    let stamped = authenticated_headers()
+                        .filter(|name| headers.contains_key(*name))
+                        .map(str::to_owned)
+                        .collect();
+                    record.lock().expect("backend record").push((
+                        request.uri().path().to_owned(),
+                        authorization,
+                        stamped,
+                    ));
+                    async {
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                            BACKEND.as_bytes(),
+                        ))))
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// The status, content-type and exact body a loopback client saw.
+async fn send_raw(door: &FrontDoor, request: Request<Body>) -> (u16, Option<String>, String) {
+    let peer: SocketAddr = LOOPBACK_PEER.parse().expect("a fixture peer");
+    let response = door.handle(request, peer, false).await;
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body")
+        .to_bytes();
+    (
+        status,
+        content_type,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// A door wired as `serve.rs` wires it: a credential home holding the signing key, and an
+/// agent authority.
+fn agent_door(
+    backend: SocketAddr,
+    families: &Families,
+    home: &CredentialHome,
+    authority: &Arc<Authority>,
+) -> FrontDoor {
+    door(backend, families, |state| {
+        state
+            .with_credential_home(home.path().to_owned())
+            .with_agent_authority(Arc::clone(authority) as Arc<dyn AgentAuthority>)
+    })
+}
+
+#[tokio::test]
+async fn a_bearer_the_front_door_cannot_parse_reaches_python_unchanged_off_native_paths() {
+    let (backend, seen) = proof_recording_backend().await;
+    let families = Families::new("agent_door_unparsable_forward");
+    let home = key_home();
+    let authority = Arc::new(Authority::default());
+    let door = agent_door(backend, &families, &home, &authority);
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for row in recorded().iter().filter(|row| row.role != "native") {
+        let label = format!("{} {} {}", row.authorization, row.method, row.path);
+        // A client's own proof header is removed, and none is written for this bearer.
+        let pairs = [
+            ("authorization", row.authorization.as_str()),
+            ("x-gobby-front-door", "client-forged"),
+        ];
+        let answer = send_raw(&door, request(row.method.clone(), &row.path, &pairs)).await;
+        let forwarded = std::mem::take(&mut *seen.lock().expect("backend record"));
+        observed.push((label.clone(), answer, families.take_served(), forwarded));
+        expected.push((
+            label,
+            (200, None, BACKEND.to_owned()),
+            Vec::<String>::new(),
+            vec![(
+                row.path.clone(),
+                Some(row.authorization.clone()),
+                Vec::<String>::new(),
+            )],
+        ));
+    }
+    assert_eq!(
+        observed.len(),
+        6,
+        "three bearers on a public and a proxied path"
+    );
+    assert_eq!(observed, expected);
+}
+
+#[tokio::test]
+async fn a_bearer_the_front_door_cannot_parse_gets_pythons_recorded_answer_on_a_native_path() {
+    let (backend, seen) = proof_recording_backend().await;
+    let families = Families::new("agent_door_unparsable_native");
+    let home = key_home();
+    let authority = Arc::new(Authority::default());
+    let door = agent_door(backend, &families, &home, &authority);
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for row in recorded().iter().filter(|row| row.role == "native") {
+        let label = format!("{} {} {}", row.authorization, row.method, row.path);
+        let pairs = [("authorization", row.authorization.as_str())];
+        let answer = send_raw(&door, request(row.method.clone(), &row.path, &pairs)).await;
+        let forwarded = std::mem::take(&mut *seen.lock().expect("backend record"));
+        observed.push((label.clone(), answer, families.take_served(), forwarded));
+        expected.push((
+            label,
+            (row.status, row.content_type.clone(), row.body.clone()),
+            Vec::<String>::new(),
+            Vec::<(String, Option<String>, Vec<String>)>::new(),
+        ));
+    }
+    assert_eq!(observed.len(), 3, "three bearers on a claimed native path");
+    assert_eq!(observed, expected);
 }
