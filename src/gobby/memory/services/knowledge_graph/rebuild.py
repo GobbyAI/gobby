@@ -13,6 +13,7 @@ from gobby.memory.services.knowledge_graph.models import (
     KnowledgeGraphStatus,
 )
 from gobby.storage.memories import Memory
+from gobby.storage.memories_graph_ownership import finish_before_release
 from gobby.storage.memories_scope import ALL_MEMORIES, MemoryScope
 
 if TYPE_CHECKING:
@@ -104,14 +105,15 @@ class KnowledgeGraphRebuildService:
         else:
             all_memories = await self._run_db(self._list_memories, None, None, limit)
 
-        # The hold spans marking pending through the last extraction, so the
-        # background queue neither selects nor claims these memories while the
-        # rebuild runs. A queue extraction already in flight finishes first.
+        # The hold spans marking pending through the last extraction and its state
+        # write, so the background queue neither selects nor claims these memories
+        # while the rebuild runs. A queue extraction or an earlier rebuild that
+        # owns any of them finishes first; this rebuild then extracts them again.
         with self.storage.hold_graph_memories(
             memory.id for memory in all_memories
-        ) as queue_in_flight:
-            for queue_done in queue_in_flight:
-                await queue_done.wait()
+        ) as earlier_owners:
+            for owner_done in earlier_owners:
+                await owner_done.wait()
             return await self._rebuild_held_memories(
                 kg_service, all_memories, project_id, progress_callback
             )
@@ -126,7 +128,7 @@ class KnowledgeGraphRebuildService:
         """Mark held memories pending, extract each one, and report the outcome."""
         memories_marked_pending = 0
         for memory in all_memories:
-            await self._run_db(self.storage.mark_pending_graph, memory.id)
+            await finish_before_release(self._run_db(self.storage.mark_pending_graph, memory.id))
             memories_marked_pending += 1
 
         status_counts = {status.value: 0 for status in KnowledgeGraphStatus}
@@ -177,18 +179,20 @@ class KnowledgeGraphRebuildService:
                     KnowledgeGraphStatus.SUCCESS,
                     KnowledgeGraphStatus.NOOP_NO_ENTITIES,
                 ):
-                    await self._run_db(self._mark_graph_processed, mem.id)
+                    await finish_before_release(self._run_db(self._mark_graph_processed, mem.id))
                     processed += 1
                 else:
                     failure_errors = list(result.errors)
                     try:
-                        await self._run_db(
-                            self._record_graph_failure,
-                            mem.id,
-                            deterministic=(
-                                result.status == KnowledgeGraphStatus.DETERMINISTIC_FAILURE
-                            ),
-                            max_attempts=self._max_deterministic_attempts,
+                        await finish_before_release(
+                            self._run_db(
+                                self._record_graph_failure,
+                                mem.id,
+                                deterministic=(
+                                    result.status == KnowledgeGraphStatus.DETERMINISTIC_FAILURE
+                                ),
+                                max_attempts=self._max_deterministic_attempts,
+                            )
                         )
                     except Exception as state_error:
                         logger.warning(
@@ -212,27 +216,21 @@ class KnowledgeGraphRebuildService:
             return result
 
         await _emit_progress()
-        queue: asyncio.Queue[Memory | None] = asyncio.Queue()
-        for memory in all_memories:
-            queue.put_nowait(memory)
-        if kg_worker_count > 0:
-            for _ in range(kg_worker_count):
-                queue.put_nowait(None)
+        remaining = iter(all_memories)
 
         async def _worker() -> None:
-            while True:
-                memory = await queue.get()
-                try:
-                    if memory is None:
-                        return
-                    await _rebuild_kg(memory)
-                finally:
-                    queue.task_done()
+            for memory in remaining:
+                await _rebuild_kg(memory)
 
-        workers = [asyncio.create_task(_worker()) for _ in range(kg_worker_count)]
-        await queue.join()
-        if workers:
-            await asyncio.gather(*workers)
+        # The task group ends only when every worker has: a cancelled rebuild or
+        # one worker's error cancels the others and waits for them, so no worker
+        # still extracts once the hold is released.
+        try:
+            async with asyncio.TaskGroup() as workers:
+                for _ in range(kg_worker_count):
+                    workers.create_task(_worker())
+        except ExceptionGroup as failed:
+            raise failed.exceptions[0] from failed
 
         logger.info(
             "KG rebuild complete for %s: %s",

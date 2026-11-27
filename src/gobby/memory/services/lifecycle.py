@@ -278,7 +278,11 @@ class MemoryLifecycleService:
         return self.storage.get_pending_graph_memories(limit=limit)
 
     def claim_graph_memory(self, memory_id: str) -> AbstractContextManager[bool]:
-        """Claim one selected memory for a queue extraction unless a rebuild holds it."""
+        """Claim one selected memory for a queue extraction.
+
+        Refused (yields False) while a rebuild holds the memory or another queue
+        extraction already claimed it.
+        """
         return self.storage.claim_graph_memory(memory_id)
 
     def is_graph_pending(self, memory_id: str) -> bool:

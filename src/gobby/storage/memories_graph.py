@@ -1,7 +1,8 @@
 import asyncio
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable
+from contextlib import AbstractContextManager
 
+from gobby.storage import memories_graph_ownership as graph_ownership
 from gobby.storage.memories_base import MemoryStoreBase
 from gobby.storage.memories_models import Memory
 from gobby.storage.memories_scope import ALL_MEMORIES, MemoryScope, memory_scope_predicate
@@ -118,58 +119,26 @@ class MemoryGraphMixin(MemoryStoreBase):
             rows = self.db.fetchall("SELECT id FROM memories WHERE deleted_at IS NULL ORDER BY id")
         return [row["id"] for row in rows]
 
-    @contextmanager
-    def hold_graph_memories(self, memory_ids: Iterable[str]) -> Iterator[list[asyncio.Event]]:
-        """Keep these memories away from the background queue while a rebuild runs.
+    def hold_graph_memories(
+        self, memory_ids: Iterable[str]
+    ) -> AbstractContextManager[list[asyncio.Event]]:
+        """Hold memories for a rebuild in the process-wide graph ownership registry.
 
-        A rebuild extracts its memories itself, so the queue must neither select
-        nor claim them while it runs. The hold yields one event per held memory
-        the queue was already extracting when the hold began; the holder awaits
-        them before its own extraction so the two never run at once. The hold
-        lives in this process: a restart drops it and leaves the rows pending for
-        the queue, as before.
+        The queue neither selects nor claims held memories. Yields the release
+        events of the queue claims and earlier rebuild holds on these ids, which
+        the holder awaits before its own extraction.
         """
-        held = [str(memory_id) for memory_id in memory_ids]
-        with self._graph_holds_lock:
-            self._graph_holds.update(held)
-            in_flight = [
-                self._graph_queue_claims[memory_id]
-                for memory_id in dict.fromkeys(held)
-                if memory_id in self._graph_queue_claims
-            ]
-        try:
-            yield in_flight
-        finally:
-            with self._graph_holds_lock:
-                self._graph_holds.subtract(held)
-                for memory_id in set(held):
-                    if self._graph_holds[memory_id] <= 0:
-                        del self._graph_holds[memory_id]
+        return graph_ownership.hold_graph_memories(memory_ids)
 
-    @contextmanager
-    def claim_graph_memory(self, memory_id: str) -> Iterator[bool]:
-        """Claim one selected memory for a queue extraction, unless a rebuild holds it.
+    def claim_graph_memory(self, memory_id: str) -> AbstractContextManager[bool]:
+        """Claim one selected memory for a queue extraction.
 
-        Yields False when a rebuild took its hold after the queue selected the
-        memory; the queue then leaves the row to that rebuild. Otherwise the claim
-        lasts until the block exits, and a rebuild that holds the memory meanwhile
-        waits for it.
+        Yields False when a rebuild holds the memory, including one still waiting
+        for its turn, or when another queue extraction already claimed it.
+        Otherwise the claim lasts until the block exits, and a rebuild that holds
+        the memory meanwhile waits for it.
         """
-        key = str(memory_id)
-        with self._graph_holds_lock:
-            if key in self._graph_holds or key in self._graph_queue_claims:
-                claim = None
-            else:
-                claim = self._graph_queue_claims[key] = asyncio.Event()
-        if claim is None:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            with self._graph_holds_lock:
-                del self._graph_queue_claims[key]
-            claim.set()
+        return graph_ownership.claim_graph_memory(memory_id)
 
     def is_graph_pending(self, memory_id: str) -> bool:
         """Whether a memory still waits for queue extraction."""
@@ -187,8 +156,7 @@ class MemoryGraphMixin(MemoryStoreBase):
 
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
         """Get memories pending KG graph processing that no rebuild holds."""
-        with self._graph_holds_lock:
-            held = list(self._graph_holds)
+        held = graph_ownership.held_graph_memory_ids()
         rows = self.db.fetchall(
             """
             SELECT * FROM memories

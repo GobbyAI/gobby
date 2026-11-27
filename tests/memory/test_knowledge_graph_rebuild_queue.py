@@ -50,8 +50,8 @@ def _scripted_failure(memory_id: str) -> str:
 def _fresh_graph_ownership() -> Iterator[None]:
     """Reset process-wide graph ownership around each test.
 
-    The reset is a no-op until ownership is recorded process-wide, so for now
-    this isolates nothing; each test's storage instances carry their own holds.
+    Memory ids here are deterministic, so a hold or claim one test leaked would
+    otherwise refuse or stall the next test's ownership of the same id.
     """
     reset_graph_ownership()
     yield
@@ -407,14 +407,15 @@ async def test_queue_pass_during_rebuild_extracts_each_memory_once(temp_db: HubD
     rebuild_task = asyncio.create_task(
         rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
     )
-    await asyncio.wait_for(extraction.started[held_first.id].wait(), timeout=_STEP_TIMEOUT)
     try:
+        await asyncio.wait_for(extraction.started[held_first.id].wait(), timeout=_STEP_TIMEOUT)
         queue_processed = await asyncio.wait_for(
             lifecycle._process_pending_graph_memories(_QUEUE_CONFIG), timeout=_STEP_TIMEOUT
         )
-    finally:
         extraction.release_all()
-    report = await asyncio.wait_for(rebuild_task, timeout=_STEP_TIMEOUT)
+        report = await asyncio.wait_for(rebuild_task, timeout=_STEP_TIMEOUT)
+    finally:
+        await _settle_test_tasks(extraction)
 
     assert extraction.calls == {held_first.id: 1, held_second.id: 1, unheld.id: 1}
     assert extraction.overlaps == []

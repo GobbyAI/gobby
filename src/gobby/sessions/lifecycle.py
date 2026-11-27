@@ -27,6 +27,7 @@ from gobby.sessions.transcript_processing import TranscriptProcessingMixin
 from gobby.storage.codex_thread_hosts import prune_thread_hosts
 from gobby.storage.hook_receipts import retire_expired_session_hook_effects
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.memories_graph_ownership import finish_before_release
 from gobby.storage.session_startup_marks import prune_startup_marks
 from gobby.storage.sessions import SessionManager
 from gobby.storage.sessions._constants import SESSION_REVIVAL_HORIZON_HOURS
@@ -84,7 +85,17 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
         **kwargs: Any,
     ) -> T:
         """Run memory DB work on the memory manager's bounded executor when available."""
-        run_db = getattr(self.memory_manager, "run_db", None)
+        return await self._run_db_on(self.memory_manager, func, *args, **kwargs)
+
+    @staticmethod
+    async def _run_db_on(
+        memory_manager: Any,
+        func: Callable[..., T],
+        *args: Any,
+        **kwargs: Any,
+    ) -> T:
+        """Run memory DB work on this memory manager's bounded executor when available."""
+        run_db = getattr(memory_manager, "run_db", None)
         if callable(run_db):
             result = run_db(func, *args, **kwargs)
             if inspect.isawaitable(result):
@@ -236,17 +247,21 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
         """Process queued memories for KG extraction.
 
         Runs on a slow cadence (default 30 min). Processes memories
-        sequentially to avoid bursty LLM calls.
+        sequentially to avoid bursty LLM calls. The pass resolves the memory
+        manager and its graph service once, so a services bundle replaced mid-pass
+        changes nothing until the next pass.
         """
-        if not self.memory_manager:
+        memory_manager = self.memory_manager
+        if not memory_manager:
             return 0
 
-        kg_service = getattr(self.memory_manager, "kg_service", None)
+        kg_service = getattr(memory_manager, "kg_service", None)
         if not kg_service:
             return 0
 
-        pending = await self._run_memory_db(
-            self.memory_manager.get_pending_graph_memories,
+        pending = await self._run_db_on(
+            memory_manager,
+            memory_manager.get_pending_graph_memories,
             limit=config.batch_size,
         )
         if not pending:
@@ -258,13 +273,24 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
             # the claim, and one that already finished it left the row completed;
             # either way the queue leaves the memory to that rebuild. A rebuild
             # starting after the claim waits for it.
-            with self.memory_manager.claim_graph_memory(memory.id) as claimed:
-                if not claimed or not await self._run_memory_db(
-                    self.memory_manager.is_graph_pending, memory.id
-                ):
+            with memory_manager.claim_graph_memory(memory.id) as claimed:
+                if not claimed:
+                    continue
+                try:
+                    still_pending = await self._run_db_on(
+                        memory_manager, memory_manager.is_graph_pending, memory.id
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "KG pending check failed for memory %s; leaving it for a later pass: %s",
+                        memory.id,
+                        e,
+                    )
+                    continue
+                if not still_pending:
                     continue
                 if await self._process_graph_memory(
-                    self.memory_manager, kg_service, memory, config.max_deterministic_attempts
+                    memory_manager, kg_service, memory, config.max_deterministic_attempts
                 ):
                     processed += 1
 
@@ -280,7 +306,12 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
         memory: Any,
         max_deterministic_attempts: int,
     ) -> bool:
-        """Extract one claimed memory and persist its queue state; True when completed."""
+        """Extract one claimed memory and persist its queue state; True when completed.
+
+        Each state write lands before this returns, even when the pass is
+        cancelled meanwhile, so the claim is never released under a write that
+        could overwrite the next owner's state.
+        """
         try:
             result = await kg_service.add_to_graph(
                 memory.content,
@@ -291,11 +322,14 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
         except Exception as e:
             logger.warning("KG processing failed for memory %s: %s", memory.id, e)
             try:
-                await self._run_memory_db(
-                    memory_manager.record_graph_failure,
-                    memory.id,
-                    deterministic=False,
-                    max_attempts=max_deterministic_attempts,
+                await finish_before_release(
+                    self._run_db_on(
+                        memory_manager,
+                        memory_manager.record_graph_failure,
+                        memory.id,
+                        deterministic=False,
+                        max_attempts=max_deterministic_attempts,
+                    )
                 )
             except Exception as record_error:
                 logger.warning(
@@ -307,14 +341,19 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
 
         try:
             if result.status in ("success", "noop_no_entities"):
-                await self._run_memory_db(memory_manager.mark_graph_processed, memory.id)
+                await finish_before_release(
+                    self._run_db_on(memory_manager, memory_manager.mark_graph_processed, memory.id)
+                )
                 return True
             deterministic = result.status == "deterministic_failure"
-            queue_status = await self._run_memory_db(
-                memory_manager.record_graph_failure,
-                memory.id,
-                deterministic=deterministic,
-                max_attempts=max_deterministic_attempts,
+            queue_status = await finish_before_release(
+                self._run_db_on(
+                    memory_manager,
+                    memory_manager.record_graph_failure,
+                    memory.id,
+                    deterministic=deterministic,
+                    max_attempts=max_deterministic_attempts,
+                )
             )
             if queue_status == "failed":
                 logger.error(
