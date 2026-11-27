@@ -7,15 +7,15 @@
 //! call that began and missed its deadline asks the supervisor to replace the worker.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 use super::worker_channel::WorkerLink;
-use super::worker_exchange::{ExchangeClient, Retire};
-use super::worker_handshake::WorkerChannel;
+use super::worker_exchange::{ExchangeClient, ExchangeError, LendFuture, Request, Retire, lend};
+use super::worker_handshake::{ErrorBody, WorkerCallError, WorkerChannel, perform_recovery_invoke};
 
 /// Why a lifecycle op produced no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,14 +93,109 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
     }
 
     /// Invokes `op` with `params`, answering by `deadline`.
+    ///
+    /// A call refused before its frame was written (a stop, a full or closed exchange, a
+    /// deadline missed in the queue, or a caller that went away) writes nothing and retires
+    /// nothing. A call whose frame was written and that misses `deadline` sends one [`Retire`]
+    /// for this generation.
     pub async fn invoke(
         &self,
         op: &str,
         params: Value,
         deadline: Instant,
     ) -> Result<Value, OpError> {
-        let _ = (&self.client, &self.stop, &self.retire, op, params, deadline);
-        Err(OpError::NotServing)
+        if self.stop.is_set() {
+            return Err(OpError::Channel);
+        }
+        let phase = Phase::default();
+        let guard = AbandonOnDrop(phase.clone());
+        let stop = self.stop.clone();
+        let op = op.to_owned();
+        let sequence = lend(move |channel: &mut C, session| -> LendFuture<'_> {
+            Box::pin(async move {
+                // The stop check, the begin and the frame's write share one poll, with no
+                // await between them.
+                if stop.is_set() {
+                    return Err(local_refusal(STOP_BEGUN));
+                }
+                if !phase.begin() {
+                    return Err(local_refusal(CALLER_GONE));
+                }
+                perform_recovery_invoke(channel, session, &op, params).await
+            })
+        });
+        let reply = self
+            .client
+            .try_request(Request::Lend(sequence))
+            .map_err(|_| OpError::Channel)?;
+        let Ok(outcome) = timeout_at(deadline, reply).await else {
+            if !guard.0.abandon() {
+                // The frame was written and its outcome is unknown: the worker is replaced.
+                let _ = self.retire.send(Retire {
+                    generation: self.generation,
+                });
+            }
+            return Err(OpError::Deadline);
+        };
+        match outcome {
+            Ok(delivered) => Ok(delivered.reply),
+            Err(ExchangeError::OpFailed(body)) => Err(OpError::OpFailed(body.message)),
+            Err(ExchangeError::Refused(body)) => Err(match body.code.as_str() {
+                "unknown_command" => OpError::UnknownCommand,
+                "not_ready" => OpError::NotServing,
+                CALLER_GONE => OpError::Deadline,
+                _ => OpError::Channel,
+            }),
+            Err(_) => Err(OpError::Channel),
+        }
+    }
+}
+
+/// The local refusal code of a call dispatched after its generation's stop. It never reaches
+/// the wire.
+const STOP_BEGUN: &str = "local_stop_begun";
+/// The local refusal code of a call dispatched after its caller went away. It never reaches
+/// the wire.
+const CALLER_GONE: &str = "local_caller_gone";
+
+/// A refusal raised before any frame is written; the exchange keeps refusals non-retiring.
+fn local_refusal(code: &str) -> WorkerCallError {
+    WorkerCallError::Refused(ErrorBody {
+        code: code.to_owned(),
+        message: "the call was refused before its frame was written".to_owned(),
+    })
+}
+
+const QUEUED: u8 = 0;
+const BEGUN: u8 = 1;
+const ABANDONED: u8 = 2;
+
+/// Whether a queued call began at dispatch or its caller gave up first. Exactly one side wins.
+#[derive(Clone, Default)]
+struct Phase(Arc<AtomicU8>);
+
+impl Phase {
+    /// Marks the call begun; false when its caller already gave up.
+    fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(QUEUED, BEGUN, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Marks the call abandoned; false when it already began.
+    fn abandon(&self) -> bool {
+        self.0
+            .compare_exchange(QUEUED, ABANDONED, Ordering::SeqCst, Ordering::SeqCst)
+            .map_or_else(|current| current == ABANDONED, |_| true)
+    }
+}
+
+/// Abandons a still-queued call when its invoke future is dropped.
+struct AbandonOnDrop(Phase);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.abandon();
     }
 }
 
@@ -126,8 +221,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, OpError> {
-        let _ = (&self.0, op, params, deadline);
-        Err(OpError::Channel)
+        let current = self.0.borrow().clone();
+        match current {
+            Some(client) => client.invoke(op, params, deadline).await,
+            None => Err(OpError::NotServing),
+        }
     }
 }
 
