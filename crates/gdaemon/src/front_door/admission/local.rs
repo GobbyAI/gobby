@@ -115,8 +115,10 @@ pub fn presents_session_selector(headers: &HeaderMap) -> bool {
 
 /// Whether the bearer token, split as Python's `authorization.split(maxsplit=1)` splits
 /// it, is exactly the machine key: the `api_key` of the bootstrap file at `bootstrap`,
-/// read again for every request as Python's `read_local_api_token` reads it. A file that
-/// cannot be read or parsed, or that holds no key, matches no bearer.
+/// read again for every request, as Python's `read_local_api_token` reads it fresh. A file
+/// that cannot be read or parsed, or that holds no key, matches no bearer. The file is
+/// parsed with gcore's bootstrap parser, which validates the whole mapping where Python
+/// reads only `api_key`, so a file gcore refuses fails closed here.
 pub async fn presents_machine_bearer(bootstrap: &Path, headers: &HeaderMap) -> bool {
     let Some(Some(token)) = bearer_token(headers) else {
         return false;
