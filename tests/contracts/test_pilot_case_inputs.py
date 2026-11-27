@@ -13,13 +13,16 @@ during a case has its declared secret leaves registered before the answer is wri
 compared, and a case that captures the run home's runtime directory records that file as its
 path and presence only. A family recording and a family replay pass one provider edge to every
 group daemon and every case, and every recorder entry point that starts a daemon refuses a
-missing edge before it opens a run database or prepares a daemon. The isolated daemon's boot
-config spaces its session expiry passes beyond any run, so no pass idles or expires a seeded
-session between its seed and its request, and its schema step runs the stable copy of this
+missing edge before it opens a run database or prepares a daemon. The configuration the
+isolated daemon resolves from its seeded run database spaces its session expiry passes and its
+terminal host health pings beyond any run, so no pass idles or expires a seeded session and no
+host reconcile orphans a seeded terminal between its seed and its request, without moving the
+configuration revision a recorded case reads. Its schema step runs the stable copy of this
 checkout's gdaemon, which no other process's cargo run removes.
 
-No daemon starts here: a scripted transport stands in for the run's daemon, and the family
-driver runs on fakes that keep what they were given. Every comparison that touches a
+No daemon starts here: a scripted transport stands in for the run's daemon, the family
+driver runs on fakes that keep what they were given, and the resolved-configuration checks
+seed a test hub schema and resolve it as the runner does. Every comparison that touches a
 run-generated value is computed before its assert, so a failure prints labels and no value.
 """
 
@@ -44,10 +47,10 @@ from typing import Any
 
 import httpx
 import pytest
-import yaml
 
-from gobby.config.sessions import SessionLifecycleConfig
-from gobby.config.terminal_host import TerminalHostConfig
+from gobby.config.app import DaemonConfig
+from gobby.config.bootstrap import load_bootstrap
+from gobby.runner_init.storage import bootstrap_overlaid_config
 from gobby.runtime_grants.signed_request import (
     SIGNED_MAC_HEADER,
     SIGNED_NONCE_HEADER,
@@ -56,6 +59,8 @@ from gobby.runtime_grants.signed_request import (
     signed_request_mac,
     signed_route_operation,
 )
+from gobby.storage.config_repository import ConfigRepository
+from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils import local_token
 from tests.contracts import (
     corpus_v3,
@@ -1207,42 +1212,59 @@ def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
     assert nothing, "a refused recording in its own run started a daemon or recorded its case"
 
 
-def test_isolated_daemon_boot_config_spaces_session_expiry_passes_beyond_a_run(
-    tmp_path: Path,
-) -> None:
+def _resolved_isolated_daemon_config(database: PostgresHubDatabase, tmp_path: Path) -> DaemonConfig:
+    """The configuration the isolated daemon resolves at start from the run database it seeds.
+
+    The resolution is the runner's: the stored config rows, then the bootstrap overlay from the
+    home the harness writes.
+    """
     from tests.contracts import recorder_daemon_v3
 
+    project_root = tmp_path / "run"
+    project_root.mkdir()
+    socket_dir = tmp_path / "sockets"
+    socket_dir.mkdir()
     config_path = recorder_daemon_v3._write_home(
-        tmp_path / "home", database_url=UNUSED_DATABASE_URL, http_port=47331, ws_port=47431
+        project_root / ".gobby-home",
+        database_url=UNUSED_DATABASE_URL,
+        http_port=47331,
+        ws_port=47431,
     )
-    config = yaml.safe_load(config_path.read_text())
-    lifecycle = config.get("session_lifecycle") or {}
-    interval = lifecycle.get("expire_check_interval_minutes")
-    quiet = isinstance(interval, int) and interval >= QUIET_RUN_BOUND_MINUTES
-    assert quiet, "the isolated daemon boot config lets a session expiry pass run during a run"
-    accepted = SessionLifecycleConfig.model_validate(lifecycle).expire_check_interval_minutes
-    assert accepted == interval, "the daemon's config model does not keep the expiry interval"
+    recorder_daemon_v3.seed_runtime_config(database, project_root, socket_dir)
+    repository = ConfigRepository(database)
+    stored = repository.read()
+    return bootstrap_overlaid_config(
+        repository.runtime_candidate(dict(stored.overrides), stored.secret_bindings),
+        load_bootstrap(str(config_path)),
+    )
 
 
-def test_isolated_daemon_boot_config_spaces_terminal_host_health_pings_beyond_a_run(
-    tmp_path: Path,
+def test_isolated_daemon_resolved_config_spaces_session_expiry_passes_beyond_a_run(
+    postgres_db: PostgresHubDatabase, tmp_path: Path
 ) -> None:
-    from tests.contracts import recorder_daemon_v3
+    config = _resolved_isolated_daemon_config(postgres_db, tmp_path)
+    interval = config.session_lifecycle.expire_check_interval_minutes
+    assert interval >= QUIET_RUN_BOUND_MINUTES, (
+        "the isolated daemon resolves a session expiry interval that runs a pass during a run"
+    )
 
-    config_path = recorder_daemon_v3._write_home(
-        tmp_path / "home", database_url=UNUSED_DATABASE_URL, http_port=47331, ws_port=47431
+
+def test_isolated_daemon_resolved_config_spaces_terminal_host_health_pings_beyond_a_run(
+    postgres_db: PostgresHubDatabase, tmp_path: Path
+) -> None:
+    config = _resolved_isolated_daemon_config(postgres_db, tmp_path)
+    interval = config.terminal_host.health_interval_seconds
+    assert interval >= QUIET_RUN_BOUND_SECONDS, (
+        "the isolated daemon resolves a terminal host health interval that pings during a run"
     )
-    config = yaml.safe_load(config_path.read_text())
-    host: dict[str, Any] = config.get("terminal_host") or {}
-    interval: object = host.get("health_interval_seconds")
-    quiet = (
-        isinstance(interval, int | float)
-        and not isinstance(interval, bool)
-        and interval >= QUIET_RUN_BOUND_SECONDS
-    )
-    assert quiet, "the isolated daemon boot config lets a terminal host health ping run in a run"
-    accepted = TerminalHostConfig.model_validate(host).health_interval_seconds
-    assert accepted == interval, "the daemon's config model does not keep the health interval"
+
+
+def test_isolated_daemon_quiet_intervals_keep_the_config_revision(
+    postgres_db: PostgresHubDatabase, tmp_path: Path
+) -> None:
+    _resolved_isolated_daemon_config(postgres_db, tmp_path)
+    revision = ConfigRepository(postgres_db).current_revision()
+    assert revision == 1, "the quiet intervals moved the config revision a recorded case reads"
 
 
 def test_isolated_daemon_schema_step_runs_the_stable_gdaemon_copy(

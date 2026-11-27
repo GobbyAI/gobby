@@ -56,6 +56,12 @@ SESSION_EXPIRY_INTERVAL_MINUTES = 24 * 60
 # One day between terminal host health pings, for the same reason: every ping reconciles host
 # inventory, which would orphan a seeded live terminal row whose host epoch is synthetic.
 TERMINAL_HOST_HEALTH_INTERVAL_SECONDS = 24 * 60 * 60
+# The daemon resolves its runtime configuration from config_store rows, not from config.yaml, so
+# the quiet intervals are rows the run database holds before the start.
+QUIET_RUN_CONFIG: dict[str, object] = {
+    "session_lifecycle.expire_check_interval_minutes": SESSION_EXPIRY_INTERVAL_MINUTES,
+    "terminal_host.health_interval_seconds": TERMINAL_HOST_HEALTH_INTERVAL_SECONDS,
+}
 
 
 class RecorderDaemonError(RuntimeError):
@@ -136,10 +142,6 @@ session_lifecycle:
   idle_timeout_minutes: 60
   max_sessions_per_machine: 10
   cleanup_interval_minutes: 5
-  expire_check_interval_minutes: {SESSION_EXPIRY_INTERVAL_MINUTES}
-
-terminal_host:
-  health_interval_seconds: {TERMINAL_HOST_HEALTH_INTERVAL_SECONDS}
 
 gobby-tasks:
   expansion:
@@ -224,6 +226,22 @@ def _seed_rows(database: PostgresHubDatabase, password_hash: str) -> None:
             """,
             (E2E_MACHINE_ID, TEST_USER_ID),
         )
+
+
+def seed_runtime_config(
+    database: PostgresHubDatabase, project_root: Path, socket_dir: Path
+) -> None:
+    """Write the e2e runtime state and the quiet run intervals as the daemon's config rows.
+
+    Both go in the e2e seed's one config patch, so the configuration revision a recorded case
+    reads is the same as without the quiet intervals.
+    """
+    e2e._seed_e2e_runtime_state(
+        database,
+        project_root,
+        terminal_host_socket_dir=socket_dir,
+        extra_values=QUIET_RUN_CONFIG,
+    )
 
 
 def worktree_override_accepted(base_url: str) -> bool:
@@ -347,7 +365,7 @@ def isolated_daemon(
         database = PostgresHubDatabase(database_url)
         password_hash = hash_password(password)
         _seed_rows(database, password_hash)
-        e2e._seed_e2e_runtime_state(database, root, terminal_host_socket_dir=socket_dir)
+        seed_runtime_config(database, root, socket_dir)
         ensure_local_api_key(database, E2E_MACHINE_ID, home / "bootstrap.yaml")
         # The persistent capability key exists before the start, so it is registered before the
         # first case and the daemon reads the same key rather than creating one.
