@@ -210,12 +210,12 @@ case, and that case carries the tag `debt:<inventory id>`; a test checks that th
 tags name each other. The four CLI behaviours map to the operator CLI corpus's cases. The map is
 hand-written, so it lives outside `v3_pins`, whose modules the recorder regenerates.
 
-Each internal-error redaction baseline records the raw store error reaching the caller, produced
-by the case's own seeded state, never by a stopped store: a memory of the case project whose
-`created_at` is `infinity` for a read, or a scoped trigger on `memories` that refuses the case's
-insert, update or delete for a write. The cases run on the `redaction` group's daemon, and the
-restore fault on `redaction_restore`, whose config points the backup file into the case checkout
-so the backup a seed step writes is the one the restore reads. The rebuild status baseline reads
+Each internal-error redaction baseline but one records the raw store error reaching the caller,
+produced by the case's own seeded state, never by a stopped store: a memory of the case project
+whose `created_at` is `infinity` for a read, or a scoped trigger on `memories` that refuses the
+case's insert, update or delete for a write. The cases run on the `redaction` group's daemon, and
+the restore fault on `redaction_restore`, whose config points the backup file into the case
+checkout so the backup a seed step writes is the one the restore reads. The rebuild status baseline reads
 the failed job a seed step's foreground rebuild (answered 500) leaves behind. A raising
 review-learning tool is answered from the proxy's exception path, whose `fallback_suggestions`
 quote the live tool registry rather than the tool, so those cases mask that field. The crossref
@@ -229,15 +229,21 @@ message only, so the recorded proof is the seeded override and the completed ans
 writes its project's daily report after it turns terminal, so each dream case settles on its own
 run once the summary names the report (or the reason it could not be written).
 
-The embeddings reindex redaction is the `memory_embeddings_reindex_absent_project` case: the
-project write fence refuses a project id it cannot find before the service's own catch, so the
-route answers 500 with the raw text.
+The one exception is the embeddings reindex redaction, the
+`memory_embeddings_reindex_absent_project` case. It seeds nothing: a request argument
+(`project_id=not-a-uuid`) produces it on an unseeded run. The project write fence refuses a
+project id it cannot find before the service's own catch, so the route answers 500 with the raw
+text.
 
 Eight inventory behaviours close by `cannot_record` rows in
-`tests/contracts/family_policy/memory.json`, and a test refuses a row for any other one. The
-invalidate and reconcile redactions are reached only by a fault no seeded state produces: the
-invalidate's one unguarded step is the FalkorDB graph clear, and reconcile's are two id selects,
-which the superuser test role reads past every trigger and row policy. The six graph-store
+`tests/contracts/family_policy/memory.json`, and a test refuses a row for any other one. Two of
+them are excused handler redactions, invalidate and reconcile, reached only by a fault no seeded
+state produces: the invalidate's one unguarded step is the FalkorDB graph clear, which fails only
+on a store fault mid-request, and reconcile's are two id selects, which the hub's superuser test
+role, which has bypassrls, reads past every trigger, grant and row policy. Every later store error
+of either is caught into the 200 report. Each of their rows names the Python oracle for its 500
+path, and a test requires it; no Python test drives either 500 today, so each row says so, and
+the memory leaf that ports the route proves the redacted 500 by unit test. The six graph-store
 redactions (graph counts, entities and neighbors, and the recluster, densify and graph search
 tools) need a graph store that fails while the graph is on. A startup group naming a closed
 FalkorDB port cannot produce one: with the graph switch on, the engines write the test stack's

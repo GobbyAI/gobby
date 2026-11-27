@@ -791,13 +791,21 @@ MUST_RECORD = frozenset(
         "memory.mcp-retire-review-lesson.internal-error-redaction",
     }
 )
-# The only behaviours a cannot-record row may close, each for the reason its row gives: no seeded
-# state reaches the invalidate or reconcile handler, and the six graph-store redactions need a
-# graph store that fails while the graph is on, which no startup group can point at a closed port.
-CANNOT_RECORD_BEHAVIOURS = frozenset(
+# The two excused handler redactions: no seeded state reaches the invalidate or reconcile 500
+# handler. Invalidate's one unguarded step is the graph clear, which fails only on a store fault
+# mid-request, and reconcile's are two id selects that the hub's superuser test role, which has
+# bypassrls, reads past every trigger, grant and row policy. Every later store error of either is
+# caught into the 200 report. Each row names the Python oracle for its 500 path.
+EXCUSED_HANDLER_REDACTIONS = frozenset(
     {
         "memory.http-invalidate.internal-error-redaction",
         "memory.http-reconcile.internal-error-redaction",
+    }
+)
+# The six graph-store redactions need a graph store that fails while the graph is on, which no
+# startup group can point at a closed port.
+GRAPH_STORE_REDACTIONS = frozenset(
+    {
         "memory.http-graph-counts.internal-error-redaction",
         "memory.http-graph-entities.internal-error-redaction",
         "memory.http-entity-neighbors.internal-error-redaction",
@@ -806,6 +814,10 @@ CANNOT_RECORD_BEHAVIOURS = frozenset(
         "memory.mcp-search-knowledge-graph.internal-error-redaction",
     }
 )
+# The only behaviours a cannot-record row may close, each for the reason its row gives.
+CANNOT_RECORD_BEHAVIOURS = EXCUSED_HANDLER_REDACTIONS | GRAPH_STORE_REDACTIONS
+# How an excused handler row names its Python oracle: a test by path and name, or none.
+PYTHON_ORACLE = re.compile(r"Python oracle for the 500 path: (none,|tests/\S+\.py::test_\w+)")
 # A fault state cannot produce is pinned natively by the memory leaf that owns the surface.
 CANNOT_RECORD_OWNERS = frozenset({"MEM-1", "MEM-2", "MEM-3", "MEM-4"})
 REDACTION = "internal-error-redaction"
@@ -1088,6 +1100,12 @@ def test_reachable_memory_waiver_behaviours_close_by_a_recorded_case() -> None:
 
 
 def test_only_the_named_memory_waiver_behaviours_close_by_a_cannot_record_row() -> None:
+    """Every inventory behaviour is recorded, recorded by the CLI corpus, or excused, never two.
+
+    The excused set is the invalidate and reconcile handler redactions, which no seeded state
+    reaches, and the six graph-store redactions; a row for any other behaviour, or an excused
+    behaviour without a row, fails.
+    """
     inventory = {behaviour.waiver_id for behaviour in _inventory()}
     named = {
         "recorded": MUST_RECORD,
@@ -1108,6 +1126,23 @@ def test_only_the_named_memory_waiver_behaviours_close_by_a_cannot_record_row() 
     )
     problems.extend(f"{item}: has no row" for item in sorted(named["excused"] - closed))
     assert not problems, f"memory waiver behaviours closed outside the named set: {problems}"
+
+
+def test_each_excused_handler_row_names_the_python_oracle_for_its_500_path() -> None:
+    """The invalidate and reconcile rows, and the invalidate failure row, name their oracle.
+
+    A port of an excused 500 has no recording to replay, so its row names the Python test it
+    ports against by path and name, or says that none exists.
+    """
+    items = EXCUSED_HANDLER_REDACTIONS | {f"{INVALIDATE_KEY} failure"}
+    reasons = {
+        str(row["item"]): str(row.get("reason", ""))
+        for row in _cannot_record_rows()
+        if row.get("item") in items
+    }
+    assert set(reasons) == items, f"excused handler rows present: {sorted(reasons)}"
+    unnamed = sorted(item for item, reason in reasons.items() if not PYTHON_ORACLE.search(reason))
+    assert unnamed == [], f"excused handler rows that name no Python oracle: {unnamed}"
 
 
 def _waived_tags(case: Mapping[str, Any]) -> set[str]:

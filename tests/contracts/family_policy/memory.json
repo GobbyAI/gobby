@@ -3,7 +3,7 @@
   "cannot_record": [
     {
       "item": "HTTP POST /api/memories/invalidate failure",
-      "reason": "invalidate takes only an optional project id and reports vector and crossref errors inside its 200 body; its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off",
+      "reason": "invalidate takes only an optional project id and reports vector and crossref errors inside its 200 body; its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off; Python oracle for the 500 path: none, no Python test makes clear_indices raise through the route (tests/servers/routes/test_memory_routes.py has no invalidate test, and tests/memory/test_indexing_service.py::test_clear_indices_uses_vector_store_collection_name_method covers only a clear that succeeds), so MEM-1 proves the redacted 500 by unit test",
       "owner": "MEM-1"
     },
     {
@@ -18,7 +18,7 @@
     },
     {
       "item": "memory.http-invalidate.internal-error-redaction",
-      "reason": "the 500 handler at src/gobby/servers/routes/memory.py:607-613 is reached only when clear_indices raises; it reports vector and crossref errors inside its 200 body, and its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off",
+      "reason": "the 500 handler at src/gobby/servers/routes/memory.py:607-613 is reached only when clear_indices raises; it reports vector and crossref errors inside its 200 body, and its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off; Python oracle for the 500 path: none, no Python test makes clear_indices raise through the route (tests/servers/routes/test_memory_routes.py has no invalidate test, and tests/memory/test_indexing_service.py::test_clear_indices_uses_vector_store_collection_name_method covers only a clear that succeeds), so MEM-1 proves the redacted 500 by unit test",
       "owner": "MEM-1"
     },
     {
@@ -53,7 +53,7 @@
     },
     {
       "item": "memory.http-reconcile.internal-error-redaction",
-      "reason": "the 500 at src/gobby/servers/routes/memory.py:570-581 needs reconcile_stores to raise, and only its two id-only reads are unguarded (src/gobby/memory/services/indexing.py:260-261, over src/gobby/storage/memories_graph.py:96 and src/gobby/storage/memories_vector_reindex.py:7): a select of ids parses no timestamp and fires no trigger, and the test role bypasses row security; every later step catches its error into the 200 report (indexing.py:296-298, :347-350, :367-377)",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:570-581 needs reconcile_stores to raise, and only its two id-only reads are unguarded (src/gobby/memory/services/indexing.py:260-261, over src/gobby/storage/memories_graph.py:96 and src/gobby/storage/memories_vector_reindex.py:7), and neither can be faulted in the isolated hub: a select of ids parses no timestamp and fires no trigger, and the hub's test role is a superuser with bypassrls, so no revoked grant or row policy refuses it; every later store error is caught into the 200 report (indexing.py:296-298, :347-350, :367-377); Python oracle for the 500 path: none, no Python test makes reconcile_stores raise through the route (tests/servers/routes/test_memory_routes.py has no reconcile test, and the reconcile tests in tests/memory/test_indexing_service.py cover only store errors caught into the report), so MEM-1 proves the redacted 500 by unit test",
       "owner": "MEM-1"
     }
   ],
