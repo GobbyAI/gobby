@@ -1,4 +1,5 @@
-//! Test-only minter for `gobby-agent-v1` capability tokens.
+//! Test-only minter for `gobby-agent-v1` capability tokens, and the signing key file the
+//! daemon verifies them with.
 //!
 //! Production code never mints these tokens; Python's daemon does. Tests mint them here
 //! to drive native admission and to prove that Python admits a Rust-minted token, so
@@ -90,6 +91,35 @@ pub fn mint_session_token(
             kind: Some("session"),
         },
     )
+}
+
+/// The name of the capability signing key file inside a Gobby home.
+pub const CAPABILITY_SIGNING_KEY_FILENAME: &str = "capability_signing_key";
+
+/// Write `key` as the capability signing key of `gobby_home`, in the form the daemon's
+/// reader admits: a regular file the current user owns, mode 0600, holding exactly the
+/// 32 key bytes. An existing key file is replaced by a new inode, so a test can rotate
+/// the key between requests.
+#[cfg(unix)]
+pub fn write_capability_signing_key(
+    gobby_home: &std::path::Path,
+    key: &[u8; 32],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let path = gobby_home.join(CAPABILITY_SIGNING_KEY_FILENAME);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(key)
 }
 
 /// Escape every non-ASCII character as `\uXXXX` UTF-16 units, as `json.dumps` does by

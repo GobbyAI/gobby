@@ -2,9 +2,13 @@
 //!
 //! No request header yields an internal or daemon-owned caller. A native family calls the
 //! Python backend through `InternalCall::forward`, whose principal is only the credential
-//! admission verified on the inbound request: every client identity, proof, credential,
-//! selector and execution header is removed from the outgoing request, and then only the
-//! verified credential's own set is stamped. A request with no verified credential is
+//! admission verified on the inbound request: the outgoing request loses Authorization,
+//! Cookie, the front-door proof, the break-glass proof, the identity, session selector,
+//! project and pipeline execution headers, and every hop-by-hop field, and then only the
+//! verified credential's own set is stamped. The CLI-internal marker and a runtime grant are
+//! not credentials the front door verified: family code sets them on purpose and Python
+//! checks a grant against the forwarded principal, so both pass through. A request with no
+//! verified credential is
 //! unbound, daemon-owned execution has no backend endpoint to call, and a class B credential
 //! confines its caller to native surfaces because the backend cannot verify a forwarded
 //! class B cookie, so all three are refused before anything reaches the backend.
@@ -34,12 +38,14 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use serde_json::Value;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 const HOST: &str = "127.0.0.1:60887";
 const LOOPBACK_PEER: &str = "127.0.0.1:4100";
@@ -70,8 +76,10 @@ const SELECTORS: [(&str, &str); 4] = [
 ];
 
 /// Every client identity, proof, credential, project and execution header that is not a
-/// session selector, with forged values, plus hop-by-hop headers.
-const FORGED: [(&str, &str); 13] = [
+/// session selector, with forged values, plus the proxy's fixed hop-by-hop set and a field
+/// that `Connection` names. No `Connection` token is `upgrade`, so a door request carrying
+/// these is not a protocol switch.
+const FORGED: [(&str, &str); 18] = [
     ("authorization", "Bearer forged-bearer"),
     ("cookie", "gobby_session=forged-cookie"),
     ("x-gobby-user-id", "forged-user"),
@@ -85,11 +93,19 @@ const FORGED: [(&str, &str); 13] = [
     ("x-gobby-pipeline-execution-step", "forged-step"),
     ("keep-alive", "timeout=5"),
     ("proxy-connection", "keep-alive"),
+    ("connection", "x-forged-hop"),
+    ("x-forged-hop", "forged-hop"),
+    ("te", "trailers"),
+    ("transfer-encoding", "chunked"),
+    ("upgrade", "h2c"),
 ];
 
-/// Headers that identify nobody, which the outgoing request keeps.
-const KEPT: [(&str, &str); 2] = [
+/// Headers the outgoing request keeps: two that identify nobody, and the CLI-internal marker
+/// and runtime grant that family code sets on purpose.
+const KEPT: [(&str, &str); 4] = [
     ("content-type", "application/json"),
+    ("x-gobby-cli-internal", "1"),
+    ("x-gobby-runtime-grant", "grant-1"),
     ("x-request-tag", "tag-1"),
 ];
 
@@ -440,7 +456,6 @@ async fn each_verified_credential_stamps_only_its_own_set_on_the_backend_request
     let session_bound = [
         ("x-gobby-caller-project-id", "proj-a"),
         ("x-gobby-session-id", "sess-1"),
-        ("x-gobby-terminal-context", "{\"session_id\":\"sess-1\"}"),
     ];
     let bearer = |authorization: &str, bound: &[(&str, &str)]| VerifiedCredential::Bearer {
         authorization: HeaderValue::from_str(authorization).expect("a bearer value"),
@@ -497,6 +512,88 @@ async fn each_verified_credential_stamps_only_its_own_set_on_the_backend_request
     }
 
     assert_eq!(actual, expected);
+}
+
+/// Reads one chunked HTTP/1.1 message, through its trailer section.
+async fn read_chunked_message(stream: &mut TcpStream) -> String {
+    let mut buffer = Vec::new();
+    loop {
+        let text = String::from_utf8_lossy(&buffer);
+        if let Some(last_chunk) = text.find("\r\n0\r\n")
+            && text[last_chunk + 3..].contains("\r\n\r\n")
+        {
+            return text.into_owned();
+        }
+        let mut chunk = [0_u8; 1024];
+        let read = stream.read(&mut chunk).await.expect("read message");
+        assert_ne!(read, 0, "closed mid-message: {text}");
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// The trailer fields of a chunked message, lowercased, in the order sent.
+fn trailer_fields(message: &str) -> Vec<String> {
+    let last_chunk = message.find("\r\n0\r\n").expect("last chunk");
+    message[last_chunk + 5..]
+        .split("\r\n")
+        .filter(|line| !line.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_field_named_in_connection_is_stripped_from_the_outbound_trailers() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("stub backend");
+    let backend = listener.local_addr().expect("stub backend address");
+    let (seen_tx, seen_rx) = oneshot::channel::<String>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let request = read_chunked_message(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\nbackend")
+            .await
+            .expect("write response");
+        let _ = seen_tx.send(request);
+    });
+    let caller = InternalCaller::new(state(backend));
+    let parts = inbound(
+        &[],
+        Some(Admission::Admitted(api_key_caller())),
+        Some(VerifiedCredential::ApiKey(key_identity())),
+    );
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-private", HeaderValue::from_static("secret"));
+    trailers.insert("x-kept", HeaderValue::from_static("yes"));
+    let frames = vec![
+        Ok::<_, Infallible>(Frame::data(Bytes::from_static(OUT_BODY.as_bytes()))),
+        Ok(Frame::trailers(trailers)),
+    ];
+    // A streamed body has no exact length, so it goes out chunked and its trailers are sent.
+    let outbound = OutboundRequest {
+        method: Method::POST,
+        path: OUT_PATH.into(),
+        query: None,
+        headers: header_map(&[
+            ("connection", "x-private"),
+            ("trailer", "x-private, x-kept"),
+        ]),
+        body: Body::new(StreamBody::new(futures_util::stream::iter(frames))),
+    };
+
+    let response = caller.forward(&parts, outbound).await;
+    let status = response.map(|response| response.status().as_u16());
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), seen_rx)
+        .await
+        .expect("backend capture timed out")
+        .expect("backend capture");
+
+    assert_eq!(
+        (status, trailer_fields(&request)),
+        (Ok(200), vec!["x-kept: yes".to_owned()]),
+        "{request}"
+    );
 }
 
 #[tokio::test]

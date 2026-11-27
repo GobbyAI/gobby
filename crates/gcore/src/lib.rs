@@ -23,6 +23,7 @@ pub mod degradation;
 #[cfg(unix)]
 pub mod descriptor_seal;
 pub mod durable_file;
+pub mod files_home;
 pub mod grant;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;

@@ -8,13 +8,12 @@
 //! emitted. The order cases run through a counting authority; the liveness cases in
 //! [`liveness`] run against the isolated test hub, each on its own run database.
 
+#[path = "admission_agent/door.rs"]
+mod door;
 #[path = "admission_agent/liveness.rs"]
 mod liveness;
 
 use std::borrow::Cow;
-use std::fs::OpenOptions;
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +27,9 @@ use gobby_daemon::front_door::admission::agent::{
 use gobby_daemon::front_door::admission::matrix::{
     AGENT_CAPABILITY_MATRIX, AgentRoute, capability_allows,
 };
-use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
 use serde_json::Value;
 
 const VECTORS: &str = include_str!(concat!(
@@ -75,15 +76,7 @@ impl KeyHome {
 
     /// Replace the key file with a new inode holding `key`.
     fn write(&self, key: &[u8; 32]) {
-        let path = self.dir.path().join("capability_signing_key");
-        let _ = std::fs::remove_file(&path);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .expect("create the key file");
-        file.write_all(key).expect("write the key file");
+        write_capability_signing_key(self.dir.path(), key).expect("write the key file");
     }
 
     fn remove(&self) {

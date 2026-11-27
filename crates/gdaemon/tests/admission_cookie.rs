@@ -7,8 +7,8 @@
 //! follows `AuthStore.validate_session`: the sha256 of the token names the row, an expired
 //! row is deleted, and anything else that is not a live row is 401 `session_invalid`. The
 //! database cases run against the isolated test hub, each on its own run database.
-//! The class B `browser-testing.` cookie has its own module, [`class_b`], and its front
-//! door serving points another, [`class_b_door`].
+//! The class B cookie has its own module, [`class_b`], and its front door serving points
+//! another, [`class_b_door`].
 
 #[path = "admission_cookie/class_b.rs"]
 mod class_b;
@@ -24,7 +24,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::admission::cookie::{
-    SessionCookieVerifier, class_a_candidate, session_cookie, token_hash,
+    BROWSER_COOKIE_PREFIX, SessionCookieVerifier, class_a_candidate, session_cookie, token_hash,
 };
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -87,17 +87,15 @@ fn duplicate_session_cookie_last_value_wins() {
         ("cookie", "other=1; gobby_session=second"),
     ]);
     assert_eq!(session_cookie(&two_headers).as_deref(), Some("second"));
+    let class_b = format!("{BROWSER_COOKIE_PREFIX}x.y");
     let a_then_b = headers(&[(
         "cookie",
-        "gobby_session=class-a; gobby_session=browser-testing.x.y",
+        &format!("gobby_session=class-a; gobby_session={class_b}"),
     )]);
-    assert_eq!(
-        session_cookie(&a_then_b).as_deref(),
-        Some("browser-testing.x.y")
-    );
+    assert_eq!(session_cookie(&a_then_b).as_deref(), Some(class_b.as_str()));
     let b_then_a = headers(&[(
         "cookie",
-        "gobby_session=browser-testing.x.y; gobby_session=class-a",
+        &format!("gobby_session={class_b}; gobby_session=class-a"),
     )]);
     assert_eq!(session_cookie(&b_then_a).as_deref(), Some("class-a"));
 }
@@ -163,22 +161,20 @@ fn a_bearer_decides_before_the_class_a_cookie() {
 
 #[test]
 fn a_class_b_cookie_is_never_a_class_a_candidate() {
+    let class_b = format!("gobby_session={BROWSER_COOKIE_PREFIX}x.y");
     assert_eq!(
         class_a_candidate(&headers(&[(
             "cookie",
-            "gobby_session=browser-testing.x.y; gobby_session=class-a"
+            &format!("{class_b}; gobby_session=class-a")
         )]))
         .as_deref(),
         Some("class-a")
     );
-    assert_eq!(
-        class_a_candidate(&headers(&[("cookie", "gobby_session=browser-testing.x.y")])),
-        None
-    );
+    assert_eq!(class_a_candidate(&headers(&[("cookie", &class_b)])), None);
     assert_eq!(
         class_a_candidate(&headers(&[(
             "cookie",
-            "gobby_session=class-a; gobby_session=browser-testing.x.y"
+            &format!("gobby_session=class-a; {class_b}")
         )])),
         None
     );

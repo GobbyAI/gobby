@@ -30,14 +30,14 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response};
 use axum::routing::get;
 use bytes::Bytes;
-use gobby_core::admission::{self, Admission, AgentClaims, Caller};
+use gobby_core::admission::{self, Admission, AgentClaims, BrowserScope, Caller, ObjectScope};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
 use gobby_daemon::front_door::admission::browser::{
-    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+    BROWSER_COOKIE_PREFIX, BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
@@ -178,6 +178,16 @@ impl Recorder {
     }
 }
 
+/// Serves every route to a confined caller under the selector checks, so these cases
+/// observe the order of credentials rather than a route scope.
+struct EveryRoute;
+
+impl BrowserScope for EveryRoute {
+    fn object_scope(&self, _method: &Method, _path: &str) -> Option<ObjectScope> {
+        Some(ObjectScope::ProjectSelector)
+    }
+}
+
 impl RouteFamily<FrontDoorState> for Recorder {
     fn name(&self) -> &'static str {
         self.name
@@ -204,6 +214,10 @@ impl RouteFamily<FrontDoorState> for Recorder {
 
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Native
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&EveryRoute)
     }
 
     fn claims(&self, _parts: &Parts) -> bool {
@@ -286,6 +300,10 @@ impl RouteFamily<FrontDoorState> for ClaimRecorder {
 
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Native
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&EveryRoute)
     }
 
     fn route_claims(&self) -> &'static [RouteClaim] {
@@ -712,6 +730,7 @@ async fn the_selector_refusal_follows_class_b_and_precedes_the_grant_check_and_c
             },
         )
     );
+    let forged_class_b = format!("gobby_session={BROWSER_COOKIE_PREFIX}forged");
     let key = ("authorization", bearers.key.as_str());
     let selector = ("x-gobby-session-id", "sess-1");
     type Row<'a> = (&'a str, Method, &'a str, Vec<(&'a str, &'a str)>);
@@ -733,11 +752,7 @@ async fn the_selector_refusal_follows_class_b_and_precedes_the_grant_check_and_c
             "a forged class B cookie decides first",
             Method::GET,
             ITEM,
-            vec![
-                selector,
-                key,
-                ("cookie", "gobby_session=browser-testing.forged"),
-            ],
+            vec![selector, key, ("cookie", forged_class_b.as_str())],
         ),
         (
             "an admitted class B cookie decides first",

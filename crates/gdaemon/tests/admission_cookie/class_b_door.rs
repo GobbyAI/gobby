@@ -1,4 +1,4 @@
-//! The class B `browser-testing.` cookie at the front door's serving points.
+//! The class B cookie at the front door's serving points.
 //!
 //! While Python owns class B (the compiled default), the front door declines the native
 //! claim for a class B candidate at every native serving point, except claims under
@@ -26,13 +26,14 @@ use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
 use gobby_daemon::front_door::admission::browser::{
-    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness, Clock,
+    BROWSER_COOKIE_PREFIX, BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness, Clock,
 };
 use gobby_daemon::front_door::auth::{
     AuthState, KeyIdentity, KeyResolver, ResolveFuture, authenticated_headers,
@@ -50,7 +51,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::TcpListener;
 
-use super::class_b::{FORGED, Liveness, NOW, USER, claims};
+use super::class_b::{Liveness, NOW, USER, claims, forged};
 use super::headers;
 
 /// A route-table family answering `native` on one item route, counting its runs.
@@ -103,6 +104,20 @@ impl RouteFamily<FrontDoorState> for TableFamily {
 
     fn default_backend(&self) -> RouteBackend {
         self.backend
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&EveryRoute)
+    }
+}
+
+/// Serves every route to a confined caller under the selector checks, so these cases
+/// observe the class B decision rather than a route scope.
+struct EveryRoute;
+
+impl BrowserScope for EveryRoute {
+    fn object_scope(&self, _method: &Method, _path: &str) -> Option<ObjectScope> {
+        Some(ObjectScope::ProjectSelector)
     }
 }
 
@@ -229,6 +244,10 @@ impl RouteFamily<FrontDoorState> for ClaimFamily {
 
     fn route_claims(&self) -> &'static [RouteClaim] {
         PHASE_CLAIMS
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&EveryRoute)
     }
 
     fn serve_claim<'a>(
@@ -438,9 +457,13 @@ async fn outcome(door: &FrontDoor, request: Request<Body>) -> String {
     format!("{} {code}", status.as_u16())
 }
 
-const CLASS_B_COOKIE: &str = "gobby_session=browser-testing.payload.signature";
+/// A class B cookie header value that no registry minted.
+fn class_b_cookie() -> String {
+    format!("gobby_session={BROWSER_COOKIE_PREFIX}payload.signature")
+}
 
-/// An Authorization value with no space, which bearer parsing refuses.
+/// The bearer scheme with no credential, which Python, and native admission, refuse with
+/// `missing_auth`.
 const MALFORMED: &str = "Bearer";
 
 /// A loopback Host, which a native class B decision requires.
@@ -461,37 +484,45 @@ async fn a_class_b_cookie_on_a_route_table_entry_reaches_python() {
         RouteBackend::Compare,
     );
     let door = door(backend, None, &[table, compare]);
+    let class_b_cookie = class_b_cookie();
+    let a_then_b = format!("gobby_session=class-a; {class_b_cookie}");
+    let b_then_a = format!("{class_b_cookie}; gobby_session=class-a");
     let cases: [(Method, &str, &str, &str); 7] = [
         (
             Method::GET,
             "/class-b-table/item",
-            CLASS_B_COOKIE,
+            class_b_cookie.as_str(),
             "backend",
         ),
         (
             Method::POST,
             "/class-b-table/item",
-            CLASS_B_COOKIE,
+            class_b_cookie.as_str(),
             "backend",
         ),
         (
             Method::GET,
             "/class-b-compare/item",
-            CLASS_B_COOKIE,
+            class_b_cookie.as_str(),
             "backend",
         ),
         // A Python-owned GET the allowlist admits stays Python's.
-        (Method::GET, "/python-owned/page", CLASS_B_COOKIE, "backend"),
         (
             Method::GET,
-            "/class-b-table/item",
-            "gobby_session=class-a; gobby_session=browser-testing.payload.signature",
+            "/python-owned/page",
+            class_b_cookie.as_str(),
             "backend",
         ),
         (
             Method::GET,
             "/class-b-table/item",
-            "gobby_session=browser-testing.payload.signature; gobby_session=class-a",
+            a_then_b.as_str(),
+            "backend",
+        ),
+        (
+            Method::GET,
+            "/class-b-table/item",
+            b_then_a.as_str(),
             "native",
         ),
         (Method::GET, "/class-b-table/item", "theme=dark", "native"),
@@ -513,6 +544,7 @@ async fn a_class_b_cookie_is_declined_in_every_claim_phase_but_internal_claims()
     let (backend, seen) = recording_backend().await;
     let family = ClaimFamily::leak();
     let door = door(backend, None, &[family]);
+    let class_b_cookie = class_b_cookie();
     let paths = [
         ("/class-b/before-unchecked", "backend"),
         ("/class-b/before-authenticated", "backend"),
@@ -524,7 +556,7 @@ async fn a_class_b_cookie_is_declined_in_every_claim_phase_but_internal_claims()
     for (path, _) in &paths {
         let body = body_of(
             &door,
-            request(Method::GET, path, &[("cookie", CLASS_B_COOKIE)]),
+            request(Method::GET, path, &[("cookie", class_b_cookie.as_str())]),
         )
         .await;
         actual.push((*path, body));
@@ -557,7 +589,7 @@ async fn a_forged_class_b_cookie_with_a_valid_api_key_reaches_python_on_a_native
     let claims_family = ClaimFamily::leak();
     let door = door(backend, Some(Arc::new(AnyKey)), &[table, claims_family]);
     let bearer = format!("Bearer {}", api_key_format::generate());
-    let forged_cookie = format!("gobby_session={FORGED}");
+    let forged_cookie = format!("gobby_session={}", forged());
     let mut bodies = Vec::new();
     for path in ["/class-b-table/item", "/class-b/after-authenticated"] {
         let pairs = [
@@ -577,8 +609,9 @@ async fn a_forged_class_b_cookie_with_a_valid_api_key_reaches_python_on_a_native
     );
 }
 
-/// The three Authorization values bearer resolution rejects, each with the resolver that
-/// rejects it: no space, a key that resolves to no identity, and no resolver at all.
+/// Three refused Authorization values, each with its resolver: the bearer scheme alone,
+/// which native admission refuses, and a key that resolves to no identity or meets no
+/// resolver at all, which bearer resolution refuses.
 fn rejected_authorizations(
     backend: SocketAddr,
     families: &[&'static dyn RouteFamily<FrontDoorState>],
@@ -617,7 +650,8 @@ async fn a_class_b_candidate_reaches_python_with_its_rejected_authorization_inta
     let build = |backend, resolver, families: &[&'static dyn RouteFamily<FrontDoorState>]| {
         door_with(backend, resolver, families, &health_native(), |state| state)
     };
-    let forged_cookie = format!("gobby_session={FORGED}");
+    let forged_cookie = format!("gobby_session={}", forged());
+    let class_b_cookie = class_b_cookie();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     let mut expected_forwarded = Vec::new();
@@ -627,7 +661,7 @@ async fn a_class_b_candidate_reaches_python_with_its_rejected_authorization_inta
     // served-by marker tells them apart.
     let health = build(backend, None, &families);
     for (cookie, answer) in [
-        (CLASS_B_COOKIE, "backend"),
+        (class_b_cookie.as_str(), "backend"),
         ("theme=dark", "backend [served by gdaemon]"),
     ] {
         let label = format!("no Authorization: GET /api/health [{cookie}]");
@@ -648,7 +682,7 @@ async fn a_class_b_candidate_reaches_python_with_its_rejected_authorization_inta
         });
     }
     for (shape, authorization, door) in rejected_authorizations(backend, &families, build) {
-        for cookie in [CLASS_B_COOKIE, forged_cookie.as_str()] {
+        for cookie in [class_b_cookie.as_str(), forged_cookie.as_str()] {
             // Route-table entry, claim-phase family, and a public path whose bypass
             // Python drops when a class B cookie is present.
             for path in [
@@ -673,7 +707,7 @@ async fn a_class_b_candidate_reaches_python_with_its_rejected_authorization_inta
         let internal = "/api/internal/class-b-authenticated";
         let pairs = [
             ("authorization", authorization.as_str()),
-            ("cookie", CLASS_B_COOKIE),
+            ("cookie", class_b_cookie.as_str()),
         ];
         actual.push((
             format!("{shape}: GET {internal} [class B]"),
@@ -722,7 +756,7 @@ async fn a_class_b_candidate_is_decided_natively_under_the_native_owner() {
     let registry = native_registry();
     let liveness = Arc::new(Liveness::new(true));
     let valid_cookie = format!("gobby_session={}", registry.mint(USER, &claims()));
-    let forged_cookie = format!("gobby_session={FORGED}");
+    let forged_cookie = format!("gobby_session={}", forged());
     let build = |backend, resolver, families: &[&'static dyn RouteFamily<FrontDoorState>]| {
         native_door(backend, resolver, families, &registry, &liveness)
     };
@@ -821,7 +855,7 @@ async fn a_class_b_decision_reads_the_decoded_path_under_the_native_owner() {
     let registry = native_registry();
     let liveness = Arc::new(Liveness::new(true));
     let valid = format!("gobby_session={}", registry.mint(USER, &claims()));
-    let forged = format!("gobby_session={FORGED}");
+    let forged = format!("gobby_session={}", forged());
     let door = native_door(backend, None, &[], &registry, &liveness);
     let mismatch = "403 ".to_owned();
     let status_refused = r#"{"authenticated":false}"#.to_owned();
@@ -895,7 +929,7 @@ fn refused_cookies(clock: &Mutex<f64>, registry: &BrowserTestingRegistry) -> [St
     let expired = registry.mint(USER, &claims());
     *clock.lock().expect("test clock") = NOW;
     [
-        format!("gobby_session={FORGED}"),
+        format!("gobby_session={}", forged()),
         format!("gobby_session={expired}"),
     ]
 }
@@ -965,9 +999,9 @@ async fn a_failing_class_b_candidate_on_a_proxied_path_is_refused_only_under_the
 
 /// Bearer resolution itself skips a class B candidate, so every caller of
 /// `AuthState::authenticate` gets Python's cookie-first order: only the identity and proof
-/// headers are stripped, and a malformed Authorization is left for the class B decision.
-/// A request that is not a candidate, including one under `/api/internal/` in any spelling
-/// Python decodes to it, is refused.
+/// headers are stripped, and an API key that resolves to no identity is left for the class B
+/// decision. A request that is not a candidate, including one under `/api/internal/` in any
+/// spelling Python decodes to it, is refused.
 #[tokio::test]
 async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_decision() {
     let auth = AuthState::new(
@@ -979,14 +1013,16 @@ async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_d
     let spoofed: Vec<(&'static str, &str)> = authenticated_headers()
         .map(|name| (name, "spoofed"))
         .collect();
+    let class_b_cookie = class_b_cookie();
+    let key = format!("Bearer {}", api_key_format::generate());
     let mut actual = Vec::new();
     for (path, cookie) in [
-        ("/api/class-b-table/item", CLASS_B_COOKIE),
-        ("/api/internal/class-b", CLASS_B_COOKIE),
-        ("/api/%69nternal/class-b", CLASS_B_COOKIE),
+        ("/api/class-b-table/item", class_b_cookie.as_str()),
+        ("/api/internal/class-b", class_b_cookie.as_str()),
+        ("/api/%69nternal/class-b", class_b_cookie.as_str()),
         ("/api/class-b-table/item", "theme=dark"),
     ] {
-        let mut pairs = vec![("authorization", MALFORMED), ("cookie", cookie)];
+        let mut pairs = vec![("authorization", key.as_str()), ("cookie", cookie)];
         pairs.extend(spoofed.iter().copied());
         let mut candidate = request(Method::GET, path, &pairs);
         let answer = match auth.authenticate(&mut candidate).await {
@@ -1008,33 +1044,33 @@ async fn authenticate_leaves_a_class_b_candidates_authorization_to_the_class_b_d
             authorization,
         ));
     }
-    let malformed = Some(MALFORMED.to_owned());
+    let unresolved = Some(key.clone());
     assert_eq!(
         actual,
         [
             (
-                format!("/api/class-b-table/item [{CLASS_B_COOKIE}]"),
+                format!("/api/class-b-table/item [{class_b_cookie}]"),
                 "ok".to_owned(),
                 Vec::<&str>::new(),
-                malformed.clone(),
+                unresolved.clone(),
             ),
             (
-                format!("/api/internal/class-b [{CLASS_B_COOKIE}]"),
+                format!("/api/internal/class-b [{class_b_cookie}]"),
                 "401".to_owned(),
                 Vec::new(),
-                malformed.clone(),
+                unresolved.clone(),
             ),
             (
-                format!("/api/%69nternal/class-b [{CLASS_B_COOKIE}]"),
+                format!("/api/%69nternal/class-b [{class_b_cookie}]"),
                 "401".to_owned(),
                 Vec::new(),
-                malformed.clone(),
+                unresolved.clone(),
             ),
             (
                 "/api/class-b-table/item [theme=dark]".to_owned(),
                 "401".to_owned(),
                 Vec::new(),
-                malformed,
+                unresolved,
             ),
         ]
     );
@@ -1069,13 +1105,13 @@ async fn the_ws_upgrade_is_proxied_under_python_and_decided_natively_under_nativ
     let registry = native_registry();
     let liveness = Arc::new(Liveness::new(true));
     let valid_cookie = format!("gobby_session={}", registry.mint(USER, &claims()));
-    let forged_cookie = format!("gobby_session={FORGED}");
+    let forged_cookie = format!("gobby_session={}", forged());
     let python = door(backend, None, &families);
     let native = native_door(backend, None, &families, &registry, &liveness);
     let actual = vec![
         (
             "python, class B",
-            outcome(&python, ws_upgrade(CLASS_B_COOKIE)).await,
+            outcome(&python, ws_upgrade(&class_b_cookie())).await,
         ),
         (
             "native, valid",

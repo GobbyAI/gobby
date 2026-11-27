@@ -7,8 +7,9 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Response, StatusCode};
+use axum::http::{HeaderValue, Method, Response, StatusCode};
 use axum::routing::get;
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::route_family::RouteFamily;
 use serde_json::json;
 
@@ -109,6 +110,21 @@ impl RouteFamily<FrontDoorState> for HealthFamily {
     /// refused admission there is Python's to answer too.
     fn claims(&self, parts: &Parts) -> bool {
         parts.uri.path() == "/api/health"
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&HealthScope)
+    }
+}
+
+/// Python serves `/api/health` to a caller a class B cookie confines, on GET only: its
+/// FastAPI route adds no HEAD. The answer names no project, so the selector checks are its
+/// scope.
+struct HealthScope;
+
+impl BrowserScope for HealthScope {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        (path == "/api/health" && method == Method::GET).then_some(ObjectScope::ProjectSelector)
     }
 }
 

@@ -65,6 +65,9 @@ pub struct FrontDoorState {
     /// The Gobby home holding the `break_glass` credential; without one break-glass never
     /// admits.
     pub credential_home: Option<Arc<std::path::Path>>,
+    /// The hub state agent bearers are admitted against; without one, or without a
+    /// credential home to read the signing key from, every agent bearer is refused.
+    pub agent_authority: Option<Arc<dyn admission::agent::AgentAuthority>>,
 }
 
 impl FrontDoorState {
@@ -89,6 +92,7 @@ impl FrontDoorState {
             cors: Arc::new(cors::CorsPolicy::default()),
             session_cookies: None,
             credential_home: None,
+            agent_authority: None,
         }
     }
 
@@ -138,6 +142,19 @@ impl FrontDoorState {
     pub fn with_credential_home(self, home: std::path::PathBuf) -> Self {
         Self {
             credential_home: Some(Arc::from(home)),
+            ..self
+        }
+    }
+
+    /// Sets the hub state agent bearers are admitted against: the liveness of the
+    /// capability behind a token and the session references its identity headers name.
+    /// The signing key is read from the credential home.
+    pub fn with_agent_authority(
+        self,
+        authority: Arc<dyn admission::agent::AgentAuthority>,
+    ) -> Self {
+        Self {
+            agent_authority: Some(authority),
             ..self
         }
     }
@@ -259,7 +276,8 @@ impl FrontDoor {
         }
         // A preflight is decided before the claim phases and authentication, as Python's
         // outermost CORS layer decides it. One a native family owns is answered here, also
-        // before the refusal gate; any other is forwarded to Python unauthenticated.
+        // before the refusal gate. Any other is forwarded to Python unauthenticated, but
+        // still meets the refusal gate's 503 and the upgrade-only listener's 426.
         let preflight = cors::is_preflight(request.method(), request.headers());
         if !refused
             && preflight

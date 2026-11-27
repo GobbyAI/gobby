@@ -461,10 +461,11 @@ async fn after_claim_waits_for_authenticate() {
     let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [fixture];
     let state = FrontDoorState::new(common::refused_addr().await, BackendState::Down, auth(None));
     let door = door(state, &families, &BTreeMap::new());
+    // A bare Authorization word that names no bearer is refused by authentication itself.
     let request = Request::get("/fixture/after")
-        .header("authorization", "Bearer not-a-key")
+        .header("authorization", "Token")
         .body(Body::empty())
-        .expect("malformed bearer request");
+        .expect("refused authorization request");
 
     let response = send(&door, request, loopback_peer()).await;
 
@@ -676,6 +677,22 @@ fn no_registered_family_owns_its_route_table_preflights() {
         }
     }
     assert_eq!(owning, Vec::<(&str, String, &str)>::new());
+}
+
+/// Only the families answering a route Python serves to a caller a class B cookie
+/// confines declare a browser scope; every other registered family refuses that caller on
+/// all of its routes. A family that serves a confined caller overrides `browser_scope` and
+/// changes this list in the same commit.
+#[test]
+fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
+    let scoped: Vec<&str> = FAMILIES
+        .iter()
+        .copied()
+        .chain(surfaces())
+        .filter(|family| family.browser_scope().is_some())
+        .map(|family| family.name())
+        .collect();
+    assert_eq!(scoped, ["health", "ws_native"]);
 }
 
 #[test]

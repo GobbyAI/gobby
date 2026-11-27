@@ -29,6 +29,7 @@ use tokio_rustls::rustls::ServerConfig;
 
 #[cfg(unix)]
 use crate::family_start::ActiveConfigSource;
+use crate::front_door::admission::agent::{AgentAuthority, HubAgentAuthority};
 use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::front_door::auth::AuthState;
 #[cfg(unix)]
@@ -462,6 +463,7 @@ where
                 native_ws: Some(native_ws),
                 context,
                 start_form: Some(form),
+                agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
                 session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
                 credential_home: Some(Arc::from(home)),
             },
@@ -752,8 +754,11 @@ struct ListenerShared {
     start_form: Option<StartForm>,
     /// The class A cookie verifier over the serve pool; `None` refuses class A cookies.
     session_cookies: Option<Arc<SessionCookieVerifier>>,
-    /// The Gobby home holding the break-glass credential; `None` never admits break-glass.
+    /// The Gobby home holding the break-glass credential and the capability signing key;
+    /// `None` never admits break-glass or an agent bearer.
     credential_home: Option<Arc<Path>>,
+    /// The hub liveness and session reads behind agent bearers; `None` refuses them.
+    agent_authority: Option<Arc<dyn AgentAuthority>>,
 }
 
 async fn serve_with_runtime(
@@ -779,6 +784,7 @@ async fn serve_with_runtime(
             ws_listener,
             session_cookies: shared.session_cookies.clone(),
             credential_home: shared.credential_home.clone(),
+            agent_authority: shared.agent_authority.clone(),
             ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
         };
         if let Some(native_ws) = &shared.native_ws {

@@ -6,6 +6,7 @@
 //! reads as a refusal, never as an API key, so an unclassified caller fails closed.
 
 use std::borrow::Cow;
+use std::future::Future;
 
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
@@ -37,7 +38,8 @@ pub enum Admission {
     Rejected(Refusal),
 }
 
-/// A refusal, rendered as `{"error": message, "code": code}`.
+/// A refusal, rendered as `{"error": message, "code": code}`. A 404 with no code is
+/// FastAPI's not-found answer instead, rendered as `{"detail": message}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The response status.
@@ -67,7 +69,7 @@ pub enum Caller {
         /// The signed-in user.
         user_id: String,
     },
-    /// A `browser-testing.` cookie confined to one project and run.
+    /// A class B cookie confined to one project and run.
     BrowserConfined(Confinement),
     /// A `gobby-agent-v1` bearer of any kind, session tokens included.
     Agent(AgentClaims),
@@ -78,8 +80,9 @@ pub enum Caller {
         /// The caller the family acts for, if any.
         on_behalf: Option<Box<Caller>>,
     },
-    /// Execution the daemon owns, with no principal; never produced from a request. Built
-    /// only through [`Caller::daemon_owned`].
+    /// Execution the daemon owns, with no principal; never produced from a request. The
+    /// variant is public and constructible; [`Caller::daemon_owned`] is the constructor
+    /// that derives its launcher scope from a verified caller.
     DaemonOwned {
         /// The pipeline execution the work belongs to, if any.
         pipeline_execution_id: Option<String>,
@@ -119,7 +122,7 @@ pub enum CallerClass {
     DaemonOwned,
 }
 
-/// What a confined browser-testing cookie is bound to.
+/// What a confined class B cookie is bound to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confinement {
     /// The user the cookie was minted for.
@@ -166,7 +169,9 @@ pub struct OutboundRequest {
     pub path: String,
     /// The query string, without the `?`.
     pub query: Option<String>,
-    /// Headers that carry no identity, credential, selector or execution.
+    /// Headers that carry no identity, credential, selector or execution. The CLI-internal
+    /// marker and a runtime grant are the exceptions a family may set on purpose: they are
+    /// forwarded, and the backend checks a grant against the forwarded credential.
     pub headers: HeaderMap,
     /// The request body.
     pub body: Body,
@@ -192,12 +197,131 @@ pub enum InternalCallError {
 /// inbound request it is serving, reached through the family context.
 pub trait InternalCall: Send + Sync {
     /// Sends `outbound` to the backend with the credential the front door verified on
-    /// `inbound`, and nothing else that identifies a caller.
+    /// `inbound`, and nothing else that identifies a caller. The CLI-internal marker and a
+    /// runtime grant that the family set on `outbound` are forwarded on purpose.
     fn forward<'a>(
         &'a self,
         inbound: &'a Parts,
         outbound: OutboundRequest,
     ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>>;
+}
+
+/// How a family's routes treat a caller confined to one project by a class B cookie. A
+/// family declares it through `RouteFamily::browser_scope`; a family that declares none,
+/// and a route its scope does not name, refuse that caller.
+pub trait BrowserScope: Send + Sync {
+    /// The scope of the route `method` and `path` (the decoded path), or `None` when the
+    /// family does not serve it to a confined caller.
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope>;
+}
+
+/// What a route serves to a confined browser caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectScope {
+    /// The route is scoped by the project and session selectors the request carries.
+    ProjectSelector,
+    /// The route addresses an object of this kind, whose project the family resolves
+    /// through [`scoped_get`] or [`scoped_list`] before it serves it.
+    Object {
+        /// The kind of object the route addresses.
+        kind: &'static str,
+    },
+    /// The route is refused to a confined caller.
+    Refuse,
+}
+
+/// An object the guard admitted for the request's caller. Only [`scoped_get`] and
+/// [`scoped_list`] build one, so a handler that serves `Scoped` values serves only what
+/// the guard looked up and admitted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scoped<T>(T);
+
+impl<T> Scoped<T> {
+    /// The admitted object.
+    pub fn get(&self) -> &T {
+        &self.0
+    }
+
+    /// The admitted object, by value.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+/// The rows a [`scoped_list`] lookup is asked for: a hint the lookup may push down. The
+/// guard still filters every row it returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListScope {
+    /// Every project's rows.
+    All,
+    /// Only this project's rows.
+    Project(String),
+}
+
+/// The object `lookup` resolves, with the project it belongs to, admitted for the caller
+/// of `parts`. A caller that was not admitted is refused before `lookup` runs. A confined
+/// caller is served the object only when it belongs to the caller's project: an object of
+/// another project, an unresolved object and a failed lookup all read as missing, so the
+/// answer never reveals that an object exists. Every other caller is served what the
+/// lookup resolved, a missing object reading as missing and a failed lookup as a 500.
+pub async fn scoped_get<T, F, Fut, E>(parts: &Parts, lookup: F) -> Result<Scoped<T>, Refusal>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Option<(T, String)>, E>>,
+{
+    let confined = guarded(parts)?;
+    match (lookup().await, confined) {
+        (Ok(Some((object, project))), Some(claim)) if project == claim => Ok(Scoped(object)),
+        (Ok(Some((object, _))), None) => Ok(Scoped(object)),
+        (Err(_), None) => Err(lookup_failed()),
+        _ => Err(Refusal::not_found()),
+    }
+}
+
+/// The rows `lookup` returns for a [`ListScope`], each with the project it belongs to,
+/// filtered for the caller of `parts`. A caller that was not admitted is refused before
+/// `lookup` runs. A confined caller's lookup is asked for the caller's project and every
+/// row of another project is dropped; every other caller's lookup is asked for every
+/// project and its rows are served as returned. A failed lookup reads as a 500.
+pub async fn scoped_list<T, F, Fut, E>(parts: &Parts, lookup: F) -> Result<Vec<Scoped<T>>, Refusal>
+where
+    F: FnOnce(ListScope) -> Fut,
+    Fut: Future<Output = Result<Vec<(T, String)>, E>>,
+{
+    let confined = guarded(parts)?;
+    let scope = confined.map_or(ListScope::All, |claim| ListScope::Project(claim.to_owned()));
+    let rows = lookup(scope).await.map_err(|_| lookup_failed())?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, project)| confined.is_none_or(|claim| project == claim))
+        .map(|(object, _)| Scoped(object))
+        .collect())
+}
+
+/// The project a confined caller of `parts` is held to, `None` for any other admitted
+/// caller, or the refusal for a caller that was not admitted: the admission's own
+/// refusal, and the login guidance for an unauthenticated caller, since an object route
+/// never serves one.
+fn guarded(parts: &Parts) -> Result<Option<&str>, Refusal> {
+    match of(parts) {
+        Admission::Rejected(refusal) => Err(refusal.clone()),
+        Admission::Unauthenticated => {
+            Err(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
+        }
+        Admission::Admitted(Caller::BrowserConfined(confinement)) => {
+            Ok(Some(confinement.project_id.as_str()))
+        }
+        Admission::Admitted(_) => Ok(None),
+    }
+}
+
+/// The answer to a failed lookup for a caller the guard does not confine.
+fn lookup_failed() -> Refusal {
+    Refusal {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: None,
+        message: Cow::Borrowed("Internal Server Error"),
+    }
 }
 
 /// What an absent admission reads as: a wiring bug, refused rather than served.
@@ -234,6 +358,12 @@ struct RefusalBody<'a> {
     code: Option<&'a str>,
 }
 
+/// FastAPI's `HTTPException` body.
+#[derive(Serialize)]
+struct DetailBody<'a> {
+    detail: &'a str,
+}
+
 impl Refusal {
     /// A refusal whose message is Python's default for `code`: the login guidance for no
     /// code and for the login codes, and "Request rejected" otherwise.
@@ -249,15 +379,32 @@ impl Refusal {
         }
     }
 
-    /// The JSON response for this refusal: compact `{"error":..,"code":..}` served as
-    /// `application/json`, the bytes Python's `JSONResponse` renders.
+    /// FastAPI's 404 for an object that is missing, or that the caller may not learn
+    /// exists: `{"detail":"Not Found"}`.
+    pub fn not_found() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: None,
+            message: Cow::Borrowed("Not Found"),
+        }
+    }
+
+    /// The JSON response for this refusal: compact `{"error":..,"code":..}`, or
+    /// `{"detail":..}` for a 404 with no code, served as `application/json`, the bytes
+    /// Python's `JSONResponse` renders.
     pub fn into_response(self) -> Response<Body> {
-        let body = RefusalBody {
-            error: &self.message,
-            code: self.code,
-        };
-        // Two string fields always serialize, so the fallback is never taken.
-        let bytes = serde_json::to_vec(&body).unwrap_or_default();
+        // String fields always serialize, so the fallback is never taken.
+        let bytes = if self.status == StatusCode::NOT_FOUND && self.code.is_none() {
+            serde_json::to_vec(&DetailBody {
+                detail: &self.message,
+            })
+        } else {
+            serde_json::to_vec(&RefusalBody {
+                error: &self.message,
+                code: self.code,
+            })
+        }
+        .unwrap_or_default();
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = self.status;
         response

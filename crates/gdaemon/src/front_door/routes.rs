@@ -170,9 +170,19 @@ impl RouteTable {
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
         // unchanged, since the proxy forwards no extension. The family and its router see
-        // the decoded path; a forward from either sends the raw target.
+        // the decoded path; a forward from either sends the raw target. A confined caller
+        // the family's browser scope does not serve on this route is refused like any
+        // other refused admission.
         let mut request = request_path::for_native(request);
-        let refusal = admission::attach(state, &mut request).await;
+        let refusal = match admission::attach(state, &mut request).await {
+            None => admission::scope_refusal(
+                entry.family.browser_scope(),
+                request.method(),
+                &request_path::of(&request),
+                request.extensions(),
+            ),
+            refusal => refusal,
+        };
         let (parts, body) = request.into_parts();
         let claimed = entry.family.claims(&parts);
         let request = Request::from_parts(parts, body);

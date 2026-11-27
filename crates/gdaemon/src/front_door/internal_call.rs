@@ -5,12 +5,22 @@
 //! inbound request, never from its headers and never from a `Caller` a family builds.
 //! Family crates depend on gcore and not on gdaemon, so they cannot name or forge it.
 //!
-//! The outgoing request drops every client identity, proof, credential, selector, project
-//! and execution header the family passed, and every hop-by-hop header, then carries only
-//! the verified credential's own set: an API key's identity headers and the front-door
-//! proof, the class A cookie, or a bearer with the owner, project and session headers bound
-//! to it. Daemon-owned execution has no backend endpoint to call, and the backend cannot
-//! verify a forwarded class B cookie, so both are refused before anything is sent.
+//! The outgoing request drops these headers the family passed: Authorization, Cookie, the
+//! front-door proof `x-gobby-front-door`, the break-glass proof `x-gobby-break-glass`, the
+//! identity headers `x-gobby-user-id`, `x-gobby-machine-id` and `x-gobby-key-id`, the four
+//! session selectors, the two project headers, every `x-gobby-pipeline-execution*` header,
+//! the proxy's fixed hop-by-hop set and every field `Connection` names (from the trailers
+//! too). It then carries only the verified credential's own set: an API key's identity
+//! headers and the front-door proof, the class A cookie, or a bearer with the owner, project
+//! and session headers agent admission checked beside it.
+//!
+//! `X-Gobby-CLI-Internal` and `X-Gobby-Runtime-Grant` stay forwardable. Neither is a
+//! credential the front door verifies: family code sets the CLI-internal marker on purpose,
+//! as Python's own call path does, and Python verifies a runtime grant against the
+//! forwarded credential's principal.
+//!
+//! Daemon-owned execution has no backend endpoint to call, and the backend cannot verify a
+//! forwarded class B cookie, so both are refused before anything is sent.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,6 +43,15 @@ use crate::startup::StartForm;
 
 /// The project headers a bearer binds beside its session selectors.
 const PROJECT_HEADERS: [&str; 2] = ["x-gobby-project-id", "x-gobby-caller-project-id"];
+
+/// The session selectors agent admission checks against a bearer's claims (Python's
+/// `_agent_identity_matches`). The terminal-context selector is not checked for a bearer,
+/// so it is never bound; it is still stripped from the family's headers.
+const BOUND_SELECTOR_HEADERS: [&str; 3] = [
+    "x-gobby-session-id",
+    "x-gobby-agent-run-id",
+    "x-gobby-managed-execution-id",
+];
 
 /// The break-glass proof header.
 const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
@@ -77,7 +96,7 @@ impl VerifiedCredential {
             Caller::Agent(_) => {
                 let authorization = headers.get(AUTHORIZATION)?.clone();
                 let mut bound = HeaderMap::new();
-                for name in SESSION_SELECTOR_HEADERS.iter().chain(&PROJECT_HEADERS) {
+                for name in BOUND_SELECTOR_HEADERS.iter().chain(&PROJECT_HEADERS) {
                     for value in headers.get_all(*name) {
                         bound.append(header_name(name), value.clone());
                     }
@@ -139,7 +158,7 @@ impl InternalCaller {
             mut headers,
             body,
         } = outbound;
-        strip_identity(&mut headers);
+        let removed = strip_identity(&mut headers);
         match credential {
             VerifiedCredential::ApiKey(identity) => {
                 if !self.state.auth.stamp_key(&mut headers, identity) {
@@ -176,7 +195,9 @@ impl InternalCaller {
         if let Some(length) = body.size_hint().exact() {
             headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
         }
-        let mut request = Request::new(body);
+        // The fields stripped here never reach the proxy's own strip, so their trailers are
+        // dropped here, as the proxy does for the names it strips.
+        let mut request = Request::new(proxy::strip_trailers(body, removed));
         *request.method_mut() = method;
         *request.uri_mut() = uri;
         *request.headers_mut() = headers;
@@ -212,10 +233,11 @@ impl InternalCall for InternalCaller {
     }
 }
 
-/// Removes every client identity, proof, credential, selector, project and execution
-/// header, and every hop-by-hop header.
-fn strip_identity(headers: &mut HeaderMap) {
-    proxy::strip_hop_by_hop(headers);
+/// Removes Authorization, Cookie, the front-door and break-glass proofs, the identity,
+/// session selector, project and pipeline execution headers, and the hop-by-hop fields,
+/// returning the hop-by-hop and `Connection`-named names for the trailer strip.
+fn strip_identity(headers: &mut HeaderMap) -> Vec<axum::http::HeaderName> {
+    let removed = proxy::strip_hop_by_hop(headers);
     let fixed = [
         AUTHORIZATION.as_str(),
         COOKIE.as_str(),
@@ -238,8 +260,63 @@ fn strip_identity(headers: &mut HeaderMap) {
     for name in executions {
         headers.remove(name);
     }
+    removed
 }
 
 fn bad_gateway(reason: &str) -> InternalCallError {
     InternalCallError::BadGateway(reason.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gobby_core::admission::AgentClaims;
+
+    fn session_caller() -> Caller {
+        Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: "sess-1".into(),
+            project_id: "proj-a".into(),
+            machine_id: "machine-1".into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 1_700_000_000,
+            exp: 1_700_003_600,
+        })
+    }
+
+    #[test]
+    fn a_bearer_binds_only_the_headers_agent_admission_checks() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("authorization", "Bearer gobby-agent-v1.e30.c2ln"),
+            ("x-gobby-session-id", "sess-1"),
+            ("x-gobby-agent-run-id", "run-1"),
+            ("x-gobby-managed-execution-id", "exec-1"),
+            ("x-gobby-terminal-context", "{\"session_id\":\"sess-1\"}"),
+            ("x-gobby-project-id", "proj-a"),
+            ("x-gobby-caller-project-id", "proj-a"),
+            ("x-request-tag", "tag-1"),
+        ] {
+            headers.append(header_name(name), HeaderValue::from_static(value));
+        }
+
+        let credential = VerifiedCredential::of(&session_caller(), &headers, &Extensions::new());
+
+        let Some(VerifiedCredential::Bearer { bound, .. }) = credential else {
+            panic!("an agent caller yields a bearer credential, got {credential:?}");
+        };
+        let mut names: Vec<&str> = bound.keys().map(|name| name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec![
+                "x-gobby-agent-run-id",
+                "x-gobby-caller-project-id",
+                "x-gobby-managed-execution-id",
+                "x-gobby-project-id",
+                "x-gobby-session-id",
+            ]
+        );
+    }
 }

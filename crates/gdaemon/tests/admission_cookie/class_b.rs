@@ -1,4 +1,4 @@
-//! The class B `browser-testing.` cookie against Python's oracle.
+//! The class B cookie against Python's oracle.
 //!
 //! The registry follows `BrowserSessions` (src/gobby/servers/browser_sessions.py): a
 //! per-process key signs the base64url payload with HMAC-SHA256, sessions last 3600
@@ -40,7 +40,16 @@ pub(super) const USER: &str = "user-1";
 const PROJECT: &str = "proj-a";
 const SESSION: &str = "sess-1";
 pub(super) const NOW: f64 = 1_700_000_000.0;
-pub(super) const FORGED: &str = "browser-testing.forged.0000";
+
+/// A class B cookie value no registry minted.
+pub(super) fn forged() -> String {
+    format!("{BROWSER_COOKIE_PREFIX}forged.0000")
+}
+
+/// A class B cookie value with the given payload and signature text.
+fn class_b_value(rest: &str) -> String {
+    format!("{BROWSER_COOKIE_PREFIX}{rest}")
+}
 
 pub(super) fn claims() -> AgentClaims {
     AgentClaims {
@@ -213,7 +222,8 @@ fn minted_token_carries_the_python_payload_and_a_hex_signature() {
             "user_id"
         ]
     );
-    assert_eq!(payload["kind"], "browser-testing");
+    // The payload kind is the cookie prefix without its trailing separator.
+    assert_eq!(payload["kind"], BROWSER_COOKIE_PREFIX.trim_end_matches('.'));
     assert_eq!(payload["user_id"], USER);
     assert_eq!(payload["project_id"], PROJECT);
     assert_eq!(payload["session_id"], SESSION);
@@ -276,7 +286,8 @@ fn a_tampered_or_foreign_token_is_refused() {
         format!("{BROWSER_COOKIE_PREFIX}{}", rest.replace('.', "")),
         format!("{BROWSER_COOKIE_PREFIX}{body}."),
         rest.clone(),
-        format!("Browser-Testing.{rest}"),
+        // The prefix is matched case-sensitively.
+        format!("{}{rest}", BROWSER_COOKIE_PREFIX.to_ascii_uppercase()),
         foreign,
     ];
     let admitted: Vec<bool> = candidates
@@ -414,46 +425,24 @@ fn selectors_match_at_every_depth_with_the_session_keys() {
 
 #[test]
 fn a_class_b_candidate_is_the_last_cookie_value_outside_internal_paths() {
+    let value = class_b_value("a.b");
+    let class_b = format!("gobby_session={value}");
+    let a_then_b = format!("gobby_session=class-a; {class_b}");
+    let b_then_a = format!("{class_b}; gobby_session=class-a");
+    let quoted = format!("gobby_session=\"{value}\"");
+    let other_name = format!("other={value}");
     let cases: [(&[&str], &str, bool); 11] = [
-        (&["gobby_session=browser-testing.a.b"], "/api/tasks", true),
-        (
-            &["gobby_session=class-a; gobby_session=browser-testing.a.b"],
-            "/api/tasks",
-            true,
-        ),
-        (
-            &["gobby_session=browser-testing.a.b; gobby_session=class-a"],
-            "/api/tasks",
-            false,
-        ),
-        (
-            &["gobby_session=browser-testing.a.b", "gobby_session=class-a"],
-            "/api/tasks",
-            false,
-        ),
-        (
-            &["gobby_session=class-a", "gobby_session=browser-testing.a.b"],
-            "/api/tasks",
-            true,
-        ),
-        (&["gobby_session=\"browser-testing.a.b\""], "/", true),
-        (&["other=browser-testing.a.b"], "/api/tasks", false),
+        (&[&class_b], "/api/tasks", true),
+        (&[&a_then_b], "/api/tasks", true),
+        (&[&b_then_a], "/api/tasks", false),
+        (&[&class_b, "gobby_session=class-a"], "/api/tasks", false),
+        (&["gobby_session=class-a", &class_b], "/api/tasks", true),
+        (&[&quoted], "/", true),
+        (&[&other_name], "/api/tasks", false),
         (&[], "/api/tasks", false),
-        (
-            &["gobby_session=browser-testing.a.b"],
-            "/api/internal/x",
-            false,
-        ),
-        (
-            &["gobby_session=browser-testing.a.b"],
-            "/api/internalx",
-            true,
-        ),
-        (
-            &["gobby_session=browser-testing.a.b"],
-            "/api/internal",
-            true,
-        ),
+        (&[&class_b], "/api/internal/x", false),
+        (&[&class_b], "/api/internalx", true),
+        (&[&class_b], "/api/internal", true),
     ];
     let actual: Vec<bool> = cases
         .iter()
@@ -480,6 +469,7 @@ async fn the_decision_follows_pythons_order() {
     let post = Method::POST;
     let remote = Some(IpAddr::from([10, 0, 0, 5]));
     let loopback_v6 = Some(IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]));
+    let forged = forged();
     let cases = [
         ("valid GET", loopback(&valid, &get_method, "/api/tasks")),
         ("valid HEAD", loopback(&valid, &Method::HEAD, "/")),
@@ -585,14 +575,14 @@ async fn the_decision_follows_pythons_order() {
                 ..loopback(&valid, &get_method, "/api/tasks")
             },
         ),
-        ("forged", loopback(FORGED, &get_method, "/api/tasks")),
+        ("forged", loopback(&forged, &get_method, "/api/tasks")),
         ("revoked", loopback(&revoked, &get_method, "/api/tasks")),
         ("expired", loopback(&expired, &get_method, "/api/tasks")),
         (
             "forged, remote, POST",
             ClassBRequest {
                 peer: remote,
-                ..loopback(FORGED, &post, "/api/tasks")
+                ..loopback(&forged, &post, "/api/tasks")
             },
         ),
     ];
@@ -920,7 +910,8 @@ async fn auth_route_exceptions_hold_for_stale_and_invalid_cookies() {
     ];
     let mut actual = Vec::new();
     let mut expected = Vec::new();
-    for (label, token) in [("stale", stale.as_str()), ("invalid", FORGED)] {
+    let forged = forged();
+    for (label, token) in [("stale", stale.as_str()), ("invalid", forged.as_str())] {
         for (method, path, disposition) in &routes {
             let decision = decide(&registry, &liveness, &loopback(token, method, path)).await;
             actual.push((

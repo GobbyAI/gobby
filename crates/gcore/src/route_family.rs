@@ -13,6 +13,7 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
 
+use crate::admission::BrowserScope;
 use crate::bootstrap::RouteBackend;
 use crate::family::FamilyContext;
 use crate::family::lifecycle::{Activation, HookError, SpawnKind, StopFailure, StopMode};
@@ -148,6 +149,11 @@ pub trait RouteFamily<S>: Send + Sync {
     /// caller. False sends the preflight on its usual path.
     fn preflight_owned(&self, _method: &Method, _path: &str) -> bool {
         false
+    }
+    /// What the family's routes serve to a caller confined to one project by a class B
+    /// cookie. `None` refuses that caller on every route of the family.
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        None
     }
     /// The rows of the family's claim table. A family with none is reached through its
     /// prefixes alone.
