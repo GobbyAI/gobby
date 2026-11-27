@@ -19,16 +19,20 @@ from typing import Any
 
 import yaml
 
+from tests.fixtures.bundled_references import bundled_references
+
 CONTRACTS_DIR = Path(__file__).resolve().parent
 V3_DIR = CONTRACTS_DIR / "v3"
 MANIFEST_PATH = V3_DIR / "manifest.json"
 REPO_ROOT = CONTRACTS_DIR.parents[1]
-BUNDLED_WORKFLOWS_DIR = REPO_ROOT / "src" / "gobby" / "install" / "shared" / "workflows"
 LEDGER_PATH = REPO_ROOT / "docs" / "port" / "ledger.md"
 PIN_PACKAGE = "tests.contracts.v3_pins"
 UNDECLARED_PROBE_RULE = "synthetic-undeclared-probe"
 DISCOVERY_TOOLS = frozenset({"list_tools", "get_tool_schema"})
 DISCOVERY_TEXT_FIELDS = frozenset({"brief", "description", "inputSchema"})
+REST_TOOL_LISTING = "/api/mcp/tools"
+REST_SERVER_TOOL_LISTING = re.compile(r"/api/mcp/[^/]+/tools")
+REST_TOOL_SCHEMA = "/api/mcp/tools/schema"
 _LEDGER_ROW = re.compile(r"^\| `([^`]+)` \|", re.MULTILINE)
 
 
@@ -110,24 +114,28 @@ def definition_names(entry: Mapping[str, Any], kind: str) -> set[str]:
 
 
 def bundled_definition_names() -> set[str]:
-    """The names of the bundled rules, agents and pipelines, ``default`` excepted."""
-    names: set[str] = set()
-    for path in (BUNDLED_WORKFLOWS_DIR / "rules").rglob("*.yaml"):
-        body = yaml.safe_load(path.read_text())
-        if isinstance(body, dict) and isinstance(body.get("rules"), dict):
-            names.update(str(name) for name in body["rules"])
-    for subdir in ("agents", "pipelines"):
-        for path in (BUNDLED_WORKFLOWS_DIR / subdir).rglob("*.yaml"):
-            body = yaml.safe_load(path.read_text())
-            if isinstance(body, dict) and isinstance(body.get("name"), str):
-                names.add(body["name"])
-    names.discard("default")
-    return names
+    """What counts as naming a bundled item, from the shared scan source; never ``default``."""
+    return set(bundled_references().excluding({"default"}).exact())
+
+
+def _is_rest_discovery_route(method: Any, path: Any) -> bool:
+    if not isinstance(path, str):
+        return False
+    if method == "GET":
+        return path == REST_TOOL_LISTING or REST_SERVER_TOOL_LISTING.fullmatch(path) is not None
+    return method == "POST" and path == REST_TOOL_SCHEMA
 
 
 def is_discovery_case(case: Mapping[str, Any]) -> bool:
-    """Whether a case is a ``/mcp`` call of the gobby server's tool listing or tool schema."""
+    """Whether a case reads the product's tool listing or a tool schema.
+
+    That is a ``/mcp`` call of the gobby server's ``list_tools`` or ``get_tool_schema``, or a
+    REST ``GET`` of the full or one server's tool listing, or a ``POST`` of the tool schema route.
+    """
     invocation = case.get("invocation")
+    request = case.get("request")
+    if case.get("kind") == "http" and isinstance(request, Mapping):
+        return _is_rest_discovery_route(request.get("method"), request.get("path"))
     return (
         case.get("kind") == "mcp"
         and isinstance(invocation, Mapping)
@@ -163,12 +171,17 @@ def name_scan_copy(case: Mapping[str, Any]) -> Mapping[str, Any]:
     """The case as the name scan reads it.
 
     In a discovery case the product's own tool text is no reference to a definition, so every
-    ``brief``, ``description`` and ``inputSchema`` value is blanked in both copies of the answer:
-    the JSON text content and the structured content. Every other part is kept as recorded.
+    ``brief``, ``description`` and ``inputSchema`` value is blanked in the answer: in a REST case
+    its response body, in a ``/mcp`` case both copies, the JSON text content and the structured
+    content. The request and every other part are kept as recorded.
     """
     response = case.get("response")
     if not is_discovery_case(case) or not isinstance(response, Mapping):
         return case
+    if case.get("kind") == "http":
+        if "body" not in response:
+            return case
+        return {**case, "response": {**response, "body": _blank_discovery_text(response["body"])}}
     result = response.get("result")
     if not isinstance(result, Mapping):
         return case

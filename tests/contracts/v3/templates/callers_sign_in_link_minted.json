@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "callers_sign_in_link_minted",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/auth/sign-in-link",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/sign-in-link",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

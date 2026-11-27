@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_embeddings_agent_run_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:live",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "texts": [
+        "Synthetic."
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}

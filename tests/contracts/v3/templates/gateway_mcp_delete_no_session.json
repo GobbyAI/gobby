@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_delete_no_session",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP * /mcp",
+  "request": {
+    "method": "DELETE",
+    "path": "/mcp",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

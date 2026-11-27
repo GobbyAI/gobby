@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_list_tools_proxied",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8",
+    "scope:startup-registry"
+  ],
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "project_id": "e76137eb-d1a2-5f08-bbef-855211080461"
+    }
+  },
+  "seed": [],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"echo\",\n      \"brief\": \"Return the text.\"\n    },\n    {\n      \"name\": \"big\",\n      \"brief\": \"Return n lowercase letters.\"\n    },\n    {\n      \"name\": \"big_exempt\",\n      \"brief\": \"Return n lowercase letters under the offload-exempt name.\"\n    },\n    {\n      \"name\": \"fail_once\",\n      \"brief\": \"Fail the first call for a key, then succeed.\"\n    },\n    {\n      \"name\": \"always_fail\",\n      \"brief\": \"Always fail.\"\n    },\n    {\n      \"name\": \"after_fails\",\n      \"brief\": \"Always fail; the after rule for this tool raises when it renders.\"\n    },\n    {\n      \"name\": \"blocked_tool\",\n      \"brief\": \"Answer if reached; the message gate blocks it first.\"\n    },\n    {\n      \"name\": \"rewrite_me\",\n      \"brief\": \"Answer if reached; the before pass fails first.\"\n    }\n  ],\n  \"tool_count\": 8\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tools": [
+          {
+            "name": "echo",
+            "brief": "Return the text."
+          },
+          {
+            "name": "big",
+            "brief": "Return n lowercase letters."
+          },
+          {
+            "name": "big_exempt",
+            "brief": "Return n lowercase letters under the offload-exempt name."
+          },
+          {
+            "name": "fail_once",
+            "brief": "Fail the first call for a key, then succeed."
+          },
+          {
+            "name": "always_fail",
+            "brief": "Always fail."
+          },
+          {
+            "name": "after_fails",
+            "brief": "Always fail; the after rule for this tool raises when it renders."
+          },
+          {
+            "name": "blocked_tool",
+            "brief": "Answer if reached; the message gate blocks it first."
+          },
+          {
+            "name": "rewrite_me",
+            "brief": "Answer if reached; the before pass fails first."
+          }
+        ],
+        "tool_count": 8
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_class_b_break_glass",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "break_glass",
+  "target": "backend",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

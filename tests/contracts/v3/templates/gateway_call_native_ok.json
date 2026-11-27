@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "gateway_call_native_ok",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "gobby-tasks",
+      "tool_name": "get_task",
+      "arguments": {
+        "task_id": "#1"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-tasks/tools/create_task",
+        "credential": "agent_run:caller",
+        "body": {
+          "title": "Synthetic gateway task",
+          "task_type": "task",
+          "category": "manual"
+        }
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "workflow_audit_log",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "event_type",
+        "tool_name",
+        "rule_id",
+        "result",
+        "reason"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/body/result/id": "uuid_ordinal",
+    "/response/body/result/created_at": "ts_rank",
+    "/response/body/result/updated_at": "ts_rank"
+  },
+  "mask": []
+}
