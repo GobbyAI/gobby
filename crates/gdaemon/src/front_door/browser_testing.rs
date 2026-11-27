@@ -1,7 +1,7 @@
 //! The class B step at the front door's serving points: route-table dispatch for every
 //! request that is not a forwarded preflight, whatever its entry, and every claim phase.
 //!
-//! A request whose last `gobby_session` value is a `browser-testing.` cookie, outside
+//! A request whose last `gobby_session` value is a class B cookie, outside
 //! `/api/internal/`, is declined while Python owns class B, so Python decides it. Under the
 //! native owner the front door decides it as Python's `AuthService.authenticate` and
 //! `AuthMiddleware.dispatch` do, once per request.

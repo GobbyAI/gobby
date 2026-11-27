@@ -1,4 +1,4 @@
-//! The class B `browser-testing.` cookie: a process-bound, revocable session confined to
+//! The class B cookie: a process-bound, revocable session confined to
 //! one project and run, verified the way Python's `BrowserSessions` verifies it.
 //!
 //! The registry signs each token with a random key held for this process and keeps the

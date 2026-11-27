@@ -34,7 +34,7 @@ use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
 use gobby_daemon::front_door::admission::browser::{
-    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+    BROWSER_COOKIE_PREFIX, BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::cors::{CorsPolicy, DEFAULT_ORIGINS};
@@ -63,7 +63,9 @@ const BACKEND_ORIGIN: &str = "http://backend.example";
 /// An Authorization value with no space, which bearer parsing refuses with 401.
 const MALFORMED: &str = "Bearer";
 /// A class B cookie no registry minted.
-const FORGED_CLASS_B: &str = "gobby_session=browser-testing.forged.signature";
+fn forged_class_b() -> String {
+    format!("gobby_session={BROWSER_COOKIE_PREFIX}forged.signature")
+}
 const PEER: &str = "127.0.0.1:4000";
 
 /// One POST row per claim phase, plus a row that answers every method.
@@ -830,6 +832,7 @@ async fn front_door_refusals_carry_cors_headers() {
         )
     });
     let key = format!("Bearer {}", api_key_format::generate());
+    let forged_class_b = forged_class_b();
     let allowed = simple_cors(Some(ORIGIN), "Origin");
     let cases: [RefusalRow<'_>; 5] = [
         (
@@ -872,7 +875,7 @@ async fn front_door_refusals_carry_cors_headers() {
                 &[
                     ("origin", ORIGIN),
                     ("host", "127.0.0.1:60887"),
-                    ("cookie", FORGED_CLASS_B),
+                    ("cookie", forged_class_b.as_str()),
                 ],
             ),
             (401, Some("session_invalid"), allowed.clone()),

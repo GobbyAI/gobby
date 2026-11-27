@@ -69,7 +69,7 @@ pub enum Caller {
         /// The signed-in user.
         user_id: String,
     },
-    /// A `browser-testing.` cookie confined to one project and run.
+    /// A class B cookie confined to one project and run.
     BrowserConfined(Confinement),
     /// A `gobby-agent-v1` bearer of any kind, session tokens included.
     Agent(AgentClaims),
@@ -121,7 +121,7 @@ pub enum CallerClass {
     DaemonOwned,
 }
 
-/// What a confined browser-testing cookie is bound to.
+/// What a confined class B cookie is bound to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confinement {
     /// The user the cookie was minted for.

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 /// The browser session cookie's name.
 pub const SESSION_COOKIE: &str = "gobby_session";
 
-/// The prefix of a class B (`browser-testing.`) cookie value.
+/// The prefix of a class B cookie value, Python's wire spelling.
 pub const BROWSER_COOKIE_PREFIX: &str = "browser-testing.";
 
 /// The code a refusal carries when the session lookup could not be made. It is the

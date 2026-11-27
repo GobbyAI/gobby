@@ -37,7 +37,7 @@ use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
 use gobby_daemon::front_door::admission::browser::{
-    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+    BROWSER_COOKIE_PREFIX, BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
@@ -730,6 +730,7 @@ async fn the_selector_refusal_follows_class_b_and_precedes_the_grant_check_and_c
             },
         )
     );
+    let forged_class_b = format!("gobby_session={BROWSER_COOKIE_PREFIX}forged");
     let key = ("authorization", bearers.key.as_str());
     let selector = ("x-gobby-session-id", "sess-1");
     type Row<'a> = (&'a str, Method, &'a str, Vec<(&'a str, &'a str)>);
@@ -751,11 +752,7 @@ async fn the_selector_refusal_follows_class_b_and_precedes_the_grant_check_and_c
             "a forged class B cookie decides first",
             Method::GET,
             ITEM,
-            vec![
-                selector,
-                key,
-                ("cookie", "gobby_session=browser-testing.forged"),
-            ],
+            vec![selector, key, ("cookie", forged_class_b.as_str())],
         ),
         (
             "an admitted class B cookie decides first",
