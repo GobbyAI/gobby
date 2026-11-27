@@ -1,4 +1,4 @@
-"""The send policy checks a multipart/form-data body part by part (ruling K31).
+"""The send policy checks a multipart/form-data body part by part.
 
 ``check_send`` parses a write method's body as JSON only when its content type is JSON. A
 multipart body goes through its own check, never a bypass: each part's field name, each file
@@ -31,6 +31,7 @@ import pytest
 from tests.contracts import http_corpus
 from tests.contracts.pilot_policy import SendRefusedError
 from tests.contracts.pilot_send import PolicyTransport
+from tests.contracts.recorder_v3_support import send_seed_http
 
 pytestmark = pytest.mark.unit
 
@@ -250,3 +251,41 @@ def test_a_json_text_body_under_a_plain_text_content_type_is_refused(run: Run) -
     content = json.dumps({"draft_id": "synthetic-draft"}).encode()
     sent = _send(run, _case(None), content=content, content_type="text/plain")
     _assert_refused(sent, "a text/plain write body", ("content type",))
+
+
+def _send_seed(run: Run, step_parts: Sequence[Mapping[str, str]]) -> Sent:
+    """Send an http seed step listing ``step_parts`` under a case that declares no parts."""
+    counting = _Counting()
+    transport = PolicyTransport(
+        counting, case=_case(None), run_root=run.root, origin=ORIGIN, policy=POLICY, families={}
+    )
+    step = {
+        "method": "POST",
+        "path": ROUTE,
+        "credential": "operator",
+        http_corpus.MULTIPART_KEY: [dict(part) for part in step_parts],
+    }
+    operator = {"Authorization": f"Bearer {run.operator}"}
+    with httpx.Client(transport=transport, base_url=ORIGIN, trust_env=False) as client:
+        try:
+            send_seed_http(client, step, operator=operator)
+        except Exception as error:  # the refusal, or whatever else stopped the send
+            return Sent(counting, error)
+    return Sent(counting, None)
+
+
+def test_a_seed_step_sends_the_binary_part_it_declares_from_a_seed_file(run: Run) -> None:
+    # The owning case lists no parts: the step's own list declares its binary part.
+    _seed(run.root)
+    sent = _send_seed(run, PARTS)
+    assert sent.error is None, f"the seed step's declared binary part was refused: {sent.error!r}"
+    assert len(sent.counting.requests) == 1, "the seed step did not reach the transport"
+    received = sent.counting.requests[0]
+    assert received.content == _expected_bytes(received, PARTS), (
+        "the transport received other bytes than the seed step built"
+    )
+
+
+def test_a_seed_step_binary_part_with_no_seed_file_is_refused(run: Run) -> None:
+    sent = _send_seed(run, PARTS)
+    _assert_refused(sent, "a seed step binary part with no seed file", ("seed file",))

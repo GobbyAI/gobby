@@ -1,4 +1,8 @@
-"""The send policy's check of a multipart/form-data write body, part by part (ruling K31).
+"""The send policy's check of a multipart/form-data write body, part by part.
+
+This check lives in its own helper module beside ``pilot_policy`` because folding it in would
+carry that module past the 1,000-line ceiling; ``pilot_policy`` imports it lazily, since this
+module imports the policy's refusal type.
 
 ``pilot_policy.check_send`` hands a write request's body here when its content type is
 ``multipart/form-data``. This is a check, never a bypass: each part's field name, each file name
