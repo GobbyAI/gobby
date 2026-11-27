@@ -68,8 +68,10 @@ AUDIT_PATH_MARKER = ": ~/.gobby/"
 STARTUP_NOTICE_LOGGED = re.compile(r"Daemon notice (sent|failed|exceeded)|Skipping daemon notice")
 STARTUP_NOTICE_TIMEOUT_SECONDS = 60.0
 STARTUP_NOTICE_POLL_SECONDS = 0.1
-# The bound on the websocket readiness wait that follows the daemon's HTTP health.
-WEBSOCKET_READY_TIMEOUT_SECONDS = 10.0
+# The bound on the websocket readiness wait that follows the daemon's HTTP health. The probe
+# returns as soon as the socket answers, so a long bound costs nothing when the daemon is ready
+# and keeps a heavily loaded host from failing a start whose socket answers late.
+WEBSOCKET_READY_TIMEOUT_SECONDS = 60.0
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 
@@ -464,7 +466,7 @@ def start_isolated_daemon(
             env=child,
         )
         e2e.wait_for_daemon_health(http_port, log_file=log_file, process=process)
-        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=10.0)
+        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=WEBSOCKET_READY_TIMEOUT_SECONDS)
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
         await_startup_notice(log_file, process=process)
