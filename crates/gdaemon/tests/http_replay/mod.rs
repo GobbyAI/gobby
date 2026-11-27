@@ -876,44 +876,69 @@ async fn a_pattern_token_self_replays_through_its_rules_sample() {
     );
 }
 
+/// `case` with the string at a case-level `pointer` set to a recorded `@pattern@` token, where the
+/// pointer's parent is an object or the text of one (a WS frame); otherwise `case` unchanged.
+fn with_recorded_token(mut case: Value, pointer: &str) -> Value {
+    let Some((parent, field)) = pointer.rsplit_once('/') else {
+        return case;
+    };
+    match case.pointer_mut(parent) {
+        Some(Value::Object(map)) => {
+            map.insert(field.to_owned(), json!("probe-@pattern@"));
+        }
+        Some(Value::String(text)) => {
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(text) {
+                map.insert(field.to_owned(), json!("probe-@pattern@"));
+                *text = Value::Object(map).to_string();
+            }
+        }
+        _ => {}
+    }
+    case
+}
+
 #[tokio::test]
 async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
     let vectors = read_value(&contracts_dir().join("pattern_normalizer_vectors.json"));
-    let spec = vectors["rules"][0]["spec"].clone();
-    let refusal = vectors["placements"]
+    let rules = vectors["rules"].as_array().expect("rules");
+    let refused: Vec<(String, String, Value)> = vectors["placements"]
         .as_array()
         .expect("placements")
         .iter()
-        .find_map(|row| (row["expect"] == "fail").then(|| row["error"].clone()))
-        .and_then(|error| error.as_str().map(str::to_owned))
-        .expect("a refused placement names its error");
-
-    // A db_delta column whose recorded change carries the token on both sides.
-    let (mut column, _) = v3_case("config_values_patch.json");
-    column["db_delta"][1]["normalizers"] = json!({"source": spec});
-    column["db_delta"][1]["recorded"]["changed"][1]["before"] = json!("fixture-@pattern@");
-    column["db_delta"][1]["recorded"]["changed"][1]["after"] = json!("user-@pattern@");
-    // A side-effect capture whose recorded payload carries the token.
-    let (mut capture, _) = v3_case("config_values_patch.json");
-    capture["side_effects"][0]["normalizers"] = json!({"/payload": spec});
-    capture["side_effects"][0]["recorded"][0]["payload"] = json!("config-@pattern@");
-    // A WS frame field that carries the token.
-    let (mut frame, _) = v3_case("ws_terminal_list.json");
-    let first = frame["response"][0].as_str().expect("frame text").replace(
-        "\"user_id\":\"20000000-0000-4000-8000-000000000001\"",
-        "\"user_id\":\"user-@pattern@\"",
+        .filter(|row| row["expect"] == "fail")
+        .map(|row| {
+            let spec = rules
+                .iter()
+                .find(|rule| rule["id"] == row["rule"])
+                .map(|rule| rule["spec"].clone())
+                .expect("a placement names a declared rule");
+            let mut value = pilot_format_tests::placed_case(row, &spec);
+            if row["at"] == "response" {
+                value = with_recorded_token(value, row["pointer"].as_str().expect("pointer"));
+            }
+            let label = row["id"].as_str().expect("id").to_owned();
+            let error = row["error"]
+                .as_str()
+                .expect("a refused placement names its error");
+            (label, error.to_owned(), value)
+        })
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> = vectors["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| row["expect"] == "fail")
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    assert!(
+        kinds.contains("cli") && kinds.contains("ws"),
+        "the refused placements include a cli and a ws row: {kinds:?}"
     );
-    frame["response"][0] = json!(first);
-    frame["normalizers"]["/response/0/user_id"] = spec;
 
     let home = tempfile::tempdir().expect("home");
     let window = open_window();
     let mut problems = Vec::new();
-    for (label, value) in [
-        ("db_delta", column),
-        ("side effect", capture),
-        ("ws", frame),
-    ] {
+    for (label, refusal, value) in refused {
         let case = match parse_case(&value) {
             Err(error) if error.to_string().contains(&refusal) => continue,
             Err(error) => {
