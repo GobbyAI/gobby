@@ -1249,7 +1249,7 @@ def test_a_retry_allowed_no_attempt_is_refused_before_any_start() -> None:
 
 def _own_run_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: _ScriptedStart
-) -> tuple[list[str], tuple[str, str] | None, e2e.DaemonHealthTimeoutError | None]:
+) -> tuple[list[str], tuple[str, object] | None, e2e.DaemonHealthTimeoutError | None]:
     """Start an own-run daemon on scripted starts; return the run events and the outcome."""
     events: list[str] = []
 
@@ -1272,10 +1272,12 @@ def _own_run_start(
 
     monkeypatch.setattr(recorder_v3, "open_run_database", counted_run)
     monkeypatch.setattr(recorder_daemon_v3, "recorder_daemon", scripted_daemon)
-    started: tuple[str, str] | None = None
+    # The scripted daemon never routes through the edge, so a counting stand-in serves.
+    edge: Any = _Edge(tmp_path / "edge")
+    started: tuple[str, object] | None = None
     failure: e2e.DaemonHealthTimeoutError | None = None
     try:
-        with recorder_daemon_v3.own_run_daemon(edge=_Edge(tmp_path / "edge")) as (run, daemon):
+        with recorder_daemon_v3.own_run_daemon(edge=edge) as (run, daemon):
             started = (run.name, daemon)
     except e2e.DaemonHealthTimeoutError as error:
         failure = error
