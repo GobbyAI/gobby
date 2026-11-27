@@ -383,6 +383,17 @@ impl Published {
             .count()
     }
 
+    /// The pid of the latest worker the supervisor reported starting.
+    fn current_pid(&self) -> Option<u32> {
+        self.list()
+            .iter()
+            .rev()
+            .find_map(|(status, _)| match status {
+                BackendStatus::Starting { pid } => Some(*pid),
+                _ => None,
+            })
+    }
+
     /// The backoffs published between the first and the second start, each with whether the
     /// row read pending when it was published.
     fn backoffs_between_starts(&self) -> Vec<bool> {
@@ -497,6 +508,26 @@ fn booted_after(home: &Path, spawn: u64) -> bool {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .any(|boot| boot["spawn"].as_u64().is_some_and(|seen| seen > spawn))
+}
+
+/// The pid spawn `spawn` recorded at its boot.
+fn boot_pid(home: &Path, spawn: u64) -> Option<u32> {
+    std::fs::read_to_string(home.join("boots.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|boot| boot["spawn"] == json!(spawn))
+        .and_then(|boot| boot["pid"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// Whether a process with `pid` is still alive.
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the pid exists and may be signalled; nothing is sent.
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 /// The boots the fixture recorded, each as whether it was a marked worker.
@@ -1126,6 +1157,21 @@ async fn retire_arm_marks_recovery_pending_before_backoff_and_respawns() {
     );
 }
 
+/// What the supervisor showed a quiet window after a Retire naming a replaced generation.
+struct StaleRetire {
+    /// The worker starts it had reported, and whether any later spawn booted.
+    starts: usize,
+    booted: bool,
+    /// The current worker's pid from its own boot record, and the latest pid the supervisor
+    /// reported starting.
+    serving_pid: Option<u32>,
+    current_pid: Option<u32>,
+    /// Whether the current worker's process still runs.
+    serving_alive: bool,
+    /// The generation of the client the watch reads.
+    current_client: Option<u64>,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retire_arm_ignores_a_stale_generation_and_the_current_worker_keeps_serving() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
@@ -1144,38 +1190,37 @@ async fn retire_arm_ignores_a_stale_generation_and_the_current_worker_keeps_serv
     let current = supervisor.exchange_watch();
     let home = tempdir.path().to_path_buf();
     let probe_clients = clients.clone();
-    let (attached, replaced, stale_starts, stale_booted, current_after, control) =
-        supervise(&mut supervisor, async move {
-            let attached = ready_ran(&home, 1).await
-                && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&1)).await;
-            // Generation 1 is replaced through its own exchange, so it becomes the stale one.
-            let first_client = current.borrow().clone();
-            if let Some(client) = first_client
-                && let Ok(reply) = client.try_request(ambiguous_lend())
-            {
-                let _ = reply.await;
-            }
-            // Without generation 1's client there is no replacement to wait for.
-            let replaced = attached
-                && ready_ran(&home, 2).await
-                && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&2)).await;
-            let _ = retire.send(Retire { generation: 1 });
-            let stale_booted = wait_until(QUIET, || booted_after(&home, 2)).await;
-            let stale_starts = published.starts();
-            let current_after = current.borrow().as_ref().map(|client| client.generation());
-            // The control: a Retire that names the current generation replaces it.
-            let _ = retire.send(Retire { generation: 2 });
-            let control = replaced && ready_ran(&home, 3).await;
-            (
-                attached,
-                replaced,
-                stale_starts,
-                stale_booted,
-                current_after,
-                control,
-            )
-        })
-        .await;
+    let (attached, replaced, stale, control) = supervise(&mut supervisor, async move {
+        let attached = ready_ran(&home, 1).await
+            && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&1)).await;
+        // Generation 1 is replaced through its own exchange, so it becomes the stale one.
+        let first_client = current.borrow().clone();
+        if let Some(client) = first_client
+            && let Ok(reply) = client.try_request(ambiguous_lend())
+        {
+            let _ = reply.await;
+        }
+        // Without generation 1's client there is no replacement to wait for.
+        let replaced = attached
+            && ready_ran(&home, 2).await
+            && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&2)).await;
+        let serving_pid = boot_pid(&home, 2);
+        let _ = retire.send(Retire { generation: 1 });
+        let booted = wait_until(QUIET, || booted_after(&home, 2)).await;
+        let stale = StaleRetire {
+            starts: published.starts(),
+            booted,
+            serving_pid,
+            current_pid: published.current_pid(),
+            serving_alive: serving_pid.is_some_and(alive),
+            current_client: current.borrow().as_ref().map(|client| client.generation()),
+        };
+        // The control: a Retire that names the current generation replaces it.
+        let _ = retire.send(Retire { generation: 2 });
+        let control = replaced && ready_ran(&home, 3).await;
+        (attached, replaced, stale, control)
+    })
+    .await;
     status_collector.abort();
     client_collector.abort();
     assert!(
@@ -1184,13 +1229,25 @@ async fn retire_arm_ignores_a_stale_generation_and_the_current_worker_keeps_serv
         clients.list()
     );
     assert!(replaced, "generation 2 replaced generation 1");
-    assert_eq!(stale_starts, 2, "the stale Retire spawned nothing");
+    assert_eq!(stale.starts, 2, "the stale Retire spawned nothing");
     assert!(
-        !stale_booted,
+        !stale.booted,
         "no third worker booted after the stale Retire"
     );
+    assert!(
+        stale.serving_pid.is_some(),
+        "generation 2's worker recorded its pid"
+    );
     assert_eq!(
-        current_after,
+        stale.current_pid, stale.serving_pid,
+        "the current worker's pid is unchanged after the stale Retire"
+    );
+    assert!(
+        stale.serving_alive,
+        "generation 2's worker process still runs after the stale Retire"
+    );
+    assert_eq!(
+        stale.current_client,
         Some(2),
         "generation 2's client stays current after the stale Retire"
     );

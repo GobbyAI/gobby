@@ -42,7 +42,11 @@ impl BackendSupervisor {
     /// Starts this lease's work. In Rust mode it builds the lease's registry, binds its native
     /// steps and starts the periodic driver; in Python mode it does nothing. Called once per
     /// lifetime, under the lease guard right after the entry heartbeat, or directly when there
-    /// is no lease. It takes `&self`: the lease guard borrows the supervisor at that point.
+    /// is no lease.
+    ///
+    /// It takes `&self`, not `&mut self`: at its call site the lease guard still borrows the
+    /// supervisor's lease, so a mutable borrow of the whole supervisor cannot be taken there.
+    /// The lease work keeps its state behind interior mutability instead.
     pub fn start_lease_work(&self) -> Result<()> {
         Ok(())
     }
@@ -51,6 +55,10 @@ impl BackendSupervisor {
     /// a lost lease it retires the link and aborts both drivers, joined within 5 s; on any
     /// other end it drains and joins them within 35 s. The current-client watch reads `None`
     /// afterwards.
+    ///
+    /// It takes `&self`, not `&mut self`: it runs as `pulse.through(exit,
+    /// self.end_lease_work(exit))`, so the lease keeps its heartbeat through the end, and the
+    /// heartbeat pulse holds a shared borrow of the supervisor for that whole call.
     pub async fn end_lease_work(&self, _exit: Option<SupervisorExit>) {}
 
     /// The current generation's exchange client: `Some` from that generation's `Ready` arm,
