@@ -447,6 +447,100 @@ fn the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match() {
     );
 }
 
+/// A synthetic case of the placement row's kind carrying `spec` where the row places it.
+fn placed_case(row: &Value, spec: &Value) -> Value {
+    let kind = row["kind"].as_str().expect("kind");
+    let pointer = row["pointer"].as_str().expect("pointer");
+    let (ledger_key, call_key, call, response) = match kind {
+        "http" => (
+            "HTTP GET /api/auth/status",
+            "request",
+            json!({"method": "GET", "path": "/api/auth/status", "query": {}, "headers": {}, "body": null}),
+            json!({"status": 200, "headers": {}, "body": {}}),
+        ),
+        "mcp" => (
+            "MCP HTTP gobby:list_tasks",
+            "invocation",
+            json!({"transport": "http", "server": "gobby", "tool": "list_tasks", "arguments": {}}),
+            json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+        ),
+        "ws" => (
+            "WS message ping",
+            "invocation",
+            json!({"frames": ["{\"type\": \"ping\"}"]}),
+            json!(["{\"type\": \"pong\"}"]),
+        ),
+        _ => (
+            "CLI gobby status",
+            "invocation",
+            json!({"argv": ["status"], "stdin": null}),
+            json!({"exit": 0, "stdout": "", "stderr": ""}),
+        ),
+    };
+    let id = row["id"].as_str().expect("id").to_lowercase();
+    let mut object = Map::new();
+    object.insert("schema_version".into(), json!(3));
+    object.insert("name".into(), json!(format!("pilot_probe_place_{id}")));
+    object.insert("kind".into(), json!(kind));
+    object.insert("family".into(), json!("pilot_probe"));
+    object.insert("backend".into(), json!("up"));
+    object.insert("credential".into(), json!("operator"));
+    object.insert("ledger_key".into(), json!(ledger_key));
+    object.insert(call_key.into(), call);
+    object.insert("response".into(), response);
+    match row["at"].as_str() {
+        Some("db_delta") => object.insert(
+            "db_delta".into(),
+            json!([{
+                "table": "probe_rows",
+                "key": ["id"],
+                "columns": ["id", pointer],
+                "normalizers": {pointer: spec},
+                "order": "set"
+            }]),
+        ),
+        Some("side_effect") => object.insert(
+            "side_effects".into(),
+            json!([{
+                "channel": "pg_notify",
+                "match": {"channels": ["probe_events"]},
+                "normalizers": {pointer: spec}
+            }]),
+        ),
+        _ => object.insert("normalizers".into(), json!({pointer: spec})),
+    };
+    object.insert("mask".into(), json!([]));
+    Value::Object(object)
+}
+
+#[test]
+fn the_loader_places_a_pattern_rule_only_on_an_http_or_mcp_response() {
+    let file = pattern_vector_file();
+    let rules = file["rules"].as_array().expect("rules");
+    let spec_of = |id: &Value| {
+        rules
+            .iter()
+            .find(|rule| &rule["id"] == id)
+            .map(|rule| rule["spec"].clone())
+            .expect("a placement names a declared rule")
+    };
+    let problems: Vec<String> = file["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter_map(|row| {
+            let refusal = parse_case(&placed_case(row, &spec_of(&row["rule"])))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(row, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "the loader does not hold these pattern placements: {problems:?}"
+    );
+}
+
 #[test]
 fn a_later_seed_step_cannot_capture_into_a_bound_placeholder() {
     let step = |header: &str, placeholder: &str| {

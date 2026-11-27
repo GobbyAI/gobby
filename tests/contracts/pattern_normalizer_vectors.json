@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Pattern normalizer vectors: each match of a declared regex inside a string value becomes @pattern@ and the rest of the string stays. Replayed by the Python normalizers and by normalize.rs. The rules list holds pattern declarations alone: a declaration carries a sample its regex matches in full, and a regex that can match an empty string anywhere is refused. Both loaders and both normalizer engines read the rules.",
+  "description": "Pattern normalizer vectors: each match of a declared regex inside a string value becomes @pattern@ and the rest of the string stays. Replayed by the Python normalizers and by normalize.rs. The rules list holds pattern declarations alone: a declaration carries a sample its regex matches in full, and a regex that can match an empty string anywhere is refused. Both loaders and both normalizer engines read the rules. The placements list says where a pattern rule may stand: a case-level normalizer on the response of an http or mcp case, the one place the Rust self-replay writes the sample back; both loaders refuse it on a db_delta column, a side-effect pointer and a ws or cli response.",
   "window": {"start": "2026-03-01T12:00:00+00:00", "end": "2026-03-01T12:00:05+00:00"},
   "vectors": [
     {
@@ -120,5 +120,13 @@
       "expect": "fail",
       "error": "matches the empty string"
     }
+  ],
+  "placements": [
+    {"id": "S01", "rule": "R01", "kind": "http", "at": "response", "pointer": "/response/body/text", "expect": "pass"},
+    {"id": "S02", "rule": "R01", "kind": "mcp", "at": "response", "pointer": "/response/result/text", "expect": "pass"},
+    {"id": "S03", "rule": "R01", "kind": "http", "at": "db_delta", "pointer": "title", "expect": "fail", "error": "a pattern rule belongs on a response string of an http or mcp case"},
+    {"id": "S04", "rule": "R01", "kind": "http", "at": "side_effect", "pointer": "/payload", "expect": "fail", "error": "a pattern rule belongs on a response string of an http or mcp case"},
+    {"id": "S05", "rule": "R01", "kind": "ws", "at": "response", "pointer": "/response/0/text", "expect": "fail", "error": "a pattern rule belongs on a response string of an http or mcp case"},
+    {"id": "S06", "rule": "R01", "kind": "cli", "at": "response", "pointer": "/response/stdout", "expect": "fail", "error": "a pattern rule belongs on a response string of an http or mcp case"}
   ]
 }

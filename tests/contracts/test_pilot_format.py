@@ -740,6 +740,83 @@ def test_a_pattern_rule_needs_its_sample_and_refuses_a_zero_width_match() -> Non
     assert problems == {}, f"these pattern declarations do not hold: {problems}"
 
 
+# Per kind: the ledger key, the request or invocation key and its value, and the response.
+_PLACED_KINDS: dict[str, tuple[str, str, Any, Any]] = {
+    "http": (
+        "HTTP GET /api/auth/status",
+        "request",
+        {"method": "GET", "path": "/api/auth/status", "query": {}, "headers": {}, "body": None},
+        {"status": 200, "headers": {}, "body": {}},
+    ),
+    "mcp": (
+        "MCP HTTP gobby:list_tasks",
+        "invocation",
+        {"transport": "http", "server": "gobby", "tool": "list_tasks", "arguments": {}},
+        {"jsonrpc": "2.0", "id": 2, "result": {}},
+    ),
+    "ws": ("WS message ping", "invocation", {"frames": ['{"type": "ping"}']}, ['{"type": "pong"}']),
+    "cli": (
+        "CLI gobby status",
+        "invocation",
+        {"argv": ["status"], "stdin": None},
+        {"exit": 0, "stdout": "", "stderr": ""},
+    ),
+}
+
+
+def _placed_case(row: Mapping[str, Any], spec: Mapping[str, Any]) -> dict[str, Any]:
+    """A synthetic case of the row's kind carrying the pattern rule where the row places it."""
+    ledger_key, call_key, call, response = _PLACED_KINDS[row["kind"]]
+    pointer = row["pointer"]
+    placed: dict[str, Any] = {}
+    if row["at"] == "db_delta":
+        placed["db_delta"] = [
+            {
+                "table": "probe_rows",
+                "key": ["id"],
+                "columns": ["id", pointer],
+                "normalizers": {pointer: spec},
+                "order": "set",
+            }
+        ]
+    elif row["at"] == "side_effect":
+        placed["side_effects"] = [
+            {
+                "channel": "pg_notify",
+                "match": {"channels": ["probe_events"]},
+                "normalizers": {pointer: spec},
+            }
+        ]
+    else:
+        placed["normalizers"] = {pointer: spec}
+    return {
+        "schema_version": 3,
+        "name": f"{FAMILY}_place_{row['id'].lower()}",
+        "kind": row["kind"],
+        "family": FAMILY,
+        "backend": "up",
+        "credential": "operator",
+        "ledger_key": ledger_key,
+        call_key: call,
+        "response": response,
+        **placed,
+        "mask": [],
+    }
+
+
+def test_a_pattern_rule_points_only_at_an_http_or_mcp_response(tmp_path: Path) -> None:
+    rules = {rule["id"]: rule["spec"] for rule in PATTERN_VECTORS["rules"]}
+    problems: dict[str, str] = {}
+    for row in PATTERN_VECTORS["placements"]:
+        loaded = _load(tmp_path / row["id"], [_placed_case(row, rules[row["rule"]])])
+        refusal = loaded if isinstance(loaded, str) else None
+        if row["expect"] == "pass" and refusal is not None:
+            problems[row["id"]] = f"refused with {refusal}"
+        elif row["expect"] == "fail" and (refusal is None or row["error"] not in refusal):
+            problems[row["id"]] = f"refused with {refusal}" if refusal else "admitted"
+    assert problems == {}, f"the loader does not hold these pattern placements: {problems}"
+
+
 def test_tags_key_vocabulary(tmp_path: Path) -> None:
     good = [
         HEAD_TAG,

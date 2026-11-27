@@ -876,6 +876,66 @@ async fn a_pattern_token_self_replays_through_its_rules_sample() {
     );
 }
 
+#[tokio::test]
+async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
+    let vectors = read_value(&contracts_dir().join("pattern_normalizer_vectors.json"));
+    let spec = vectors["rules"][0]["spec"].clone();
+    let refusal = vectors["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .find_map(|row| (row["expect"] == "fail").then(|| row["error"].clone()))
+        .and_then(|error| error.as_str().map(str::to_owned))
+        .expect("a refused placement names its error");
+
+    // A db_delta column whose recorded change carries the token on both sides.
+    let (mut column, _) = v3_case("config_values_patch.json");
+    column["db_delta"][1]["normalizers"] = json!({"source": spec});
+    column["db_delta"][1]["recorded"]["changed"][1]["before"] = json!("fixture-@pattern@");
+    column["db_delta"][1]["recorded"]["changed"][1]["after"] = json!("user-@pattern@");
+    // A side-effect capture whose recorded payload carries the token.
+    let (mut capture, _) = v3_case("config_values_patch.json");
+    capture["side_effects"][0]["normalizers"] = json!({"/payload": spec});
+    capture["side_effects"][0]["recorded"][0]["payload"] = json!("config-@pattern@");
+    // A WS frame field that carries the token.
+    let (mut frame, _) = v3_case("ws_terminal_list.json");
+    let first = frame["response"][0].as_str().expect("frame text").replace(
+        "\"user_id\":\"20000000-0000-4000-8000-000000000001\"",
+        "\"user_id\":\"user-@pattern@\"",
+    );
+    frame["response"][0] = json!(first);
+    frame["normalizers"]["/response/0/user_id"] = spec;
+
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let mut problems = Vec::new();
+    for (label, value) in [
+        ("db_delta", column),
+        ("side effect", capture),
+        ("ws", frame),
+    ] {
+        let case = match parse_case(&value) {
+            Err(error) if error.to_string().contains(&refusal) => continue,
+            Err(error) => {
+                problems.push(format!("{label}: refused for another reason: {error}"));
+                continue;
+            }
+            Ok(case) => case,
+        };
+        let replay = match observe(&case, home.path(), &window, &Transports::recorded()).await {
+            Ok(observed) => classify(&case, &no_waivers(), &observed, &window),
+            Err(error) => Err(error),
+        };
+        if !matches!(replay, Ok(Replay::Match)) {
+            problems.push(format!("{label}: admitted, and self-replays as {replay:?}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a pattern rule the loader admits does not self-replay: {problems:?}"
+    );
+}
+
 #[test]
 fn cited_kinds_replay_waived() {
     // One synthetic cited case per kind (rule 16: synthetic definitions for behaviour). Its
