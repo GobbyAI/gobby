@@ -20,11 +20,10 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from gobby.config.bootstrap_io import update_bootstrap_yaml
 from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.hub.postgres import PostgresHubDatabase
@@ -33,7 +32,6 @@ from tests.contracts import pilot_teardown
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.recorder_v3_isolation import (
     isolated_daemon_env,
-    launcher_capture_files,
     prebuild_native_bin,
     require_provider_edge,
     start_isolated_daemon,
@@ -45,6 +43,9 @@ from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
 from tests.fixtures.postgres import TEST_USER_EMAIL, TEST_USER_ID, TEST_USER_NAME
 
+if TYPE_CHECKING:
+    from tests.contracts.recorder_v3 import RunDatabase
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # The fixed row id of the startup Slack channel, written before the daemon starts.
 CORPUS_SLACK_CHANNEL_ID = "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001"
@@ -52,7 +53,7 @@ SCHEMA_APPLY_TIMEOUT_SECONDS = 300
 LIVE_CHANNEL_CAP_SECONDS = 60.0
 POLL_INTERVAL_SECONDS = 0.5
 PROXY_NO_PROXY = "127.0.0.1,localhost,::1"
-# Launches of one daemon start when its picked ports are taken before it binds them.
+# Starts of one daemon, each in a fresh run, when its picked ports are taken before it binds them.
 PORT_BIND_ATTEMPTS = 3
 # The daemon's error log text for a bind on a port another process holds.
 ADDRESS_IN_USE = "Address already in use"
@@ -119,32 +120,36 @@ def _free_port_pair() -> tuple[int, int]:
     return ports[0], ports[1]
 
 
+def first_start_on_fresh_ports[Started](
+    start: Callable[[], Started], *, attempts: int = PORT_BIND_ATTEMPTS
+) -> Started:
+    """Call ``start`` until a start keeps its ports, at most ``attempts`` times; return it.
+
+    Another process can take a picked port before the daemon binds it. A start whose daemon
+    exits before health with an address-in-use bind error in its error log is made again from
+    the top: ``start`` prepares its own run database and run root and picks its ports each
+    call. Any other failure, and the last attempt's, is raised as is.
+    """
+    if attempts < 1:
+        raise ValueError(f"a daemon start needs at least one attempt, not {attempts}")
+    for _ in range(attempts - 1):
+        try:
+            return start()
+        except e2e.DaemonHealthTimeoutError as error:
+            if not _lost_a_picked_port(error):
+                raise
+    return start()
+
+
 @contextmanager
 def started_on_fresh_ports[Started](
-    launch: Callable[[int, int], AbstractContextManager[Started]],
+    start: Callable[[], AbstractContextManager[Started]],
     *,
     attempts: int = PORT_BIND_ATTEMPTS,
 ) -> Iterator[Started]:
-    """Enter ``launch(http_port, ws_port)`` on freshly picked ports and yield what it starts.
-
-    Another process can take a picked port before the daemon binds it. A start whose daemon
-    exits before health with an address-in-use bind error in its error log is launched again
-    on a fresh pair, at most ``attempts`` launches in all; any other failure is raised as is.
-    """
-    if attempts < 1:
-        raise ValueError(f"a daemon start needs at least one launch, not {attempts}")
-    for launched in range(1, attempts + 1):
-        http_port, ws_port = _free_port_pair()
-        stack = ExitStack()
-        try:
-            started = stack.enter_context(launch(http_port, ws_port))
-        except e2e.DaemonHealthTimeoutError as error:
-            if launched < attempts and _lost_a_picked_port(error):
-                continue
-            raise
-        with stack:
-            yield started
-        return
+    """Enter ``start()`` through ``first_start_on_fresh_ports`` and yield what it starts."""
+    with ExitStack() as stack:
+        yield first_start_on_fresh_ports(lambda: stack.enter_context(start()), attempts=attempts)
 
 
 def _lost_a_picked_port(error: e2e.DaemonHealthTimeoutError) -> bool:
@@ -154,32 +159,14 @@ def _lost_a_picked_port(error: e2e.DaemonHealthTimeoutError) -> bool:
     return exited and "failed to bind" in tail and ADDRESS_IN_USE in tail
 
 
-def prepare_launch(root: Path, home: Path, ports: tuple[int, int], *, launch: int) -> Path:
-    """Ready the home for its ``launch``-th daemon launch on ``ports``; return the config path.
-
-    A relaunch first sets the previous launch's capture files aside under attempt-numbered
-    names, so the new launch's error log holds only its own daemon's output.
-    """
-    if launch > 1:
-        for capture in launcher_capture_files(root):
-            if capture.exists():
-                capture.rename(capture.with_name(f"{capture.stem}.attempt-{launch - 1}.log"))
-    http_port, ws_port = ports
-    return _write_ports(home, http_port=http_port, ws_port=ws_port)
-
-
-def _write_ports(home: Path, *, http_port: int, ws_port: int) -> Path:
-    """Write the daemon's ports into the home's config and bootstrap; return the config path.
-
-    Only the bootstrap's two port keys change, so the key the seed published there stays.
-    """
-
-    def bind(data: dict[str, Any]) -> None:
-        data["daemon_port"] = http_port
-        data["websocket_port"] = ws_port
-
-    update_bootstrap_yaml(home / "bootstrap.yaml", bind)
+def _write_home(home: Path, *, database_url: str, http_port: int, ws_port: int) -> Path:
+    """Write the isolated home the e2e config fixture writes; return the config path."""
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "machine_id").write_text(E2E_MACHINE_ID)
     log_dir = home / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    files_home = home / "files"
+    files_home.mkdir(exist_ok=True)
     config_path = home / "config.yaml"
     config_path.write_text(
         f"""
@@ -222,31 +209,21 @@ session_summary:
   summary_file_path: "{home}/session_summaries"
 """
     )
-    return config_path
-
-
-def _write_home(home: Path, *, database_url: str) -> None:
-    """Write the isolated home the e2e config fixture writes, all but the daemon's ports.
-
-    The ports are written by each launch, which picks them just before it starts the daemon.
-    """
-    home.mkdir(parents=True, exist_ok=True)
-    (home / "machine_id").write_text(E2E_MACHINE_ID)
-    (home / "logs").mkdir(parents=True, exist_ok=True)
-    files_home = home / "files"
-    files_home.mkdir(exist_ok=True)
     bootstrap_path = home / "bootstrap.yaml"
     bootstrap_path.write_text(
         f"""
 hub_backend: postgres
 database_url: {database_url}
+daemon_port: {http_port}
 bind_host: localhost
+websocket_port: {ws_port}
 files_home: {files_home}
 front_door:
   enabled: true
 """
     )
     bootstrap_path.chmod(0o600)
+    return config_path
 
 
 def _apply_schema(database_url: str, home: Path) -> None:
@@ -342,6 +319,34 @@ def recorder_daemon(
         yield daemon
 
 
+@contextmanager
+def own_run_daemon(
+    *, startup: Mapping[str, Any] | None = None, edge: FakeEdge | None = None
+) -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
+    """A run database of its own and a recorder daemon started on it, both closed on exit.
+
+    A start that loses a picked port is made again in a fresh run database, whose daemon has a
+    fresh temporary run root and freshly picked ports. A missing provider edge is refused before
+    any run database opens.
+    """
+    from tests.contracts import recorder_v3
+
+    require_provider_edge(edge, "a recorder daemon in its own run")
+
+    @contextmanager
+    def own_run() -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
+        with (
+            recorder_v3.open_run_database() as run,
+            recorder_daemon(
+                base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
+            ) as daemon,
+        ):
+            yield run, daemon
+
+    with started_on_fresh_ports(own_run) as started:
+        yield started
+
+
 def provider_edge_variables(edge: FakeEdge) -> dict[str, str]:
     """The child-map variables that route the daemon's HTTPS through the edge.
 
@@ -425,7 +430,10 @@ def isolated_daemon(
     try:
         e2e.build_e2e_project(root)
         home = root / ".gobby-home"
-        _write_home(home, database_url=database_url)
+        http_port, ws_port = _free_port_pair()
+        config_path = _write_home(
+            home, database_url=database_url, http_port=http_port, ws_port=ws_port
+        )
         prebuild_native_bin(root)
         _apply_schema(database_url, home)
         database = PostgresHubDatabase(database_url)
@@ -455,19 +463,9 @@ def isolated_daemon(
             audit_root=audit_root,
         )
         env.update(daemon_variables(startup))
-        launches = 0
-
-        def launch(
-            http_port: int, ws_port: int
-        ) -> AbstractContextManager[e2e.DaemonInstance | None]:
-            nonlocal launches
-            launches += 1
-            config_path = prepare_launch(root, home, (http_port, ws_port), launch=launches)
-            return start_isolated_daemon(
-                root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
-            )
-
-        with started_on_fresh_ports(launch) as instance:
+        with start_isolated_daemon(
+            root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
+        ) as instance:
             assert instance is not None
             daemon = RecorderDaemon(
                 http_url=instance.http_url,
