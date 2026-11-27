@@ -31,7 +31,7 @@ from tests.contracts.http_corpus import (
     check_multipart,
     is_known_credential,
 )
-from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
+from tests.contracts.normalizers_v3 import FIELD_NORMALIZERS, NormalizationError, pattern_of
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -52,9 +52,6 @@ CHANNELS = frozenset(
 # The run home directories a files_home_write capture may snapshot; a match without a root names
 # the first.
 HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
-FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
-)
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"

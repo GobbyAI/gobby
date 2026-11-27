@@ -35,7 +35,7 @@ pub const V3_KEY_ORDER: [&str; 23] = [
 ];
 
 /// The field normalizers a pointer may name (Python `FIELD_NORMALIZERS`).
-pub const FIELD_NORMALIZERS: [&str; 8] = [
+pub const FIELD_NORMALIZERS: [&str; 9] = [
     "uuid_ordinal",
     "monotonic",
     "timestamp",
@@ -44,6 +44,7 @@ pub const FIELD_NORMALIZERS: [&str; 8] = [
     "ts_rank",
     "seq_rank",
     "alias",
+    super::normalize::SKILL_REFERENCE,
 ];
 
 /// The normalizers that take an `after` bound (Python `AFTER_NORMALIZERS`).
