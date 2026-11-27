@@ -218,12 +218,43 @@ def _plan_spec() -> dict[str, Any]:
     return spec
 
 
+def plan_variant(case: Mapping[str, Any]) -> str:
+    """The plan variant a ``plan`` cwd case names, else the fixture's default variant.
+
+    Refused when the named variant is not a string the fixture file lists.
+    """
+    spec = _plan_spec()
+    variant = (case.get("invocation") or {}).get(PLAN_KEY, spec["default_variant"])
+    if not isinstance(variant, str) or variant not in spec["variants"]:
+        raise CliSandboxError(
+            f"cli case {case.get('name', '<unnamed>')!r} names the plan variant {variant!r}, "
+            f"which the plan fixture does not list ({sorted(spec['variants'])})"
+        )
+    return variant
+
+
 def build_plan_fixture(directory: Path, variant: str) -> Path:
     """Build the plan fixture's ``variant`` afresh at ``directory``; the directory.
 
-    Red stub: it makes the directory and writes no project or plan file yet.
+    The directory holds the fixture's ``files`` (each a relative path under it) and the
+    variant's plan file. Refused before anything is written when the fixture lists no such
+    variant or a file path leaves the directory.
     """
-    directory.mkdir(parents=True, exist_ok=True)
+    spec = _plan_spec()
+    if variant not in spec["variants"]:
+        raise CliSandboxError(f"the plan fixture lists no plan variant {variant!r}")
+    files = {**spec["files"], str(spec["file"]): spec["variants"][variant]["text"]}
+    for relative in files:
+        parts = Path(relative).parts
+        if Path(relative).is_absolute() or not parts or ".." in parts:
+            raise CliSandboxError(f"the plan fixture file {relative!r} leaves its directory")
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir(parents=True)
+    for relative, text in files.items():
+        target = directory / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(text), encoding="utf-8")
     return directory
 
 
@@ -258,9 +289,8 @@ def open_case_cwd(
     if fixture == "plan":
         if _CASE_DIR_NAME.fullmatch(name) is None:
             raise CliSandboxError(f"cli case {name!r} is not a plan fixture directory name")
-        spec = _plan_spec()
-        variant = (case.get("invocation") or {}).get(PLAN_KEY, spec["default_variant"])
-        return build_plan_fixture(sandbox.home / str(spec["dir"]) / name, str(variant))
+        variant = plan_variant(case)
+        return build_plan_fixture(sandbox.home / str(_plan_spec()["dir"]) / name, variant)
     raise CliSandboxError(
         f"cli case {name!r} names the cwd {fixture!r}, which is not a cwd fixture"
     )
