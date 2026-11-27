@@ -5,8 +5,10 @@ A cli case's ``invocation.cwd`` names one of the fixtures cli_cwd_fixtures.json 
 directory), ``git`` (a fresh one-commit repository under the CLI home, rebuilt for every run
 of the case, whose HEAD is the file's pinned ``head``) or ``archive`` (a fresh directory under
 the CLI home holding one synthetic pack archive, the variant the invocation's ``archive`` key
-names, whose bytes have the variant's pinned ``sha256``). The Rust replay's sealed CLI observer
-reads the same file.
+names, whose bytes have the variant's pinned ``sha256``). A ``plan`` cwd is a fresh directory
+under the CLI home holding the fixture's ``files`` (a ``.gobby/project.json`` naming a fixed
+synthetic project) and the plan file of the variant the invocation's ``plan`` key names. The
+Rust replay's sealed CLI observer reads the same file.
 
 The archive is a gzip file holding one stored (uncompressed) deflate block, with a zero mtime,
 no file name and the unknown-OS byte, around a USTAR tar stream as Python's tarfile writes it:
@@ -49,7 +51,7 @@ from typing import Any
 
 import yaml
 
-from tests.contracts.cli_send_policy import ARCHIVE_KEY
+from tests.contracts.cli_send_policy import ARCHIVE_KEY, PLAN_KEY
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
 from tests.contracts.recorder_v3_delta import files_captures, files_delta, snapshot_files
 from tests.contracts.recorder_v3_support import RecorderError
@@ -211,6 +213,20 @@ def build_archive_fixture(directory: Path, variant: str) -> Path:
     return directory
 
 
+def _plan_spec() -> dict[str, Any]:
+    spec: dict[str, Any] = json.loads(FIXTURES_FILE.read_text(encoding="utf-8"))["plan"]
+    return spec
+
+
+def build_plan_fixture(directory: Path, variant: str) -> Path:
+    """Build the plan fixture's ``variant`` afresh at ``directory``; the directory.
+
+    Red stub: it makes the directory and writes no project or plan file yet.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
 def open_case_cwd(
     sandbox: CliSandbox, case: Mapping[str, Any], *, project_dir: Path | None
 ) -> Path:
@@ -239,6 +255,12 @@ def open_case_cwd(
                 f"file {DAEMON_PID_FILE}, whose daemon unpack would stop and then restart"
             )
         return build_archive_fixture(sandbox.home / str(_archive_spec()["dir"]) / name, variant)
+    if fixture == "plan":
+        if _CASE_DIR_NAME.fullmatch(name) is None:
+            raise CliSandboxError(f"cli case {name!r} is not a plan fixture directory name")
+        spec = _plan_spec()
+        variant = (case.get("invocation") or {}).get(PLAN_KEY, spec["default_variant"])
+        return build_plan_fixture(sandbox.home / str(spec["dir"]) / name, str(variant))
     raise CliSandboxError(
         f"cli case {name!r} names the cwd {fixture!r}, which is not a cwd fixture"
     )

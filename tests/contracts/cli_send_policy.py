@@ -66,6 +66,8 @@ CWD_FIXTURES = frozenset(_CWD_DOCUMENT["fixtures"])
 ARCHIVE_KEY = "archive"
 ARCHIVE_CWD = "archive"
 ARCHIVE_VARIANTS = frozenset(_CWD_DOCUMENT[ARCHIVE_CWD]["variants"])
+# The plan file variant a ``plan`` cwd case runs beside, one the shared fixture file lists.
+PLAN_KEY = "plan"
 # The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
 INVOCATION_KEYS = frozenset({"argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY, ARCHIVE_KEY})
 POLICY_KEYS = frozenset(
