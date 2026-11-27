@@ -259,7 +259,9 @@ def _fake_record_path(monkeypatch: pytest.MonkeyPatch, run: _Run) -> list[Mappin
     sent: list[Mapping[str, Any]] = []
 
     @contextmanager
-    def fake_daemon(owner: object, *, run_root: Path, startup: object = None) -> Iterator[Any]:
+    def fake_daemon(
+        owner: object, *, run_root: Path, startup: object = None, edge: object
+    ) -> Iterator[Any]:
         yield run.daemon
 
     @contextmanager
@@ -322,6 +324,7 @@ def test_a_recorded_case_keeps_the_run_password_placeholder(
             corpus_dir=_write_corpus(tmp_path / "corpus", template),
             scratch=tmp_path / "scratch",
             response_secret_fields=platform_response_secret_fields(POLICY),
+            edge=pilot_replay.FakeEdge(tmp_path / "edge"),
         )
         refusal = None
     except (RecorderError, pilot_writer.WriteRefusedError) as error:

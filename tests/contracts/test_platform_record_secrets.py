@@ -126,7 +126,9 @@ def _fake_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, minted: _Minted) 
     home.mkdir(parents=True)
 
     @contextmanager
-    def fake_daemon(run: object, *, run_root: Path, startup: object = None) -> Iterator[Any]:
+    def fake_daemon(
+        run: object, *, run_root: Path, startup: object = None, edge: object
+    ) -> Iterator[Any]:
         yield _FakeDaemon(home=home)
 
     @contextmanager
@@ -169,6 +171,7 @@ def _recorded(tmp_path: Path, name: str) -> tuple[dict[str, dict[str, Any]], str
             scratch=tmp_path / "scratch",
             cases=[name],
             response_secret_fields=_fields(),
+            edge=pilot_replay.FakeEdge(tmp_path / "edge"),
         )
     except (RecorderError, pilot_writer.WriteRefusedError) as error:
         return {}, f"{type(error).__name__}: {error}"
@@ -221,6 +224,7 @@ def test_a_written_family_case_holds_no_key_or_cookie_plaintext(
             corpus_dir=_write_corpus(tmp_path / "corpus"),
             scratch=tmp_path / "scratch",
             response_secret_fields=_fields(),
+            edge=pilot_replay.FakeEdge(tmp_path / "edge"),
         )
         refusal = None
     except (RecorderError, pilot_writer.WriteRefusedError) as error:
