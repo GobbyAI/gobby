@@ -34,6 +34,7 @@ from tests.contracts import (
     recorder_v3,
     recorder_v3_isolation,
 )
+from tests.contracts.catalog import daemon_cases
 from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
 from tests.contracts.catalog.fakes.qdrant import DOCKER, docker_precondition
 from tests.contracts.http_corpus import CorpusError
@@ -410,7 +411,7 @@ def _qdrant_traffic(run: Any, daemon: Any) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class HeldTraffic:
-    """The embedding fake of a held case, and its reply events once the case was recorded."""
+    """The completion fake of a held case, and its reply events once the case was recorded."""
 
     fake: LoopbackProvider
     events_after_case: list[dict[str, Any]]
@@ -455,16 +456,18 @@ def _record_group(
                 registry = SecretRegistry()
                 for name in names:
                     try:
-                        case = recorder_v3.record_template(
-                            run,
-                            daemon,
-                            templates[name],
-                            operator=daemon.operator_headers(),
-                            scratch=root / "scratch",
-                            edge=edge,
-                            registry=registry,
-                            seed_registry=True,
-                        )
+                        # The loop goes on after a failed case, so each case releases its holds.
+                        with daemon_cases.case_scope(daemon):
+                            case = recorder_v3.record_template(
+                                run,
+                                daemon,
+                                templates[name],
+                                operator=daemon.operator_headers(),
+                                scratch=root / "scratch",
+                                edge=edge,
+                                registry=registry,
+                                seed_registry=True,
+                            )
                         pilot_writer.write_committed(
                             out / f"{name}.json", case, registry=registry, scratch_root=out
                         )
@@ -525,7 +528,8 @@ def _replay_group(
         try:
             for name, case in runs:
                 try:
-                    pilot_replay.replay_case(case, daemon=daemon)
+                    with daemon_cases.case_scope(daemon.daemon):
+                        pilot_replay.replay_case(case, daemon=daemon)
                     outcomes[name] = Outcome(case=case)
                 except Exception as error:  # a mismatch or a harness failure fails this case alone
                     outcomes[name] = Outcome(error=_described(error))

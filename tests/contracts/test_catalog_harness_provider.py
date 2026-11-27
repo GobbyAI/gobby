@@ -14,6 +14,8 @@ import httpx
 import pytest
 
 from tests.contracts import corpus_v3
+from tests.contracts.catalog import daemon_cases
+from tests.contracts.catalog.daemon_cases import CatalogRecorderDaemon
 from tests.contracts.catalog.fakes.provider_http import (
     LOOPBACK_HOST,
     UNSCRIPTED_BODY,
@@ -24,6 +26,7 @@ from tests.contracts.catalog.fakes.provider_http import (
 )
 from tests.contracts.catalog.harness_startup import harness_startup_problem
 from tests.contracts.http_corpus import CorpusError
+from tests.contracts.recorder_v3_support import RecorderError
 
 pytestmark = pytest.mark.unit
 
@@ -324,6 +327,88 @@ def test_a_held_reply_whose_client_is_gone_leaves_nothing_pending() -> None:
     assert pending == [arrival], f"the request {arrival} is not held: pending {pending}"
     assert left == [] and "released" in events, f"left {left}, events {events}"
     assert stop_seconds < ARRIVAL_SECONDS, f"the stop waited {stop_seconds:.1f} s on the reply"
+
+
+PLAIN_FAKE = "synthetic_plain"
+LISTS_HELD = {"channel": "provider_loopback", "match": {"fakes": [HELD_FAKE]}}
+LISTS_PLAIN = {"channel": "provider_loopback", "match": {"fakes": [PLAIN_FAKE]}}
+
+
+def _daemon(home: Path, fakes: dict[str, LoopbackProvider]) -> CatalogRecorderDaemon:
+    """A catalog daemon as the case sequence sees it; only its fakes are used here."""
+    return CatalogRecorderDaemon(
+        http_url="http://127.0.0.1:1",
+        ws_port=1,
+        home=home,
+        project_dir=home,
+        pid=0,
+        loopback_fakes=fakes,
+    )
+
+
+def test_a_held_reply_is_released_when_its_case_scope_ends(tmp_path: Path) -> None:
+    # The case lists no capture here: the scope's end alone releases the hold.
+    with LoopbackProvider(HELD_FAKE, HELD) as fake, ThreadPoolExecutor(1) as pool:
+        with daemon_cases.case_scope(_daemon(tmp_path, {HELD_FAKE: fake})):
+            answer = pool.submit(_post, fake)
+            arrival = _arrival(fake)
+            pending = fake.pending()
+            answered_inside = answer.done()
+        settled = _settled(answer)
+        left = fake.pending()
+    assert pending == [arrival], f"the request {arrival} is not held: pending {pending}"
+    assert not answered_inside, "the held reply was answered before the case ended"
+    assert settled == (200, HELD_BODY), f"the case end kept its held reply: {settled}"
+    assert left == [], f"held replies outlived the case: {left}"
+
+
+def test_a_case_that_fails_before_its_capture_opens_releases_its_held_reply(
+    tmp_path: Path,
+) -> None:
+    # A seed step's model call is held, and the case fails before the boundary or any capture.
+    pending: list[int] = []
+    with LoopbackProvider(HELD_FAKE, HELD) as fake, ThreadPoolExecutor(1) as pool:
+        with (
+            pytest.raises(CaseFailed),
+            daemon_cases.case_scope(_daemon(tmp_path, {HELD_FAKE: fake})),
+        ):
+            answer = pool.submit(_post, fake)
+            arrival = _arrival(fake)
+            pending = fake.pending()
+            raise CaseFailed("synthetic seed failure before the capture opens")
+        settled = _settled(answer)
+        left = fake.pending()
+    assert pending == [arrival], f"the request {arrival} is not held: pending {pending}"
+    assert settled == (200, HELD_BODY), f"the failed case kept its held reply: {settled}"
+    assert left == [], f"held replies outlived the failed case: {left}"
+
+
+def _boundary_refusal(daemon: CatalogRecorderDaemon, effects: list[dict[str, Any]]) -> str | None:
+    try:
+        daemon_cases.case_boundary(daemon, effects, None)
+    except RecorderError as error:
+        return str(error)
+    return None
+
+
+@pytest.mark.parametrize("effects", [[], [LISTS_PLAIN]], ids=["no-capture", "other-fake"])
+def test_a_case_that_leaves_out_a_held_fake_is_refused_at_its_boundary(
+    tmp_path: Path, effects: list[dict[str, Any]]
+) -> None:
+    with LoopbackProvider(HELD_FAKE, HELD) as held, LoopbackProvider(PLAIN_FAKE, REPLIES) as plain:
+        daemon = _daemon(tmp_path, {HELD_FAKE: held, PLAIN_FAKE: plain})
+        refusal = _boundary_refusal(daemon, effects)
+    assert refusal is not None and HELD_FAKE in refusal, (
+        f"a case leaving out the held fake opens: {refusal}"
+    )
+
+
+def test_the_boundary_opens_a_case_that_lists_its_held_fake(tmp_path: Path) -> None:
+    # A fake that holds nothing may be left out; the held one is listed.
+    with LoopbackProvider(HELD_FAKE, HELD) as held, LoopbackProvider(PLAIN_FAKE, REPLIES) as plain:
+        daemon = _daemon(tmp_path, {HELD_FAKE: held, PLAIN_FAKE: plain})
+        refusal = _boundary_refusal(daemon, [LISTS_HELD])
+    assert refusal is None, f"a case listing its held fake is refused: {refusal}"
 
 
 def _fake_entry(hold: Any) -> dict[str, Any]:
