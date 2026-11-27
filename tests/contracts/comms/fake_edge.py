@@ -23,6 +23,8 @@ nothing, and the CONNECT itself is not logged. A Telegram bot token in a path is
 the log keeps the path. Any host or path no script names answers HTTP 200 with a generic JSON
 body. A recorder may declare JSON pointers for one host (``declare_fields``); the strings the
 host's JSON bodies hold there are kept apart from the log and read back with ``field_values``.
+A run may set the JSON reply for one host, method and path (``serve_reply``), such as a key set it
+generated; that reply is answered ahead of every script and its body is never logged.
 """
 
 from __future__ import annotations
@@ -188,6 +190,10 @@ def _at_pointer(document: Any, pointer: str) -> Any:
         else:
             return None
     return value
+
+
+# The same pointer reading for a harness module that fills a send from a wire body.
+at_pointer = _at_pointer
 
 
 def _decode_error(stage: str, error: BaseException) -> str:
@@ -461,6 +467,9 @@ class FakeEdge:
         self._declared: dict[str, tuple[str, ...]] = {}
         self._kept: dict[str, dict[str, str]] = {}
         self._fields_lock = threading.Lock()
+        # Replies a run set for one (host, method, path), answered ahead of every script.
+        self._run_replies: dict[tuple[str, str, str], _Reply] = {}
+        self._run_replies_lock = threading.Lock()
         self._closing = False
 
     def start(self) -> None:
@@ -536,6 +545,9 @@ class FakeEdge:
     def serve_reply(self, host: str, method: str, path: str, body: Any) -> None:
         """Answer ``method path`` on ``host`` with the JSON ``body`` from now on, in place of any
         script; a run sets what it generated, such as a key set, without writing it to a script."""
+        reply = _Reply(int(HTTPStatus.OK), "application/json", _encode_body(body))
+        with self._run_replies_lock:
+            self._run_replies[(host, method, path)] = reply
 
     def _keep_fields(self, host: str, headers: dict[str, str], body: bytes) -> None:
         """Keep the string at each of ``host``'s declared pointers that this body is first to hold.
@@ -599,6 +611,10 @@ class FakeEdge:
             threading.Thread(target=handler, args=(conn,), daemon=True).start()
 
     def _reply_for(self, host: str, method: str, path: str) -> _Reply:
+        with self._run_replies_lock:
+            run_reply = self._run_replies.get((host, method, path))
+        if run_reply is not None:
+            return run_reply
         for script in self._scripts:
             if host not in script.hosts:
                 continue
