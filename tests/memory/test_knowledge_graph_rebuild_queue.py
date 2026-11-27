@@ -724,6 +724,59 @@ async def test_a_failed_pending_lookup_skips_only_that_memory(
         assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
 
 
+async def test_a_rebuild_re_extracts_a_memory_after_the_queue_extraction_it_waited_for_completes(
+    temp_db: HubDatabase,
+) -> None:
+    """A rebuild waits on the queue's extraction of its memory, then extracts that memory again.
+
+    The queue started first, so its extraction finishes normally and lands its
+    state write; only then does the rebuild extract the memory, and the
+    rebuild's result is the one the row and report keep.
+    """
+    storage = LocalMemoryManager(temp_db)
+    in_flight = storage.create_memory("The queue is mid-extraction here", PERSONAL_PROJECT_ID)
+    storage.mark_pending_graph(in_flight.id)
+
+    extraction = ScriptedExtraction(
+        park=[in_flight.id], repeat_status=KnowledgeGraphStatus.NOOP_NO_ENTITIES
+    )
+    lifecycle = _queue_lifecycle(storage, extraction)
+    rebuild = _rebuild_service(storage, extraction, [in_flight])
+
+    queue_task = asyncio.create_task(lifecycle._process_pending_graph_memories(_QUEUE_CONFIG))
+    rebuild_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await asyncio.wait_for(extraction.started[in_flight.id].wait(), timeout=_STEP_TIMEOUT)
+        rebuild_task = asyncio.create_task(
+            rebuild.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+        )
+        await _turn_loop()
+        calls_while_queue_in_flight = dict(extraction.calls)
+        rebuild_outcome_while_queue_in_flight = _rebuild_outcome(rebuild_task)
+        extraction.release[in_flight.id].set()
+        queue_done, _ = await asyncio.wait({queue_task}, timeout=_STEP_TIMEOUT)
+        rebuild_done, _ = await asyncio.wait({rebuild_task}, timeout=_STEP_TIMEOUT)
+    finally:
+        await _settle_test_tasks(extraction)
+
+    assert calls_while_queue_in_flight == {in_flight.id: 1}
+    assert rebuild_outcome_while_queue_in_flight == "running"
+    assert queue_done == {queue_task}, "the queue pass did not return after its extraction"
+    assert not queue_task.cancelled()
+    assert queue_task.exception() is None
+    assert queue_task.result() == 1
+    assert rebuild_task is not None
+    assert rebuild_done == {rebuild_task}, "the rebuild was still waiting on the queue's extraction"
+    report = rebuild_task.result()
+    assert extraction.cancelled == []
+    assert extraction.overlaps == []
+    assert extraction.calls == {in_flight.id: 2}
+    assert report["memories_marked_processed"] == 1
+    assert report["status_counts"] == _status_counts(noop_no_entities=1)
+    assert report["failed_memories"] == []
+    assert _graph_row(temp_db, in_flight.id) == (True, 0, "completed")
+
+
 async def test_cancelling_a_queue_extraction_lets_a_waiting_rebuild_start(
     temp_db: HubDatabase,
 ) -> None:
