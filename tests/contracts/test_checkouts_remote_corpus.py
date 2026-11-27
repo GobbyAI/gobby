@@ -108,6 +108,9 @@ FRAME_CASES: dict[str, Required] = {
     "merge-without-node-checkout-is-refused-checkout-unresolved": Required(
         "remote_merge", (_RW, "_source_root")
     ),
+    "merge-without-any-target-branch-is-refused-target-branch-required": Required(
+        "remote_merge", (_RW, "merge_remote")
+    ),
     "delete-node-worktree-removed-deletes-the-row": Required("remote_remove", (_RW, "_delete_row")),
     "delete-node-worktree-removed-clears-session-workspace-paths": Required(
         "remote_remove", (_RW, "_delete_row")
@@ -155,6 +158,7 @@ UNREACHED_SEAMS: dict[str, tuple[str, str]] = {
     "merge-prefer-remote-option-is-refused-before-send": (_RW, "merge_remote"),
     "merge-other-source-branch-is-refused-before-send": (_RW, "merge_remote"),
     "merge-detached-worktree-is-refused-branch-required": (_RW, "_source_root"),
+    "merge-without-any-target-branch-is-refused-target-branch-required": (_RW, "_source_root"),
     "delete-detached-worktree-is-refused-branch-required": (_RW, "_source_root"),
     "merge-node-worktree-conflict-keeps-the-row": (_RW, "_mark_merged"),
     "delete-node-worktree-dirty-keeps-the-row": (_RW, "_delete_row"),
@@ -191,6 +195,7 @@ UNSUPPORTED_OPTIONS: dict[str, str] = {
 """Merge options a remote merge refuses before sending, and the option each names."""
 
 UNSENT_REFUSALS: dict[str, str] = {
+    "merge-without-any-target-branch-is-refused-target-branch-required": "target_branch_required",
     "merge-detached-worktree-is-refused-branch-required": "branch_required",
     "delete-detached-worktree-is-refused-branch-required": "branch_required",
     "merge-without-node-checkout-is-refused-checkout-unresolved": "checkout_unresolved",
