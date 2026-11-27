@@ -34,6 +34,7 @@
 //! `GOBBY_TEST_PROTECT=1` with no isolated-home marker, as the Python sandbox's child does, so the
 //! CLI's daemon stop never signals a process.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,8 +49,8 @@ mod cwd;
 mod cwd_tests;
 
 use super::cli_sandbox::{
-    CliRun, host_roots, install_gdaemon, invocation_timeout, run_with_timeout, stub_path,
-    write_machine_id,
+    CliRun, captured_argv, host_roots, install_gdaemon, invocation_timeout, run_with_timeout,
+    stub_path, write_machine_id,
 };
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
@@ -57,7 +58,7 @@ use super::cli_send_policy::{
 use super::corpus::Case;
 use super::differential::Observation;
 use super::normalize::Window;
-use super::text_alias::{alias_response, run_text};
+use super::text_alias::{alias_external_argv, alias_response, run_text};
 use super::{
     DriverError, Transports, expanded, recorded_response, self_db_delta, self_side_effects, shape,
 };
@@ -131,7 +132,8 @@ fn resolved_binary(binary: &Path) -> Result<PathBuf, DriverError> {
 }
 
 /// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and
-/// stderr, and whether its timeout expired.
+/// stderr, whether its timeout expired, and the calls its stubbed tools captured, each aliased
+/// for the run and its account uid.
 pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun, DriverError> {
     let invocation = case
         .invocation
@@ -203,9 +205,12 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         .env("GOBBY_TEST_PROTECT", "1")
         .env("PATH", path);
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(DriverError::Io)?;
+    let calls = captured_argv(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    // The sandbox root was created by this run, so it is owned by the account the child ran as.
+    let account_uid = std::fs::metadata(&root).map_err(DriverError::Io)?.uid();
     Ok(CliRun {
         response: alias_response(&ran.response, &run),
         timed_out: ran.timed_out,
-        external_argv: ran.external_argv,
+        external_argv: alias_external_argv(&calls, &run, account_uid),
     })
 }

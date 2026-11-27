@@ -6,7 +6,8 @@
 //! - The sandbox root holds a stub directory with one argv-capturing stub per external tool that
 //!   `tests/contracts/cli_stubs/tools.json` lists, the list Python reads. Each stub runs
 //!   `tests/contracts/cli_stubs/argv_stub.py` under the checkout's venv interpreter in isolated
-//!   mode, appending its argv to the sandbox's capture file. The child's `PATH` is that stub
+//!   mode, appending its argv to the sandbox's capture file, which the run reads back once the
+//!   child ends ([`captured_argv`]). The child's `PATH` is that stub
 //!   directory, then the checkout's venv `bin`, then the system directories, and a run is refused
 //!   before its child starts when any listed tool resolves anywhere but its stub.
 //! - The child leads its own process group and gets the case's `invocation.timeout_s` (a positive
@@ -120,7 +121,8 @@ pub(super) fn host_roots() -> Result<[(&'static str, String); 3], String> {
 }
 
 /// One CLI run: its `{exit, stdout, stderr}` response, whether its timeout expired, and the
-/// `{"tool", "argv"}` calls its stubbed external tools captured.
+/// `{"tool", "argv"}` calls its stubbed external tools captured, which the sealed run reads from
+/// its sandbox's capture file ([`captured_argv`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CliRun {
     pub response: Value,
@@ -209,6 +211,30 @@ pub(super) fn stub_path(root: &Path) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Each `{"tool", "argv"}` call the stubs under `root` appended to its capture file, in call
+/// order: none when no stub ran, and an error naming the line when one is not JSON.
+pub(super) fn captured_argv(root: &Path) -> Result<Vec<Value>, String> {
+    let capture = root.join(CAPTURE_FILE_NAME);
+    let text = match std::fs::read_to_string(&capture) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("the stub capture {}: {error}", capture.display())),
+    };
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .enumerate()
+        .map(|(index, line)| {
+            serde_json::from_str(line).map_err(|error| {
+                format!(
+                    "the stub capture {} call {} is not JSON: {error}",
+                    capture.display(),
+                    index + 1
+                )
+            })
+        })
+        .collect()
+}
+
 fn is_executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -241,7 +267,8 @@ fn kill_group(child: &Child) {
 ///
 /// The child leads its own process group, so an expired timeout kills everything it started and
 /// its pipes close; the expiry is returned as a timed-out run whose stderr ends with a notice
-/// naming `shown_argv`, the case's raw argv.
+/// naming `shown_argv`, the case's raw argv. The run knows no sandbox, so its `external_argv` is
+/// empty and the caller fills it from its sandbox's capture file.
 pub(super) fn run_with_timeout(
     mut command: Command,
     stdin: Option<&str>,

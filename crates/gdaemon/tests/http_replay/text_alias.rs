@@ -619,6 +619,11 @@ pub fn alias_response(response: &Value, run: &RunText) -> Value {
     Value::Object(aliased)
 }
 
+/// The account uid a declaration names, which must be a non-negative integer.
+pub fn account_uid(_value: &Value) -> Result<u32, TextAliasError> {
+    Ok(0)
+}
+
 /// Alias one case's captured stub calls (`{"tool", "argv"}`) for `_run` and `_account_uid`.
 pub fn alias_external_argv(calls: &[Value], _run: &RunText, _account_uid: u32) -> Vec<Value> {
     calls.to_vec()

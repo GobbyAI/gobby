@@ -222,6 +222,18 @@ fn the_stub_argv_a_run_captures_names_its_roots_and_account_uid_as_its_response_
         "{}",
         run.response
     );
+    let tools: Vec<&Value> = run.external_argv.iter().map(|call| &call["tool"]).collect();
+    assert_eq!(
+        tools,
+        [
+            &json!("launchctl"),
+            &json!("launchctl"),
+            &json!("docker"),
+            &json!("launchctl")
+        ],
+        "the sealed run does not read back each stub call in call order: {:?}",
+        run.external_argv
+    );
     assert_eq!(
         run.external_argv,
         vec![
