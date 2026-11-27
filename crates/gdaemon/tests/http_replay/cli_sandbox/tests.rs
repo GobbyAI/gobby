@@ -3,8 +3,9 @@
 //! Each probe is a POSIX `sh` script standing in for the gobby entry point. The stub probe uses
 //! only shell builtins and the stubs themselves; the hung probe runs `sleep` from the system
 //! directories, as a grandchild of the observer, so its kill proves the whole group is killed.
-//! The gdaemon probe compares the sealed home's managed gdaemon with the checkout's own build, and
-//! the host-path probe prints paths under the checkout, its venv and the interpreter prefix. The
+//! The gdaemon probe compares the sealed home's managed gdaemon with the checkout's own build, the
+//! shared gdaemon probe lists that file's inode and link count in two case homes, and the
+//! host-path probe prints paths under the checkout, its venv and the interpreter prefix. The
 //! machine id probe asks the venv interpreter which machine the CLI runs as. The argv probe calls
 //! the stubs with the sealed home, the archive cwd, its archive and a checkout path, and with the
 //! account uid in launchctl's per-user domain. The missing interpreter tests ask for the base
@@ -133,6 +134,47 @@ fn the_sealed_home_holds_the_checkout_gdaemon_where_the_cli_resolves_it() {
         json!("gdaemon=checkout\n"),
         "the sealed home's managed bin directory does not hold the checkout gdaemon: {}",
         run.response
+    );
+}
+
+/// The inode and link count of the sealed home's gdaemon, as one run's probe wrote them to `out`
+/// with `ls -li`: `None` when the file is missing or its line does not parse.
+fn gdaemon_link(out: &Path) -> Option<(u64, u64)> {
+    let line = std::fs::read_to_string(out).ok()?;
+    let mut fields = line.split_whitespace();
+    let inode = fields.next()?.parse().ok()?;
+    let links = fields.nth(1)?.parse().ok()?;
+    Some((inode, links))
+}
+
+#[test]
+fn every_sealed_case_home_shares_one_gdaemon_file_instead_of_its_own_copy() {
+    // The probe writes outside the sandbox, because the run's text aliases may rewrite digits
+    // it prints, and the sandbox is removed when its run returns.
+    let dir = tempfile::tempdir().expect("probe dir");
+    let case = case_with(json!({"argv": ["schema", "--help"]}));
+    let links: Vec<Option<(u64, u64)>> = ["first", "second"]
+        .iter()
+        .map(|name| {
+            let out = dir.path().join(format!("{name}.ls"));
+            let body = format!(
+                "/bin/ls -li \"$HOME/.gobby/bin/gdaemon\" > '{}'\n",
+                out.to_string_lossy()
+            );
+            run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+            gdaemon_link(&out)
+        })
+        .collect();
+
+    assert!(
+        links.iter().all(Option::is_some),
+        "a sealed home's gdaemon could not be listed: {links:?}"
+    );
+    let links: Vec<(u64, u64)> = links.into_iter().flatten().collect();
+    assert!(
+        links.iter().all(|&(_, count)| count >= 2) && links[0].0 == links[1].0,
+        "each sealed case home holds its own gdaemon copy instead of one shared file \
+         (inode, link count per case): {links:?}"
     );
 }
 
