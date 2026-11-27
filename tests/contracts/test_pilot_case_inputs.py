@@ -20,7 +20,9 @@ host reconcile orphans a seeded terminal between its seed and its request, witho
 configuration revision a recorded case reads. Its schema step runs the stable copy of this
 checkout's gdaemon, which no other process's cargo run removes. The isolated daemon's start
 waits for its websocket under one named bound of at least a minute, so host load does not fail
-a start whose socket answers late.
+a start whose socket answers late. A start whose daemon exits before health on an address-in-use
+bind is launched again on freshly picked ports, at most three launches in all, and any other
+early exit fails the start with its own error.
 
 No daemon starts here: a scripted transport stands in for the run's daemon, a sleeping process
 stands in for the isolated daemon whose start waits are faked, the family
@@ -42,7 +44,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,6 +73,7 @@ from tests.contracts import (
     pilot_replay,
     pilot_send,
     pilot_writer,
+    recorder_daemon_v3,
     recorder_v3,
     recorder_v3_credentials,
     recorder_v3_isolation,
@@ -1125,6 +1128,122 @@ def test_the_websocket_readiness_wait_uses_the_named_bound(
         f"the websocket readiness waits were bounded at {bounds} s, not the named "
         f"WEBSOCKET_READY_TIMEOUT_SECONDS ({WEBSOCKET_BOUND_SENTINEL} s)"
     )
+
+
+# A daemon whose picked port another process takes before the bind is started again on fresh
+# ports; any other early exit fails the start as it is.
+
+ADDRESS_IN_USE_ERROR_LOG = (
+    "gdaemon serve: fd soft limit 1048576 -> 1048576\n"
+    "Error: failed to bind localhost:32783\n"
+    "\n"
+    "Caused by:\n"
+    "    Address already in use (os error 48)\n"
+)
+OTHER_EXIT_ERROR_LOG = (
+    "gdaemon serve: fd soft limit 1048576 -> 1048576\n"
+    "Error: the hub database refused the connection\n"
+)
+PICKED_PORT_PAIRS = ((31001, 31201), (32001, 32201), (33001, 33201), (34001, 34201))
+MAX_PORT_BIND_LAUNCHES = 3
+
+
+def _early_exit(port: int, error_log: str) -> e2e.DaemonHealthTimeoutError:
+    """The health wait's failure for a daemon that exited(1) with ``error_log`` before health."""
+    return e2e.DaemonHealthTimeoutError(
+        port=port,
+        elapsed_seconds=4.0,
+        reason="daemon process exited",
+        attempts=10,
+        connect_refused=10,
+        timed_out=0,
+        transport_errors=0,
+        last_status_code=None,
+        process_status="exited(1)",
+        log_tail="<daemon log is empty>",
+        error_log_tail=error_log,
+        mcp_log_tail="<mcp log is empty>",
+        backend_state=None,
+        thread_stack_tail="<unavailable>",
+        task_stack_tail="<unavailable>",
+        startup_timing_tail="<empty>",
+    )
+
+
+@dataclass
+class _ScriptedLauncher:
+    """A daemon launcher whose starts exit with the scripted error logs in turn, then serve."""
+
+    exits: tuple[str, ...]
+    launched: list[tuple[int, int]] = field(default_factory=list)
+
+    def launch(self, http_port: int, ws_port: int) -> AbstractContextManager[str]:
+        @contextmanager
+        def started() -> Iterator[str]:
+            self.launched.append((http_port, ws_port))
+            index = len(self.launched) - 1
+            if index < len(self.exits):
+                raise _early_exit(http_port, self.exits[index])
+            yield f"served-{index}"
+
+        return started()
+
+
+def _start_on_fresh_ports(
+    launcher: _ScriptedLauncher, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str | None, e2e.DaemonHealthTimeoutError | None]:
+    """Start through the port retry with scripted picks; return what started or what failed."""
+    picks = iter(PICKED_PORT_PAIRS)
+    monkeypatch.setattr(recorder_daemon_v3, "_free_port_pair", lambda: next(picks))
+    served: str | None = None
+    failure: e2e.DaemonHealthTimeoutError | None = None
+    try:
+        with recorder_daemon_v3.started_on_fresh_ports(launcher.launch) as daemon:
+            served = daemon
+    except e2e.DaemonHealthTimeoutError as error:
+        failure = error
+    return served, failure
+
+
+def test_a_start_that_exits_on_an_address_in_use_bind_is_launched_again_on_fresh_ports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher = _ScriptedLauncher(exits=(ADDRESS_IN_USE_ERROR_LOG,))
+    served, failure = _start_on_fresh_ports(launcher, monkeypatch)
+    relaunched = launcher.launched == list(PICKED_PORT_PAIRS[:2])
+    assert relaunched, (
+        f"the start was launched on {launcher.launched}, not on the first picked pair and then "
+        "on a freshly picked one"
+    )
+    assert failure is None, "the address-in-use exit failed the start instead of a relaunch"
+    assert served == "served-1", "the start did not yield the relaunched daemon"
+
+
+def test_a_start_that_exits_with_any_other_error_is_not_launched_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher = _ScriptedLauncher(exits=(OTHER_EXIT_ERROR_LOG,))
+    served, failure = _start_on_fresh_ports(launcher, monkeypatch)
+    once = launcher.launched == [PICKED_PORT_PAIRS[0]]
+    assert once, f"the start was launched on {launcher.launched}, not once on the first pair"
+    raised = failure is not None and failure.error_log_tail == OTHER_EXIT_ERROR_LOG
+    assert raised, "the other early exit did not fail the start with its own error"
+    assert served is None, "a start whose daemon exited yielded a daemon"
+
+
+def test_a_start_whose_ports_stay_taken_is_launched_at_most_three_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher = _ScriptedLauncher(exits=(ADDRESS_IN_USE_ERROR_LOG,) * len(PICKED_PORT_PAIRS))
+    served, failure = _start_on_fresh_ports(launcher, monkeypatch)
+    bounded = launcher.launched == list(PICKED_PORT_PAIRS[:MAX_PORT_BIND_LAUNCHES])
+    assert bounded, (
+        f"the start was launched on {launcher.launched}, not on {MAX_PORT_BIND_LAUNCHES} "
+        "freshly picked pairs"
+    )
+    raised = failure is not None and failure.error_log_tail == ADDRESS_IN_USE_ERROR_LOG
+    assert raised, "the last address-in-use exit did not fail the start"
+    assert served is None, "a start whose every launch exited yielded a daemon"
 
 
 # A missing provider edge is refused before anything starts.

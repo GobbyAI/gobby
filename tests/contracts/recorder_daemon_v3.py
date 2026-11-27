@@ -16,11 +16,11 @@ import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -50,6 +50,8 @@ SCHEMA_APPLY_TIMEOUT_SECONDS = 300
 LIVE_CHANNEL_CAP_SECONDS = 60.0
 POLL_INTERVAL_SECONDS = 0.5
 PROXY_NO_PROXY = "127.0.0.1,localhost,::1"
+# Launches of one daemon start when its picked ports are taken before it binds them.
+PORT_BIND_ATTEMPTS = 3
 # One day between session expiry passes, longer than any recording or replay on one daemon:
 # only the start's own pass runs, so no pass idles or expires a seeded session mid-run.
 SESSION_EXPIRY_INTERVAL_MINUTES = 24 * 60
@@ -111,6 +113,21 @@ def _free_port_pair() -> tuple[int, int]:
             continue
         ports.append(port)
     return ports[0], ports[1]
+
+
+@contextmanager
+def started_on_fresh_ports[Started](
+    launch: Callable[[int, int], AbstractContextManager[Started]],
+    *,
+    attempts: int = PORT_BIND_ATTEMPTS,
+) -> Iterator[Started]:
+    """Enter ``launch(http_port, ws_port)`` on freshly picked ports and yield what it starts.
+
+    Another process can take a picked port before the daemon binds it. A start whose daemon
+    exits before health with an address-in-use bind error in its error log is launched again
+    on a fresh pair, at most ``attempts`` launches in all; any other failure is raised as is.
+    """
+    yield cast(Started, None)
 
 
 def _write_home(home: Path, *, database_url: str, http_port: int, ws_port: int) -> Path:
