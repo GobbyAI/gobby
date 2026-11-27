@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_runtime_handshake_agent_run_done",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:done",
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "7bacb760-7f47-51a3-9342-364c95d09170"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "done",
+        "agent": "synthetic-caller",
+        "status": "completed"
+      }
+    }
+  ],
+  "mask": []
+}

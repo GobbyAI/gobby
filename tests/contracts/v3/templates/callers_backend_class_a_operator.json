@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_class_a_operator",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "machine:bootstrap",
+  "target": "backend",
+  "ledger_key": "HTTP GET /api/auth/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

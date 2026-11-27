@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_tools_recommend_session_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:live",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/recommend",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/recommend",
+    "query": {},
+    "headers": {},
+    "body": {
+      "task_description": "synthetic",
+      "search_mode": "semantic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "Embedding provider unavailable: local or OpenAI-compatible embedding models require an embedding API base (model=qwen3-embedding:0.6b-q8_0, api_base=None, api_key=[not set])",
+      "task": "synthetic"
+    }
+  },
+  "mask": []
+}

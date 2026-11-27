@@ -661,3 +661,32 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       definitions, and applies it to role concepts and completion requirements. It overrides
       any chunk goal in docs/port/map-v2.md that ports a Python role check, label literal or
       attestation list as code.
+    Extended to skills and third-party MCP servers (Josh, 2026-11-26 ~13:58 to 18:19 CT, over
+    Telegram to the port session): "Specific skills are another thing we shouldn’t have
+    hardcoded tests for, since those change too" and "And any 3rd party mcp servers." On how
+    a scan tells a bundled item from an ordinary word: "I think we need to be referencing
+    items by file name, that would remove the differentiation problem." On why: "Again, the
+    problem is that concepts like assistant and orchestrator are from runbooks." And: "I’m
+    providing examples of how one would build a runbook. We’ve had like five cohorts so far
+    and twice now I’ve had to explain that 1) these things change often, 2) they shouldn’t be
+    hardcoded, 3) users will create their own runbooks, rules, pipelines, agents, step
+    workflows, skills, mcp servers, 4) those won’t have tests or hardcoded behavior in gobby,
+    and 5) the point of the system is to be extensible and configurable".
+    The port session's reading of the extension, which Josh corrects where it is wrong.
+    - Everything under src/gobby/install/shared is example content of the kind a user writes.
+      The product is the engine that loads, validates and runs such content. Code and tests
+      know kinds and mechanisms, never one bundled item.
+    - No code, test or recording pins a bundled skill or a third-party MCP server: not its
+      name, its text, its tool list or its tool text. Tests use a synthetic skill and the
+      synthetic fixture server. Gobby's own internal servers are product code and stay
+      nameable.
+    - The scans identify a bundled item by its file, from one shared source
+      (tests/fixtures/bundled_references.py) that reads the bundled files and keeps no hand
+      list. A rule, agent or pipeline whose name has more than one word is matched by that
+      name as a whole token. A single-word name is an ordinary word, so it is matched only as
+      its file name. A skill is matched only as `skills/<directory>` and a server template
+      only as its file name. The plain-word list is removed.
+    - A role idea taken from an example runbook stays banned as a concept in code under the
+      items above, whatever word spells it; no scan can find a concept, so review covers it.
+      Review also covers a third-party server that is not a bundled template, which has no
+      file to derive it from.

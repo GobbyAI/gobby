@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "callers_signed_valid",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "signed:seat",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/admin/cron/protected-runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/cron/protected-runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-activator"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "runs": []
+    }
+  },
+  "mask": []
+}
