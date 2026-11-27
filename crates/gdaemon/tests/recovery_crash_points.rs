@@ -58,6 +58,63 @@ const NEED_OWNERS: [(&str, &str); 4] = [
     ("terminal_host", "R5"),
     ("periodic", "R4"),
 ];
+/// A crash-point case the corpus does not record because a later chunk owns it: its
+/// checkpoint, the slot it is killed before, and the chunk that authors it.
+struct OwnedLater {
+    case: &'static str,
+    checkpoint: u64,
+    slot: &'static str,
+    owner: &'static str,
+}
+/// The cases a storage seed cannot bring to their named end state on the Python leg, so the
+/// chunk that owns the terminal host authors them. The reasons, in code:
+/// - The harness installs gterm for both backends
+///   (`crates/gtest-support/src/full_daemon/mod.rs:378-379`), and the terminal host takes a fresh
+///   epoch at each start (`crates/gterminal/src/host/mod.rs:189-192`), so startup reconcile
+///   orphans a seeded `live` terminal row of another epoch and interrupts its run
+///   (`src/gobby/terminals/host_reconcile.py:368-377`).
+/// - A seeded `pending` terminal row is fenced rather than refreshed
+///   (`src/gobby/runner_lifecycle_reconcile.py:229-238`).
+/// - A completion wake finds no live pane, so it is not delivered and the subscriber row stays
+///   (`src/gobby/runner_lifecycle_agents.py:118-137`).
+/// - The wake replay only dispatches a live wake and never writes `delivered_at`
+///   (`src/gobby/events/wake_recovery.py:128-141`).
+/// - A seeded terminal reads an unknown composer from Python's composer ledger, so the session
+///   step does not idle it, and a redelivered handoff settles only on a live pane.
+const OWNED_LATER: [OwnedLater; 5] = [
+    OwnedLater {
+        case: "sessions-stale-with-terminal-idled",
+        checkpoint: 2,
+        slot: "restart_session_reconciliation",
+        owner: "R5",
+    },
+    OwnedLater {
+        case: "handoff-dead-dispatch-redelivered",
+        checkpoint: 2,
+        slot: "dead_handoff_resume",
+        owner: "R5",
+    },
+    OwnedLater {
+        case: "wake-undelivered-replayed",
+        checkpoint: 2,
+        slot: "wake_replay_open",
+        owner: "R5",
+    },
+    OwnedLater {
+        case: "agent-run-with-terminal-refreshed",
+        checkpoint: 3,
+        slot: "agent_run_reconciliation",
+        owner: "R5",
+    },
+    OwnedLater {
+        case: "completion-subscriber-notified",
+        checkpoint: 3,
+        slot: "completion_subscriber_recovery",
+        owner: "R5",
+    },
+];
+/// The checkpoint-3 cases the plan lists: those the corpus records plus those owned later.
+const CHECKPOINT_3_CASES: usize = 26;
 /// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
 /// pending timeout has passed for a run created two hours before seeding.
 const SWEEPABLE_AGE_MINUTES: u64 = 120;
@@ -436,8 +493,11 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     }
     // Step 4: the end of the order. A raise or a lookup failure that repeats in every attempt
     // ends at the readiness op; a `once` failure ends when the replacement reaches readiness. A
-    // raise in a two-leg case is one a step's own guard catches, so its order reaches readiness.
-    if matches!(kind, "raise" | "fail_run_lookup") && !is_once(case) && rust_only(case) {
+    // raise in a two-leg case is one a step's own guard catches, so no slot fails and its order
+    // reaches readiness. Only the Rust leg's worker calls the wrapped readiness op; the full
+    // runner sets its flag inline, so the Python leg writes no readiness file.
+    let repeats = matches!(kind, "raise" | "fail_run_lookup") && !is_once(case);
+    if repeats && (rust_only(case) || leg == Leg::Rust) {
         if !wait_until(RECOVERY_WAIT, || home.join(READY).exists()) {
             return Err(format!(
                 "the order ended after the {kind} at {step}: no {READY} within {RECOVERY_WAIT:?}"
@@ -447,13 +507,20 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or(Value::Null);
-        if ready["failed_steps"] != json!([step]) {
+        let failed = if rust_only(case) {
+            json!([step])
+        } else {
+            json!([])
+        };
+        if ready["failed_steps"] != failed {
             failures.push(format!(
-                "the readiness op names exactly the failed slot {step}: {}",
+                "the readiness op names exactly the failed slots {failed}: {}",
                 ready["failed_steps"]
             ));
         }
-    } else if !wait_until(RECOVERY_WAIT, || row_pending(&daemon) == Some(false)) {
+    }
+    let row_stays_pending = repeats && rust_only(case);
+    if !row_stays_pending && !wait_until(RECOVERY_WAIT, || row_pending(&daemon) == Some(false)) {
         failures.push(format!(
             "the order ended: the row did not report restart_recovery_pending false within \
              {RECOVERY_WAIT:?}"
@@ -808,6 +875,54 @@ fn every_filled_slot_has_empty_needs_kill_cases() {
             "a case with the seed of a kill before {slot} is killed before {READY_SLOT}"
         );
     }
+}
+
+/// Every case a later chunk owns stays out of the corpus, is killed before a slot the order
+/// contract lists, and belongs to the chunk that owns the terminal host. Checkpoint 3 is the
+/// cases the corpus records plus those owned later.
+#[test]
+fn later_chunk_cases_are_owned_and_not_in_the_corpus() {
+    let order = read_json(ORDER);
+    let slots: Vec<&str> = order["order"]
+        .as_array()
+        .expect("the order lists its slots")
+        .iter()
+        .filter_map(|slot| slot["slot"].as_str())
+        .collect();
+    let terminal_owner = NEED_OWNERS
+        .iter()
+        .find(|(need, _owner)| *need == "terminal_host")
+        .map(|(_need, owner)| *owner)
+        .expect("the terminal host need has an owner");
+    let cases = cases();
+    for owned in &OWNED_LATER {
+        assert!(
+            !cases.iter().any(|case| name(case) == owned.case),
+            "{}: a case a later chunk owns is not in the corpus",
+            owned.case
+        );
+        assert!(
+            slots.contains(&owned.slot),
+            "{}: the slot {} is in the order contract",
+            owned.case,
+            owned.slot
+        );
+        assert_eq!(
+            owned.owner, terminal_owner,
+            "{}: the chunk that owns the terminal host owns the case",
+            owned.case
+        );
+    }
+    let recorded = cases.iter().filter(|case| case["cp"] == json!(3)).count();
+    let owned = OWNED_LATER
+        .iter()
+        .filter(|owned| owned.checkpoint == 3)
+        .count();
+    assert_eq!(
+        recorded + owned,
+        CHECKPOINT_3_CASES,
+        "checkpoint 3 is {recorded} recorded plus {owned} owned later"
+    );
 }
 
 /// The drain and the classification each have a Rust-only case that raises there.
