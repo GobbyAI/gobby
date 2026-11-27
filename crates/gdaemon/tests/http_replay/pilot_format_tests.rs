@@ -14,7 +14,7 @@ use super::corpus_pilot::{
 };
 use super::db_delta::{Row, table_delta};
 use super::differential::parse_response_for_case;
-use super::normalize::{Window, run_vector};
+use super::normalize::{Window, parse_pattern, run_vector};
 
 /// A minimal valid HTTP case; `extra` keys go right after `credential`.
 fn case(name: &str, credential: &str, extra: &[(&str, Value)]) -> Value {
@@ -176,6 +176,497 @@ fn r3_seed_kinds() {
     assert!(
         parse_case(&Value::Object(unknown)).is_err(),
         "an unknown seed kind is accepted"
+    );
+}
+
+/// A case seeded by one `http` step.
+fn http_seeded(step: Value) -> Value {
+    let seeded = case("pilot_probe_http_seeded", "operator", &[]);
+    let mut object = seeded.as_object().expect("case").clone();
+    object.insert("seed".into(), json!([{"http": step}]));
+    reorder_seed(object)
+}
+
+#[test]
+fn an_http_seed_step_may_expect_a_tool_failure_on_the_rest_tool_route() {
+    let expecting = json!({
+        "method": "POST",
+        "path": "/api/mcp/synthetic-fixture/tools/fail_first",
+        "credential": "none",
+        "body": {"key": "synthetic-key"},
+        "expect": "tool_failure"
+    });
+    let parsed = parse_case(&http_seeded(expecting.clone()));
+    assert!(
+        parsed.is_ok(),
+        "a seed step that expects a tool failure is refused: {parsed:?}"
+    );
+    let mut other = expecting.clone();
+    other["expect"] = json!("tool_success");
+    let refused = parse_case(&http_seeded(other));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("expect")),
+        "a seed step's expect value other than tool_failure is not refused: {refused:?}"
+    );
+    let mut off_route = expecting;
+    off_route["path"] = json!("/api/comms/send");
+    let refused = parse_case(&http_seeded(off_route));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("expect")),
+        "an expected tool failure off the REST tool route is not refused: {refused:?}"
+    );
+}
+
+/// A case keyed `key` whose request sends `method` to `/probe/stream`.
+fn keyed(method: &str, key: &str) -> Value {
+    let mut object = case("pilot_probe_any", "operator", &[])
+        .as_object()
+        .expect("case object")
+        .clone();
+    object.insert("ledger_key".into(), json!(key));
+    object.insert(
+        "request".into(),
+        json!({"method": method, "path": "/probe/stream", "query": {}, "headers": {}, "body": null}),
+    );
+    Value::Object(object)
+}
+
+#[test]
+fn an_any_method_ledger_key_admits_every_request_method() {
+    let refused: Vec<String> = ["GET", "POST", "DELETE"]
+        .into_iter()
+        .filter_map(|method| {
+            parse_case(&keyed(method, "HTTP * /probe/stream"))
+                .err()
+                .map(|error| format!("{method}: {error}"))
+        })
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "an any-method key refused a request method: {refused:?}"
+    );
+    let exact = parse_case(&keyed("GET", "HTTP POST /probe/stream"));
+    assert!(
+        exact
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("method")),
+        "a POST key admitted a GET: {exact:?}"
+    );
+    for key in ["HTTP ** /probe/stream", "HTTP G* /probe/stream"] {
+        assert!(
+            parse_case(&keyed("GET", key)).is_err(),
+            "the method key {key:?} was admitted"
+        );
+    }
+}
+
+#[test]
+fn a_seed_step_captures_a_header_into_a_placeholder() {
+    let step = |capture: Value| {
+        json!({
+            "method": "POST",
+            "path": "/probe/stream",
+            "credential": "none",
+            "body": {"open": true},
+            "capture_header": capture
+        })
+    };
+    let malformed = [
+        ("not_a_mapping", json!(["Probe-Session"])),
+        ("empty", json!({})),
+        ("bare_value", json!({"Probe-Session": "probe_session"})),
+        ("upper_placeholder", json!({"Probe-Session": "@Probe@"})),
+        ("non_string", json!({"Probe-Session": 7})),
+        (
+            "shared_placeholder",
+            json!({"Probe-Session": "@probe@", "Probe-Other": "@probe@"}),
+        ),
+    ];
+    let admitted: Vec<&str> = malformed
+        .iter()
+        .filter(|(_, capture)| parse_case(&http_seeded(step(capture.clone()))).is_ok())
+        .map(|(label, _)| *label)
+        .collect();
+    assert!(
+        admitted.is_empty(),
+        "the loader admitted these capture_header shapes: {admitted:?}"
+    );
+    let good = parse_case(&http_seeded(step(
+        json!({"Probe-Session": "@probe_session@"}),
+    )));
+    assert!(
+        good.is_ok(),
+        "the loader refused a capture_header: {good:?}"
+    );
+}
+
+fn pattern_vector_file() -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/contracts/pattern_normalizer_vectors.json");
+    serde_json::from_slice(&std::fs::read(&path).expect("read vectors")).expect("json")
+}
+
+#[test]
+fn pattern_normalizer_vectors_replay() {
+    let file = pattern_vector_file();
+    assert_eq!(
+        file["window"],
+        vector_file()["window"],
+        "the two vector files differ in window"
+    );
+    let window = window_of(&file);
+    let mut problems = Vec::new();
+    for vector in file["vectors"].as_array().expect("vectors") {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        match (vector["expect"].as_str(), run_vector(vector, &window)) {
+            (Some("pass"), Ok(normalized)) if normalized == vector["normalized"] => {}
+            (Some("fail"), Err(error))
+                if error
+                    .to_string()
+                    .contains(vector["error"].as_str().unwrap_or("\u{0}")) => {}
+            (_, result) => problems.push(format!("{id}: {result:?}")),
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "pattern vectors do not hold: {problems:?}"
+    );
+}
+
+#[test]
+fn the_loader_takes_a_pattern_normalizer() {
+    let with = |spec: Value| {
+        let mut object = case("pilot_probe_pattern", "operator", &[])
+            .as_object()
+            .expect("case object")
+            .clone();
+        let mask = object.remove("mask").expect("mask");
+        object.insert("normalizers".into(), json!({"/response/body/text": spec}));
+        object.insert("mask".into(), mask);
+        Value::Object(object)
+    };
+    let uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+    let sample = "00000000-0000-4000-8000-000000000001";
+    let parsed = parse_case(&with(
+        json!({"name": "pattern", "pattern": uuid, "sample": sample}),
+    ));
+    assert!(
+        parsed.is_ok(),
+        "the loader refused a pattern normalizer: {parsed:?}"
+    );
+    let malformed = [
+        ("no_pattern", json!({"name": "pattern"})),
+        ("bare_name", json!("pattern")),
+        (
+            "extra_key",
+            json!({"name": "pattern", "pattern": uuid, "after": "x"}),
+        ),
+        (
+            "does_not_compile",
+            json!({"name": "pattern", "pattern": "[0-9"}),
+        ),
+        ("matches_empty", json!({"name": "pattern", "pattern": "a*"})),
+    ];
+    let admitted: Vec<&str> = malformed
+        .iter()
+        .filter(|(_, spec)| parse_case(&with(spec.clone())).is_ok())
+        .map(|(label, _)| *label)
+        .collect();
+    assert!(
+        admitted.is_empty(),
+        "the loader admitted these pattern normalizer shapes: {admitted:?}"
+    );
+}
+
+/// Why one declaration of the shared rules list does not hold, given the refusal it met.
+fn pattern_rule_problem(rule: &Value, refusal: Option<String>) -> Option<String> {
+    let id = rule["id"].as_str().unwrap_or("rule");
+    match (rule["expect"].as_str(), refusal) {
+        (Some("pass"), None) => None,
+        (Some("fail"), Some(text)) if text.contains(rule["error"].as_str().unwrap_or("\u{0}")) => {
+            None
+        }
+        (_, Some(text)) => Some(format!("{id}: refused with {text}")),
+        (_, None) => Some(format!("{id}: admitted")),
+    }
+}
+
+#[test]
+fn a_pattern_rule_needs_its_sample_and_refuses_a_zero_width_match() {
+    let file = pattern_vector_file();
+    let problems: Vec<String> = file["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .filter_map(|rule| {
+            let refusal = match parse_pattern(&rule["spec"]) {
+                Some(Ok(_)) => None,
+                Some(Err(error)) => Some(error.to_string()),
+                None => Some("not a pattern declaration".to_owned()),
+            };
+            pattern_rule_problem(rule, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "these pattern declarations do not hold: {problems:?}"
+    );
+}
+
+#[test]
+fn the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match() {
+    let with = |spec: &Value| {
+        let mut object = case("pilot_probe_rule", "operator", &[])
+            .as_object()
+            .expect("case object")
+            .clone();
+        let mask = object.remove("mask").expect("mask");
+        object.insert("normalizers".into(), json!({"/response/body/text": spec}));
+        object.insert("mask".into(), mask);
+        Value::Object(object)
+    };
+    let file = pattern_vector_file();
+    let problems: Vec<String> = file["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .filter_map(|rule| {
+            let refusal = parse_case(&with(&rule["spec"]))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(rule, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "the loader does not hold these pattern declarations: {problems:?}"
+    );
+}
+
+/// A synthetic case of the placement row's kind carrying `spec` where the row places it.
+pub(super) fn placed_case(row: &Value, spec: &Value) -> Value {
+    let kind = row["kind"].as_str().expect("kind");
+    let pointer = row["pointer"].as_str().expect("pointer");
+    let (ledger_key, call_key, call, response) = match kind {
+        "http" => (
+            "HTTP GET /api/auth/status",
+            "request",
+            json!({"method": "GET", "path": "/api/auth/status", "query": {}, "headers": {}, "body": null}),
+            json!({"status": 200, "headers": {}, "body": {}}),
+        ),
+        "mcp" => (
+            "MCP HTTP gobby:list_tasks",
+            "invocation",
+            json!({"transport": "http", "server": "gobby", "tool": "list_tasks", "arguments": {}}),
+            json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+        ),
+        "ws" => (
+            "WS message ping",
+            "invocation",
+            json!({"frames": ["{\"type\": \"ping\"}"]}),
+            json!(["{\"type\": \"pong\"}"]),
+        ),
+        _ => (
+            "CLI gobby status",
+            "invocation",
+            json!({"argv": ["status"], "stdin": null}),
+            json!({"exit": 0, "stdout": "", "stderr": ""}),
+        ),
+    };
+    let id = row["id"].as_str().expect("id").to_lowercase();
+    let mut object = Map::new();
+    object.insert("schema_version".into(), json!(3));
+    object.insert("name".into(), json!(format!("pilot_probe_place_{id}")));
+    object.insert("kind".into(), json!(kind));
+    object.insert("family".into(), json!("pilot_probe"));
+    object.insert("backend".into(), json!("up"));
+    object.insert("credential".into(), json!("operator"));
+    object.insert("ledger_key".into(), json!(ledger_key));
+    object.insert(call_key.into(), call);
+    object.insert("response".into(), response);
+    match row["at"].as_str() {
+        Some("db_delta") => object.insert(
+            "db_delta".into(),
+            json!([{
+                "table": "probe_rows",
+                "key": ["id"],
+                "columns": ["id", pointer],
+                "normalizers": {pointer: spec},
+                "order": "set"
+            }]),
+        ),
+        Some("side_effect") => object.insert(
+            "side_effects".into(),
+            json!([{
+                "channel": "pg_notify",
+                "match": {"channels": ["probe_events"]},
+                "normalizers": {pointer: spec}
+            }]),
+        ),
+        _ => object.insert("normalizers".into(), json!({pointer: spec})),
+    };
+    object.insert("mask".into(), json!([]));
+    Value::Object(object)
+}
+
+#[test]
+fn the_loader_places_a_pattern_rule_only_on_an_http_or_mcp_response() {
+    let file = pattern_vector_file();
+    let rules = file["rules"].as_array().expect("rules");
+    let spec_of = |id: &Value| {
+        rules
+            .iter()
+            .find(|rule| &rule["id"] == id)
+            .map(|rule| rule["spec"].clone())
+            .expect("a placement names a declared rule")
+    };
+    let problems: Vec<String> = file["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter_map(|row| {
+            let refusal = parse_case(&placed_case(row, &spec_of(&row["rule"])))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(row, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "the loader does not hold these pattern placements: {problems:?}"
+    );
+}
+
+#[test]
+fn a_case_level_pattern_rule_points_under_the_response() {
+    let file = pattern_vector_file();
+    let rules = file["rules"].as_array().expect("rules");
+    let outside: Vec<&Value> = file["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| {
+            row["at"] == "response"
+                && matches!(row["kind"].as_str(), Some("http" | "mcp"))
+                && !row["pointer"]
+                    .as_str()
+                    .is_some_and(|pointer| pointer.starts_with("/response"))
+        })
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> = outside
+        .iter()
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["http", "mcp"].into_iter().collect(),
+        "the placements list needs an http and an mcp row outside /response"
+    );
+    let problems: Vec<String> = outside
+        .iter()
+        .filter_map(|row| {
+            let spec = rules
+                .iter()
+                .find(|rule| rule["id"] == row["rule"])
+                .map(|rule| rule["spec"].clone())
+                .expect("a placement names a declared rule");
+            let refusal = parse_case(&placed_case(row, &spec))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(row, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "a pattern rule outside /response is not refused: {problems:?}"
+    );
+}
+
+/// `/responsefoo` and `/responses` are not under `/response`, so a pattern rule there is refused.
+#[test]
+fn a_pointer_that_only_shares_the_response_text_prefix_is_refused() {
+    let file = pattern_vector_file();
+    let rules = file["rules"].as_array().expect("rules");
+    let lookalikes: Vec<&Value> = file["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| {
+            row["at"] == "response"
+                && matches!(row["kind"].as_str(), Some("http" | "mcp"))
+                && row["pointer"].as_str().is_some_and(|pointer| {
+                    pointer.starts_with("/response")
+                        && pointer != "/response"
+                        && !pointer.starts_with("/response/")
+                })
+        })
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> = lookalikes
+        .iter()
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["http", "mcp"].into_iter().collect(),
+        "the placements list needs an http and an mcp row that only shares the /response prefix"
+    );
+    let problems: Vec<String> = lookalikes
+        .iter()
+        .filter_map(|row| {
+            let spec = rules
+                .iter()
+                .find(|rule| rule["id"] == row["rule"])
+                .map(|rule| rule["spec"].clone())
+                .expect("a placement names a declared rule");
+            let refusal = parse_case(&placed_case(row, &spec))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(row, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "a pointer sharing only the /response prefix is admitted: {problems:?}"
+    );
+}
+
+#[test]
+fn a_later_seed_step_cannot_capture_into_a_bound_placeholder() {
+    let step = |header: &str, placeholder: &str| {
+        json!({"http": {
+            "method": "POST",
+            "path": "/probe/stream",
+            "credential": "none",
+            "body": {"open": true},
+            "capture_header": {header: placeholder}
+        }})
+    };
+    let seeded = |first: &str, second: &str| {
+        let mut object = case("pilot_probe_two_steps", "operator", &[])
+            .as_object()
+            .expect("case object")
+            .clone();
+        object.insert(
+            "seed".into(),
+            json!([step("Probe-Session", first), step("Probe-Other", second)]),
+        );
+        reorder_seed(object)
+    };
+    let distinct = parse_case(&seeded("@probe_first@", "@probe_second@"));
+    assert!(
+        distinct.is_ok(),
+        "the loader refused two distinct captures: {distinct:?}"
+    );
+    let rebound = parse_case(&seeded("@probe_first@", "@probe_first@"));
+    assert!(
+        rebound
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("capture_header")),
+        "the loader admitted a placeholder that an earlier seed step bound: {rebound:?}"
     );
 }
 

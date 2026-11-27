@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_admin_restart_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

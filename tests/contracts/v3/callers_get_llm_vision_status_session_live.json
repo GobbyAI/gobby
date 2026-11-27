@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_llm_vision_status_session_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:live",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/llm/vision/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/vision/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "missing_grant"
+    }
+  },
+  "mask": []
+}

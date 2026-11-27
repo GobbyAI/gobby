@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_auth_sign_in_link_agent_run_unbound_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run_unbound:live",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/auth/sign-in-link",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/sign-in-link",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Verified operator or managed credential required"
+    }
+  },
+  "mask": []
+}

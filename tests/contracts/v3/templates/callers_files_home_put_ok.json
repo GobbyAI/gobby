@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "callers_files_home_put_ok",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/files/user-md",
+  "request": {
+    "method": "PUT",
+    "path": "/api/files/user-md",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Synthetic profile."
+    }
+  },
+  "daemon": "own",
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "root": "files",
+        "glob": "*"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -346,6 +346,64 @@ def test_writer_refuses_registry_value_and_leaves_no_file(tmp_path: Path) -> Non
     assert path.read_text() == pilot_writer.serialize({"body": {"note": placeholder("probe")}})
 
 
+PER_USER_TEMP_PATHS = {
+    "private spelling under a run home": (
+        "/private/var/folders/ab/cdefgh/T/x/home/Library/LaunchAgents/synthetic.plist"
+    ),
+    "short spelling under a run home": (
+        "/var/folders/ab/cdefgh/T/x/home/Library/LaunchAgents/synthetic.plist"
+    ),
+    "private spelling": "/private/var/folders/ab/cdefgh/T/x/Library/LaunchAgents/synthetic.plist",
+    "short spelling": "/var/folders/ab/cdefgh/T/x/Library/LaunchAgents/synthetic.plist",
+}
+
+
+def _recorded_fields(path: str) -> dict[str, dict[str, Any]]:
+    """One synthetic case per recorded field, each holding ``path`` in that field only."""
+    argv = ["launchctl", "bootstrap", "gui/501", path]
+    return {
+        "stub argv": {
+            "side_effects": [
+                {"channel": "external_argv", "match": {"tools": ["launchctl"]}, "calls": [argv]}
+            ]
+        },
+        "response body": {"response": {"body": {"text": " ".join(argv)}}},
+        "db delta": {"db_delta": {"rows": [{"table": "synthetic", "value": path}]}},
+    }
+
+
+def test_writer_refuses_a_per_user_temp_path_in_every_recorded_field(tmp_path: Path) -> None:
+    target = tmp_path / "case.json"
+    admitted: list[str] = []
+    for spelling, path in PER_USER_TEMP_PATHS.items():
+        for field, case in _recorded_fields(path).items():
+            try:
+                pilot_writer.write_committed(
+                    target, case, registry=SecretRegistry(), scratch_root=tmp_path
+                )
+            except WriteRefusedError as refused:
+                assert path not in str(refused), "a refusal printed the refused path"
+            else:
+                admitted.append(f"{spelling} in {field}")
+                target.unlink()
+    assert admitted == [], f"the writer admits a per-user temp path: {admitted}"
+    assert list(tmp_path.iterdir()) == [], "a refused write left a file behind"
+
+
+def test_no_committed_case_or_template_holds_a_per_user_temp_path() -> None:
+    corpus = CONTRACTS / "v3"
+    holding = sorted(
+        str(path.relative_to(CONTRACTS))
+        for path in corpus.rglob("*")
+        if path.is_file()
+        and path.suffix in pilot_scan.DATA_SUFFIXES
+        and "/var/folders/" in path.read_text()
+    )
+    assert any(corpus.glob("*.json")), "the v3 corpus holds no case"
+    assert any((corpus / "templates").rglob("*.json")), "the v3 corpus holds no template"
+    assert holding == [], f"committed corpus files hold a per-user temp path: {holding}"
+
+
 def test_writer_refuses_a_path_outside_its_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -978,12 +1036,14 @@ def test_registry_seeded_from_run_home_before_first_case(tmp_path: Path) -> None
     def on_case(case: RecordedCase, daemon: RecorderDaemon) -> None:
         keys.append((daemon.home / "capability_signing_key").read_bytes())
 
-    pilot_replay.record_family(
-        "pilot_probe",
-        corpus_dir=_probe_corpus(tmp_path / "corpus"),
-        scratch=tmp_path / "scratch",
-        hooks=RecordHooks(on_started=on_started, on_case=on_case),
-    )
+    with pilot_replay.provider_edge(tmp_path / "edge") as edge:
+        pilot_replay.record_family(
+            "pilot_probe",
+            corpus_dir=_probe_corpus(tmp_path / "corpus"),
+            scratch=tmp_path / "scratch",
+            hooks=RecordHooks(on_started=on_started, on_case=on_case),
+            edge=edge,
+        )
     assert started and KINDS_BEFORE_FIRST_CASE <= started[0], "a secret is missing at start"
     unchanged = len(keys) >= 2 and len(set(keys)) == 1
     assert unchanged, "the capability signing key changed"

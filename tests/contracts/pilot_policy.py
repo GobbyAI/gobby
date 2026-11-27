@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote
@@ -23,14 +23,16 @@ from urllib.parse import unquote
 import httpx
 import yaml
 
-from tests.contracts import v3_pins
+from gobby.servers import browser_sessions
+from tests.contracts import pilot_family, v3_pins
 
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
 FAMILY_POLICY_DIR = Path(__file__).resolve().parent / "family_policy"
 HOME_NAME = ".gobby-home"
 AGENT_PREFIX = "gobby-agent-v1."
-BROWSER_PREFIX = "browser-testing."
+# The class B browser cookie prefix is the product's wire value; the harness holds no copy of it.
+BROWSER_PREFIX = browser_sessions.PREFIX
 SESSION_COOKIE = "gobby_session"
 GRANT_HEADER = "x-gobby-runtime-grant"
 BREAK_GLASS_HEADER = "x-gobby-break-glass"
@@ -57,6 +59,14 @@ REFUSING_KINDS = frozenset(
     {"none", "invalid", "session_unbound", "agent_run_unbound", "cookie_revoked"}
 )
 SESSION_KINDS = frozenset({"session"})
+# Kinds that carry no grant header. A grant route refuses them, so a refusal-only row sends them.
+GRANTLESS_KINDS = frozenset({"session", "agent_run"})
+# The effective classes that present a grant header: on a refusal-only row only a refusing form
+# may present one.
+GRANT_FORMS = frozenset({"grant", "grant_for", "grant_only"})
+# The header an invalid form's recipe builds as its credential: only a case declaring that form
+# may send it.
+FORM_HEADERS = {"invalid:front_door_forged": "x-gobby-front-door"}
 # The effective class each declared kind's recipe produces on the wire.
 DECLARED_CLASS = {
     "none": "none",
@@ -78,7 +88,14 @@ DECLARED_CLASS = {
     "signed": "signed",
     "grant_for": "grant_for",
 }
-_SEGMENT = re.compile(r"\{[a-z_]+\}|\*")
+# The one machine credential that presents the bootstrap bearer, admitted on the backend leg only.
+BOOTSTRAP_MACHINE = "machine:bootstrap"
+# A one-segment placeholder: ``{name}``, ``{name:converter}`` or ``*``. A ``{name:path}``
+# converter instead spans one or more segments.
+_SEGMENT = re.compile(r"\{[a-z_]+(?::[a-z]+)?\}|\*")
+_PATH_SEGMENT = re.compile(r"\{[a-z_]+:path\}")
+# Any ``{...:path}`` converter wherever it stands, whatever its name is spelled with.
+_ANY_PATH_CONVERTER = re.compile(r"\{[^{}/]*:path\}")
 
 
 class SendRefusedError(RuntimeError):
@@ -102,7 +119,7 @@ class FamilyPolicyError(ValueError):
 
 
 FAMILY_REQUIRED_KEYS = frozenset({"family", "cannot_record", "admits"})
-FAMILY_OPTIONAL_KEYS = frozenset({"routes", "tools"})
+FAMILY_OPTIONAL_KEYS = frozenset({"routes", "tools", "role_issuers"})
 _ADMITS_ENTRY = re.compile(r"([A-Z]+) (/\S*)")
 
 
@@ -120,12 +137,43 @@ def _pair_matches(pair: Mapping[str, Any], method: str, route: str) -> bool:
     return pair.get("method") == method and (template == route or route_matches(template, route))
 
 
-def _routes_overlap(left: str, right: str) -> bool:
-    """Whether some path matches both routes: each segment is equal or a placeholder."""
-    first, second = left.split("/"), right.split("/")
+def _path_span(parts: list[str]) -> tuple[list[str], list[str]] | None:
+    """The segments before and after the first ``{name:path}`` segment, or None without one."""
+    for index, part in enumerate(parts):
+        if _PATH_SEGMENT.fullmatch(part) is not None:
+            return parts[:index], parts[index + 1 :]
+    return None
+
+
+def _segments_overlap(first: list[str], second: list[str]) -> bool:
     return len(first) == len(second) and all(
         a == b or _SEGMENT.fullmatch(a) is not None or _SEGMENT.fullmatch(b) is not None
         for a, b in zip(first, second, strict=True)
+    )
+
+
+def _routes_overlap(left: str, right: str) -> bool:
+    """Whether some path matches both routes: each segment is equal or a placeholder, and a
+    path converter spans one or more segments. Two path converters overlap when the segments
+    both routes fix before and after them agree."""
+    first, second = left.split("/"), right.split("/")
+    span, other = _path_span(first), _path_span(second)
+    if span is None and other is None:
+        return _segments_overlap(first, second)
+    if span is None:
+        first, second, span, other = second, first, other, span
+    assert span is not None
+    prefix, suffix = span
+    if other is None:
+        if len(second) < len(prefix) + 1 + len(suffix):
+            return False
+        return _segments_overlap(prefix, second[: len(prefix)]) and _segments_overlap(
+            suffix, second[len(second) - len(suffix) :]
+        )
+    head = min(len(prefix), len(other[0]))
+    tail = min(len(suffix), len(other[1]))
+    return _segments_overlap(prefix[:head], other[0][:head]) and _segments_overlap(
+        suffix[len(suffix) - tail :], other[1][len(other[1]) - tail :]
     )
 
 
@@ -147,6 +195,7 @@ def _check_admits(policy: Mapping[str, Any], admits: Any, name: str) -> None:
     routes = policy.get("routes", {})
     for entry in admits:
         method, route = _admits_pair(entry, name)
+        _check_converters(route, f"{name}: the admits entry {entry}")
         if _covers_activation(policy, route):
             raise FamilyPolicyError(
                 f"{name}: {entry} names or covers an activation route, which the pilot restricts"
@@ -169,6 +218,81 @@ def _check_rows(rows: Any, name: str) -> None:
         for row in rows
     ):
         raise FamilyPolicyError(f"{name}: cannot_record must be a list of rows with item and owner")
+
+
+def _check_converters(route: str, label: str) -> None:
+    """Refuse a route template that holds more than one ``{...:path}`` converter anywhere:
+    where one path converter ends and the next begins is not decided by the path. Refuse a
+    single converter unless it is a whole segment named in lowercase letters and underscores,
+    since route_matches matches no other placement."""
+    converters = _ANY_PATH_CONVERTER.findall(route)
+    if len(converters) > 1:
+        raise FamilyPolicyError(f"{label} holds more than one path converter")
+    if converters and not any(_PATH_SEGMENT.fullmatch(part) for part in route.split("/")):
+        raise FamilyPolicyError(
+            f"{label} holds a path converter that is not a whole segment named in lowercase"
+            " letters and underscores"
+        )
+
+
+def _owning_family(case: str, families: Iterable[str]) -> str | None:
+    """The longest of ``families`` whose name and an underscore prefix ``case`` with more
+    after them, or None when none does."""
+    owners = [
+        family
+        for family in families
+        if case.startswith(f"{family}_") and len(case) > len(family) + 1
+    ]
+    return max(owners, key=len) if owners else None
+
+
+def _check_role_issuers(
+    listed: dict[str, str], document: Mapping[str, Any], name: str, families: frozenset[str]
+) -> None:
+    """Refuse a role issuers block that is not the pilot block's shape, that lists a case
+    outside the file's family, or that lists a case under a second class.
+
+    ``listed`` maps every case name already listed, by the pilot or an earlier family file, to
+    its class; the block's names are added to it. A case belongs to the longest name among
+    ``families`` and the file's own family that prefixes it.
+    """
+    block = document.get("role_issuers", {})
+    if not isinstance(block, Mapping) or not all(
+        isinstance(prefix, str)
+        and prefix
+        and isinstance(names, list)
+        and all(isinstance(case, str) and case for case in names)
+        for prefix, names in block.items()
+    ):
+        raise FamilyPolicyError(
+            f"{name}: role_issuers must map each role class prefix to a list of case names"
+        )
+    family = str(document["family"])
+    for prefix, names in block.items():
+        for case in names:
+            if _owning_family(case, families | {family}) != family:
+                raise FamilyPolicyError(
+                    f"{name}: role issuer {case} is outside the family {document['family']}"
+                )
+            if listed.setdefault(case, prefix) != prefix:
+                raise FamilyPolicyError(
+                    f"{name}: role issuer {case} is already listed under {listed[case]}"
+                )
+
+
+def role_issuers(
+    policy: Mapping[str, Any], families: Mapping[str, Mapping[str, Any]]
+) -> dict[str, list[str]]:
+    """The pilot's role issuer block united with every family's block: each class prefix and
+    the cases that issue it, each case once; the pilot block itself is left as it is."""
+    merged = {prefix: list(names) for prefix, names in policy.get("role_issuers", {}).items()}
+    for document in families.values():
+        for prefix, names in document.get("role_issuers", {}).items():
+            cases = merged.setdefault(prefix, [])
+            for case in names:
+                if case not in cases:
+                    cases.append(case)
+    return merged
 
 
 def _family_blocks(document: Mapping[str, Any], section: str) -> dict[str, list[Any]]:
@@ -198,6 +322,8 @@ def _check_inventory(
             for entry in entries:
                 key = (str(entry[first]), str(entry[second]))
                 label = f"{key[0]} {key[1]}" if section == "routes" else f"{key[0]}:{key[1]}"
+                if section == "routes":
+                    _check_converters(key[1], f"{name}: the routes block {block} route {label}")
                 if section == "routes" and _covers_activation(policy, key[1]):
                     raise FamilyPolicyError(
                         f"{name}: {label} names or covers an activation route; only the pilot's"
@@ -209,17 +335,38 @@ def _check_inventory(
 
 
 def load_family_policies(
-    directory: Path | None = None, *, policy: Mapping[str, Any] | None = None
+    directory: Path | None = None,
+    *,
+    policy: Mapping[str, Any] | None = None,
+    manifest_families: Iterable[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Every ``<family>.json`` in ``directory`` (the family policy directory by default),
-    validated against the pilot policy and keyed by family."""
+    validated against the pilot policy and keyed by family.
+
+    ``manifest_families`` are the family names a case can belong to (the committed v3
+    manifest's families by default); a file's own family is always one of them. A case
+    belongs to the longest of them that prefixes its name, so a file lists only its own
+    cases. A route template in the pilot's routes or in a file's routes or admits holds at
+    most one path converter, and that converter is a whole segment.
+    """
     directory = directory if directory is not None else FAMILY_POLICY_DIR
     policy = policy if policy is not None else load_policy()
+    if manifest_families is None:
+        manifest_families = pilot_family.manifest().get("families", {})
+    names = frozenset(str(family) for family in manifest_families)
+    for block, pair in _pairs(policy):
+        route = str(pair.get("route"))
+        _check_converters(route, f"{POLICY_PATH.name}: the routes block {block} route {route}")
     seen: dict[str, set[Any]] = {
         "routes": {(str(p["method"]), str(p["route"])) for _block, p in _pairs(policy)},
         "tools": set(_tool_entries(policy)),
         "routes.blocks": set(),
         "tools.blocks": set(),
+    }
+    listed = {
+        str(case): str(prefix)
+        for prefix, names in policy.get("role_issuers", {}).items()
+        for case in names
     }
     families: dict[str, dict[str, Any]] = {}
     paths = sorted(directory.glob("*.json")) if directory.is_dir() else []
@@ -243,6 +390,7 @@ def load_family_policies(
         _check_rows(document["cannot_record"], name)
         _check_admits(policy, document["admits"], name)
         _check_inventory(seen, document, name, policy)
+        _check_role_issuers(listed, document, name, names)
         families[family] = document
     return families
 
@@ -386,13 +534,27 @@ def canonical_path(request: httpx.Request, *, origin: str) -> str:
 
 
 def route_matches(template: str, path: str) -> bool:
-    """Whether ``path`` matches ``template``: ``{name}`` and ``*`` each stand for one segment."""
+    """Whether ``path`` matches ``template``: ``{name}``, ``{name:converter}`` and ``*`` each
+    stand for one non-empty segment, and ``{name:path}`` for one or more of them."""
     left, right = template.split("/"), path.split("/")
-    if len(left) != len(right):
+    span = _path_span(left)
+    if span is None:
+        return _segments_match(left, right)
+    prefix, suffix = span
+    if len(right) < len(prefix) + 1 + len(suffix):
         return False
-    return all(
+    middle = right[len(prefix) : len(right) - len(suffix)]
+    return (
+        _segments_match(prefix, right[: len(prefix)])
+        and _segments_match(suffix, right[len(right) - len(suffix) :])
+        and all(value != "" for value in middle)
+    )
+
+
+def _segments_match(template: list[str], values: list[str]) -> bool:
+    return len(template) == len(values) and all(
         (_SEGMENT.fullmatch(part) is not None and value != "") or part == value
-        for part, value in zip(left, right, strict=True)
+        for part, value in zip(template, values, strict=True)
     )
 
 
@@ -511,9 +673,12 @@ def _check_headers(
     for name in template:
         if str(name).lower() not in allowed:
             raise _refuse(case, f"the template header {name} is not a listed override")
+    form_header = FORM_HEADERS.get(str(case.get("credential", "none")))
     for name in request.headers:
         lower = name.lower()
         if lower in CLIENT_HEADERS or lower in CREDENTIAL_HEADERS or lower in allowed:
+            continue
+        if lower == form_header:
             continue
         if lower.startswith(SIGNED_PREFIX) or lower in SELECTOR_HEADERS or lower == "content-type":
             continue
@@ -531,6 +696,9 @@ def _check_credential(declared: str, effective: str, case: Mapping[str, Any]) ->
     expected = DECLARED_CLASS.get(kind)
     if expected is None:
         raise _refuse(case, f"the credential {declared} is not a known kind")
+    if declared == BOOTSTRAP_MACHINE and case.get("target") == "backend":
+        # The bootstrap key is the operator's key: on the backend leg it is presented as such.
+        expected = DECLARED_CLASS["operator"]
     if effective != expected:
         raise _refuse(case, f"the headers present {effective}, the case declares {declared}")
 
@@ -627,7 +795,9 @@ def check_send(
         _grant_status(policy, method, path) == "refusal_only"
     )
     if refusal_only and kind not in REFUSING_KINDS and not admitted:
-        raise _refuse(case, "a refusal-only row admits refusing credentials only")
+        # The grant layer decides these rows: a grantless session or run kind is refused there.
+        if kind not in GRANTLESS_KINDS or effective in GRANT_FORMS:
+            raise _refuse(case, "a refusal-only row admits refusing or grantless credentials only")
     if path in policy.get("mcp_credentials", {}).get("paths", []):
         _check_mcp(request, case, policy, declared)
     route = route_shape(path)
@@ -646,6 +816,13 @@ def check_send(
         _check_tool(policy, server, tool, case)
         if isinstance(arguments, Mapping):
             _check_paths(arguments, run_root, case)
+
+
+def is_activation_pair(method: str, path: str, policy: Mapping[str, Any] | None = None) -> bool:
+    """Whether ``method path`` is a pair of the activation block."""
+    policy = policy if policy is not None else load_policy()
+    pairs = policy.get("routes", {}).get("activation", [])
+    return any(_pair_matches(pair, method.upper(), path) for pair in pairs)
 
 
 def check_activation_liveness(

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "callers_files_home_hop_header_local",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/files/user-md",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/user-md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Files-Proxy-Hop": "1"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "content": ""
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,1421 @@
+{
+  "schema_version": 3,
+  "name": "gateway_tools_all",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8",
+    "scope:startup-registry"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/tools",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/tools",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "tools": {
+        "gobby-decisions": [
+          {
+            "name": "evaluate",
+            "brief": "Answer decision questions through the configured decision service. Requires: state, questions"
+          }
+        ],
+        "gobby-tasks": [
+          {
+            "name": "create_task",
+            "brief": "Create a new task. Requires: title, category; lifecycle requirements come from selected policy."
+          },
+          {
+            "name": "get_task",
+            "brief": "Get task details including dependencies. Requires: task_id"
+          },
+          {
+            "name": "update_task",
+            "brief": "Update task fields. Requires: task_id"
+          },
+          {
+            "name": "list_tasks",
+            "brief": "List tasks with optional filters."
+          },
+          {
+            "name": "close_task",
+            "brief": "Close a task when its active definition's selected task_close rules allow it. Requires: task_id"
+          },
+          {
+            "name": "repair_closed_candidate",
+            "brief": "Correct a CLOSED/VALID task's commit marker to the exact full candidate from its original completed "
+          },
+          {
+            "name": "reopen_task",
+            "brief": "Reopen a closed or escalated task. Requires: task_id"
+          },
+          {
+            "name": "delete_task",
+            "brief": "Delete a task. Requires: task_id"
+          },
+          {
+            "name": "add_label",
+            "brief": "Add a label to a task. Requires: task_id, label"
+          },
+          {
+            "name": "remove_label",
+            "brief": "Remove a label from a task. Requires: task_id, label"
+          },
+          {
+            "name": "claim_task",
+            "brief": "Claim a task for your session. Requires: task_id"
+          },
+          {
+            "name": "escalate_task",
+            "brief": "Escalate a task for human intervention. Requires: task_id, reason"
+          },
+          {
+            "name": "de_escalate_task",
+            "brief": "Clear explicit escalation after its owner or coordinator records the resolution. Requires: task_i..."
+          },
+          {
+            "name": "release_task_claim",
+            "brief": "Authorized coordinator or holder: release a named seat's claim on an open task. Requires: task_id..."
+          },
+          {
+            "name": "hand_off_task_claim",
+            "brief": "With manage_task_claims and declared task scope, move the claim to a session on the same project and"
+          },
+          {
+            "name": "delegate_task",
+            "brief": "Delegate a task you filed to another live session. Requires: task_id, delegated_to_session_ref, r..."
+          },
+          {
+            "name": "link_task_to_session",
+            "brief": "Link a task to a session. Requires: task_id"
+          },
+          {
+            "name": "get_session_tasks",
+            "brief": "Get all tasks associated with a session."
+          },
+          {
+            "name": "get_task_sessions",
+            "brief": "Get all sessions that touched a task. Requires: task_id"
+          },
+          {
+            "name": "team_progress",
+            "brief": "Report a team's task progress: each stage's span in seconds, claim-to-close time, and flags (handoff"
+          },
+          {
+            "name": "get_team",
+            "brief": "Read a team's admitted binding: its task, branch, worktree, mode, parent team and reviewer seats."
+          },
+          {
+            "name": "search_tasks",
+            "brief": "Search tasks using keyword search. Requires: query"
+          },
+          {
+            "name": "add_dependency",
+            "brief": "Add a dependency between tasks. Requires: task_id, depends_on"
+          },
+          {
+            "name": "remove_dependency",
+            "brief": "Remove a dependency between tasks. Requires: task_id, depends_on"
+          },
+          {
+            "name": "get_dependency_tree",
+            "brief": "Get dependency tree showing upstream blockers and downstream dependents. Requires: task_id"
+          },
+          {
+            "name": "check_dependency_cycles",
+            "brief": "Detect circular dependencies in the project."
+          },
+          {
+            "name": "list_ready_tasks",
+            "brief": "List tasks that are open and have no unresolved blocking dependencies."
+          },
+          {
+            "name": "list_blocked_tasks",
+            "brief": "List tasks that are currently blocked by external dependencies (excludes parent tasks blocked by the"
+          },
+          {
+            "name": "suggest_next_task",
+            "brief": "Suggest the best next task(s) to work on based on priority, readiness, and complexity."
+          },
+          {
+            "name": "update_observed_files",
+            "brief": "Annotate a task's affected files from its linked commits. Requires: task_id"
+          },
+          {
+            "name": "backup_tasks",
+            "brief": "Write current live project tasks to the deterministic JSONL backup at ~/."
+          },
+          {
+            "name": "link_commit",
+            "brief": "Link a git commit to a task. Requires: task_id, commit_sha"
+          },
+          {
+            "name": "unlink_commit",
+            "brief": "Unlink a git commit from a task. Requires: task_id, commit_sha, reason"
+          },
+          {
+            "name": "auto_link_commits",
+            "brief": "Auto-detect and link commits that mention task IDs in their messages."
+          },
+          {
+            "name": "get_task_diff",
+            "brief": "Get one byte-oriented page of linked task changes. Requires: task_id"
+          },
+          {
+            "name": "record_attestation",
+            "brief": "Append authenticated task evidence. Requires: kind, result, summary, task_id"
+          },
+          {
+            "name": "list_attestations",
+            "brief": "List immutable task evidence history. Requires: task_id"
+          }
+        ],
+        "gobby-tasks-ops": [
+          {
+            "name": "start_expansion_run",
+            "brief": "Start a background expansion run for a task. Requires: task_id"
+          },
+          {
+            "name": "reset_expansion_output",
+            "brief": "Delete generated output for the latest or specified expansion run. Requires: task_id"
+          },
+          {
+            "name": "get_expansion_run",
+            "brief": "Get the current status and stored data for an expansion run. Requires: run_id"
+          },
+          {
+            "name": "get_latest_expansion_run",
+            "brief": "Get the most recent expansion run for a task. Requires: task_id"
+          },
+          {
+            "name": "resume_expansion_run",
+            "brief": "Resume a failed or interrupted expansion run. Requires: run_id"
+          },
+          {
+            "name": "cancel_expansion_run",
+            "brief": "Cancel an active expansion run. Requires: run_id"
+          },
+          {
+            "name": "validate_expansion_run",
+            "brief": "Validate a compiled or applied expansion run. Requires: run_id"
+          },
+          {
+            "name": "save_expansion_qa_result",
+            "brief": "Persist QA findings on an expansion run. Requires: run_id, qa_result"
+          },
+          {
+            "name": "run_expansion_qa_coverage",
+            "brief": "Run plan coverage for expansion QA with task-tree=db, persist the manifest, store task artifact poin"
+          },
+          {
+            "name": "check_expansion_qa_result",
+            "brief": "Read QA findings stored on an expansion run. Requires: run_id"
+          },
+          {
+            "name": "validate_plan_file",
+            "brief": "Validate a Plan-Coverage Contract plan file. Requires: plan_file"
+          },
+          {
+            "name": "set_affected_files",
+            "brief": "Set affected files for a task. Requires: task_id, files"
+          },
+          {
+            "name": "get_affected_files",
+            "brief": "Get affected files for a task. Requires: task_id"
+          },
+          {
+            "name": "find_file_overlaps",
+            "brief": "Detect file contention between tasks. Requires: task_ids"
+          },
+          {
+            "name": "wire_affected_files_from_run",
+            "brief": "Re-apply affected files from a compiled expansion run using stable task IDs. Requires: run_id"
+          },
+          {
+            "name": "set_artifact",
+            "brief": "Set one task artifact pointer field. Requires: task_id, field, value"
+          },
+          {
+            "name": "set_artifacts_atomic",
+            "brief": "Atomically set task artifact pointer fields. Requires: task_id, fields"
+          },
+          {
+            "name": "clear_isolation_pair",
+            "brief": "Clear the worktree or clone artifact pair for callers admitted by policy. Requires: task_id, family"
+          },
+          {
+            "name": "append_description_section",
+            "brief": "Append an idempotent markdown section to tasks. Requires: task_id, heading, body"
+          },
+          {
+            "name": "get_artifacts",
+            "brief": "Get task artifact pointer fields for authorized task-artifact maintenance agents. Requires: task_id"
+          },
+          {
+            "name": "reindex_tasks",
+            "brief": "Force rebuild of the task search index."
+          },
+          {
+            "name": "set_landing_freeze",
+            "brief": "Set or clear the landing freeze for the calling session's project. Requires: on, reason"
+          },
+          {
+            "name": "land_commit",
+            "brief": "Land a linked full commit SHA with the land_tasks capability and declared task scope. Requires: t..."
+          }
+        ],
+        "gobby-plans": [
+          {
+            "name": "create_plan",
+            "brief": "Register a new plan and emit its initial coverage manifest. Requires: plan_id, plan_path"
+          },
+          {
+            "name": "get_plan",
+            "brief": "Get a plan row by plan_id or root task ref. Requires: plan_id_or_ref"
+          },
+          {
+            "name": "list_plans",
+            "brief": "List plans with optional state, kind, and project filters."
+          },
+          {
+            "name": "archive_plan",
+            "brief": "Archive a plan, move its file to completed, and remove its coverage manifest. Requires: plan_id"
+          },
+          {
+            "name": "update_plan_hash",
+            "brief": "Recompute a plan hash and regenerate coverage if it changed. Requires: plan_id"
+          },
+          {
+            "name": "regenerate_coverage_manifest",
+            "brief": "Regenerate the managed coverage manifest for a plan. Requires: plan_id"
+          },
+          {
+            "name": "delete_plan",
+            "brief": "Hard-delete a plan row and remove its managed coverage manifest. Requires: plan_id"
+          },
+          {
+            "name": "validate_plan",
+            "brief": "Validate a plan file against the Plan-Coverage Contract. Requires: plan_file"
+          },
+          {
+            "name": "prepare_plan_review_round",
+            "brief": "Capture immutable, server-hashed evidence for one plan review round. Requires: plan_path, round_n..."
+          },
+          {
+            "name": "get_plan_review_snapshot",
+            "brief": "Return the immutable UTF-8 snapshot reviewed by the adversary. Requires: evidence_id"
+          },
+          {
+            "name": "bind_static_review_seats",
+            "brief": "Evidence owner binds an unspawned interactive round to exact Writer and coordinator session UUIDs."
+          },
+          {
+            "name": "expire_plan_review_evidence",
+            "brief": "Expire evidence after spawn/bind failure or a provably dead attempt. Requires: evidence_id"
+          },
+          {
+            "name": "verify_plan_unchanged",
+            "brief": "Compare reviewed plan sections with the immutable evidence manifest. Requires: evidence_id, plan_..."
+          },
+          {
+            "name": "derive_plan_review_manifest",
+            "brief": "Read-only canonical shadow-manifest derivation for a review snapshot. Requires: evidence_id, rout..."
+          },
+          {
+            "name": "derive_plan_handoff_manifest",
+            "brief": "Canonical M1 derivation by any authorized session, including default, for an operator-approved plan "
+          },
+          {
+            "name": "apply_plan_handoff_manifest",
+            "brief": "Drift-checked atomic M1 apply by any authorized session, including default, for an operator-approved"
+          },
+          {
+            "name": "validate_plan_review_coverage",
+            "brief": "Read-only validation of all review lanes, dispositions, and source hashes. Requires: evidence_id,..."
+          },
+          {
+            "name": "apply_plan_review_manifest",
+            "brief": "Any authorized session, including default, applies an approved, server-validated M1 manifest before "
+          },
+          {
+            "name": "render_plan_changelog_round",
+            "brief": "Render the canonical V1 changelog round checkpoint fence. Requires: evidence_id"
+          },
+          {
+            "name": "append_plan_changelog_round",
+            "brief": "Atomically append a V1 changelog round entry (prose + canonical fence) to the plan. Requires: evi..."
+          },
+          {
+            "name": "finalize_plan_review_evidence",
+            "brief": "Atomically finalize evidence with its canonical durable round result. Requires: evidence_id, roun..."
+          },
+          {
+            "name": "apply_plan_review_repairs",
+            "brief": "Apply the typed repairs carried by accepted findings of a finalized needs_review round to the plan f"
+          },
+          {
+            "name": "checkpoint_plan_review_lesson_mint",
+            "brief": "Checkpoint the terminal lesson-mint result for an interactive approval. Requires: evidence_id, st..."
+          }
+        ],
+        "gobby-feedback": [
+          {
+            "name": "get_review_observations",
+            "brief": "Read a frozen feedback batch page. Requires: run_id"
+          },
+          {
+            "name": "get_review_results",
+            "brief": "Read accepted findings and task outcomes. Requires: run_id"
+          },
+          {
+            "name": "submit_review",
+            "brief": "Submit validated findings for task creation and save the Markdown review report. Requires: run_id..."
+          }
+        ],
+        "gobby-results": [
+          {
+            "name": "search_tool_result",
+            "brief": "Search chunks within one stored oversized tool result. Requires: result_id, query"
+          },
+          {
+            "name": "get_tool_result",
+            "brief": "Read a bounded character slice from one stored oversized tool result. Requires: result_id"
+          }
+        ],
+        "gobby-sessions": [
+          {
+            "name": "get_session_messages",
+            "brief": "Get messages for a session. Requires: session_id"
+          },
+          {
+            "name": "search_session_messages",
+            "brief": "Search rendered transcript messages by substring. Requires: query"
+          },
+          {
+            "name": "get_handoff",
+            "brief": "Consume a continuation or explicitly read an undelivered handoff."
+          },
+          {
+            "name": "feedback",
+            "brief": "Store structured feedback observations for later review."
+          },
+          {
+            "name": "get_session",
+            "brief": "Get session details by ID. Requires: session_id"
+          },
+          {
+            "name": "get_current_session",
+            "brief": "Get YOUR current session ID - the CORRECT way to look up your session. Requires: external_id, source"
+          },
+          {
+            "name": "list_sessions",
+            "brief": "List sessions with optional filtering."
+          },
+          {
+            "name": "session_stats",
+            "brief": "Get session statistics for a project."
+          },
+          {
+            "name": "get_usage_breakdown",
+            "brief": "Get token usage breakdown by source (CLI adapter) and model over a time period."
+          },
+          {
+            "name": "register_session",
+            "brief": "Register a session with Gobby. Requires: external_id, source"
+          },
+          {
+            "name": "get_session_commits",
+            "brief": "Get git commits made during a session timeframe. Requires: session_id"
+          },
+          {
+            "name": "mark_loop_complete",
+            "brief": "Mark the autonomous loop as complete, preventing session chaining. Requires: session_id"
+          },
+          {
+            "name": "set_status_line",
+            "brief": "Set or clear the one-line status this session shows about its current work. Requires: status_line"
+          },
+          {
+            "name": "hold_session_claims",
+            "brief": "Root terminal operators only: keep a parked seat's task claims through its absence (e. Requires: ..."
+          },
+          {
+            "name": "release_session_claims_hold",
+            "brief": "Root terminal operators only: release a seat's claim hold. Requires: session_id"
+          },
+          {
+            "name": "query_readonly",
+            "brief": "Run one read-only SELECT or WITH on the daemon database. Requires: sql"
+          },
+          {
+            "name": "restore_session_transcript",
+            "brief": "Restore a session transcript from the gzip archive to disk for CLI resume. Requires: session_id"
+          },
+          {
+            "name": "get_transcript_status",
+            "brief": "Check if a transcript archive exists for a session and get file stats. Requires: session_id"
+          },
+          {
+            "name": "send_keys",
+            "brief": "Send keystrokes to a session's terminal. Requires: session_id, keys"
+          },
+          {
+            "name": "send_wake",
+            "brief": "Wake a session whose agent is stuck at its prompt by typing one fixed line into its terminal: `conti"
+          },
+          {
+            "name": "terminate_terminal",
+            "brief": "Explicitly terminate a daemon-tracked terminal by terminal id or root-session reference. Requires..."
+          },
+          {
+            "name": "release_composer",
+            "brief": "Vouch that another session's composer is empty so automatic writes resume. Requires: session_id"
+          },
+          {
+            "name": "set_handoff",
+            "brief": "Store a structured handoff and compact the current session in place."
+          },
+          {
+            "name": "capture_output",
+            "brief": "Take a one-shot diagnostic snapshot of the last N lines of a session's terminal output. Requires:..."
+          }
+        ],
+        "gobby-memory": [
+          {
+            "name": "create_memory",
+            "brief": "Create a new memory. Requires: content, rationale"
+          },
+          {
+            "name": "update_memory",
+            "brief": "Update an existing memory's content or tags. Requires: memory_id"
+          },
+          {
+            "name": "delete_memory",
+            "brief": "Delete a memory by ID. Requires: memory_id"
+          },
+          {
+            "name": "restore_memory",
+            "brief": "Restore a soft-hidden (dream-flagged) memory back to active visibility. Requires: memory_id"
+          },
+          {
+            "name": "review_task_memories",
+            "brief": "Search project/global memories related to a task closed by the calling session or one of its spawned"
+          },
+          {
+            "name": "surface_memories",
+            "brief": "Search project/global memories related to a block of text and return the ranked hits as a compact in"
+          },
+          {
+            "name": "search_memories",
+            "brief": "Hybrid search (semantic + keyword + graph) over memories with tag filtering."
+          },
+          {
+            "name": "promote_memory_to_global",
+            "brief": "Promote a project-scoped memory to global memory scope. Requires: memory_id"
+          },
+          {
+            "name": "demote_memory_from_global",
+            "brief": "Restrict a globally visible memory to its owning project. Requires: memory_id"
+          },
+          {
+            "name": "move_memory",
+            "brief": "Move memory ownership to another concrete project. Requires: memory_id, new_project_id"
+          },
+          {
+            "name": "list_memories",
+            "brief": "List all memories with optional filtering."
+          },
+          {
+            "name": "get_memory",
+            "brief": "Get details of a specific memory by ID. Requires: memory_id, session_id"
+          },
+          {
+            "name": "get_related_memories",
+            "brief": "Get memories related to a specific memory via cross-references. Requires: memory_id"
+          },
+          {
+            "name": "memory_stats",
+            "brief": "Get statistics about the memory system."
+          },
+          {
+            "name": "search_knowledge_graph",
+            "brief": "Search the knowledge graph backend for entities matching a query. Requires: query"
+          },
+          {
+            "name": "recluster_knowledge_graph_entities",
+            "brief": "Run offline HDBSCAN clustering over knowledge-graph entity embeddings and persist _Entity."
+          },
+          {
+            "name": "densify_knowledge_graph_cooccurrence",
+            "brief": "Bulk-materialize derived CO_OCCURS edges over the existing knowledge graph from MENTIONED_IN structu"
+          },
+          {
+            "name": "rebuild_crossrefs",
+            "brief": "Rebuild cross-references between all memories based on semantic similarity."
+          },
+          {
+            "name": "rebuild_knowledge_graph",
+            "brief": "Extract entities and relationships from all memories into the FalkorDB knowledge graph."
+          },
+          {
+            "name": "reindex_embeddings",
+            "brief": "Regenerate embedding vectors for all stored memories."
+          },
+          {
+            "name": "restore_memories",
+            "brief": "Restore memories from ~/."
+          },
+          {
+            "name": "backup_memories",
+            "brief": "Write current live memories to ~/."
+          },
+          {
+            "name": "memory_dream",
+            "brief": "Start an asynchronous memory dream run and return its run ID; use memory_dream_status for bounded pr"
+          },
+          {
+            "name": "memory_dream_status",
+            "brief": "Return status, durable checkpoint, and summary for a memory dream run. Requires: run_id"
+          },
+          {
+            "name": "memory_dream_decisions",
+            "brief": "Read a page of proposed Dream decisions, effective actions, snapshots and outcomes. Requires: run_id"
+          },
+          {
+            "name": "memory_dream_revert",
+            "brief": "Revert a completed memory dream run from snapshots. Requires: run_id"
+          }
+        ],
+        "gobby-review-learning": [
+          {
+            "name": "recall_review_context",
+            "brief": "Recall project memories and review lessons relevant to review findings. Requires: findings"
+          },
+          {
+            "name": "recall_review_lessons_for_files",
+            "brief": "Recall compact confirmed review lessons relevant to touched files."
+          },
+          {
+            "name": "recall_review_lessons_by_class",
+            "brief": "Recall confirmed review lessons for a domain-qualified lesson class. Requires: lesson_domain, les..."
+          },
+          {
+            "name": "list_check_keys",
+            "brief": "List all check-key identities recorded for a review-lesson class. Requires: lesson_domain, lesson..."
+          },
+          {
+            "name": "retire_review_lesson",
+            "brief": "Retire an obsolete review lesson and report its open guardrail tasks. Requires: pattern_id, evidence"
+          },
+          {
+            "name": "record_review_lesson",
+            "brief": "Record a confirmed or no-fix-policy review lesson for later recall. Requires: source_kind, source..."
+          }
+        ],
+        "gobby-workflows": [
+          {
+            "name": "get_step_status",
+            "brief": "Get agent-step status for the current session."
+          },
+          {
+            "name": "evaluate_pipeline",
+            "brief": "Validate a pipeline definition — structural checks without executing. Requires: name"
+          },
+          {
+            "name": "evaluate_agent",
+            "brief": "Validate an agent definition — tool gates plus inline step workflow, without executing. Requires:..."
+          },
+          {
+            "name": "reload_cache",
+            "brief": "Clear the pipeline cache and re-sync imported and bundled definitions to DB."
+          },
+          {
+            "name": "list_rules",
+            "brief": "List standalone rules."
+          },
+          {
+            "name": "get_rule",
+            "brief": "Get full details of a standalone rule by name. Requires: name"
+          },
+          {
+            "name": "toggle_rule",
+            "brief": "Enable or disable a standalone rule by name. Requires: name, enabled"
+          },
+          {
+            "name": "create_rule",
+            "brief": "Create a new standalone rule. Requires: name, definition"
+          },
+          {
+            "name": "delete_rule",
+            "brief": "Delete a standalone rule by name (soft-delete). Requires: name"
+          },
+          {
+            "name": "update_rule",
+            "brief": "Update fields on an existing standalone rule. Requires: name"
+          },
+          {
+            "name": "list_variables",
+            "brief": "List variable definitions."
+          },
+          {
+            "name": "get_variable_definition",
+            "brief": "Get a variable definition by name. Requires: name"
+          },
+          {
+            "name": "create_variable",
+            "brief": "Create a new variable definition. Requires: name, value"
+          },
+          {
+            "name": "update_variable",
+            "brief": "Update a variable definition's value or description by name. Requires: name"
+          },
+          {
+            "name": "delete_variable",
+            "brief": "Delete a variable definition by name (soft-delete). Requires: name"
+          },
+          {
+            "name": "export_variable",
+            "brief": "Export a variable definition as YAML content. Requires: name"
+          },
+          {
+            "name": "list_agent_definitions",
+            "brief": "List agent definitions."
+          },
+          {
+            "name": "get_agent_definition",
+            "brief": "Get full details of an agent definition by name. Requires: name"
+          },
+          {
+            "name": "create_agent_definition",
+            "brief": "Create a new agent definition. Requires: name, definition"
+          },
+          {
+            "name": "toggle_agent_definition",
+            "brief": "Enable or disable an agent definition by name. Requires: name, enabled"
+          },
+          {
+            "name": "delete_agent_definition",
+            "brief": "Delete an agent definition by name (soft-delete). Requires: name"
+          },
+          {
+            "name": "update_agent_rules",
+            "brief": "Add or remove rules from an agent definition's workflows. Requires: name"
+          },
+          {
+            "name": "update_agent_variables",
+            "brief": "Set or remove variables from an agent definition's workflows. Requires: name"
+          },
+          {
+            "name": "update_agent_step_workflow",
+            "brief": "Replace an agent's nested step_workflow. Requires: name"
+          },
+          {
+            "name": "fail_pipeline",
+            "brief": "Fail the current pipeline step with an error message. Requires: message"
+          },
+          {
+            "name": "pipeline_eval",
+            "brief": "Evaluate and return structured data within a pipeline. Requires: data"
+          },
+          {
+            "name": "list_pipelines",
+            "brief": "List available pipeline definitions from project and global directories."
+          },
+          {
+            "name": "get_pipeline",
+            "brief": "Get details about a specific pipeline definition including steps and inputs. Requires: name"
+          },
+          {
+            "name": "run_pipeline",
+            "brief": "Run a pipeline by name with given inputs. Requires: name"
+          },
+          {
+            "name": "resume_pipeline",
+            "brief": "Resume a failed pipeline execution. Requires: execution_id"
+          },
+          {
+            "name": "approve_pipeline",
+            "brief": "Approve a pipeline execution that is waiting for approval. Requires: token"
+          },
+          {
+            "name": "reject_pipeline",
+            "brief": "Reject a pipeline execution that is waiting for approval. Requires: token"
+          },
+          {
+            "name": "cancel_pipeline",
+            "brief": "Cancel a running pipeline execution and kill associated agents. Requires: execution_id"
+          },
+          {
+            "name": "get_pipeline_status",
+            "brief": "Get the status of a pipeline execution including step details. Requires: execution_id"
+          },
+          {
+            "name": "list_pipeline_executions",
+            "brief": "List pipeline executions with optional filters and offset pagination."
+          },
+          {
+            "name": "search_pipeline_executions",
+            "brief": "Search pipeline executions by text with offset pagination. Requires: query"
+          },
+          {
+            "name": "clear_pipeline_execution_history",
+            "brief": "Preview or clear terminal execution history for one pipeline in the current project. Requires: pi..."
+          },
+          {
+            "name": "create_pipeline",
+            "brief": "Create a pipeline definition from YAML content. Requires: yaml_content"
+          },
+          {
+            "name": "update_pipeline",
+            "brief": "Update a pipeline definition by name or ID."
+          },
+          {
+            "name": "delete_pipeline",
+            "brief": "Delete a pipeline definition by name or ID."
+          },
+          {
+            "name": "export_pipeline",
+            "brief": "Export a pipeline definition as YAML content."
+          }
+        ],
+        "gobby-metrics": [
+          {
+            "name": "get_tool_metrics",
+            "brief": "Get metrics for MCP tools including call count, success rate, and latency."
+          },
+          {
+            "name": "get_provider_capacity",
+            "brief": "Get normalized provider usage capacity without starting an agent turn. Requires: provider"
+          },
+          {
+            "name": "get_top_tools",
+            "brief": "Get top tools by usage, success rate, or latency."
+          },
+          {
+            "name": "get_failing_tools",
+            "brief": "Get tools with high failure rates above a threshold."
+          },
+          {
+            "name": "get_tool_success_rate",
+            "brief": "Get success rate for a specific tool. Requires: server_name, tool_name, project_id"
+          },
+          {
+            "name": "reset_metrics",
+            "brief": "Reset metrics in the calling project, optionally filtered by server/tool."
+          },
+          {
+            "name": "reset_tool_metrics",
+            "brief": "Reset metrics for a specific tool in the calling project."
+          },
+          {
+            "name": "cleanup_old_metrics",
+            "brief": "Delete metrics older than retention period (default 7 days)."
+          },
+          {
+            "name": "get_retention_stats",
+            "brief": "Get statistics about metrics retention and age."
+          },
+          {
+            "name": "get_usage_report",
+            "brief": "Get token usage report for a specified time period."
+          },
+          {
+            "name": "get_usage_ledger",
+            "brief": "Usage ledger page for one session or one task: token rows, totals, reported spend, and per-source co"
+          },
+          {
+            "name": "get_session_tools",
+            "brief": "Get per-tool call breakdown for a specific session. Requires: session_id"
+          },
+          {
+            "name": "get_rule_metrics",
+            "brief": "Get historical rule block counts and block latency."
+          },
+          {
+            "name": "get_skill_metrics",
+            "brief": "Get skill search and invocation stats."
+          },
+          {
+            "name": "get_metrics_timeseries",
+            "brief": "Get time-bucketed metrics for dashboard charts."
+          }
+        ],
+        "gobby-agents": [
+          {
+            "name": "wait_for_coordination",
+            "brief": "Register a durable wait on another owner session, then yield the turn."
+          },
+          {
+            "name": "cancel_coordination_wait",
+            "brief": "Cancel your own durable coordination wait by wait_id; terminal outcomes persist. Requires: wait_id"
+          },
+          {
+            "name": "get_agent_result",
+            "brief": "Look up an agent run's current status and result. Requires: run_id"
+          },
+          {
+            "name": "get_agent_capture",
+            "brief": "Read one Unicode-character page from a terminal capture referenced by get_agent_result or wait_for_a"
+          },
+          {
+            "name": "get_agent_live_output",
+            "brief": "Read up to 200 lines and 4,096 Unicode characters from an active agent's terminal snapshot in oldest"
+          },
+          {
+            "name": "wait_for_agent",
+            "brief": "Create a one-shot durable subscription to an agent run, then end the turn. Requires: run_id"
+          },
+          {
+            "name": "wait_for_output",
+            "brief": "Block until an agent's terminal output matches a bounded regular expression. Requires: run_id, pa..."
+          },
+          {
+            "name": "list_agent_runs",
+            "brief": "List agent runs for a session."
+          },
+          {
+            "name": "can_spawn_agent",
+            "brief": "Check if an agent can be spawned."
+          },
+          {
+            "name": "list_running_agents",
+            "brief": "List active agent runs."
+          },
+          {
+            "name": "get_running_agent",
+            "brief": "Get process state for a running agent. Requires: run_id"
+          },
+          {
+            "name": "unregister_agent",
+            "brief": "Mark an active agent run as cancelled/unregistered (internal use). Requires: run_id"
+          },
+          {
+            "name": "running_agent_stats",
+            "brief": "Get statistics about running agents."
+          },
+          {
+            "name": "stop_agent",
+            "brief": "Stop a running agent and mark the run cancelled. Requires: run_id"
+          },
+          {
+            "name": "cancel_stale_helpers",
+            "brief": "Cancel all still-running runs of an agent spawned by a parent session. Requires: parent_session_i..."
+          },
+          {
+            "name": "end_agent_run",
+            "brief": "Persist a structured handoff, signal that this agent run is complete, and release its resources."
+          },
+          {
+            "name": "kill_agent",
+            "brief": "Kill a running agent process and close its terminal."
+          },
+          {
+            "name": "checkpoint_agent_worktree",
+            "brief": "Checkpoint a terminal child agent's task-owned isolated worktree for reuse. Requires: run_id"
+          },
+          {
+            "name": "evaluate_spawn",
+            "brief": "Dry-run evaluation of spawn_agent."
+          },
+          {
+            "name": "spawn_agent",
+            "brief": "Spawn a subagent to execute a task. Requires: prompt"
+          },
+          {
+            "name": "apply_agent_definition",
+            "brief": "Activate an agent definition on the current session: prompt, rules, skills, variables, tool restrict"
+          },
+          {
+            "name": "apply_persona",
+            "brief": "Switch the current session's persona prompt and skills live, preserving its seat. Requires: agent"
+          },
+          {
+            "name": "check_runbook_seats",
+            "brief": "Read-only runbook seat guard, the runbook's first step. Requires: requested, catalogue, workspace"
+          },
+          {
+            "name": "admit_team",
+            "brief": "Admit a single-use team for one open task. Requires: task"
+          },
+          {
+            "name": "send_message",
+            "brief": "Send a durable message to global, project, parent, session, or agent."
+          },
+          {
+            "name": "send_attachment",
+            "brief": "Send a message with one document attached."
+          },
+          {
+            "name": "get_attachment",
+            "brief": "Retrieve the document attached to one inter-session message by message ID. Requires: message_id"
+          },
+          {
+            "name": "get_inter_session_message",
+            "brief": "Retrieve one complete stored inter-session message by ID. Requires: message_id"
+          },
+          {
+            "name": "get_inter_session_messages",
+            "brief": "Read-only query of inter-session message history. Requires: target_session_id"
+          }
+        ],
+        "gobby-worktrees": [
+          {
+            "name": "create_worktree",
+            "brief": "Create a new git worktree for isolated development. Requires: branch_name"
+          },
+          {
+            "name": "get_worktree",
+            "brief": "Get details of a specific worktree. Requires: worktree_id"
+          },
+          {
+            "name": "list_worktrees",
+            "brief": "List worktrees with optional filters."
+          },
+          {
+            "name": "get_worktree_stats",
+            "brief": "Get worktree statistics for the project."
+          },
+          {
+            "name": "get_worktree_by_task",
+            "brief": "Get worktree linked to a specific task. Requires: task_id"
+          },
+          {
+            "name": "claim_worktree",
+            "brief": "Claim ownership of a worktree for an agent session. Requires: worktree_id, session_id"
+          },
+          {
+            "name": "release_worktree",
+            "brief": "Release ownership of a worktree. Requires: worktree_id"
+          },
+          {
+            "name": "delete_worktree",
+            "brief": "Delete a registered worktree by ID, or adopt and delete an existing linked worktree by path."
+          },
+          {
+            "name": "mark_worktree_merged",
+            "brief": "Mark a worktree as merged (ready for cleanup). Requires: worktree_id"
+          },
+          {
+            "name": "abandon_worktree",
+            "brief": "Mark a worktree as abandoned. Requires: worktree_id"
+          },
+          {
+            "name": "reactivate_worktree",
+            "brief": "Reactivate a worktree without merging or deleting it. Requires: worktree_id"
+          },
+          {
+            "name": "link_task_to_worktree",
+            "brief": "Link a task to an existing worktree. Requires: worktree_id, task_id"
+          },
+          {
+            "name": "set_worktree_note",
+            "brief": "Record the owner, next action and blocker for a registered worktree. Requires: worktree_id, owner..."
+          },
+          {
+            "name": "sync_worktree",
+            "brief": "Sync a worktree with the main branch. Requires: worktree_id"
+          },
+          {
+            "name": "merge_worktree",
+            "brief": "Merge a worktree's branch into its base branch (or a specified target), reporting any required schem"
+          },
+          {
+            "name": "push_branch",
+            "brief": "Push a worktree branch to a remote branch. Requires: worktree_id"
+          },
+          {
+            "name": "detect_stale_worktrees",
+            "brief": "Find worktrees with no activity for a period."
+          },
+          {
+            "name": "cleanup_stale_worktrees",
+            "brief": "Mark and optionally delete stale worktrees."
+          }
+        ],
+        "gobby-workspaces": [
+          {
+            "name": "list_nodes",
+            "brief": "List the operator's machines; `local` marks this daemon's node."
+          },
+          {
+            "name": "list_workspaces",
+            "brief": "List a node's workspaces (this node by default)."
+          },
+          {
+            "name": "get_workspace",
+            "brief": "Read a workspace with its tabs and panes. Requires: workspace"
+          },
+          {
+            "name": "create_workspace",
+            "brief": "Return the workspace named `name`, creating it."
+          },
+          {
+            "name": "close_workspace",
+            "brief": "Close a workspace and kill its owned terminals. Requires: workspace"
+          },
+          {
+            "name": "create_tab",
+            "brief": "Open a tab in a workspace: a new shell in the project (or worktree), or an adopted `terminal_id`."
+          },
+          {
+            "name": "close_tab",
+            "brief": "Close a tab and kill its owned terminals. Requires: tab"
+          },
+          {
+            "name": "move_tab",
+            "brief": "Move a tab to zero-based `position` among its workspace's tabs, or into another `workspace`."
+          },
+          {
+            "name": "split_pane",
+            "brief": "Split a pane, opening a new shell or adopting `terminal_id`. Requires: pane, axis"
+          },
+          {
+            "name": "close_pane",
+            "brief": "Close a pane and kill its owned terminal. Requires: pane"
+          },
+          {
+            "name": "move_pane",
+            "brief": "Move a pane into another tab, optionally beside one of its panes. Requires: pane, tab"
+          },
+          {
+            "name": "swap_panes",
+            "brief": "Swap two panes' places. Requires: pane, other"
+          },
+          {
+            "name": "rebalance_tab",
+            "brief": "Balance a tab from viewport dimensions: at an 80-column, 12-row floor when it fits, else tiled evenl"
+          },
+          {
+            "name": "rename_workspace_item",
+            "brief": "Rename what `ref` names: a workspace's name, or a tab's title or pane's label (omit `name` to clear "
+          },
+          {
+            "name": "send_text",
+            "brief": "Type text into a pane; `submit` presses Enter after it. Requires: pane, text"
+          },
+          {
+            "name": "send_pane_keys",
+            "brief": "Send keys as gobby-sessions send_keys does: a trailing newline submits, and with `literal` false a k"
+          },
+          {
+            "name": "read_pane",
+            "brief": "Read the last `lines` lines of a pane's screen. Requires: pane"
+          },
+          {
+            "name": "wait_for_pane_output",
+            "brief": "Wait until a pane's screen matches the `pattern` regex. Requires: pane, pattern"
+          }
+        ],
+        "gobby-clones": [
+          {
+            "name": "create_clone",
+            "brief": "Create a new git clone for isolated development Requires: branch_name"
+          },
+          {
+            "name": "get_clone",
+            "brief": "Get clone by ID Requires: clone_id"
+          },
+          {
+            "name": "list_clones",
+            "brief": "List clones with optional status filter"
+          },
+          {
+            "name": "claim_clone",
+            "brief": "Claim ownership of a clone for an agent session Requires: clone_id"
+          },
+          {
+            "name": "release_clone",
+            "brief": "Release ownership of a clone Requires: clone_id"
+          },
+          {
+            "name": "get_clone_by_task",
+            "brief": "Get clone linked to a specific task Requires: task_id"
+          },
+          {
+            "name": "link_task_to_clone",
+            "brief": "Link a task to an existing clone Requires: clone_id, task_id"
+          },
+          {
+            "name": "get_clone_stats",
+            "brief": "Get clone statistics (counts by status) for the project"
+          },
+          {
+            "name": "delete_clone",
+            "brief": "Delete a clone and its files"
+          },
+          {
+            "name": "sync_clone",
+            "brief": "Sync a clone with its remote repository Requires: clone_id"
+          },
+          {
+            "name": "merge_clone",
+            "brief": "Merge clone branch to target branch in main repository Requires: clone_id"
+          },
+          {
+            "name": "detect_stale_clones",
+            "brief": "Find clones with no activity for a period"
+          },
+          {
+            "name": "cleanup_stale_clones",
+            "brief": "Mark and optionally delete stale clones"
+          }
+        ],
+        "gobby-merge": [
+          {
+            "name": "merge_start",
+            "brief": "Start a merge operation with AI-powered conflict resolution. Requires: worktree_id, source_branch"
+          },
+          {
+            "name": "merge_status",
+            "brief": "Get the status of a merge resolution. Requires: resolution_id"
+          },
+          {
+            "name": "merge_resolve",
+            "brief": "Resolve a specific conflict, optionally with AI assistance. Requires: conflict_id"
+          },
+          {
+            "name": "merge_apply",
+            "brief": "Apply all resolved conflicts and complete the merge. Requires: resolution_id"
+          },
+          {
+            "name": "merge_abort",
+            "brief": "Abort the merge operation and restore the previous state. Requires: resolution_id"
+          },
+          {
+            "name": "probe_branch_protection",
+            "brief": "Probe whether a target branch rejects a direct push via git dry-run."
+          },
+          {
+            "name": "analyze_merge_landscape",
+            "brief": "List unmerged worktrees with branch, base, divergence stats, files touched, last commit time, and th"
+          },
+          {
+            "name": "predict_conflicts",
+            "brief": "Run `git merge-tree` simulations between worktree branches to predict which pairs will conflict."
+          },
+          {
+            "name": "cherry_pick_into_worktree",
+            "brief": "Cherry-pick one or more commits into a worktree. Requires: worktree_id, commits"
+          },
+          {
+            "name": "merge_subset",
+            "brief": "Pull a subset of paths from another branch into the worktree using `git checkout source -- <paths>`,"
+          },
+          {
+            "name": "verify_in_worktree",
+            "brief": "Run an allowlisted verification command (test, build, typecheck, etc. Requires: worktree_id, command"
+          },
+          {
+            "name": "inspect_merge_state",
+            "brief": "Detect whether a worktree is mid-merge, mid-cherry-pick, or mid-rebase, and list any unresolved file"
+          }
+        ],
+        "gobby-hub": [
+          {
+            "name": "get_machine_id",
+            "brief": "Get the daemon's machine identifier."
+          },
+          {
+            "name": "list_all_projects",
+            "brief": "List all initialized gobby projects with names."
+          },
+          {
+            "name": "list_cross_project_tasks",
+            "brief": "Query tasks across all projects in the hub database."
+          },
+          {
+            "name": "list_cross_project_sessions",
+            "brief": "List recent sessions across all projects in the hub database."
+          },
+          {
+            "name": "hub_stats",
+            "brief": "Get aggregate statistics from the hub database."
+          }
+        ],
+        "gobby-config": [
+          {
+            "name": "get_config_schema",
+            "brief": "Get the public daemon configuration schema."
+          },
+          {
+            "name": "get_config_values",
+            "brief": "Get desired and active public daemon configuration values."
+          },
+          {
+            "name": "patch_config_values",
+            "brief": "Patch public daemon configuration values. Requires: expected_revision"
+          }
+        ],
+        "gobby-voice": [
+          {
+            "name": "add_vocab",
+            "brief": "Add terms to Whisper STT vocabulary. Requires: terms"
+          },
+          {
+            "name": "remove_vocab",
+            "brief": "Remove terms from Whisper STT vocabulary. Requires: terms"
+          },
+          {
+            "name": "list_vocab",
+            "brief": "List current Whisper STT vocabulary terms and prompt."
+          },
+          {
+            "name": "clear_vocab",
+            "brief": "Clear all Whisper STT vocabulary terms."
+          }
+        ],
+        "gobby-skills": [
+          {
+            "name": "list_skills",
+            "brief": "List all skills with lightweight metadata."
+          },
+          {
+            "name": "get_skill",
+            "brief": "Get exact skill instructions using a brief projection by default."
+          },
+          {
+            "name": "get_skill_files",
+            "brief": "List one byte-bounded page of skill files."
+          },
+          {
+            "name": "get_skill_file",
+            "brief": "Get one exact skill file using a brief projection by default."
+          },
+          {
+            "name": "search_skills",
+            "brief": "Search for skills by query. Requires: query"
+          },
+          {
+            "name": "remove_skill",
+            "brief": "Soft-delete a skill by name or ID."
+          },
+          {
+            "name": "restore_skill",
+            "brief": "Restore a soft-deleted skill."
+          },
+          {
+            "name": "move_skill_to_project",
+            "brief": "Move a skill to project scope. Requires: skill_id, target_project_id"
+          },
+          {
+            "name": "move_skill_to_installed",
+            "brief": "Move a project-scoped skill back to installed scope. Requires: skill_id"
+          },
+          {
+            "name": "update_skill",
+            "brief": "Update a skill by refreshing from its source."
+          },
+          {
+            "name": "install_skill",
+            "brief": "Install a skill from a local path, GitHub URL, or ZIP archive."
+          },
+          {
+            "name": "materialize_skill_scripts",
+            "brief": "Materialize a skill's scripts into Gobby's content-addressed cache. Requires: name"
+          },
+          {
+            "name": "list_hubs",
+            "brief": "List all configured skill hubs."
+          },
+          {
+            "name": "search_hub",
+            "brief": "Search for skills across configured hubs. Requires: query"
+          }
+        ],
+        "gobby-cron": [
+          {
+            "name": "list_cron_jobs",
+            "brief": "List cron jobs with optional filtering by project and enabled state."
+          },
+          {
+            "name": "create_cron_job",
+            "brief": "Create a new cron job. Requires: name, action_type, action_config"
+          },
+          {
+            "name": "get_cron_job",
+            "brief": "Get details of a specific cron job by ID. Requires: job_id"
+          },
+          {
+            "name": "update_cron_job",
+            "brief": "Update a cron job's configuration. Requires: job_id"
+          },
+          {
+            "name": "toggle_cron_job",
+            "brief": "Toggle a cron job between enabled and disabled. Requires: job_id"
+          },
+          {
+            "name": "delete_cron_job",
+            "brief": "Delete a cron job and its run history. Requires: job_id"
+          },
+          {
+            "name": "run_cron_job",
+            "brief": "Trigger immediate execution of a cron job, bypassing its schedule. Requires: job_id"
+          },
+          {
+            "name": "list_cron_runs",
+            "brief": "List run history for a cron job. Requires: job_id"
+          }
+        ],
+        "corpus-stdio": [
+          {
+            "name": "echo",
+            "brief": "Return the text."
+          },
+          {
+            "name": "big",
+            "brief": "Return n lowercase letters."
+          },
+          {
+            "name": "big_exempt",
+            "brief": "Return n lowercase letters under the offload-exempt name."
+          },
+          {
+            "name": "fail_once",
+            "brief": "Fail the first call for a key, then succeed."
+          },
+          {
+            "name": "always_fail",
+            "brief": "Always fail."
+          },
+          {
+            "name": "after_fails",
+            "brief": "Always fail; the after rule for this tool raises when it renders."
+          },
+          {
+            "name": "blocked_tool",
+            "brief": "Answer if reached; the message gate blocks it first."
+          },
+          {
+            "name": "rewrite_me",
+            "brief": "Answer if reached; the before pass fails first."
+          }
+        ]
+      }
+    }
+  },
+  "mask": []
+}

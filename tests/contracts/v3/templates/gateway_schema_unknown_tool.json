@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "gateway_schema_unknown_tool",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP POST /api/mcp/tools/schema",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/schema",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "corpus-stdio",
+      "tool_name": "no_such_tool"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

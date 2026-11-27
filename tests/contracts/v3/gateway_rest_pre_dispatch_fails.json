@@ -1,0 +1,149 @@
+{
+  "schema_version": 3,
+  "name": "gateway_rest_pre_dispatch_fails",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/corpus-stdio/tools/rewrite_me",
+    "query": {},
+    "headers": {},
+    "body": {
+      "text": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "Workflow evaluation failed: access to attribute '__class__' of 'str' object is unsafe.",
+      "error_code": "TOOL_BLOCKED",
+      "server_name": "corpus-stdio",
+      "tool_name": "rewrite_me"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "5aa1cf27-b49b-5c26-b726-dd3d9feff11e"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-caller"
+            },
+            "after": {
+              "_agent_type": "synthetic-caller",
+              "_skill_format": null,
+              "active_task_id": null,
+              "is_spawned_agent": true,
+              "open_tool_errors": [
+                {
+                  "tool": "corpus-stdio/rewrite_me",
+                  "count": 1,
+                  "error": "Workflow evaluation failed: access to attribute '__class__' of 'str' object is unsafe.",
+                  "last_at": "@mask@",
+                  "error_id": "error-d84d5dee",
+                  "first_at": "@mask@",
+                  "target_key": "args:1e1d1b95"
+                }
+              ],
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "session_edited_files": [],
+              "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+              "_agent_definition_keys": [],
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_variable_defaults_loaded": true,
+              "_agent_workspace_definition": "synthetic-caller",
+              "_agent_workspace_persistent": false,
+              "_session_activation_completed": true,
+              "_agent_definition_explicit_keys": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "table": "workflow_audit_log",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "event_type",
+        "tool_name",
+        "rule_id",
+        "result",
+        "reason"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@seq:1@",
+            "session_id": "5aa1cf27-b49b-5c26-b726-dd3d9feff11e",
+            "event_type": "rule_eval",
+            "tool_name": "corpus-stdio:rewrite_me",
+            "rule_id": "proxy-evaluation-failure",
+            "result": "block",
+            "reason": "Workflow evaluation failed: access to attribute '__class__' of 'str' object is unsafe."
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/0/recorded/changed/0/after/_active_rule_names",
+    "/db_delta/0/recorded/changed/0/after/open_tool_errors/0/last_at",
+    "/db_delta/0/recorded/changed/0/after/open_tool_errors/0/first_at"
+  ]
+}

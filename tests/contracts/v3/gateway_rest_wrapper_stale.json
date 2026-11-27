@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "gateway_rest_wrapper_stale",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/corpus-stdio/tools/wait_for_output",
+    "query": {},
+    "headers": {
+      "X-Gobby-MCP-Wrapper-Protocol-Version": "0"
+    },
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error_code": "GOBBY_MCP_WRAPPER_STALE",
+      "error": "Gobby MCP stdio wrapper protocol version is missing or incompatible. Restart the MCP client session before running wait tools.",
+      "tool_name": "wait_for_output",
+      "provided_wrapper_protocol_version": "0",
+      "expected_wrapper_protocol_version": "1",
+      "restart_required": true
+    }
+  },
+  "mask": []
+}

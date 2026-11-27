@@ -30,6 +30,13 @@ Normalizers (names are exact):
   among every ``seq_rank`` value of the unit. Any other value fails as "is not a number".
 - ``alias``: a string that is not a UUID becomes ``@alias:<n>@``, ``n`` its first-appearance index
   in unit order (one counter per unit, separate from ``uuid_ordinal``). A UUID fails.
+- ``pattern``, declared ``{"name": "pattern", "pattern": "<regex>", "sample": "<text>"}``: every
+  match of the regex inside a string value becomes ``@pattern@``, and the rest of the string is
+  kept as it is. A value that is not a string fails, and so does a string the regex does not
+  match. The regex is written in the syntax both Python ``re`` and the Rust replay read, it must
+  match its sample in full, and it must not match the empty string anywhere. Both loaders admit
+  it only as a case-level normalizer whose pointer starts with ``/response``, on an http or mcp
+  case; the Rust self-replay writes the sample where such a response holds ``@pattern@``.
 - ``bytes`` and ``none``: identity. ``bytes`` marks terminal, envelope and grant fields.
 - ``set`` is not a field normalizer. A db_delta table with ``order: "set"`` is sorted by its key
   (by the JSON text of each key value, in key order) before its unit is normalized.
@@ -61,6 +68,8 @@ AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 RANKED = frozenset({"ts_rank", "seq_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
+PATTERN = "pattern"
+PATTERN_TOKEN = "@pattern@"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _INTEGER_TEXT = re.compile(r"-?[0-9]+")
 
@@ -139,7 +148,67 @@ def _parent_and_token(document: Any, pointer: str) -> tuple[Any, str] | None:
     return None
 
 
+def pattern_of(spec: Any) -> re.Pattern[str] | None:
+    """The compiled regex of a ``pattern`` rule, or None when ``spec`` is not one.
+
+    A spec named ``pattern`` must be exactly ``{"name": "pattern", "pattern": "<regex>",
+    "sample": "<text>"}``. Its regex must compile, must match its sample in full, and must not
+    match the empty string at any offset of the zero-width probes (Rust ``parse_pattern``).
+    """
+    if not (isinstance(spec, Mapping) and spec.get("name") == PATTERN):
+        return None
+    text = spec.get("pattern")
+    if set(spec) - {"sample"} != {"name", "pattern"} or not isinstance(text, str) or not text:
+        raise NormalizationError(
+            f"normalizer {dict(spec)!r} needs exactly a name, a pattern and a sample"
+        )
+    sample = spec.get("sample")
+    if not isinstance(sample, str):
+        raise NormalizationError(
+            f"normalizer pattern {text!r} needs a sample string that it matches in full"
+        )
+    try:
+        compiled = re.compile(text)
+    except re.error as error:
+        raise NormalizationError(f"normalizer pattern {text!r} does not compile") from error
+    if _matches_empty(compiled, sample):
+        raise NormalizationError(f"normalizer pattern {text!r} matches the empty string")
+    if compiled.fullmatch(sample) is None:
+        raise NormalizationError(
+            f"normalizer pattern {text!r} does not match its sample {sample!r} in full"
+        )
+    return compiled
+
+
+# The texts a pattern is searched in, from every offset, for an empty match. The sample is
+# searched alone and inside surrounding text as well (Rust ``ZERO_WIDTH_PROBES``).
+ZERO_WIDTH_PROBES = ("", " ", "a", "0", "_", "-", "a b-c_0.1:/\n")
+
+
+def _matches_empty(compiled: re.Pattern[str], sample: str) -> bool:
+    """Whether ``compiled`` finds an empty match from any offset of a probe or of its sample."""
+    probes = (*ZERO_WIDTH_PROBES, sample, f" {sample} ", f"a{sample}a")
+    for probe in probes:
+        for start in range(len(probe) + 1):
+            found = compiled.search(probe, start)
+            if found is not None and found.start() == found.end():
+                return True
+    return False
+
+
+def _in_string(value: Any, compiled: re.Pattern[str], where: str) -> str:
+    """Replace every match of ``compiled`` inside the string ``value`` with the fixed token."""
+    if not isinstance(value, str):
+        raise NormalizationError(f"pattern needs a string at {where}")
+    replaced, count = compiled.subn(PATTERN_TOKEN, value)
+    if count == 0:
+        raise NormalizationError(f"pattern matches nothing in the string at {where}")
+    return replaced
+
+
 def _spec(spec: Any) -> tuple[str, str | None]:
+    if pattern_of(spec) is not None:
+        return PATTERN, None
     if isinstance(spec, str):
         name, after = spec, None
     elif isinstance(spec, Mapping) and "name" in spec and set(spec) <= {"name", "after"}:
@@ -289,6 +358,11 @@ def _apply_rules(
             monotonic.append(pointer)
             continue
         container, token = found
+        compiled = pattern_of(spec)
+        if compiled is not None:
+            where = f"{where_prefix}{pointer}"
+            writes.append((container, token, _in_string(container[token], compiled, where)))
+            continue
         value = _replacement(
             container[token],
             name,

@@ -6,9 +6,10 @@
 //!
 //! Proxy self-replay is the fixture-validity gate. The observation is the recording itself, with
 //! each normalized token re-expanded to a raw value that the case's normalizers map back to the
-//! same token. The transport (the front door, the WS route, the CLI process) is real; the
-//! database and `pg_notify` are not observed in-process, so their observed values come from the
-//! recording (the full-daemon leg owns those observers, a found line).
+//! same token; `@pattern@` inside a response string becomes its rule's sample. The transport
+//! (the front door, the WS route, the CLI process) is real; the database and `pg_notify` are not
+//! observed in-process, so their observed values come from the recording (the full-daemon leg
+//! owns those observers, a found line).
 
 mod adapters;
 mod backend;
@@ -34,13 +35,15 @@ use std::time::Duration;
 
 use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
 use compare::{comparison_document, first_difference, normalized_document};
-use corpus::{Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects};
+use corpus::{
+    Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects, under_response,
+};
 use db_delta::{DeltaError, Row, table_delta};
 use differential::{DifferentialError, Observation, Verdict, compare_legs, send_request};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest, is_native_extension};
-use normalize::{NormalizeError, Window, normalize_document};
+use normalize::{NormalizeError, PATTERN, PATTERN_TOKEN, Window, normalize_document};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -70,6 +73,11 @@ pub enum DriverError {
     Waiver(String),
     Io(std::io::Error),
     Shape(String),
+    /// The `gobby` entry point the CLI case `case` runs needs `path`, which does not exist.
+    MissingCli {
+        case: String,
+        path: PathBuf,
+    },
 }
 
 impl std::fmt::Display for DriverError {
@@ -82,6 +90,11 @@ impl std::fmt::Display for DriverError {
             Self::Waiver(detail) => write!(f, "waiver: {detail}"),
             Self::Io(error) => write!(f, "io: {error}"),
             Self::Shape(detail) => write!(f, "shape: {detail}"),
+            Self::MissingCli { case, path } => write!(
+                f,
+                "cli: {case} needs {}, which does not exist; run `uv sync --frozen`",
+                path.display()
+            ),
         }
     }
 }
@@ -135,7 +148,7 @@ pub async fn observe(
                 .request
                 .clone()
                 .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
-            let recording = recorded_response(case)?;
+            let recording = with_pattern_samples(case, recorded_response(case)?);
             observe_request(case, &request, recording, home, window, backend).await
         }
         Kind::Mcp => {
@@ -144,7 +157,7 @@ pub async fn observe(
             let recording = json!({
                 "status": 200,
                 "headers": {"content-type": "application/json"},
-                "body": recorded_response(case)?,
+                "body": with_pattern_samples(case, recorded_response(case)?),
             });
             observe_request(case, &request, recording, home, window, backend).await
         }
@@ -501,7 +514,9 @@ fn decode_text_frames(mut bytes: &[u8]) -> Result<Vec<String>, DriverError> {
 }
 
 /// A CLI observation: the sealed environment of `composer_proof.py` (no database URL, a temporary
-/// home), the repo's `gobby` entry point, and the recorded exit, stdout and stderr.
+/// home), the repo's `gobby` entry point run with test protection set, and the recorded exit,
+/// stdout and stderr. An absent entry point, or an absent interpreter its `#!` line names, is a
+/// [`DriverError::MissingCli`] naming the case and the absent path.
 fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, DriverError> {
     let invocation = case
         .invocation
@@ -516,6 +531,7 @@ fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, D
         .env("HOME", home)
         .env("GOBBY_HOME", home)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("GOBBY_TEST_PROTECT", "1")
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -523,7 +539,16 @@ fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, D
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(DriverError::Io)?;
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            DriverError::MissingCli {
+                case: case.name.clone(),
+                path: missing_entry_point(binary).unwrap_or_else(|| binary.to_path_buf()),
+            }
+        } else {
+            DriverError::Io(error)
+        }
+    })?;
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         std::io::Write::write_all(&mut pipe, text.as_bytes()).map_err(DriverError::Io)?;
     }
@@ -537,6 +562,23 @@ fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, D
         db_delta: Vec::new(),
         side_effects: Vec::new(),
     })
+}
+
+/// The absent path that keeps `binary` from running: `binary` itself, or the absolute interpreter
+/// its `#!` line names (a venv entry point whose interpreter is gone). `None` when neither is
+/// found absent; a not-found spawn then names `binary`.
+fn missing_entry_point(binary: &Path) -> Option<PathBuf> {
+    if !binary.exists() {
+        return Some(binary.to_path_buf());
+    }
+    let text = std::fs::read(binary).ok()?;
+    let line = text
+        .split(|byte| *byte == b'\n')
+        .next()?
+        .strip_prefix(b"#!")?;
+    let interpreter = String::from_utf8_lossy(line);
+    let interpreter = Path::new(interpreter.split_whitespace().next()?);
+    (interpreter.is_absolute() && !interpreter.exists()).then(|| interpreter.to_path_buf())
 }
 
 /// The observed `db_delta` of a self-replay: each entry's recorded rows, rebuilt as the before and
@@ -612,6 +654,8 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 /// map back to the same token: `@uuid:N@` to a canonical UUID, `@seq@` to the next integer text in
 /// the value's order, `@seq:N@` to the integer text N, `@ts@` to the window start, and `@ts:N@` to
 /// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
+/// `@pattern@` sits inside a string, not as the whole of it, and is expanded by
+/// [`with_pattern_samples`] instead.
 fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
@@ -633,6 +677,29 @@ fn expand_value(value: Value, window: &Window, sequence: &mut u64) -> Value {
         ),
         other => other,
     }
+}
+
+/// The recorded response of an HTTP or MCP case, as the case stores it, with every `@pattern@` in
+/// the string at a case-level pattern rule's pointer (under `/response`) replaced by that rule's
+/// sample. The loader holds each sample to a full match of its regex, so the replay's rule finds
+/// one match wherever the recording has the token. Both loaders admit a pattern rule only there,
+/// so no other placement reaches the replay: a rule on a WS or CLI response, a db_delta column, a
+/// side-effect pointer, or a case-level pointer outside `/response` is refused at load.
+fn with_pattern_samples(case: &Case, mut recording: Value) -> Value {
+    for (pointer, spec) in &case.normalizers {
+        let rule = (
+            spec.get("name").and_then(Value::as_str),
+            spec.get("sample").and_then(Value::as_str),
+            under_response(pointer),
+        );
+        let (Some(PATTERN), Some(sample), Some(at)) = rule else {
+            continue;
+        };
+        if let Some(Value::String(text)) = recording.pointer_mut(at) {
+            *text = text.replace(PATTERN_TOKEN, sample);
+        }
+    }
+    recording
 }
 
 fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
@@ -802,6 +869,138 @@ async fn v3_cases_proxy_self_replay() {
     assert_eq!(
         replayed, listed,
         "every manifest case replays through the driver"
+    );
+}
+
+/// `file` with a pattern rule on the string at `pointer` (under `/response`), whose recorded value
+/// becomes `recorded`: the recording carries the `@pattern@` token where the run had its matches.
+fn with_pattern_rule(file: &str, pointer: &str, recorded: &str) -> Case {
+    let (mut value, _) = v3_case(file);
+    *value
+        .pointer_mut(pointer)
+        .expect("the pointer names a recorded string") = json!(recorded);
+    value["normalizers"] = json!({pointer: {
+        "name": "pattern",
+        "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        "sample": "00000000-0000-4000-8000-000000000001"
+    }});
+    parse_case(&value).expect("a case with a pattern rule loads")
+}
+
+#[tokio::test]
+async fn a_pattern_token_self_replays_through_its_rules_sample() {
+    let cases = [
+        with_pattern_rule(
+            "comms_channel_status.json",
+            "/response/body/name",
+            "corpus-@pattern@ then @pattern@",
+        ),
+        with_pattern_rule(
+            "voice_mcp_list_vocab.json",
+            "/response/result/whisper_prompt",
+            "Gobby @pattern@ and @pattern@",
+        ),
+    ];
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let mut problems = Vec::new();
+    for case in &cases {
+        let replay = match observe(case, home.path(), &window, &Transports::recorded()).await {
+            Ok(observed) => classify(case, &no_waivers(), &observed, &window),
+            Err(error) => Err(error),
+        };
+        if !matches!(replay, Ok(Replay::Match)) {
+            problems.push(format!("{}: {replay:?}", case.name));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a recorded @pattern@ does not self-replay: {problems:?}"
+    );
+}
+
+/// `case` with the string at a case-level `pointer` set to a recorded `@pattern@` token, where the
+/// pointer's parent is an object or the text of one (a WS frame); otherwise `case` unchanged.
+fn with_recorded_token(mut case: Value, pointer: &str) -> Value {
+    let Some((parent, field)) = pointer.rsplit_once('/') else {
+        return case;
+    };
+    match case.pointer_mut(parent) {
+        Some(Value::Object(map)) => {
+            map.insert(field.to_owned(), json!("probe-@pattern@"));
+        }
+        Some(Value::String(text)) => {
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(text) {
+                map.insert(field.to_owned(), json!("probe-@pattern@"));
+                *text = Value::Object(map).to_string();
+            }
+        }
+        _ => {}
+    }
+    case
+}
+
+#[tokio::test]
+async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
+    let vectors = read_value(&contracts_dir().join("pattern_normalizer_vectors.json"));
+    let rules = vectors["rules"].as_array().expect("rules");
+    let refused: Vec<(String, String, Value)> = vectors["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| row["expect"] == "fail")
+        .map(|row| {
+            let spec = rules
+                .iter()
+                .find(|rule| rule["id"] == row["rule"])
+                .map(|rule| rule["spec"].clone())
+                .expect("a placement names a declared rule");
+            let mut value = pilot_format_tests::placed_case(row, &spec);
+            if row["at"] == "response" {
+                value = with_recorded_token(value, row["pointer"].as_str().expect("pointer"));
+            }
+            let label = row["id"].as_str().expect("id").to_owned();
+            let error = row["error"]
+                .as_str()
+                .expect("a refused placement names its error");
+            (label, error.to_owned(), value)
+        })
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> = vectors["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| row["expect"] == "fail")
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    assert!(
+        kinds.contains("cli") && kinds.contains("ws"),
+        "the refused placements include a cli and a ws row: {kinds:?}"
+    );
+
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let mut problems = Vec::new();
+    for (label, refusal, value) in refused {
+        let case = match parse_case(&value) {
+            Err(error) if error.to_string().contains(&refusal) => continue,
+            Err(error) => {
+                problems.push(format!("{label}: refused for another reason: {error}"));
+                continue;
+            }
+            Ok(case) => case,
+        };
+        let replay = match observe(&case, home.path(), &window, &Transports::recorded()).await {
+            Ok(observed) => classify(&case, &no_waivers(), &observed, &window),
+            Err(error) => Err(error),
+        };
+        if !matches!(replay, Ok(Replay::Match)) {
+            problems.push(format!("{label}: admitted, and self-replays as {replay:?}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a pattern rule the loader admits does not self-replay: {problems:?}"
     );
 }
 

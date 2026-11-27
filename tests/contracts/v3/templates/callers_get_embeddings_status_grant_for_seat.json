@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_embeddings_status_grant_for_seat",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "ledger_key": "HTTP GET /api/embeddings/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}
