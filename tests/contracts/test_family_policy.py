@@ -739,9 +739,11 @@ def test_family_membership_defaults_to_the_committed_manifest_families(tmp_path:
 TWO_CONVERTERS = "/api/synthetic-alpha/{head:path}/mid/{tail:path}"
 
 
-def _two_converter_files(directory: Path, where: str) -> Mapping[str, Any]:
-    """A family directory and pilot policy that place the two-converter route in ``where``."""
-    pair = {"method": "POST", "route": TWO_CONVERTERS}
+def _two_converter_files(
+    directory: Path, where: str, route: str = TWO_CONVERTERS
+) -> Mapping[str, Any]:
+    """A family directory and pilot policy that place ``route`` in ``where``."""
+    pair = {"method": "POST", "route": route}
     if where == "routes":
         _write_family(directory, FAMILY, routes={"echo": [pair]})
         return pilot_policy.load_policy()
@@ -749,9 +751,9 @@ def _two_converter_files(directory: Path, where: str) -> Mapping[str, Any]:
     if where == "admits":
         # The pilot restricts the template only through a never-sent row, so no routes
         # block anywhere holds it and the family's admits entry is its one placement.
-        _write_family(directory, FAMILY, admits=[f"POST {TWO_CONVERTERS}"])
+        _write_family(directory, FAMILY, admits=[f"POST {route}"])
         policy["cannot_record"].append(
-            {"item": f"POST {TWO_CONVERTERS}", "reason": "synthetic", "owner": "synthetic"}
+            {"item": f"POST {route}", "reason": "synthetic", "owner": "synthetic"}
         )
         return policy
     _write_family(directory, FAMILY)
@@ -790,3 +792,28 @@ def test_route_template_with_two_path_converters_is_a_load_error(
         assert f"{FAMILY}.json" in refusal and entry in refusal, (
             f"the refusal does not name the admits entry {entry} of {FAMILY}.json: {refusal}"
         )
+
+
+# Path converter placements the path alone cannot split, or that route_matches cannot match
+# because the converter does not fill its whole segment.
+UNSPLITTABLE_CONVERTERS = [
+    pytest.param("/api/synthetic-alpha/x{head:path}/{tail:path}", id="text_then_two"),
+    pytest.param("/api/synthetic-alpha/{head:path}{tail:path}", id="two_in_one_segment"),
+    pytest.param("/api/synthetic-alpha/{head1:path}/{tail:path}", id="digit_in_name"),
+    pytest.param("/api/synthetic-alpha/{Head:path}/{tail:path}", id="uppercase_name"),
+    pytest.param("/api/synthetic-alpha/x{head:path}", id="one_after_text"),
+    pytest.param("/api/synthetic-alpha/{head:path}.json", id="one_before_text"),
+]
+
+
+@pytest.mark.parametrize("where", ["routes", "admits", "pilot"])
+@pytest.mark.parametrize("route", UNSPLITTABLE_CONVERTERS)
+def test_route_template_with_an_unsplittable_path_converter_is_a_load_error(
+    tmp_path: Path, where: str, route: str
+) -> None:
+    directory = tmp_path / "family_policy"
+    policy = _two_converter_files(directory, where, route)
+    families, refusal = _load_or_refusal(directory, policy)
+    assert refusal is not None and "path converter" in refusal and route in refusal, (
+        f"a {where} route {route} loaded: {sorted(families)}, refusal {refusal}"
+    )
