@@ -6,6 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "group": "mcp",
+  "tags": ["debt:memory.mcp-backup-memories.project-backup-path"],
   "ledger_key": "MCP gobby-memory:backup_memories",
   "invocation": {
     "transport": "rest",

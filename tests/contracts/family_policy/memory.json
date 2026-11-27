@@ -15,6 +15,51 @@
       "item": "MCP gobby-memory:search_knowledge_graph failure",
       "reason": "the tool's catch at src/gobby/mcp_proxy/tools/memory.py:515-516 is reached only when the memory manager is absent (:86-90), which the daemon never is (src/gobby/runner_init/services.py:646-694); with the graph off it answers an empty success (memory.py:505-506), and the reader turns every store and query error, an unreachable FalkorDB included, into an empty result (src/gobby/memory/services/knowledge_graph/reader.py:916-968)",
       "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-invalidate.internal-error-redaction",
+      "reason": "the 500 handler at src/gobby/servers/routes/memory.py:607-613 is reached only when clear_indices raises; it reports vector and crossref errors inside its 200 body, and its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-graph-counts.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:437-454 needs the FalkorDB count queries (src/gobby/memory/falkor_client.py:691-718) to fail, which only a faulted or unreachable graph store does; a startup group cannot point the graph at another address, because the harness refuses every databases.falkordb. key a family or group config names (tests/contracts/recorder_v3_stores.py:72-77 and :160-175), and the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-graph-entities.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:374-414 needs get_entity_graph to raise, yet the reader turns every store error, an unreachable FalkorDB included, into None (src/gobby/memory/services/knowledge_graph/reader.py:760-779), which the route answers with a fixed 502; only a graph store fault outside those catches reaches the 500, and a startup group cannot fault the store, because the harness refuses every databases.falkordb. key a family or group config names (tests/contracts/recorder_v3_stores.py:72-77 and :160-175)",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-entity-neighbors.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:416-435 needs get_entity_neighbors to raise, yet the reader turns every store error into None (src/gobby/memory/services/knowledge_graph/reader.py:781-795), which the route answers with a fixed 502; only a graph store fault outside those catches reaches the 500, and a startup group cannot fault the store, because the harness refuses every databases.falkordb. key a family or group config names (tests/contracts/recorder_v3_stores.py:72-77 and :160-175)",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.mcp-recluster-knowledge-graph-entities.internal-error-redaction",
+      "reason": "the raw error answer at src/gobby/mcp_proxy/tools/memory.py:552-555 needs the recluster (src/gobby/memory/services/knowledge_graph/service.py:649-670) to raise, which only a faulted graph store does; a startup group cannot fault the store, because the harness refuses every databases.falkordb. key a family or group config names (tests/contracts/recorder_v3_stores.py:72-77 and :160-175), and the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.mcp-densify-knowledge-graph-cooccurrence.internal-error-redaction",
+      "reason": "the raw error answer at src/gobby/mcp_proxy/tools/memory.py:585-586 needs the densify pass (src/gobby/memory/services/knowledge_graph/service.py:680) to raise, which only a faulted graph store does; a startup group cannot fault the store, because the harness refuses every databases.falkordb. key a family or group config names (tests/contracts/recorder_v3_stores.py:72-77 and :160-175), and the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.mcp-search-knowledge-graph.internal-error-redaction",
+      "reason": "the raw error answer at src/gobby/mcp_proxy/tools/memory.py:515-516 is reached only when the memory manager is absent (:86-90), which the daemon never is, and the reader turns every store and query error into an empty result (src/gobby/memory/services/knowledge_graph/reader.py:908-968); a startup group cannot fault the store either, because the harness refuses every databases.falkordb. key a family or group config names (tests/contracts/recorder_v3_stores.py:72-77 and :160-175)",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-reconcile.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:570-581 needs reconcile_stores to raise, and only its two id-only reads are unguarded (src/gobby/memory/services/indexing.py:260-261, over src/gobby/storage/memories_graph.py:96 and src/gobby/storage/memories_vector_reindex.py:7): a select of ids parses no timestamp and fires no trigger, and the test role bypasses row security; every later step catches its error into the 200 report (indexing.py:296-298, :347-350, :367-377)",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-embeddings-reindex.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:583-595 needs reindex_embeddings to raise, yet the project pass and the global pass each catch every error into a 200 body with success false (src/gobby/memory/services/indexing.py:530-532 and :592-594), so no seeded state reaches the handler",
+      "owner": "MEM-1"
     }
   ],
   "admits": [],

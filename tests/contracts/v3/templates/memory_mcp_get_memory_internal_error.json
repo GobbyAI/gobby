@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_get_memory_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-get-memory.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:get_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "get_memory",
+    "arguments": {
+      "memory_id": "53d9f7a7-2469-547d-9b90-8e6307019788",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_get_memory_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

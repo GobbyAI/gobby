@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_recall_review_context_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-recall-review-context.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-review-learning:recall_review_context",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "recall_review_context",
+    "arguments": {
+      "findings": [
+        "Corpus memory for the memory_mcp_recall_review_context_internal_error case"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_recall_review_context_internal_error.sql"
+    }
+  ],
+  "mask": [
+    "/response/fallback_suggestions"
+  ]
+}

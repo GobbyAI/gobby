@@ -228,12 +228,19 @@ def test_every_memory_http_row_has_a_success_and_a_failure_case() -> None:
     assert not missing, f"memory HTTP rows without a success and a failure case: {missing}"
 
 
+def _redaction_baseline(case: Mapping[str, Any]) -> bool:
+    """Whether a case records a redaction waiver's seeded store fault, not the row's behaviour."""
+    return any(waiver_id.endswith(f".{REDACTION}") for waiver_id in _waived_tags(case))
+
+
 def _behaviour_statuses(key: str) -> list[int | None]:
     return sorted(
         (
             _status(case)
             for case in _cases()
-            if case.get("ledger_key") == key and "_admission_" not in str(case["name"])
+            if case.get("ledger_key") == key
+            and "_admission_" not in str(case["name"])
+            and not _redaction_baseline(case)
         ),
         key=lambda status: -1 if status is None else status,
     )
@@ -705,9 +712,12 @@ INVENTORY_BEHAVIOURS = {
     "project-backup-path": 2,
     "state-conflict-status": 1,
 }
-# The map from each inventory id to the case that records its Python baseline.
-WAIVER_MAP_MODULE = f"{pilot_family.PIN_PACKAGE}.memory"
+# The map from each inventory id to the case that records its Python baseline. It is
+# hand-written, so it lives outside the pin package, whose modules the recorder regenerates.
+WAIVER_MAP_MODULE = "tests.contracts.memory_waivers"
 WAIVER_MAP_NAME = "WAIVER_BASELINES"
+# The tag a waived baseline case carries: ``debt:<inventory id>``.
+WAIVED_TAG = "debt:"
 # The four CLI behaviours are recorded by the operator CLI corpus, under these case names.
 CLI_RECORDER = {"recorded_by": "REC-CLI", "family": "cli_v4"}
 CLI_BASELINES: dict[str, str] = {
@@ -721,8 +731,10 @@ CLI_BASELINES: dict[str, str] = {
     ),
 }
 # Behaviours that seeded state or a plain call reaches, so no cannot-record row closes them:
-# the prompt overrides are seeded rows, the revert conflict is a seeded run status, and the
-# invalidate and backup baselines are ordinary calls.
+# the prompt overrides are seeded rows, the revert conflict is a seeded run status, the
+# invalidate, backup and crossref baselines are ordinary calls, and each redaction is a fault
+# the case's seeded state produces in the store (an unreadable row, or a trigger that refuses
+# the write).
 MUST_RECORD = frozenset(
     {
         "memory.http-graph-rebuild.unsupported-prompt-syntax",
@@ -734,6 +746,48 @@ MUST_RECORD = frozenset(
         "memory.http-dream-revert.state-conflict-status",
         "memory.mcp-backup-memories.project-backup-path",
         "memory.mcp-restore-memories.project-backup-path",
+        "memory.http-crossrefs-rebuild.reported-failures",
+        "memory.mcp-rebuild-crossrefs.reported-failures",
+        "memory.http-list.internal-error-redaction",
+        "memory.http-get.internal-error-redaction",
+        "memory.http-stats.internal-error-redaction",
+        "memory.http-graph.internal-error-redaction",
+        "memory.http-search.internal-error-redaction",
+        "memory.http-create.internal-error-redaction",
+        "memory.http-update.internal-error-redaction",
+        "memory.http-delete.internal-error-redaction",
+        "memory.http-restore.internal-error-redaction",
+        "memory.http-promote.internal-error-redaction",
+        "memory.http-demote.internal-error-redaction",
+        "memory.http-move.internal-error-redaction",
+        "memory.http-crossrefs-rebuild.internal-error-redaction",
+        "memory.http-graph-rebuild.internal-error-redaction",
+        "memory.http-graph-rebuild-status.internal-error-redaction",
+        "memory.http-graph-clear.internal-error-redaction",
+        "memory.mcp-backup-memories.internal-error-redaction",
+        "memory.mcp-create-memory.internal-error-redaction",
+        "memory.mcp-delete-memory.internal-error-redaction",
+        "memory.mcp-demote-memory-from-global.internal-error-redaction",
+        "memory.mcp-get-memory.internal-error-redaction",
+        "memory.mcp-get-related-memories.internal-error-redaction",
+        "memory.mcp-list-memories.internal-error-redaction",
+        "memory.mcp-memory-stats.internal-error-redaction",
+        "memory.mcp-move-memory.internal-error-redaction",
+        "memory.mcp-promote-memory-to-global.internal-error-redaction",
+        "memory.mcp-rebuild-crossrefs.internal-error-redaction",
+        "memory.mcp-rebuild-knowledge-graph.internal-error-redaction",
+        "memory.mcp-reindex-embeddings.internal-error-redaction",
+        "memory.mcp-restore-memories.internal-error-redaction",
+        "memory.mcp-restore-memory.internal-error-redaction",
+        "memory.mcp-review-task-memories.internal-error-redaction",
+        "memory.mcp-search-memories.internal-error-redaction",
+        "memory.mcp-update-memory.internal-error-redaction",
+        "memory.mcp-list-check-keys.internal-error-redaction",
+        "memory.mcp-recall-review-context.internal-error-redaction",
+        "memory.mcp-recall-review-lessons-by-class.internal-error-redaction",
+        "memory.mcp-recall-review-lessons-for-files.internal-error-redaction",
+        "memory.mcp-record-review-lesson.internal-error-redaction",
+        "memory.mcp-retire-review-lesson.internal-error-redaction",
     }
 )
 # A fault state cannot produce is pinned natively by the memory leaf that owns the surface.
@@ -1015,6 +1069,36 @@ def test_reachable_memory_waiver_behaviours_close_by_a_recorded_case() -> None:
         if not isinstance(target, str) or target not in cases:
             problems.append(f"{waiver_id}: no recorded case ({target!r})")
     assert not problems, f"reachable memory waiver behaviours not recorded: {problems}"
+
+
+def _waived_tags(case: Mapping[str, Any]) -> set[str]:
+    """The inventory ids a case's ``debt:`` tags name."""
+    return {
+        tag.removeprefix(WAIVED_TAG)
+        for tag in case.get("tags") or []
+        if isinstance(tag, str) and _WAIVER_ID.match(tag.removeprefix(WAIVED_TAG))
+    }
+
+
+def test_memory_waiver_map_and_the_waived_case_tags_name_each_other() -> None:
+    inventory = {behaviour.waiver_id for behaviour in _inventory()}
+    mapping = _waiver_map()
+    manifest = set(pilot_family.manifest()["cases"])
+    cases = _by_name(pilot_family.family_cases(FAMILY))
+    problems = [f"{key}: not an inventory id" for key in sorted(set(mapping) - inventory)]
+    for key, target in sorted(mapping.items()):
+        if not isinstance(target, str):
+            continue
+        case = cases.get(target)
+        if f"{target}.json" not in manifest or case is None:
+            problems.append(f"{key}: {target!r} is not a {FAMILY} case in the manifest")
+        elif key not in _waived_tags(case):
+            problems.append(f"{key}: {target} carries no {WAIVED_TAG}{key} tag")
+    for name, case in sorted(cases.items()):
+        for waiver_id in sorted(_waived_tags(case)):
+            if mapping.get(waiver_id) != name:
+                problems.append(f"{name}: tagged {WAIVED_TAG}{waiver_id}, which maps elsewhere")
+    assert not problems, f"the memory waiver map and the waived cases disagree: {problems}"
 
 
 def test_memory_redaction_baselines_record_the_raw_error_branch() -> None:

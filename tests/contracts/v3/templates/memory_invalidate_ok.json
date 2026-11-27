@@ -6,6 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "group": "jobs",
+  "tags": ["debt:memory.http-invalidate.tracked-rebuild"],
   "ledger_key": "HTTP POST /api/memories/invalidate",
   "request": {
     "method": "POST",

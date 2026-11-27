@@ -201,3 +201,36 @@ predicate in the seeds directory that the recorder polls after the answer. The p
 pages keep each malformed relation on a page with no well-formed relation, because the generation
 call refuses a page that breaks the relation schema whole. `GET /api/cron/jobs` is listed in
 `tests/contracts/family_policy/memory_engines.json`.
+
+## Memory waiver baselines
+
+The memory plan's waiver inventory names 64 behaviours whose Python answer the native port
+changes. `tests/contracts/memory_waivers.py` maps each one this corpus records to its `memory`
+case, and that case carries the tag `debt:<inventory id>`; a test checks that the map and the
+tags name each other. The four CLI behaviours map to the operator CLI corpus's cases. The map is
+hand-written, so it lives outside `v3_pins`, whose modules the recorder regenerates.
+
+Each internal-error redaction baseline records the raw store error reaching the caller, produced
+by the case's own seeded state, never by a stopped store: a memory of the case project whose
+`created_at` is `infinity` for a read, or a scoped trigger on `memories` that refuses the case's
+insert, update or delete for a write. The cases run on the `redaction` group's daemon, and the
+restore fault on `redaction_restore`, whose config points the backup file into the case checkout
+so the backup a seed step writes is the one the restore reads. The rebuild status baseline reads
+the failed job a seed step's foreground rebuild (answered 500) leaves behind. A raising
+review-learning tool is answered from the proxy's exception path, whose `fallback_suggestions`
+quote the live tool registry rather than the tool, so those cases mask that field. The crossref
+rebuild's reported processing and the forfeited dream revert run on `waiver_branches`.
+
+The prompt-syntax baselines run on `prompt_overrides`, whose engines match the memory engine
+family's. Each case seeds an override of `memory/extract_relations` (global) or `memory/dream`
+(the case project) holding a Jinja conditional block, and the rebuild or the dream renders it
+against the case's scripted pages over at least one memory. The edge matches routes on the system
+message only, so the recorded proof is the seeded override and the completed answer. A dream run
+writes its project's daily report after it turns terminal, so each dream case settles on its own
+run once the summary names the report (or the reason it could not be written).
+
+Ten behaviours close by `cannot_record` rows in `tests/contracts/family_policy/memory.json`: the
+invalidate failure; the six graph-store redactions (graph counts, entities and neighbors, and the
+recluster, densify and graph search tools), because only a graph store fault reaches them and the
+harness refuses a group's FalkorDB address; and the reconcile and embedding reindex redactions,
+whose services catch every error a seeded state can produce into a 200 answer.

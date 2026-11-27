@@ -7,7 +7,8 @@
   "credential": "session:caller",
   "group": "mcp_reindex_fault",
   "tags": [
-    "head:50fff852f21b1d235ad9b1973d092e56f22bc889"
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.mcp-reindex-embeddings.internal-error-redaction"
   ],
   "ledger_key": "MCP gobby-memory:reindex_embeddings",
   "invocation": {

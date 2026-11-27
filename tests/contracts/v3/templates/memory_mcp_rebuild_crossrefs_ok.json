@@ -6,6 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "group": "mcp",
+  "tags": ["debt:memory.mcp-rebuild-crossrefs.reported-failures"],
   "ledger_key": "MCP gobby-memory:rebuild_crossrefs",
   "invocation": {
     "transport": "rest",

@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_update_memory_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-update-memory.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:update_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "update_memory",
+    "arguments": {
+      "memory_id": "23cf3358-8acd-5f71-aeee-be05629b7eeb",
+      "tags": [
+        "synthetic"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_update_memory_internal_error.sql"
+    }
+  ],
+  "mask": []
+}
