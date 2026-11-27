@@ -1135,7 +1135,12 @@
     "comms_ext_mcp_send_attachment_ok.json",
     "comms_ext_mcp_send_operator_message_ok.json",
     "comms_ext_mcp_send_operator_attachment_ok.json",
-    "comms_ext_operator_message_recovery.json"
+    "comms_ext_operator_message_recovery.json",
+    "chat_history_get_full.json",
+    "chat_history_get_page.json",
+    "chat_history_get_out_of_range.json",
+    "chat_history_delete_local.json",
+    "chat_history_delete_attachment_sweep.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1152,7 +1157,8 @@
     "gateway": {"parity": "proxy", "origin": "python"},
     "callers": {"parity": "proxy", "origin": "python"},
     "code_index": {"parity": "proxy", "origin": "python"},
-    "comms_ext": {"parity": "proxy", "origin": "python"}
+    "comms_ext": {"parity": "proxy", "origin": "python"},
+    "chat_history": {"parity": "proxy", "origin": "python"}
   },
   "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "code_index"],
   "startup": {
@@ -1426,6 +1432,12 @@
           {"name": "synthetic-comms-admin", "definition": {"name": "synthetic-comms-admin", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "communications_admin": true}},
           {"name": "synthetic-comms-operator", "definition": {"name": "synthetic-comms-operator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "operator_messaging": true, "capabilities": ["auto_attach_operator_conversations"]}}
         ]
+      }
+    },
+    "chat_history": {
+      "files_home_files": {
+        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2001/corpus-note.txt": "corpus attachment one",
+        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2002/corpus-bound.txt": "corpus attachment two"
       }
     }
   },

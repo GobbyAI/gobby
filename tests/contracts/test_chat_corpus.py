@@ -3,19 +3,23 @@
 The routes are the ledger's ``GET`` and ``DELETE /api/chat/{conversation_id}/messages`` keys. A
 local daemon reads and deletes the conversation's rows itself; the delete also sweeps the
 conversation's attachments under the files home. A daemon in remote files mode forwards the delete
-to the owning hub and deletes nothing locally, while its read still serves the local rows. A case
-is on the remote-files branch when it runs in a startup group whose delete records the forwarded
-owner request through a ``provider_edge`` capture. State reaches every behaviour in
-``BEHAVIOURS`` (seeded messages and attachments, a loopback owner hub scripted per case), so each
-needs a recorded case, and no row in the family's cannot-record file closes one. The route rows
-live in the family's policy file, and the effective send policy must hold them. Every coverage
-test first requires the family's cases, so none passes on an absent corpus. The family holds no
-CLI case.
+to the owning hub and deletes nothing locally, while its read still serves the local rows.
+
+Seeded state reaches every local behaviour (seeded messages, attachment rows and their bytes under
+the files home), so each of those needs a recorded case and no cannot-record row closes one. An
+isolated recorder daemon cannot run in remote files mode: the bootstrap refuses a loopback hub in
+that mode, and the owner forward ignores a proxy. The three remote-files behaviours are therefore
+accounted for by one cannot-record row each in the family's policy file, with an owner, the source
+lines that block the recording and the Python oracle the owner ports against; no case may show
+one, and no case watches or reaches an owner hub. The route rows live in the family's policy
+file, and the effective send policy must hold them. Every coverage test first requires the
+family's cases, so none passes on an absent corpus. The family holds no CLI case.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -342,8 +346,29 @@ BEHAVIOURS = (
         ],
     ),
 )
-# Seeded state reaches every behaviour, so only a recorded case covers one.
-MUST_RECORD = frozenset(behaviour.item for behaviour in BEHAVIOURS)
+# The remote-files behaviours: no isolated recorder daemon reaches them, so each is accounted for
+# by one cannot-record row with an owner and never by a case.
+REMOTE_ITEMS = frozenset(
+    {
+        f"{GET_KEY} remote-files read of the local rows with nothing forwarded",
+        f"{DELETE_KEY} remote-files forward to the owner hub",
+        f"{DELETE_KEY} remote-files owner refusal",
+    }
+)
+# Seeded state reaches every other behaviour, so only a recorded case covers one.
+MUST_RECORD = frozenset(behaviour.item for behaviour in BEHAVIOURS) - REMOTE_ITEMS
+RECORDED = tuple(b for b in BEHAVIOURS if b.item in MUST_RECORD)
+REMOTE = tuple(b for b in BEHAVIOURS if b.item in REMOTE_ITEMS)
+# The source lines every remote row cites: the mode switch, the bootstrap's loopback refusal, the
+# recorder's fixed local bootstrap and the owner forward's proxy-free client.
+REMOTE_CITATIONS = (
+    "src/gobby/files_home_http.py:47-50",
+    "src/gobby/config/bootstrap.py:551-569",
+    "tests/contracts/recorder_daemon_v3.py:157-170",
+    "src/gobby/utils/daemon_client.py:175, :412, :455",
+)
+ORACLE_MARKER = "Python oracle:"
+_ORACLE_TEST = re.compile(r"tests/[\w/]+\.py::test_\w+")
 
 
 def test_chat_history_rows_are_held_by_the_effective_send_policy(tmp_path: Path) -> None:
@@ -384,25 +409,54 @@ def test_chat_history_records_only_the_history_routes() -> None:
     assert not outside, f"{FAMILY} cases on surfaces other than the chat history routes: {outside}"
 
 
-@pytest.mark.parametrize("behaviour", BEHAVIOURS, ids=[b.item for b in BEHAVIOURS])
-def test_each_chat_history_behaviour_is_recorded(behaviour: Behaviour) -> None:
+def _rows_for(item: str) -> list[Mapping[str, Any]]:
+    return [row for row in _family_rows() if isinstance(row, Mapping) and row.get("item") == item]
+
+
+@pytest.mark.parametrize("behaviour", RECORDED, ids=[b.item for b in RECORDED])
+def test_each_local_chat_history_behaviour_is_recorded(behaviour: Behaviour) -> None:
     shown = behaviour.shows(_cases())
     assert shown, f"no case records {behaviour.item}"
 
 
-def test_remote_files_branch_runs_in_its_own_group() -> None:
+@pytest.mark.parametrize("behaviour", REMOTE, ids=[b.item for b in REMOTE])
+def test_each_remote_files_behaviour_has_one_owned_cannot_record_row(behaviour: Behaviour) -> None:
+    shown = [str(case["name"]) for case in behaviour.shows(_cases())]
+    assert not shown, f"cases show {behaviour.item}, which only a cannot-record row accounts for"
+    rows = _rows_for(behaviour.item)
+    assert len(rows) == 1, f"{behaviour.item} has {len(rows)} cannot-record rows, not one"
+    row = rows[0]
+    assert str(row.get("owner", "")).strip(), f"{behaviour.item}: the row names no owner"
+    reason = str(row.get("reason", ""))
+    missing = [cited for cited in REMOTE_CITATIONS if cited not in reason]
+    assert not missing, f"{behaviour.item}: the row's reason does not cite {missing}"
+    oracle = reason.partition(ORACLE_MARKER)[2]
+    assert oracle.strip(), f"{behaviour.item}: the row names no Python oracle"
+    assert _ORACLE_TEST.search(oracle) or oracle.lstrip().startswith("none"), (
+        f"{behaviour.item}: the row's oracle is neither a path::test name nor 'none'"
+    )
+
+
+def test_every_chat_history_behaviour_is_recorded_or_owned_by_a_row() -> None:
     cases = _cases()
-    remote = _remote_groups(cases)
-    assert remote, "no delete case records a request forwarded to the owner hub"
-    mixed = [
-        str(case["name"])
-        for case in cases
-        if _owner_requests(case) and str(case.get("group", "")) not in remote
-    ]
-    assert not mixed, f"cases forward to the owner hub outside a remote-files group: {mixed}"
+    unaccounted = []
+    for behaviour in BEHAVIOURS:
+        recorded = bool(behaviour.shows(cases))
+        owned = any(str(row.get("owner", "")).strip() for row in _rows_for(behaviour.item))
+        if recorded == owned:
+            unaccounted.append(f"{behaviour.item} (recorded={recorded}, row={owned})")
+    assert not unaccounted, f"behaviours not accounted for exactly once: {unaccounted}"
+    assert {b.item for b in BEHAVIOURS} == MUST_RECORD | REMOTE_ITEMS, "a behaviour is unlisted"
 
 
-def test_family_cannot_record_rows_close_no_chat_history_behaviour() -> None:
+def test_no_case_watches_or_reaches_an_owner_hub() -> None:
+    cases = _cases()
+    watching = [str(case["name"]) for case in cases if _effects(case, OWNER_CHANNEL)]
+    assert not watching, f"cases watch an owner hub no isolated daemon can reach: {watching}"
+    assert not _remote_groups(cases), "a delete case records a request forwarded to an owner hub"
+
+
+def test_family_cannot_record_rows_close_only_remote_files_behaviours() -> None:
     _cases()
     problems: list[str] = []
     for row in _family_rows():
@@ -418,6 +472,8 @@ def test_family_cannot_record_rows_close_no_chat_history_behaviour() -> None:
             problems.append(f"{row.get('item')!r}: the row needs {blank}")
         elif row["item"] in MUST_RECORD:
             problems.append(f"{row['item']}: a must-record behaviour has a cannot-record row")
+        elif row["item"] not in REMOTE_ITEMS:
+            problems.append(f"{row['item']}: the row names no remote-files behaviour")
     assert not problems, f"{FAMILY_POLICY.name} cannot-record rows: {problems}"
 
 

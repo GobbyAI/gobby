@@ -182,3 +182,26 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   may call it) and the `send_proactive_message` success (it needs a signed Teams inbound).
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.
+
+## Chat history
+
+The `chat_history` family records `GET` and `DELETE /api/chat/{conversation_id}/messages` on a
+local daemon. It is not a shared family: every case starts its own daemon. Record it with
+`--family chat_history`.
+
+- Reads: the whole conversation (`chat_history_get_full`, with tool calls, content blocks and
+  metadata decoded, and another conversation's row left out), a page after a seq with a limit
+  (`chat_history_get_page`, whose `max_seq` is past the page), and the 422 for `limit=0`.
+- Deletes: the conversation's messages, with another conversation's row kept
+  (`chat_history_delete_local`), and the attachment sweep (`chat_history_delete_attachment_sweep`):
+  one attachment bound to the conversation and one bound to its message lose their rows and their
+  bytes. The family startup's `files_home_files` writes those bytes under the run home's files
+  root before the daemon starts, at the locator the sweep rebuilds from project id, attachment id
+  and file name; the case's `files_home_write` capture records both removals.
+- The message rows' JSON columns are typed, so the read's fallback for undecodable JSON is not
+  reachable from state and no case records it.
+- The remote-files branch is not recorded. An isolated daemon cannot run in remote files mode
+  (the bootstrap refuses a loopback hub there, and the owner forward ignores a proxy), so the
+  remote read, the forward to the owner hub and the owner refusal each have a cannot-record row
+  in `../family_policy/chat_history.json`, owned by the chat port, which proves them by unit test
+  against a fake owner hub.

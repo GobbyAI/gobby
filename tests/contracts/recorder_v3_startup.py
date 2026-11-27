@@ -13,6 +13,9 @@ its own transaction, after the rows above are written and before the daemon star
 
 ``break_glass: true`` ensures the run home's break-glass credential before the daemon starts,
 so the registry seeded from the run home holds its value before the first case.
+
+``files_home_files`` writes its files under the run home's files root before the daemon starts
+(``recorder_v3_files_home``).
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ PILOT_STARTUP_KEYS = frozenset(
         "sql",
         "engines",
         "code_index_project",
+        "files_home_files",
     }
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
@@ -255,6 +259,13 @@ def apply_pilot_startup(
 
         seed_dir = V3_DIR / "seeds"
     sql_files = _startup_sql_paths(entry.get("sql", []) or [], seed_dir)
+    if "files_home_files" in entry:
+        from tests.contracts.recorder_v3_files_home import FilesHomeStartupError, checked_files
+
+        try:
+            checked_files(entry["files_home_files"])
+        except FilesHomeStartupError as error:
+            raise StartupError(str(error)) from error
     if "git_histories" in entry:
         from tests.contracts.recorder_v3_git import GitHistoryError, apply_git_histories
 
@@ -298,6 +309,10 @@ def apply_pilot_startup(
             run_root=project_root,
             machine_id=machine_id,
         )
+    if "files_home_files" in entry:
+        from tests.contracts.recorder_v3_files_home import write_files_home_files
+
+        write_files_home_files(entry["files_home_files"], home=home)
     if servers:
         from gobby.storage.mcp import LocalMCPManager
 

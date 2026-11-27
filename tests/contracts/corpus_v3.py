@@ -80,6 +80,8 @@ STARTUP_KEYS = frozenset(
         "keep_cors_origins",
         # a pilot key too: recorder_v3_code_index seeds it before the start, indexes it after
         "code_index_project",
+        # a pilot key too: recorder_v3_files_home writes its files under the run home's files root
+        "files_home_files",
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.
@@ -821,6 +823,15 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     if not isinstance(sql, list) or not all(_relative_file(name, ".sql") for name in sql):
         raise CorpusError(
             f"{label}: startup {family!r} sql must list relative .sql seed file names"
+        )
+    files = entry.get("files_home_files")
+    if "files_home_files" in entry and (
+        not isinstance(files, dict)
+        or not files
+        or not all(_relative_file(name) and isinstance(text, str) for name, text in files.items())
+    ):
+        raise CorpusError(
+            f"{label}: startup {family!r} files_home_files maps relative paths to text"
         )
 
 
