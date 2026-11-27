@@ -3,18 +3,81 @@
 from __future__ import annotations
 
 import inspect
+import itertools
 import os
 import subprocess
-from collections.abc import Callable, Generator
+import threading
+from collections.abc import Callable, Generator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.fixtures import gdaemon_binary
 from tests.fixtures.gdaemon_binary import checkout_debug_dir
 
 pytestmark = pytest.mark.unit
+
+
+def _replacing_cargo(
+    monkeypatch: pytest.MonkeyPatch,
+    overlaps: list[int] | None = None,
+    barrier: threading.Barrier | None = None,
+) -> None:
+    """Stand in for cargo, which removes and rewrites its build output on every run.
+
+    With ``barrier``, a run that meets another run inside that window records an overlap.
+    """
+    builds = itertools.count()
+
+    def build(repo_root: Path, env: Mapping[str, str], binary_name: str) -> Path:
+        artifact = checkout_debug_dir(repo_root, env) / binary_name
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.unlink(missing_ok=True)
+        if barrier is not None and overlaps is not None:
+            try:
+                overlaps.append(barrier.wait())
+            except threading.BrokenBarrierError:
+                pass
+        artifact.write_bytes(f"build {next(builds)}".encode())
+        return artifact
+
+    monkeypatch.setattr(gdaemon_binary, "_cargo_build_gdaemon", build)
+
+
+def test_schema_gdaemon_outlives_another_cargo_run_replacing_the_build_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Another worker's cargo run removes the build output; the schema gdaemon stays."""
+    _replacing_cargo(monkeypatch)
+    repo_root = tmp_path / "checkout"
+
+    stable = gdaemon_binary.stable_checkout_gdaemon(repo_root, {}, "gdaemon")
+    (checkout_debug_dir(repo_root, {}) / "gdaemon").unlink()
+
+    assert stable.is_file()
+    assert stable.read_bytes() == b"build 0"
+
+
+def test_concurrent_schema_gdaemon_builds_never_share_a_cargo_run_window(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Workers take turns building, so none copies output another run is rewriting."""
+    overlaps: list[int] = []
+    _replacing_cargo(monkeypatch, overlaps, threading.Barrier(2, timeout=1.0))
+    repo_root = tmp_path / "checkout"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(gdaemon_binary.stable_checkout_gdaemon, repo_root, {}, "gdaemon")
+            for _ in range(2)
+        ]
+        built = [future.result() for future in futures]
+
+    assert overlaps == []
+    assert [path.is_file() for path in built] == [True, True]
 
 
 def test_pair_node_launches_prepared_binary(tmp_path: Path) -> None:

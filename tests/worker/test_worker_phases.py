@@ -19,7 +19,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-import yaml
 
 from gobby.app_context import clear_app_context
 from gobby.config.app import DaemonConfig
@@ -29,12 +28,11 @@ from gobby.runner_init import StartRefusal
 from gobby.worker.gate import phase_scope
 from gobby.worker.phase_ids import InitPhase, PhaseStatus
 from gobby.worker.phases import UNUSABLE, PhaseDriver, PhaseOutcome
+from tests.fixtures.bundled_references import bundled_references
 
 ROOT = Path(__file__).resolve().parents[2]
 INVENTORY = ROOT / "tests/contracts/runner_lifecycle.json"
 CENSUS = ROOT / "tests/contracts/runner_census.json"
-BUNDLED_WORKFLOWS = ROOT / "src/gobby/install/shared/workflows"
-BUNDLED_KINDS = ("agents", "pipelines", "rules")
 # The branch the port lands on. The rule-16 scan measures from its merge base with HEAD.
 INTEGRATION_BRANCH = "0.9.0"
 # Every .py and .rs file the port owns or adds to. The rule-16 scan reads only the lines the
@@ -531,20 +529,8 @@ def test_worker_modules_not_imported_by_runner() -> None:
 
 
 def _bundled_definition_names() -> set[str]:
-    """Names of bundled agent, pipeline and rule definitions.
-
-    A name is the file's top-level name when declared, else its file stem. Only YAML files
-    under the three definition directories count. The name default is never collected.
-    """
-    names: set[str] = set()
-    for kind in BUNDLED_KINDS:
-        for path in sorted((BUNDLED_WORKFLOWS / kind).rglob("*.yaml")):
-            document = yaml.safe_load(path.read_text(encoding="utf-8"))
-            declared = document.get("name") if isinstance(document, dict) else None
-            name = declared if isinstance(declared, str) else path.stem
-            if name != "default":
-                names.add(name)
-    return names
+    """What counts as naming a bundled item, from the shared scan source; never ``default``."""
+    return set(bundled_references().excluding({"default"}).exact())
 
 
 def _git(*args: str, root: Path = ROOT) -> str:
