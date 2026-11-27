@@ -17,9 +17,9 @@
 //! The child runs in the CLI sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
 //! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
 //! expiry kills the child's process group and comes back as a timed-out run. The home holds the
-//! checkout's own gdaemon at `.gobby/bin/gdaemon`, and the checkout, its venv and the interpreter
-//! prefix are aliased in the run's output as `@root:checkout@`, `@root:venv@` and
-//! `@root:interpreter@`.
+//! checkout's own gdaemon at `.gobby/bin/gdaemon` and a fixed synthetic `machine_id`, and the
+//! checkout, its venv and the interpreter prefix are aliased in the run's output as
+//! `@root:checkout@`, `@root:venv@` and `@root:interpreter@`.
 //!
 //! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
 //! either leg come from the recording, as they do for an HTTP observation.
@@ -49,6 +49,7 @@ mod cwd_tests;
 
 use super::cli_sandbox::{
     CliRun, host_roots, install_gdaemon, invocation_timeout, run_with_timeout, stub_path,
+    write_machine_id,
 };
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
@@ -159,6 +160,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
     )
     .map_err(DriverError::Io)?;
     install_gdaemon(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    write_machine_id(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The case's cwd fixture: the empty cwd, or a fresh git repository under the home.
     let cwd = cwd::case_cwd(case, &home, &cwd).map_err(shape)?;
     let roots = SendRoots {
