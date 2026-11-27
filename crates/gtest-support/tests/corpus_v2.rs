@@ -83,3 +83,21 @@ fn request_target_takes_scalar_and_list_query_values() {
         );
     }
 }
+
+#[test]
+#[should_panic(expected = "query value for shape_object is not a scalar or a list of scalars")]
+fn request_target_refuses_an_object_query_value() {
+    request_target(&json!({"path": "/probe", "query": {"shape_object": {"a": 1}}}));
+}
+
+#[test]
+#[should_panic(expected = "query value for shape_nested is not a scalar or a list of scalars")]
+fn request_target_refuses_a_nested_list_query_value() {
+    request_target(&json!({"path": "/probe", "query": {"shape_nested": ["x", ["a"]]}}));
+}
+
+#[test]
+#[should_panic(expected = "query value for shape_listed is not a scalar or a list of scalars")]
+fn request_target_refuses_an_object_inside_a_list_query_value() {
+    request_target(&json!({"path": "/probe", "query": {"shape_listed": [{"a": 1}]}}));
+}

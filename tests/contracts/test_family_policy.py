@@ -618,3 +618,43 @@ def test_family_role_issuers_refused_when_foreign_or_malformed(
     _write_family(directory, FAMILY, role_issuers=role_issuers)
     with pytest.raises(FamilyPolicyError, match=re.escape(message)):
         pilot_policy.load_family_policies(directory)
+
+
+SECOND_PREFIX = "synthetic_second_role_"
+
+
+def test_family_role_issuer_listed_under_a_second_class_in_its_own_file_is_refused(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "family_policy"
+    _write_family(
+        directory,
+        FAMILY,
+        role_issuers={ROLE_PREFIX: [FAMILY_ISSUER], SECOND_PREFIX: [FAMILY_ISSUER]},
+    )
+    families, refusal = _load_or_refusal(directory)
+    assert refusal is not None, f"a case listed under two classes was loaded: {sorted(families)}"
+    assert refusal == (
+        f"{FAMILY}.json: role issuer {FAMILY_ISSUER} is already listed under {ROLE_PREFIX}"
+    ), f"the refusal does not name the case and its first class: {refusal}"
+
+
+def test_family_role_issuer_listed_by_the_pilot_under_another_class_is_refused(
+    tmp_path: Path,
+) -> None:
+    policy = copy.deepcopy(pilot_policy.load_policy())
+    policy.setdefault("role_issuers", {})[SECOND_PREFIX] = [FAMILY_ISSUER]
+    directory = tmp_path / "family_policy"
+    _write_family(directory, FAMILY, role_issuers={ROLE_PREFIX: [FAMILY_ISSUER]})
+    families, refusal = _load_or_refusal(directory, policy)
+    assert refusal is not None, (
+        f"a case the pilot lists under another class was loaded: {sorted(families)}"
+    )
+    assert refusal == (
+        f"{FAMILY}.json: role issuer {FAMILY_ISSUER} is already listed under {SECOND_PREFIX}"
+    ), f"the refusal does not name the case and the pilot's class: {refusal}"
+    agreeing = {**policy, "role_issuers": {ROLE_PREFIX: [FAMILY_ISSUER]}}
+    same, refusal = _load_or_refusal(directory, agreeing)
+    assert refusal is None and set(same) == {FAMILY}, (
+        f"a case listed under the same class by the pilot and its family was refused: {refusal}"
+    )
