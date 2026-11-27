@@ -9,6 +9,7 @@ clock, run directory or credential shape.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -365,3 +366,19 @@ def test_write_vectors_refuses_a_checkout_path_outside_the_targets(
         retention_vectors.write_vectors(misplaced, db=temp_db, scratch_root=tmp_path)
 
     assert not misplaced.exists(), "a refused write left a file in the checkout"
+
+
+RECORD_ENV = "GOBBY_RECORD_RETENTION_VECTORS"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    os.environ.get(RECORD_ENV) != "1",
+    reason=f"records the committed vector file only when {RECORD_ENV}=1",
+)
+def test_record_retention_vectors(temp_db: HubDatabase) -> None:
+    retention_vectors.write_vectors(db=temp_db)
+
+    assert [vector["name"] for vector in retention_vectors.load_vectors()] == list(VECTOR_NAMES), (
+        "the recording did not write every retention vector"
+    )

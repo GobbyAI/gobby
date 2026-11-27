@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from tests.contracts import pilot_large_body
 from tests.contracts.normalizers_v3 import Window
+from tests.contracts.recorder_v3_group_edge import edge_argument, group_edge
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets
 
 if TYPE_CHECKING:
@@ -436,10 +437,14 @@ def record_family(
     for index, (group, names) in enumerate(plan.groups.items()):
         run_root = scratch / f"group-{index}"
         audit_log = scratch / f"group-{index}-in-process.log"
+        startup = group_startup(group, family, manifest)
         with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
-            with recorder_v3.open_run_database() as run:
+            with (
+                recorder_v3.open_run_database() as run,
+                group_edge(startup, run_root) as edge,
+            ):
                 with recorder_v3_isolation.isolated_recorder_daemon(
-                    run, run_root=run_root, startup=group_startup(group, family, manifest)
+                    run, run_root=run_root, startup=startup, **edge_argument(edge)
                 ) as daemon:
                     assert daemon is not None
                     registry = SecretRegistry()
@@ -454,6 +459,7 @@ def record_family(
                             templates[name],
                             operator=daemon.operator_headers(),
                             scratch=scratch,
+                            edge=edge,
                             registry=registry,
                             role_issuers=issuers,
                         )
@@ -553,9 +559,10 @@ class GroupDaemon:
         self.scratch = run_root
         try:
             self.run = self._stack.enter_context(recorder_v3.open_run_database())
+            self.edge = self._stack.enter_context(group_edge(self.startup, run_root))
             daemon = self._stack.enter_context(
                 recorder_v3_isolation.isolated_recorder_daemon(
-                    self.run, run_root=run_root, startup=self.startup
+                    self.run, run_root=run_root, startup=self.startup, **edge_argument(self.edge)
                 )
             )
             assert daemon is not None
@@ -586,6 +593,7 @@ class GroupDaemon:
             case,
             operator=self.daemon.operator_headers(),
             scratch=self.scratch,
+            edge=self.edge,
             registry=self.registry,
             after_pass_observation=after_pass_observation,
             response_secret_fields=response_secret_fields,

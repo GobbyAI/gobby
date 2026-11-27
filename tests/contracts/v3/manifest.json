@@ -734,7 +734,23 @@
     "code_index_prune_invalid_retention.json",
     "code_index_bm25_startup_healthy.json",
     "code_index_bm25_startup_degraded.json",
-    "code_index_bm25_startup_repaired.json"
+    "code_index_bm25_startup_repaired.json",
+    "comms_ext_attachment_bad_filename.json",
+    "comms_ext_attachment_oversize.json",
+    "comms_ext_attachment_delivery_failed.json",
+    "comms_ext_send_message_event.json",
+    "comms_ext_attachment_event.json",
+    "comms_ext_mcp_add_channel_ok.json",
+    "comms_ext_mcp_remove_channel_ok.json",
+    "comms_ext_mcp_set_channel_project_ok.json",
+    "comms_ext_mcp_attach_conversation_ok.json",
+    "comms_ext_mcp_detach_conversation_ok.json",
+    "comms_ext_mcp_link_identity_ok.json",
+    "comms_ext_mcp_resolve_operator_conversation_ok.json",
+    "comms_ext_mcp_send_attachment_ok.json",
+    "comms_ext_mcp_send_operator_message_ok.json",
+    "comms_ext_mcp_send_operator_attachment_ok.json",
+    "comms_ext_operator_message_recovery.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -748,7 +764,8 @@
     "hooks": {"parity": "proxy", "origin": "python"},
     "closure": {"parity": "proxy", "origin": "python"},
     "closure_nodefault": {"parity": "proxy", "origin": "python"},
-    "code_index": {"parity": "proxy", "origin": "python"}
+    "code_index": {"parity": "proxy", "origin": "python"},
+    "comms_ext": {"parity": "proxy", "origin": "python"}
   },
   "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "code_index"],
   "startup": {
@@ -953,6 +970,37 @@
           "main.py": "from util import tokenize\n\n\ndef count_words(text):\n    return len(tokenize(text))\n\n\ndef main():\n    return count_words(\"Hello corpus world\")\n",
           "util.py": "def normalize(text):\n    return text.strip().lower()\n\n\ndef tokenize(text):\n    return normalize(text).split()\n"
         }
+      }
+    },
+    "comms_ext": {
+      "config": {"communications.enabled": true, "communications.webhook_base_url": "https://corpus-webhooks.test"},
+      "channels": [
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+          "channel_type": "slack",
+          "name": "corpus-slack",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:corpus_slack_bot_token",
+            "signing_secret": "$secret:corpus_slack_signing_secret",
+            "default_destination": "C0CORPUS0001"
+          }
+        },
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+          "channel_type": "telegram",
+          "name": "corpus-telegram",
+          "enabled": true,
+          "config": {"bot_token": "$secret:corpus_telegram_bot_token", "allow_from": ["700001"]}
+        }
+      ],
+      "secrets": ["corpus_slack_bot_token", "corpus_slack_signing_secret", "corpus_telegram_bot_token"],
+      "definitions": {
+        "agents": [
+          {"name": "synthetic-comms-seat", "definition": {"name": "synthetic-comms-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},
+          {"name": "synthetic-comms-admin", "definition": {"name": "synthetic-comms-admin", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "communications_admin": true}},
+          {"name": "synthetic-comms-operator", "definition": {"name": "synthetic-comms-operator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "operator_messaging": true, "capabilities": ["auto_attach_operator_conversations"]}}
+        ]
       }
     }
   },

@@ -1,0 +1,37 @@
+{
+  "family": "comms_ext",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "comms_sends": [
+      {
+        "method": "POST",
+        "route": "/api/comms/send"
+      },
+      {
+        "method": "POST",
+        "route": "/api/comms/attachment"
+      }
+    ],
+    "comms_channels": [
+      {
+        "method": "PUT",
+        "route": "/api/comms/channels/{channel_id}"
+      }
+    ]
+  },
+  "tools": {
+    "comms_tools": [
+      {"server": "gobby-communications", "tool": "add_channel"},
+      {"server": "gobby-communications", "tool": "attach_conversation"},
+      {"server": "gobby-communications", "tool": "detach_conversation"},
+      {"server": "gobby-communications", "tool": "link_identity"},
+      {"server": "gobby-communications", "tool": "remove_channel"},
+      {"server": "gobby-communications", "tool": "resolve_operator_conversation"},
+      {"server": "gobby-communications", "tool": "send_attachment"},
+      {"server": "gobby-communications", "tool": "send_operator_attachment"},
+      {"server": "gobby-communications", "tool": "send_operator_message"},
+      {"server": "gobby-communications", "tool": "set_channel_project"}
+    ]
+  }
+}

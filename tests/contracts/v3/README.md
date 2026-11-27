@@ -147,3 +147,38 @@ code graph before it indexes.
 - The operator CLI row `gobby postgres repair-code-index` belongs to the CLI family.
 - The recorder's redaction replaces a search result's `signature` value with `@secret@`, since
   it redacts every key of that name.
+
+## Communications behaviours left unrecorded
+
+The `comms_ext` family records, through the comms routes and the `gobby-communications` tools,
+what the communications family records only as a refusal or not at all. It is not a shared
+family: every case starts its own daemon from the family startup, which holds the `corpus-slack`
+channel, a `corpus-telegram` channel whose `allow_from` enrolls one operator, and three synthetic
+agent definitions (a plain seat, a seat with `communications_admin`, and a seat with
+`operator_messaging` and the operator auto-attach capability). `communications.webhook_base_url`
+keeps the Telegram channel in webhook mode, so it never polls. Record it with
+`--family comms_ext`; each case's daemon runs behind its own provider edge.
+
+- Attachment refusals: a bad filename (400), content over the 64 KiB cap (413, through
+  `@large_body:65537@`), and a failed delivery (502: the Telegram channel has no default
+  destination, so the adapter refuses before any provider request).
+- The `communications_event` pushes `comms.message_sent` and `comms.attachment_sent`, captured
+  from `POST /api/comms/send` and `POST /api/comms/attachment`.
+- Tool successes: `add_channel`, `remove_channel` and `set_channel_project` by the admin seat;
+  `attach_conversation` and `detach_conversation` by a seat in the project the Telegram
+  channel's `operator_project_id` names (set by a `PUT` seed with the case's fixed project id);
+  `link_identity` and `resolve_operator_conversation` on seeded identities; `send_attachment` of
+  the case checkout's `project.json`; and `send_operator_message` and `send_operator_attachment`
+  by the operator seat to the operator's recorded DM.
+- `comms_ext_operator_message_recovery`: two operator DMs are seeded pending, one with the
+  mailbox row Python writes for it. The `PUT` that binds the Telegram channel to the project
+  reactivates it, and the activation's drain settles the first through the join with
+  `inter_session_messages` and delivers the second through Python's mailbox, so both tables
+  change.
+- Owed to a later commit, with no case and no cannot-record row: the webhook challenge, ping and
+  accepted branches and the `comms.message_received` push (each needs a provider-signed request
+  built at send time), the decision-answer claim and block (a decision click carries a callback
+  token the daemon mints), the `compose_status_report` success (only a daemon-run pipeline step
+  may call it) and the `send_proactive_message` success (it needs a signed Teams inbound).
+- The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
+  `../comms/retention_vectors.json`, not as cases.

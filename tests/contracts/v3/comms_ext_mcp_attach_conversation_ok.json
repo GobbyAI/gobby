@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_attach_conversation_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:seat",
+  "tags": [
+    "head:17b8ea0e0734ae705da886d2110fb7e95084f342"
+  ],
+  "ledger_key": "MCP gobby-communications:attach_conversation",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "attach_conversation",
+    "arguments": {
+      "channel": "corpus-telegram",
+      "conversation_id": "dm:700001"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "seat",
+        "agent": "synthetic-comms-seat"
+      }
+    },
+    {
+      "http": {
+        "method": "PUT",
+        "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "credential": "operator",
+        "body": {
+          "config": {
+            "allow_from": [
+              "700001"
+            ],
+            "operator_project_id": "fbe366e9-6043-5abe-91f9-56b474bf8efe"
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "session_id": "@uuid:1@",
+      "conversation_id": "dm:700001"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "config_json"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002"
+            },
+            "column": "config_json",
+            "change": "changed"
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

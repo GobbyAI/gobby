@@ -5,13 +5,19 @@ and the inbound webhook only as a signature refusal. This family records, throug
 surfaces, the success of each of those tools, the webhook's challenge, ping and accepted
 branches, the attachment refusals, the operator-message recovery and decision-answer joins, and
 the WebSocket ``communications_event`` push for each event kind Python emits. State reaches each
-behaviour in ``MUST_RECORD`` (seeded channels and callers, signed bodies at a frozen clock, the
-loopback provider edge, Python-written mailbox rows), so each needs a recorded case, and a row in
-the family's cannot-record file never closes one. Only the compose_status_report success, whose
-daemon-run compose reads nondeterministic collectors, may close through such a row, with a reason
-and an owner; its forbidden refusal stays recorded. Every test first requires the family's cases,
-so none passes on an absent corpus. The operator CLI rows are recorded by the CLI family, so this
-family holds no CLI case.
+behaviour in ``MUST_RECORD`` (seeded channels, callers and identities, the loopback provider edge,
+Python-written mailbox rows), so each needs a recorded case, and a row in the family's
+cannot-record file never closes one.
+
+The behaviours in ``OWED`` follow in a later commit, because each needs a send the recorder
+cannot build yet: a provider-signed webhook request (the challenge, the ping, the accepted body
+and the received push it emits), a decision click carrying the callback token the daemon minted,
+a daemon-run pipeline step (the compose_status_report success) or a signed Teams inbound
+(send_proactive_message). Until then an owed behaviour has no case and no cannot-record row, and
+the later commit moves it into ``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record
+row may close, is empty. The compose_status_report forbidden refusal stays recorded. Every test
+first requires the family's cases, so none passes on an absent corpus. The operator CLI rows are
+recorded by the CLI family, so this family holds no CLI case.
 """
 
 from __future__ import annotations
@@ -115,9 +121,17 @@ def _family_cannot_record() -> dict[str, Mapping[str, Any]]:
 
 
 def _entry_problem(item: str, entries: Mapping[str, Mapping[str, Any]]) -> str | None:
-    """Why ``item`` has neither a case nor a cannot-record row that may close it, or None."""
+    """Why ``item`` has neither a case nor a cannot-record row that may close it, or None.
+
+    An owed behaviour without a case is expected until its later commit, so it has no problem
+    here; the owed test holds it to no case and no row.
+    """
+    if item in OWED:
+        return None
     if item in MUST_RECORD:
         return f"{item}: no case"
+    if item not in MAY_INDEX:
+        return f"{item}: no case, and no cannot-record row may close it"
     if item not in entries:
         return f"{item}: no case and no cannot-record entry"
     return None
@@ -219,20 +233,35 @@ ATTACHMENT_BEHAVIOURS = (
 )
 
 
-# The behaviours seeded state reaches, which only a recorded case covers: every webhook and
-# attachment branch, every communications_event kind, the mailbox joins and the success of each
-# refusal-only tool but compose_status_report.
-MUST_RECORD = frozenset(
+# Every behaviour the family covers: every webhook and attachment branch, every
+# communications_event kind, the mailbox joins and the success of each refusal-only tool.
+BEHAVIOURS = frozenset(
     {
         *(behaviour.item for behaviour in (*WEBHOOK_BEHAVIOURS, *ATTACHMENT_BEHAVIOURS)),
         *(_ws_item(event) for event in WS_EVENTS),
         *(_join_item(behaviour) for behaviour in JOIN_CASES),
-        *(_success_item(tool) for tool in REFUSAL_ONLY_TOOLS if tool != COMPOSE_TOOL),
+        *(_success_item(tool) for tool in REFUSAL_ONLY_TOOLS),
     }
 )
-# The one behaviour a family-file row may close: the compose reads git, the load average and live
-# collectors, so no recording of its success is deterministic.
-MAY_INDEX = frozenset({_success_item(COMPOSE_TOOL)})
+# The behaviours a later commit records, each needing a send the recorder cannot build yet: the
+# provider-signed webhook requests and the received push they emit, the decision click with its
+# daemon-minted callback token (its claim side runs an agent turn as well), the daemon-run
+# pipeline step that composes a status report, and the signed Teams inbound that a proactive send
+# needs. Each has no case and no cannot-record row until that commit moves it to MUST_RECORD.
+OWED = frozenset(
+    {
+        *(behaviour.item for behaviour in WEBHOOK_BEHAVIOURS),
+        _ws_item("comms.message_received"),
+        _join_item("decision answer claim"),
+        _join_item("decision answer block"),
+        _success_item(COMPOSE_TOOL),
+        _success_item("send_proactive_message"),
+    }
+)
+# The behaviours seeded state reaches, which only a recorded case covers.
+MUST_RECORD = BEHAVIOURS - OWED
+# The behaviours a family-file row may close: none.
+MAY_INDEX: frozenset[str] = frozenset()
 
 
 def _uncovered(behaviours: tuple[Behaviour, ...], cases: list[dict[str, Any]]) -> list[str]:
@@ -252,6 +281,11 @@ def _captured_types(effect: Any) -> list[str]:
     match = effect.get("match")
     types = match.get("types") if isinstance(match, Mapping) else None
     return [str(item) for item in types] if isinstance(types, list) else []
+
+
+def _recorded_events(cases: list[dict[str, Any]]) -> set[str]:
+    """The ``communications_event`` kinds the cases' WebSocket publish captures recorded."""
+    return {str(frame.get("event")) for case in cases for frame in _ws_frames(case)}
 
 
 def _ws_frames(case: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -336,9 +370,53 @@ def test_family_cannot_record_rows_close_no_must_record_behaviour() -> None:
         item = str(row["item"])
         if item in MUST_RECORD:
             problems.append(f"{item}: a must-record behaviour has a cannot-record row")
+        elif item in OWED:
+            problems.append(f"{item}: an owed behaviour has a cannot-record row")
         elif item not in MAY_INDEX:
             problems.append(f"{item}: names no behaviour a cannot-record row may close")
     assert not problems, f"{FAMILY_POLICY.name} cannot-record rows: {problems}"
+
+
+def _owed_case_found(item: str, cases: list[dict[str, Any]]) -> bool:
+    """Whether some case already shows the owed behaviour ``item``."""
+    webhook = {behaviour.item: behaviour for behaviour in WEBHOOK_BEHAVIOURS}
+    if item in webhook:
+        return bool(webhook[item].shows(cases))
+    events = {_ws_item(event): event for event in WS_EVENTS}
+    if item in events:
+        return events[item] in _recorded_events(cases)
+    joins = {_join_item(behaviour): name for behaviour, name in JOIN_CASES.items()}
+    if item in joins:
+        return any(str(case["name"]) == joins[item] for case in cases)
+    tools = {_success_item(tool): tool for tool in REFUSAL_ONLY_TOOLS}
+    return any(
+        c.get("ledger_key") == f"MCP {SERVER}:{tools[item]}" and pilot_family.succeeded(c)
+        for c in cases
+    )
+
+
+def test_owed_behaviours_have_no_case_and_no_row_until_their_commit() -> None:
+    cases = _cases()
+    assert OWED <= BEHAVIOURS, f"owed items the family does not cover: {sorted(OWED - BEHAVIOURS)}"
+    assert not OWED & MUST_RECORD, f"items both owed and must-record: {sorted(OWED & MUST_RECORD)}"
+    recorded = [item for item in sorted(OWED) if _owed_case_found(item, cases)]
+    assert not recorded, (
+        f"owed behaviours that now have a case; move them to MUST_RECORD: {recorded}"
+    )
+    rows = sorted(OWED & set(_family_cannot_record()))
+    assert not rows, f"owed behaviours closed by a cannot-record row: {rows}"
+
+
+def test_entry_problem_refuses_a_row_for_an_item_outside_may_index() -> None:
+    item = "MCP gobby-communications:corpus_unlisted_tool success"
+    row = {"item": item, "reason": "corpus reason", "owner": "corpus owner"}
+    assert item not in MUST_RECORD | OWED | MAY_INDEX, "the probe item names a listed behaviour"
+
+    problem = _entry_problem(item, {item: row})
+
+    assert problem == f"{item}: no case, and no cannot-record row may close it", (
+        "a family row closed a behaviour outside MAY_INDEX"
+    )
 
 
 def test_webhook_challenge_ping_and_accepted_branches_are_recorded() -> None:
@@ -353,8 +431,8 @@ def test_attachment_refusals_are_recorded() -> None:
 
 def test_each_communications_event_kind_records_its_push() -> None:
     cases = _cases()
-    events = {str(frame.get("event")) for case in cases for frame in _ws_frames(case)}
-    missing = [event for event in WS_EVENTS if event not in events]
+    events = _recorded_events(cases)
+    missing = [event for event in WS_EVENTS if event not in events and _ws_item(event) not in OWED]
     assert not missing, f"{WS_EVENT_TYPE} pushes missing: {missing}"
     renamed = [
         str(case["name"])
@@ -369,6 +447,8 @@ def test_mailbox_joins_are_recorded_through_their_surfaces() -> None:
     by_name = {str(case["name"]): case for case in _cases()}
     problems: list[str] = []
     for behaviour, name in JOIN_CASES.items():
+        if _join_item(behaviour) in OWED:
+            continue
         case = by_name.get(name)
         if case is None:
             problems.append(f"{behaviour}: no case {name}")
