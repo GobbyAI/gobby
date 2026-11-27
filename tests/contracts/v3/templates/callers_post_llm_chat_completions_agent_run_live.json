@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_llm_chat_completions_agent_run_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:live",
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Synthetic."
+        }
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}

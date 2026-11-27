@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_offload_intent",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "tool_name": "big",
+      "arguments": {
+        "n": 5000
+      },
+      "intent": "pets",
+      "session_id": "@session_id:caller@",
+      "project_id": "274523df-68aa-5a13-9a32-7c2891027c61"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tool_results",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "session_id",
+        "server_name",
+        "tool_name",
+        "content_kind",
+        "total_chars",
+        "stored_chars"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/result/content/0/text": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "mask": []
+}

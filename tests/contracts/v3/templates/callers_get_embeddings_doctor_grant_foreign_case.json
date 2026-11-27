@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_embeddings_doctor_grant_foreign_case",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "invalid:grant_foreign",
+  "tags": [
+    "intent_review:DNP-1"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}

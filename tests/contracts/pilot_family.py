@@ -29,6 +29,9 @@ PIN_PACKAGE = "tests.contracts.v3_pins"
 UNDECLARED_PROBE_RULE = "synthetic-undeclared-probe"
 DISCOVERY_TOOLS = frozenset({"list_tools", "get_tool_schema"})
 DISCOVERY_TEXT_FIELDS = frozenset({"brief", "description", "inputSchema"})
+REST_TOOL_LISTING = "/api/mcp/tools"
+REST_SERVER_TOOL_LISTING = re.compile(r"/api/mcp/[^/]+/tools")
+REST_TOOL_SCHEMA = "/api/mcp/tools/schema"
 _LEDGER_ROW = re.compile(r"^\| `([^`]+)` \|", re.MULTILINE)
 
 
@@ -125,9 +128,24 @@ def bundled_definition_names() -> set[str]:
     return names
 
 
+def _is_rest_discovery_route(method: Any, path: Any) -> bool:
+    if not isinstance(path, str):
+        return False
+    if method == "GET":
+        return path == REST_TOOL_LISTING or REST_SERVER_TOOL_LISTING.fullmatch(path) is not None
+    return method == "POST" and path == REST_TOOL_SCHEMA
+
+
 def is_discovery_case(case: Mapping[str, Any]) -> bool:
-    """Whether a case is a ``/mcp`` call of the gobby server's tool listing or tool schema."""
+    """Whether a case reads the product's tool listing or a tool schema.
+
+    That is a ``/mcp`` call of the gobby server's ``list_tools`` or ``get_tool_schema``, or a
+    REST ``GET`` of the full or one server's tool listing, or a ``POST`` of the tool schema route.
+    """
     invocation = case.get("invocation")
+    request = case.get("request")
+    if case.get("kind") == "http" and isinstance(request, Mapping):
+        return _is_rest_discovery_route(request.get("method"), request.get("path"))
     return (
         case.get("kind") == "mcp"
         and isinstance(invocation, Mapping)
@@ -163,12 +181,17 @@ def name_scan_copy(case: Mapping[str, Any]) -> Mapping[str, Any]:
     """The case as the name scan reads it.
 
     In a discovery case the product's own tool text is no reference to a definition, so every
-    ``brief``, ``description`` and ``inputSchema`` value is blanked in both copies of the answer:
-    the JSON text content and the structured content. Every other part is kept as recorded.
+    ``brief``, ``description`` and ``inputSchema`` value is blanked in the answer: in a REST case
+    its response body, in a ``/mcp`` case both copies, the JSON text content and the structured
+    content. The request and every other part are kept as recorded.
     """
     response = case.get("response")
     if not is_discovery_case(case) or not isinstance(response, Mapping):
         return case
+    if case.get("kind") == "http":
+        if "body" not in response:
+            return case
+        return {**case, "response": {**response, "body": _blank_discovery_text(response["body"])}}
     result = response.get("result")
     if not isinstance(result, Mapping):
         return case

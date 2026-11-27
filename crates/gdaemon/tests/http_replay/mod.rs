@@ -6,8 +6,8 @@
 //!
 //! Proxy self-replay is the fixture-validity gate. The observation is the recording itself, with
 //! each normalized token re-expanded to a raw value that the case's normalizers map back to the
-//! same token. The transport (the front door, the WS route, the CLI process) is real; the
-//! database and `pg_notify` are not observed in-process, so their observed values come from the
+//! same token; `@pattern@` inside a response string becomes its rule's sample. The transport
+//! (the front door, the WS route, the CLI process) is real; the database and `pg_notify` are not observed in-process, so their observed values come from the
 //! recording (the full-daemon leg owns those observers, a found line).
 
 mod adapters;
@@ -41,7 +41,7 @@ use differential::{DifferentialError, Observation, Verdict, compare_legs, send_r
 use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest, is_native_extension};
-use normalize::{NormalizeError, Window, normalize_document};
+use normalize::{NormalizeError, PATTERN, PATTERN_TOKEN, Window, normalize_document};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -136,7 +136,7 @@ pub async fn observe(
                 .request
                 .clone()
                 .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
-            let recording = recorded_response(case)?;
+            let recording = with_pattern_samples(case, recorded_response(case)?);
             observe_request(case, &request, recording, home, window, backend).await
         }
         Kind::Mcp => {
@@ -145,7 +145,7 @@ pub async fn observe(
             let recording = json!({
                 "status": 200,
                 "headers": {"content-type": "application/json"},
-                "body": recorded_response(case)?,
+                "body": with_pattern_samples(case, recorded_response(case)?),
             });
             observe_request(case, &request, recording, home, window, backend).await
         }
@@ -618,6 +618,8 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 /// map back to the same token: `@uuid:N@` to a canonical UUID, `@seq@` to the next integer text in
 /// the value's order, `@seq:N@` to the integer text N, `@ts@` to the window start, and `@ts:N@` to
 /// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
+/// `@pattern@` sits inside a string, not as the whole of it, and is expanded by
+/// [`with_pattern_samples`] instead.
 fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
@@ -639,6 +641,28 @@ fn expand_value(value: Value, window: &Window, sequence: &mut u64) -> Value {
         ),
         other => other,
     }
+}
+
+/// The recorded response of an HTTP or MCP case, as the case stores it, with every `@pattern@` in
+/// the string at a case-level pattern rule's pointer (under `/response`) replaced by that rule's
+/// sample. The loader holds each sample to a full match of its regex, so the replay's rule finds
+/// one match wherever the recording has the token. Pattern rules are read on these responses
+/// only: a WS frame, a db_delta entry or a side-effect entry that declared one keeps the token.
+fn with_pattern_samples(case: &Case, mut recording: Value) -> Value {
+    for (pointer, spec) in &case.normalizers {
+        let rule = (
+            spec.get("name").and_then(Value::as_str),
+            spec.get("sample").and_then(Value::as_str),
+            pointer.strip_prefix("/response"),
+        );
+        let (Some(PATTERN), Some(sample), Some(at)) = rule else {
+            continue;
+        };
+        if let Some(Value::String(text)) = recording.pointer_mut(at) {
+            *text = text.replace(PATTERN_TOKEN, sample);
+        }
+    }
+    recording
 }
 
 fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
@@ -808,6 +832,113 @@ async fn v3_cases_proxy_self_replay() {
     assert_eq!(
         replayed, listed,
         "every manifest case replays through the driver"
+    );
+}
+
+/// `file` with a pattern rule on the string at `pointer` (under `/response`), whose recorded value
+/// becomes `recorded`: the recording carries the `@pattern@` token where the run had its matches.
+fn with_pattern_rule(file: &str, pointer: &str, recorded: &str) -> Case {
+    let (mut value, _) = v3_case(file);
+    *value
+        .pointer_mut(pointer)
+        .expect("the pointer names a recorded string") = json!(recorded);
+    value["normalizers"] = json!({pointer: {
+        "name": "pattern",
+        "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        "sample": "00000000-0000-4000-8000-000000000001"
+    }});
+    parse_case(&value).expect("a case with a pattern rule loads")
+}
+
+#[tokio::test]
+async fn a_pattern_token_self_replays_through_its_rules_sample() {
+    let cases = [
+        with_pattern_rule(
+            "comms_channel_status.json",
+            "/response/body/name",
+            "corpus-@pattern@ then @pattern@",
+        ),
+        with_pattern_rule(
+            "voice_mcp_list_vocab.json",
+            "/response/result/whisper_prompt",
+            "Gobby @pattern@ and @pattern@",
+        ),
+    ];
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let mut problems = Vec::new();
+    for case in &cases {
+        let replay = match observe(case, home.path(), &window, &Transports::recorded()).await {
+            Ok(observed) => classify(case, &no_waivers(), &observed, &window),
+            Err(error) => Err(error),
+        };
+        if !matches!(replay, Ok(Replay::Match)) {
+            problems.push(format!("{}: {replay:?}", case.name));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a recorded @pattern@ does not self-replay: {problems:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
+    let vectors = read_value(&contracts_dir().join("pattern_normalizer_vectors.json"));
+    let spec = vectors["rules"][0]["spec"].clone();
+    let refusal = vectors["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .find_map(|row| (row["expect"] == "fail").then(|| row["error"].clone()))
+        .and_then(|error| error.as_str().map(str::to_owned))
+        .expect("a refused placement names its error");
+
+    // A db_delta column whose recorded change carries the token on both sides.
+    let (mut column, _) = v3_case("config_values_patch.json");
+    column["db_delta"][1]["normalizers"] = json!({"source": spec});
+    column["db_delta"][1]["recorded"]["changed"][1]["before"] = json!("fixture-@pattern@");
+    column["db_delta"][1]["recorded"]["changed"][1]["after"] = json!("user-@pattern@");
+    // A side-effect capture whose recorded payload carries the token.
+    let (mut capture, _) = v3_case("config_values_patch.json");
+    capture["side_effects"][0]["normalizers"] = json!({"/payload": spec});
+    capture["side_effects"][0]["recorded"][0]["payload"] = json!("config-@pattern@");
+    // A WS frame field that carries the token.
+    let (mut frame, _) = v3_case("ws_terminal_list.json");
+    let first = frame["response"][0].as_str().expect("frame text").replace(
+        "\"user_id\":\"20000000-0000-4000-8000-000000000001\"",
+        "\"user_id\":\"user-@pattern@\"",
+    );
+    frame["response"][0] = json!(first);
+    frame["normalizers"]["/response/0/user_id"] = spec;
+
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    let mut problems = Vec::new();
+    for (label, value) in [
+        ("db_delta", column),
+        ("side effect", capture),
+        ("ws", frame),
+    ] {
+        let case = match parse_case(&value) {
+            Err(error) if error.to_string().contains(&refusal) => continue,
+            Err(error) => {
+                problems.push(format!("{label}: refused for another reason: {error}"));
+                continue;
+            }
+            Ok(case) => case,
+        };
+        let replay = match observe(&case, home.path(), &window, &Transports::recorded()).await {
+            Ok(observed) => classify(&case, &no_waivers(), &observed, &window),
+            Err(error) => Err(error),
+        };
+        if !matches!(replay, Ok(Replay::Match)) {
+            problems.push(format!("{label}: admitted, and self-replays as {replay:?}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a pattern rule the loader admits does not self-replay: {problems:?}"
     );
 }
 

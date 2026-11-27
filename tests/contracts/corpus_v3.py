@@ -31,6 +31,7 @@ from tests.contracts.http_corpus import (
     check_multipart,
     is_known_credential,
 )
+from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -48,16 +49,33 @@ CHANNELS = frozenset(
         "git_delta",
     }
 )
+# The run home directories a files_home_write capture may snapshot; a match without a root names
+# the first.
+HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
 FIELD_NORMALIZERS = frozenset(
     {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
 )
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
+# The field normalizer that replaces each match of its declared regex inside a string value.
+PATTERN = "pattern"
+# The case kinds on whose response a pattern rule may stand: the only strings the Rust
+# self-replay writes a pattern rule's sample back into.
+PATTERN_KINDS = frozenset({"http", "mcp"})
+PATTERN_PLACEMENT = "a pattern rule belongs on a response string of an http or mcp case"
 MCP_TRANSPORTS = frozenset({"http", "stdio", "rest"})
 TARGETS = frozenset({"front_door", "backend"})
 GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty", "staged", "removed", "origin", "hooks"})
+# The REST tool route, the one path on which an http seed step may expect a tool failure.
+REST_TOOL_SEED_PREFIX = "/api/mcp/"
+# The ledger's method for a route served under every method: its key admits any request method.
+ANY_METHOD = "*"
+# A placeholder an http seed step's capture_header binds a response header to.
+_CAPTURE_PLACEHOLDER = re.compile(r"@[a-z][a-z0-9_]*@")
 TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded", "debt", "scope"})
+# The one backend case with no front-door twin: a loopback request posing as a remote peer.
+SIMULATED_PEER_TAG = "scope:simulated-peer"
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
@@ -134,7 +152,7 @@ V3_REQUIRED_KEYS = frozenset(
     }
 )
 _KEY_PATTERNS = {
-    "http": re.compile(r"HTTP (?P<method>[A-Z]+) (?P<template>/\S*)"),
+    "http": re.compile(r"HTTP (?P<method>[A-Z]+|\*) (?P<template>/\S*)"),
     "mcp": re.compile(r"MCP (?:(?P<transport>HTTP|stdio) )?(?P<server>[^\s:]+):(?P<tool>\S+)"),
     "ws": re.compile(r"WS message (?P<type>\S+)"),
     "cli": re.compile(r"CLI gobby (?P<verb>\S+)"),
@@ -347,11 +365,20 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
         if not isinstance(value, str):
             raise CorpusError(f"{file_name}: waiver must be a waiver id")
     elif name == "normalizers":
-        _check_normalizers(value, file_name, allow_unordered=True)
+        _check_normalizers(
+            value,
+            file_name,
+            allow_unordered=True,
+            allow_pattern=case.get("kind") in PATTERN_KINDS,
+        )
         _check_pointer_keys(value, file_name)
     elif name == "seed":
         if not isinstance(value, list) or not all(_is_seed_step(step) for step in value):
             raise CorpusError(f"{file_name}: each seed step is one http or sql object")
+        bound: set[str] = set()
+        for step in value:
+            _check_seed_expect(step, file_name)
+            _check_seed_capture(step, file_name, bound)
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
@@ -362,6 +389,53 @@ def _is_seed_step(step: Any) -> bool:
     if "git" in step:
         return set(step) <= GIT_STEP_KEYS
     return len(step) == 1 and next(iter(step)) in SEED_KINDS
+
+
+def _check_seed_expect(step: Mapping[str, Any], file_name: str) -> None:
+    """An http seed step's ``expect`` is ``tool_failure``, and only on the REST tool route."""
+    http = step.get("http")
+    if not isinstance(http, Mapping) or "expect" not in http:
+        return
+    if http["expect"] != "tool_failure":
+        raise CorpusError(f"{file_name}: a seed step's expect must be 'tool_failure'")
+    if not str(http.get("path", "")).startswith(REST_TOOL_SEED_PREFIX):
+        raise CorpusError(
+            f"{file_name}: a seed step's expect applies only under {REST_TOOL_SEED_PREFIX}"
+        )
+
+
+def _check_seed_capture(step: Mapping[str, Any], file_name: str, bound: set[str]) -> None:
+    """An http seed step's ``capture_header`` maps header names to distinct placeholders.
+
+    ``bound`` holds the placeholders the earlier steps of the seed captured into. A placeholder is
+    bound once in the whole seed, and this step's placeholders are added to it.
+    """
+    http = step.get("http")
+    if not isinstance(http, Mapping) or "capture_header" not in http:
+        return
+    capture = http["capture_header"]
+    valid = (
+        isinstance(capture, Mapping)
+        and bool(capture)
+        and all(isinstance(name, str) and name.strip() == name and name for name in capture)
+        and all(
+            isinstance(value, str) and _CAPTURE_PLACEHOLDER.fullmatch(value)
+            for value in capture.values()
+        )
+        and len(set(capture.values())) == len(capture)
+    )
+    if not valid:
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_header maps header names to distinct "
+            "@placeholder@ names"
+        )
+    rebound = sorted(bound.intersection(capture.values()))
+    if rebound:
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_header captures into {', '.join(rebound)}, "
+            "which an earlier seed step bound"
+        )
+    bound.update(capture.values())
 
 
 def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[str, Any]) -> None:
@@ -399,14 +473,18 @@ def _check_tags(tags: Any, file_name: str) -> None:
 
 
 def _check_backend_twins(cases: list[dict[str, Any]]) -> None:
-    """Every backend-target case has a front-door twin with its ledger key and request."""
+    """Every backend-target case has a front-door twin with its ledger key and request.
+
+    A case tagged as a simulated peer has none by construction: the front door overwrites the
+    forwarding header it sends.
+    """
     front = [
         (case.get("ledger_key"), json.dumps(case.get("request"), sort_keys=True))
         for case in cases
         if case.get("target", "front_door") != "backend"
     ]
     for case in cases:
-        if case.get("target") != "backend":
+        if case.get("target") != "backend" or SIMULATED_PEER_TAG in case.get("tags", []):
             continue
         pair = (case.get("ledger_key"), json.dumps(case.get("request"), sort_keys=True))
         if pair not in front:
@@ -482,7 +560,7 @@ def _check_ledger_key(case: Mapping[str, Any], kind: str, file_name: str) -> dic
         raise CorpusError(f"{file_name}: ledger_key {key!r} is not a {kind} key")
     if kind == "http":
         method = case["request"]["method"]
-        if match["method"] != method:
+        if match["method"] != ANY_METHOD and match["method"] != method:
             raise CorpusError(
                 f"{file_name}: ledger_key method {match['method']!r} differs from "
                 f"request method {method!r}"
@@ -579,13 +657,20 @@ def _frame_type(frame: str, file_name: str) -> Any:
 
 
 def _check_normalizers(
-    normalizers: Any, file_name: str, *, allow_after: bool = False, allow_unordered: bool = False
+    normalizers: Any,
+    file_name: str,
+    *,
+    allow_after: bool = False,
+    allow_unordered: bool = False,
+    allow_pattern: bool = False,
 ) -> None:
     """Validate a normalizer map: each value is a name, or ``{"name", "after"}`` for timestamp.
 
     ``after`` names a sibling column and is legal only where ``allow_after`` says so (db_delta).
     A case's own normalizers (``allow_unordered``) may also declare a response collection
     ``{"name": "unordered", "key": "<field>"}``, which normalizers_v3 sorts by that field.
+    A pattern rule stands only where ``allow_pattern`` says so: the case-level map of an http
+    or mcp case, never a db_delta column or a side-effect pointer.
     """
     if not isinstance(normalizers, dict):
         raise CorpusError(f"{file_name}: normalizers must be an object")
@@ -597,12 +682,17 @@ def _check_normalizers(
                     f"{file_name}: normalizer {spec!r} needs exactly a name and a key field"
                 )
             continue
-        _, after = _normalizer_spec(spec, file_name)
+        name, after = _normalizer_spec(spec, file_name)
+        if name == PATTERN and not allow_pattern:
+            raise CorpusError(f"{file_name}: {PATTERN_PLACEMENT}")
         if after is not None and not allow_after:
             raise CorpusError(f"{file_name}: 'after' is declared only on db_delta normalizers")
 
 
 def _normalizer_spec(spec: Any, file_name: str) -> tuple[str, str | None]:
+    if isinstance(spec, dict) and spec.get("name") == PATTERN:
+        _check_pattern_spec(spec, file_name)
+        return PATTERN, None
     if isinstance(spec, str):
         name, after = spec, None
     elif isinstance(spec, dict) and set(spec) <= {"name", "after"} and "name" in spec:
@@ -618,6 +708,19 @@ def _normalizer_spec(spec: Any, file_name: str) -> tuple[str, str | None]:
             f"{file_name}: only the timestamp normalizer takes 'after' (and its rank form ts_rank)"
         )
     return name, after
+
+
+def _check_pattern_spec(spec: Mapping[str, Any], file_name: str) -> None:
+    """A pattern normalizer is exactly ``{"name": "pattern", "pattern": "<regex>", "sample": ...}``.
+
+    The checks are the normalizer's own (``normalizers_v3.pattern_of``): the regex compiles,
+    matches its sample in full and matches the empty string nowhere, so every match it replaces
+    holds at least one character.
+    """
+    try:
+        pattern_of(spec)
+    except NormalizationError as error:
+        raise CorpusError(f"{file_name}: {error}") from error
 
 
 def _check_pointer_keys(normalizers: Mapping[str, Any], file_name: str) -> None:
@@ -672,6 +775,13 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         named = isinstance(hosts, list) and all(isinstance(host, str) and host for host in hosts)
         if not named or not hosts:
             raise CorpusError(f"{file_name}: a provider_edge side effect needs a hosts list")
+    if effect["channel"] == "files_home_write":
+        root = effect["match"].get("root", HOME_CAPTURE_ROOTS[0])
+        if root not in HOME_CAPTURE_ROOTS:
+            raise CorpusError(f"{file_name}: a files_home_write capture names an unknown root")
+        glob = effect["match"].get("glob")
+        if not isinstance(glob, str) or not glob:
+            raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
     if effect["channel"] == "provider_loopback":
         _check_provider_loopback(effect["match"], file_name)
     if effect["channel"] == "git_delta":
@@ -722,6 +832,13 @@ def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> Non
         _check_startup_entry(entry, family, label)
 
 
+def _is_config_value(value: Any) -> bool:
+    """A startup config value: a scalar, or a list whose members are all strings."""
+    if isinstance(value, list):
+        return all(isinstance(item, str) for item in value)
+    return isinstance(value, str | int | float | bool)
+
+
 def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     if not isinstance(entry, dict):
         raise CorpusError(f"{label}: startup {family!r} must be an object")
@@ -733,10 +850,11 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
         raise CorpusError(f"{label}: startup {family!r}: {harness}")
     config = entry.get("config", {})
     if not isinstance(config, dict) or not all(
-        isinstance(key, str) and isinstance(value, str | int | float | bool)
-        for key, value in config.items()
+        isinstance(key, str) and _is_config_value(value) for key, value in config.items()
     ):
-        raise CorpusError(f"{label}: startup {family!r} config maps keys to scalar values only")
+        raise CorpusError(
+            f"{label}: startup {family!r} config maps keys to scalar values or lists of strings"
+        )
     secrets = entry.get("secrets", [])
     if not isinstance(secrets, list):
         raise CorpusError(f"{label}: startup {family!r} secrets must be a list of names")

@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "callers_browser_embeddings_status",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1",
+    "intent_review:DNP-7"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "embedding_enabled": false,
+      "capability": "embed",
+      "available": false,
+      "state": "unavailable",
+      "provider": "local",
+      "model": "qwen3-embedding:0.6b-q8_0",
+      "dim": 1024,
+      "reason": "Embedding capability requires an API base for local/OpenAI-compatible models or an API key for OpenAI cloud models.",
+      "endpoint": "https://api.openai.com/v1",
+      "api_base_configured": false,
+      "api_key_configured": false,
+      "metadata": {
+        "api_base_configured": false,
+        "dim": 1024,
+        "endpoint": "https://api.openai.com/v1",
+        "api_key_configured": false
+      },
+      "bindings": [
+        {
+          "capability": "embed",
+          "provider": "local",
+          "adapter_style": "openai_compatible",
+          "available": false,
+          "reason": "Embedding capability requires an API base for local/OpenAI-compatible models or an API key for OpenAI cloud models.",
+          "models": [
+            "qwen3-embedding:0.6b-q8_0"
+          ],
+          "strict_models": false,
+          "metadata": {
+            "api_base_configured": false,
+            "dim": 1024
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

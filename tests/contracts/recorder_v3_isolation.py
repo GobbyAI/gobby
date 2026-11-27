@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,6 +30,7 @@ import httpx
 from psycopg import sql
 
 from tests.contracts import pilot_teardown
+from tests.contracts.pilot_lifeline import daemon_lifeline
 from tests.fixtures.build_timeout import outside_test_timeout
 
 if TYPE_CHECKING:
@@ -59,6 +60,9 @@ ROLE_PATTERN = re.compile(
 # The operator-handshake class: the role class the recorder's own runtime grant mint issues.
 GRANT_MINT_ROLE_CLASS = "gobby_ix_"
 GRANT_CREDENTIAL_KINDS = frozenset({"grant", "grant_for"})
+# The agent-run handshake class: a grant_for credential mints through its principal's handshake.
+AGENT_RUN_HANDSHAKE_ROLE_CLASS = "gobby_agent_"
+PRINCIPAL_GRANT_KIND = "grant_for"
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 AUDIT_PATH_MARKER = ": ~/.gobby/"
 # The daemon's startup notice outcomes (sessions/daemon_notices.py); one of them ends startup.
@@ -70,6 +74,19 @@ _PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 class RemovalRefusedError(ValueError):
     """A removal target does not lie strictly under the run root."""
+
+
+class ProviderEdgeMissingError(RuntimeError):
+    """A recording or a recorder daemon was asked to start without a provider edge."""
+
+
+def require_provider_edge(edge: object, what: str) -> None:
+    """Refuse ``what`` when it was given no provider edge; no default edge is made up.
+
+    A daemon without an edge would send its outbound HTTPS to the public internet.
+    """
+    if edge is None:
+        raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
 
 
 class RoleProvenanceError(RuntimeError):
@@ -393,9 +410,18 @@ def _restart_recovery_state(client: httpx.Client, url: str, deadline: float) -> 
 
 @contextmanager
 def start_isolated_daemon(
-    project_dir: Path, config: tuple[Path, int, int], *, env: Mapping[str, str]
+    project_dir: Path,
+    config: tuple[Path, int, int],
+    *,
+    env: Mapping[str, str],
+    host_socket_dir: Path | None = None,
 ) -> Iterator[e2e.DaemonInstance | None]:
-    """Start one daemon with exactly ``env`` and stop its process tree on exit."""
+    """Start one daemon with exactly ``env`` and stop its process tree on exit.
+
+    A watchdog holds the daemon from its spawn until the teardown is done, so the daemon, and
+    the terminal hosts serving ``host_socket_dir``, stop even when this process is killed. A
+    teardown that fails hands the run to the watchdog, whose report goes to the error log.
+    """
     from tests.e2e import conftest as e2e
 
     config_path, http_port, ws_port = config
@@ -414,7 +440,16 @@ def start_isolated_daemon(
             env=child,
             **popen_options(),
         )
+    lifeline = ExitStack()
     try:
+        lifeline.enter_context(
+            daemon_lifeline(
+                process.pid,
+                run_root=project_dir,
+                socket_dir=host_socket_dir,
+                report=error_log_file,
+            )
+        )
         instance = e2e.DaemonInstance(
             process=process,
             pid=process.pid,
@@ -437,8 +472,11 @@ def start_isolated_daemon(
         await_restart_recovery(http_port, process=process)
         yield instance
     finally:
-        if process.poll() is None:
-            pilot_teardown.stop_daemon_tree(process.pid)
+        with lifeline:
+            if process.poll() is None:
+                pilot_teardown.stop_daemon_tree(process.pid)
+            if host_socket_dir is not None:
+                pilot_teardown.stop_run_hosts(host_socket_dir, project_dir)
 
 
 @contextmanager
@@ -454,12 +492,15 @@ def isolated_recorder_daemon(
     """A recorder daemon on ``run`` with its home under ``run_root``, started by the launcher.
 
     ``audit_root`` aims the daemon's write audit; by default it watches the real ``~/.gobby``.
+    ``edge`` is the provider edge the daemon's outbound HTTPS goes through; without one the
+    daemon is refused before it starts.
     The startup's catalog harness keys (stubs, loopback fakes) are applied here, before the
     start, and the started fakes ride on the yielded daemon.
     """
     from tests.contracts.catalog.daemon_cases import harness_startup, with_fakes
     from tests.contracts.recorder_daemon_v3 import isolated_daemon
 
+    require_provider_edge(edge, "a recorder daemon")
     with (
         harness_startup(startup, run_root.resolve()) as (applied, fakes),
         isolated_daemon(
@@ -640,11 +681,12 @@ class RoleIssuerError(RuntimeError):
 
 
 def role_issuer_block() -> dict[str, list[str]]:
-    """The send policy's role issuer block: each role class prefix and the cases that issue it."""
-    from tests.contracts.pilot_policy import load_policy
+    """The role issuer block: each role class prefix and the cases that issue it, the union of
+    the send policy's block and every family policy file's block."""
+    from tests.contracts.pilot_policy import load_family_policies, load_policy, role_issuers
 
-    block: dict[str, list[str]] = load_policy()["role_issuers"]
-    return block
+    policy = load_policy()
+    return role_issuers(policy, load_family_policies(policy=policy))
 
 
 def check_role_issuers(
@@ -658,20 +700,26 @@ def check_role_issuers(
 
     ``issuers`` maps a role class prefix to the cases that issue it (the policy's
     ``role_issuers`` block by default). ``case`` is the case as sent: when it or one of its seed
-    steps presents a grant credential, the class its grant mint issues is allowed. A case
-    outside the block may issue only allowed classes; a listed case must issue its listed class
-    and nothing outside the listed and allowed classes. Returns the classes issued. A refusal
-    names the case and the classes, never a role name.
+    steps presents a grant credential, the class its grant mint issues is allowed, and for a
+    grant_for credential also the class its principal's own handshake issues. A case outside
+    the block may issue only allowed classes; a listed case must issue its listed class and
+    nothing outside the listed and allowed classes. Returns the classes issued. A refusal names
+    the case and the classes, never a role name.
     """
     if issuers is None:
         issuers = role_issuer_block()
     listed = {name: prefix for prefix, names in issuers.items() for name in names}
-    prefixes = tuple(dict.fromkeys((*issuers, GRANT_MINT_ROLE_CLASS)))
+    prefixes = tuple(
+        dict.fromkeys((*issuers, GRANT_MINT_ROLE_CLASS, AGENT_RUN_HANDSHAKE_ROLE_CLASS))
+    )
     names = list(issued)
     classes = tuple(
         sorted({next((p for p in prefixes if n.startswith(p)), "unclassified") for n in names})
     )
-    allowed = {GRANT_MINT_ROLE_CLASS} if case is not None and presents_grant(case) else set()
+    kinds = grant_kinds(case) if case is not None else set()
+    allowed = {GRANT_MINT_ROLE_CLASS} if kinds else set()
+    if PRINCIPAL_GRANT_KIND in kinds:
+        allowed.add(AGENT_RUN_HANDSHAKE_ROLE_CLASS)
     expected = listed.get(case_name)
     if expected is None:
         if set(classes) - allowed:
@@ -686,17 +734,20 @@ def check_role_issuers(
     return classes
 
 
-def presents_grant(case: Mapping[str, Any]) -> bool:
-    """Whether ``case`` or one of its http seed steps sends a grant or grant_for credential."""
+def grant_kinds(case: Mapping[str, Any]) -> set[str]:
+    """The grant credential kinds ``case`` and its http seed steps send."""
     credentials = [case.get("credential")]
     for step in case.get("seed", []) or []:
         http = step.get("http") if isinstance(step, Mapping) else None
         if isinstance(http, Mapping):
             credentials.append(http.get("credential"))
-    return any(
-        isinstance(credential, str) and credential.partition(":")[0] in GRANT_CREDENTIAL_KINDS
-        for credential in credentials
-    )
+    kinds = {str(c).partition(":")[0] for c in credentials if isinstance(c, str)}
+    return kinds & GRANT_CREDENTIAL_KINDS
+
+
+def presents_grant(case: Mapping[str, Any]) -> bool:
+    """Whether ``case`` or one of its http seed steps sends a grant or grant_for credential."""
+    return bool(grant_kinds(case))
 
 
 @contextmanager
