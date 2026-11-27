@@ -31,6 +31,7 @@ def seed_team(
 ) -> list[Principal]:
     """Seed one admitted claim-flow team in the case project; return its seats as principals."""
     from gobby.agents.team_admission_records import TeamBinding
+    from gobby.agents.team_scope import SINGLE_MODE
     from gobby.storage.agents import LocalAgentRunManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
     from gobby.storage.pipelines import LocalPipelineExecutionManager
@@ -63,7 +64,17 @@ def seed_team(
         machine_id=_machine(),
         project_id=project_id,
     )
-    binding = TeamBinding(execution.id, task.id, project_id, "single", "main", None, None)
+    # A treeless single-task team on the main branch.
+    binding = TeamBinding(
+        team_id=execution.id,
+        task_id=task.id,
+        project_id=project_id,
+        branch="main",
+        base_branch="main",
+        worktree_id=None,
+        worktree_path=None,
+        mode=SINGLE_MODE,
+    )
     admit = executions.create_step_execution(execution.id, ADMISSION_STEP)
     executions.update_step_execution(
         admit.id, status=StepStatus.COMPLETED, output_json=json.dumps({"team": asdict(binding)})

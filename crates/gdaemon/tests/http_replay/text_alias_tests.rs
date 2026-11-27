@@ -61,6 +61,39 @@ fn text_alias_vectors_replay_through_text_alias_rs() {
 }
 
 #[test]
+fn token_vectors_alias_each_printed_token_by_first_appearance() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["token_vectors"].as_array().expect("token_vectors");
+    assert!(!vectors.is_empty(), "the vector file has no token vectors");
+    for vector in vectors {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let run = run_text(&vector["roots"], &vector["ports"])
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let aliased = alias_texts(&texts(&vector["texts"]), &run);
+        assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
+    }
+}
+
+#[test]
+fn a_token_run_beside_an_earlier_alias_is_bounded_by_the_printed_text() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["token_boundary_vectors"]
+        .as_array()
+        .expect("token_boundary_vectors");
+    assert!(
+        !vectors.is_empty(),
+        "the vector file has no token boundary vectors"
+    );
+    for vector in vectors {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let run = run_text(&vector["roots"], &vector["ports"])
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let aliased = alias_texts(&texts(&vector["texts"]), &run);
+        assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
+    }
+}
+
+#[test]
 fn a_cli_response_aliases_stdout_then_stderr_as_one_unit_and_keeps_its_exit() {
     let run = run_text(
         &json!({"home": "/tmp/gobby-cli-7f3a/home"}),

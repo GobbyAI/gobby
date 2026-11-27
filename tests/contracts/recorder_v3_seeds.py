@@ -24,6 +24,10 @@ from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
 SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team"})
 PRINCIPAL_KINDS = frozenset({"session", "agent_run"})
+# An agent-run principal's status that completes its run and leaves its session live.
+RUN_COMPLETED = "completed"
+# The stored status of a run that completed.
+RUN_COMPLETED_STATUS = "success"
 HOME_NAME = ".gobby-home"
 
 
@@ -78,12 +82,15 @@ class SeededCase:
     """What a case's seeds produced: its project, its checkout and its principals by label.
 
     ``projects`` holds the further projects a case seeds under an alias (``{"as": <alias>}``).
+    ``secret_value`` is the value the case's ``@secret_value@`` placeholders send, generated
+    for the run and registered before anything is sent.
     """
 
     project_id: str | None = None
     checkout: Path | None = None
     principals: Mapping[str, Principal] = field(default_factory=dict)
     projects: Mapping[str, str] = field(default_factory=dict)
+    secret_value: str | None = field(default=None, repr=False)
 
 
 def case_project_id(case_name: str) -> str:
@@ -302,7 +309,18 @@ def _seed_principal(
         if body.get("reverse_link", True):
             sessions.update_terminal_pickup_metadata(session.id, agent_run_id=run_id)
     status = body.get("status")
-    if status and status != "active":
+    if run_id is not None and status == RUN_COMPLETED:
+        # One UPDATE ends the run and nothing else: the product's completion would also expire
+        # the session, and a case on a finished run wants the run's refusal, not the session's.
+        with database.transaction() as connection:
+            ended = connection.execute(
+                "UPDATE agent_runs SET status = %s, completed_at = now(), updated_at = now()"
+                " WHERE id = %s RETURNING id",
+                (RUN_COMPLETED_STATUS, run_id),
+            ).fetchone()
+        if ended is None:
+            raise SeedError(f"{name}: the agent run of principal {label!r} was not completed")
+    elif status and status != "active":
         with database.transaction() as connection:
             connection.execute(
                 "UPDATE sessions SET status = %s WHERE id = %s", (status, session.id)
@@ -317,16 +335,24 @@ def _seed_principal(
     )
 
 
-_PLACEHOLDER = re.compile(r"@(run_id|session_id):([a-z][a-z0-9_]*)@|@fail_once_key@|@checkout@")
+SECRET_VALUE_PLACEHOLDER = "@secret_value@"
+_PLACEHOLDER = re.compile(
+    r"@(run_id|session_id):([a-z][a-z0-9_]*)@|@fail_once_key@|@checkout@|@secret_value@"
+)
 
 
 def resolve_placeholders(value: Any, *, seeded: SeededCase, case_name: str) -> Any:
-    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@fail_once_key@`` and
-    ``@checkout@`` (the case's seeded checkout) in a copy."""
+    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@fail_once_key@``,
+    ``@checkout@`` (the case's seeded checkout) and ``@secret_value@`` (the case's run-generated
+    secret value) in a copy."""
 
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":
             return case_name
+        if match.group(0) == SECRET_VALUE_PLACEHOLDER:
+            if seeded.secret_value is None:
+                raise SeedError(f"{case_name}: @secret_value@ has no run-generated value")
+            return seeded.secret_value
         if match.group(0) == "@checkout@":
             if seeded.checkout is None:
                 raise SeedError(f"{case_name}: @checkout@ needs a project seed for its checkout")

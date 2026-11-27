@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "gateway_rest_echo_after_schema",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "daemon": "own",
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/corpus-stdio/tools/echo",
+    "query": {},
+    "headers": {},
+    "body": {
+      "text": "hello"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/tools/schema",
+        "credential": "agent_run:caller",
+        "body": {
+          "server_name": "corpus-stdio",
+          "tool_name": "echo"
+        }
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tool_metrics",
+      "key": [
+        "id"
+      ],
+      "columns": "all",
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "total_latency_ms": "seq_rank",
+        "avg_latency_ms": "seq_rank",
+        "last_called_at": "timestamp",
+        "created_at": "timestamp",
+        "updated_at": "timestamp"
+      },
+      "order": "set"
+    },
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/db_delta/1/recorded/changed/0/after/project/path",
+    "/db_delta/1/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/1/recorded/changed/0/after/_active_rule_names"
+  ]
+}

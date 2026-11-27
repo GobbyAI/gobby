@@ -7,17 +7,28 @@
 //! with no `[A-Za-z0-9._-]` directly before or after), lowercase canonical UUIDs become
 //! `@uuid:<n>@` by first appearance, runs of exactly 40 or 64 lowercase hex digits become
 //! `@sha:<n>@` by first appearance, valid `YYYY-MM-DD[T ]HH:MM:SS[.f{1,6}][Z|±HH:MM]` timestamps
-//! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), and declared ports
-//! become `@port:<name>@`. The UUID, SHA, timestamp and port passes match only where no ASCII
-//! letter or digit directly precedes or follows the span.
+//! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), maximal runs of
+//! exactly 43 `[A-Za-z0-9_-]` characters (the hold token `gobby rollback hold set` prints) become
+//! `@token:<n>@` by first appearance, and declared ports become `@port:<name>@`. The UUID, SHA,
+//! timestamp and port passes match only where no ASCII letter or digit directly precedes or
+//! follows the span; a token run is maximal when no `[A-Za-z0-9_-]` character touches it, or
+//! when the characters before it end a JSON string escape (`\b`, `\f`, `\n`, `\r`, `\t` or
+//! `\uXXXX`, behind an odd number of backslashes), so a token JSON output prints straight after an
+//! escape is masked too.
 //!
 //! Each pass scans left to right and never backtracks: at each position it reads the longest span
 //! of its shape, and a span whose boundary check or validation fails stays literal while the scan
 //! moves on by one byte. Every span starts with an ASCII byte, so the scan only ever splits text
 //! at a character boundary, and it aliases the same spans the Python scan does.
+//!
+//! Every boundary is judged on the text as printed, not on the literal fragment an earlier pass
+//! left over: a span an earlier pass aliased still shows its own characters to its neighbours. So
+//! a token run that starts right after, or ends right before, an aliased span is bounded by that
+//! span's characters, and a run that would reach into an aliased span stays literal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::ops::Range;
 
 use serde_json::{Map, Value};
 
@@ -43,6 +54,8 @@ pub struct RunText {
 const UUID_LENGTH: usize = 36;
 const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
 const SHA_LENGTHS: [usize; 2] = [40, 64];
+/// The length of a printed token, `secrets.token_urlsafe(32)`'s 43 characters of `[A-Za-z0-9_-]`.
+const TOKEN_LENGTH: usize = 43;
 const MAX_FRACTION_DIGITS: usize = 6;
 const MICROS: i64 = 1_000_000;
 /// Each field of `YYYY-MM-DD?HH:MM:SS`: its offset, its width, and the separators that may
@@ -130,10 +143,10 @@ pub fn run_text(roots: &Value, ports: &Value) -> Result<RunText, TextAliasError>
     Ok(run)
 }
 
-/// One span of a unit's text: literal text later passes still scan, a finished alias, or a
-/// timestamp's instant (microseconds since the epoch) waiting for its rank.
+/// One span of a unit's text: a byte range of the printed text that later passes still scan, a
+/// finished alias, or a timestamp's instant (microseconds since the epoch) waiting for its rank.
 enum Piece {
-    Text(String),
+    Text(Range<usize>),
     Alias(String),
     Stamp(i64),
 }
@@ -162,28 +175,31 @@ fn bounded(text: &[u8], start: usize, end: usize) -> bool {
     !before(text, start).is_ascii_alphanumeric() && !at(text, end).is_ascii_alphanumeric()
 }
 
-/// A pass's matcher: the end of the span it finds at an index of a literal piece, and the piece
-/// that replaces the span.
-type Matcher<'a> = dyn FnMut(&[u8], usize) -> Option<(usize, Piece)> + 'a;
+/// A pass's matcher: given the printed text, an index of a literal piece and that piece's end
+/// (the limit), the end of the span it finds there, at or before the limit, and the piece that
+/// replaces the span.
+type Matcher<'a> = dyn FnMut(&[u8], usize, usize) -> Option<(usize, Piece)> + 'a;
 
-/// Replace each span `matcher` finds in the literal pieces; finished pieces pass through.
-fn scan(units: Vec<Unit>, matcher: &mut Matcher<'_>) -> Vec<Unit> {
+/// Replace each span `matcher` finds in the literal pieces; finished pieces pass through. The
+/// matcher reads the printed text, so an aliased neighbour still bounds a span, and a span must
+/// end inside its literal piece.
+fn scan(texts: &[String], units: Vec<Unit>, matcher: &mut Matcher<'_>) -> Vec<Unit> {
     let mut scanned = Vec::with_capacity(units.len());
-    for pieces in units {
+    for (text, pieces) in texts.iter().zip(units) {
+        let bytes = text.as_bytes();
         let mut out = Vec::new();
         for piece in pieces {
-            let Piece::Text(text) = piece else {
+            let Piece::Text(range) = piece else {
                 out.push(piece);
                 continue;
             };
-            let bytes = text.as_bytes();
-            let (mut start, mut index) = (0, 0);
-            while index < bytes.len() {
-                match matcher(bytes, index) {
+            let (mut start, mut index) = (range.start, range.start);
+            while index < range.end {
+                match matcher(bytes, index, range.end) {
                     None => index += 1,
                     Some((end, alias)) => {
                         if index > start {
-                            out.push(Piece::Text(text[start..index].to_owned()));
+                            out.push(Piece::Text(start..index));
                         }
                         out.push(alias);
                         start = end;
@@ -191,8 +207,8 @@ fn scan(units: Vec<Unit>, matcher: &mut Matcher<'_>) -> Vec<Unit> {
                     }
                 }
             }
-            if start < bytes.len() {
-                out.push(Piece::Text(text[start..].to_owned()));
+            if start < range.end {
+                out.push(Piece::Text(start..range.end));
             }
         }
         scanned.push(out);
@@ -234,6 +250,45 @@ fn sha_at(text: &[u8], index: usize) -> Option<usize> {
         end += 1;
     }
     (SHA_LENGTHS.contains(&(end - index)) && !at(text, end).is_ascii_alphanumeric()).then_some(end)
+}
+
+fn is_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+/// Whether an odd number of backslashes ends just before `index`.
+fn escaped(text: &[u8], index: usize) -> bool {
+    text[..index]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// Whether a JSON string escape (`\b \f \n \r \t` or `\uXXXX`) ends at `index`.
+fn json_escape_ends_at(text: &[u8], index: usize) -> bool {
+    let letter = index.checked_sub(1);
+    if letter.is_some_and(|at| b"bfnrt".contains(&text[at]) && escaped(text, at)) {
+        return true;
+    }
+    index.checked_sub(5).is_some_and(|at| {
+        text[at] == b'u'
+            && text[at + 1..index].iter().all(u8::is_ascii_hexdigit)
+            && escaped(text, at)
+    })
+}
+
+fn token_at(text: &[u8], index: usize) -> Option<usize> {
+    if is_token_char(before(text, index)) && !json_escape_ends_at(text, index) {
+        return None;
+    }
+    let mut end = index;
+    while is_token_char(at(text, end)) {
+        end += 1;
+    }
+    (end - index == TOKEN_LENGTH).then_some(end)
 }
 
 fn digits(text: &[u8], index: usize, count: usize) -> Option<i64> {
@@ -358,11 +413,12 @@ fn ranked(units: Vec<Unit>) -> Vec<Unit> {
         .collect()
 }
 
-fn joined(pieces: Unit) -> String {
+fn joined(text: &str, pieces: Unit) -> String {
     pieces
         .into_iter()
         .map(|piece| match piece {
-            Piece::Text(text) | Piece::Alias(text) => text,
+            Piece::Text(range) => text[range].to_owned(),
+            Piece::Alias(alias) => alias,
             Piece::Stamp(instant) => unreachable!("the timestamp at {instant} was ranked"),
         })
         .collect()
@@ -376,7 +432,7 @@ pub fn alias_texts(texts: &[String], run: &RunText) -> Vec<String> {
             if text.is_empty() {
                 Vec::new()
             } else {
-                vec![Piece::Text(text.clone())]
+                vec![Piece::Text(0..text.len())]
             }
         })
         .collect();
@@ -384,31 +440,50 @@ pub fn alias_texts(texts: &[String], run: &RunText) -> Vec<String> {
     roots.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     for (name, path) in roots {
         let token = format!("@root:{name}@");
-        units = scan(units, &mut |text, index| {
-            root_at(text, index, path.as_bytes()).map(|end| (end, Piece::Alias(token.clone())))
+        units = scan(texts, units, &mut |text, index, limit| {
+            root_at(text, index, path.as_bytes())
+                .filter(|&end| end <= limit)
+                .map(|end| (end, Piece::Alias(token.clone())))
         });
     }
     let mut uuids = HashMap::new();
-    units = scan(units, &mut |text, index| {
-        uuid_at(text, index).map(|end| (end, numbered("uuid", &mut uuids, &text[index..end])))
+    units = scan(texts, units, &mut |text, index, limit| {
+        uuid_at(text, index)
+            .filter(|&end| end <= limit)
+            .map(|end| (end, numbered("uuid", &mut uuids, &text[index..end])))
     });
     let mut shas = HashMap::new();
-    units = scan(units, &mut |text, index| {
-        sha_at(text, index).map(|end| (end, numbered("sha", &mut shas, &text[index..end])))
+    units = scan(texts, units, &mut |text, index, limit| {
+        sha_at(text, index)
+            .filter(|&end| end <= limit)
+            .map(|end| (end, numbered("sha", &mut shas, &text[index..end])))
     });
-    units = ranked(scan(units, &mut |text, index| {
-        timestamp_at(text, index).map(|(end, instant)| (end, Piece::Stamp(instant)))
+    units = ranked(scan(texts, units, &mut |text, index, limit| {
+        timestamp_at(text, index)
+            .filter(|&(end, _)| end <= limit)
+            .map(|(end, instant)| (end, Piece::Stamp(instant)))
     }));
+    let mut tokens = HashMap::new();
+    units = scan(texts, units, &mut |text, index, limit| {
+        token_at(text, index)
+            .filter(|&end| end <= limit)
+            .map(|end| (end, numbered("token", &mut tokens, &text[index..end])))
+    });
     let names: HashMap<String, &str> = run
         .ports
         .iter()
         .map(|(name, port)| (port.to_string(), name.as_str()))
         .collect();
-    units = scan(units, &mut |text, index| {
+    units = scan(texts, units, &mut |text, index, limit| {
         port_at(text, index, &names)
+            .filter(|&(end, _)| end <= limit)
             .map(|(end, name)| (end, Piece::Alias(format!("@port:{name}@"))))
     });
-    units.into_iter().map(joined).collect()
+    texts
+        .iter()
+        .zip(units)
+        .map(|(text, pieces)| joined(text, pieces))
+        .collect()
 }
 
 /// Alias a CLI response's stdout then stderr as one unit; its exit code is kept.

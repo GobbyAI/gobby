@@ -5,9 +5,11 @@
 //! the same rules in the same order, so a replay runs exactly the argv recording ran, and refuses
 //! what recording refuses:
 //!
-//! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox` and `cwd`, a `cwd` that
-//!   names a fixture `tests/contracts/cli_cwd_fixtures.json` lists, and a `sandbox` mode
-//!   that is a name the policy defines and, when the policy lists the case's ledger row, one that
+//! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox`, `cwd`, `archive` and
+//!   `plan`, a `cwd` that names a fixture `tests/contracts/cli_cwd_fixtures.json` lists, an
+//!   `archive` (beside the `archive` cwd only) that names an archive variant that file lists, a
+//!   `plan` (beside the `plan` cwd only) that names a plan variant that file lists, and a
+//!   `sandbox` mode that is a name the policy defines and, when the policy lists the case's ledger row, one that
 //!   row declares;
 //! - a `ledger_key`, when given, is a string, and the argv is a list of strings;
 //! - the mode's rules hold: `external_argv` (must, may or must not declare that side effect) and
@@ -64,8 +66,27 @@ pub(super) const CWD_FIXTURES_PATH: &str = concat!(
 
 const MODE_KEY: &str = "sandbox";
 const CWD_KEY: &str = "cwd";
+/// The archive variant an `archive` cwd case runs beside, one the shared fixture file lists.
+pub(super) const ARCHIVE_KEY: &str = "archive";
+/// The plan file variant a `plan` cwd case runs beside, one the shared fixture file lists.
+pub(super) const PLAN_KEY: &str = "plan";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
-const INVOCATION_KEYS: [&str; 5] = ["argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY];
+const INVOCATION_KEYS: [&str; 7] = [
+    "argv",
+    "stdin",
+    "timeout_s",
+    MODE_KEY,
+    CWD_KEY,
+    ARCHIVE_KEY,
+    PLAN_KEY,
+];
+/// The cwd fixture an `archive` variant goes with.
+const ARCHIVE_CWD: &str = "archive";
+/// The cwd fixture a `plan` variant goes with.
+const PLAN_CWD: &str = "plan";
+/// Each fixture variant key and the one cwd fixture it goes with, whose variants the shared
+/// fixture file lists.
+const VARIANT_KEYS: [(&str, &str); 2] = [(ARCHIVE_KEY, ARCHIVE_CWD), (PLAN_KEY, PLAN_CWD)];
 const POLICY_KEYS: [&str; 6] = [
     "default_mode",
     "modes",
@@ -652,6 +673,32 @@ pub(super) fn cwd_fixture_names() -> Result<Vec<String>, String> {
         .ok_or_else(|| "the cwd fixture file lists no fixture names".to_owned())
 }
 
+/// The archive variant names the shared fixture file lists, in name order.
+pub(super) fn archive_variant_names() -> Result<Vec<String>, String> {
+    variant_names(ARCHIVE_CWD)
+}
+
+/// The plan variant names the shared fixture file lists, in name order.
+pub(super) fn plan_variant_names() -> Result<Vec<String>, String> {
+    variant_names(PLAN_CWD)
+}
+
+/// The variant names the shared fixture file lists for the cwd fixture `fixture`, in name order.
+fn variant_names(fixture: &str) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(CWD_FIXTURES_PATH)
+        .map_err(|error| format!("cannot read the cwd fixture file: {error}"))?;
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("the cwd fixture file is not JSON: {error}"))?;
+    let mut names: Vec<String> = document[fixture]["variants"]
+        .as_object()
+        .ok_or_else(|| format!("the cwd fixture file lists no {fixture} variants"))?
+        .keys()
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
 /// Refuse `case` (a case document) unless `policy` admits it; else the argv its child runs.
 pub(super) fn check_cli_send(
     case: &Value,
@@ -694,6 +741,22 @@ fn check_case(case: &Value, roots: &SendRoots<'_>, policy: &CliPolicy) -> Result
         {
             return Err(format!(
                 "names the cwd {cwd}, which is not a cwd fixture ({fixtures:?})"
+            ));
+        }
+    }
+    for (key, fixture) in VARIANT_KEYS {
+        let Some(variant) = invocation.get(key) else {
+            continue;
+        };
+        let variants = variant_names(fixture)?;
+        let cwd = invocation.get(CWD_KEY).unwrap_or(&Value::Null);
+        let listed = variant
+            .as_str()
+            .is_some_and(|variant| variants.iter().any(|name| name == variant));
+        if cwd.as_str() != Some(fixture) || !listed {
+            return Err(format!(
+                "names the {key} variant {variant} with the cwd {cwd}; that variant goes only \
+                 with the {fixture:?} cwd and is one of {variants:?}"
             ));
         }
     }

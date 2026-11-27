@@ -13,12 +13,18 @@
 //!   number, else [`CLI_TIMEOUT_SECONDS`]). On expiry the whole group is killed, and the run is a
 //!   [`CliRun`] whose `timed_out` is true and whose stderr ends with the notice Python writes,
 //!   naming the case's raw argv.
+//! - The home holds one native binary, the checkout's own gdaemon build, copied to
+//!   `<home>/.gobby/bin/gdaemon` ([`install_gdaemon`]), and the checkout, its venv and the venv
+//!   interpreter's base prefix are declared roots of the run's text aliases ([`host_roots`]).
+//! - The home's `machine_id` file holds the fixed synthetic id Python's `SANDBOX_MACHINE_ID`
+//!   names ([`write_machine_id`]), so every case runs as the machine a family seed registers.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,6 +46,78 @@ const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contra
 const VENV_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.venv/bin");
 /// How often a running child is polled for its exit.
 const POLL: Duration = Duration::from_millis(10);
+/// The checkout's own gdaemon build, the binary the Python sandbox installs from
+/// `build_checkout_gdaemon`.
+const GDAEMON_BIN: &str = env!("CARGO_BIN_EXE_gdaemon");
+/// The checkout root, before it is resolved.
+const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+/// Copy the checkout's gdaemon to `<home>/.gobby/bin/gdaemon`, where the CLI's native binary
+/// resolver looks first, so a verb that opens the hub applies schema with the code under test.
+/// The copy is a file of its own, never a link.
+pub(super) fn install_gdaemon(home: &Path) -> Result<(), String> {
+    let bin = home.join(".gobby/bin");
+    std::fs::create_dir_all(&bin).map_err(|error| format!("the managed bin directory: {error}"))?;
+    let installed = bin.join("gdaemon");
+    std::fs::copy(GDAEMON_BIN, &installed)
+        .and_then(|_| std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)))
+        .map_err(|error| format!("the checkout gdaemon {GDAEMON_BIN}: {error}"))
+}
+
+/// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`.
+const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
+
+/// Write [`SANDBOX_MACHINE_ID`] to `<home>/machine_id` at mode 0600, where the CLI's machine id
+/// resolver reads it.
+pub(super) fn write_machine_id(home: &Path) -> Result<(), String> {
+    let path = home.join("machine_id");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(SANDBOX_MACHINE_ID.as_bytes()))
+        .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)))
+        .map_err(|error| format!("the machine id {}: {error}", path.display()))
+}
+
+/// The host paths CLI output can name, as Python's `cli_run_text` declares them: the resolved
+/// checkout, its venv, and the venv interpreter's `sys.base_prefix`.
+pub(super) fn host_roots() -> Result<[(&'static str, String); 3], String> {
+    static ROOTS: OnceLock<Result<[(&'static str, String); 3], String>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let checkout = Path::new(CHECKOUT)
+                .canonicalize()
+                .map_err(|error| format!("the checkout root {CHECKOUT}: {error}"))?;
+            let venv = checkout.join(".venv");
+            let python = venv.join("bin/python");
+            let output = Command::new(&python)
+                .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
+                .env_clear()
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|error| format!("the venv interpreter {}: {error}", python.display()))?;
+            let prefix = String::from_utf8(output.stdout)
+                .ok()
+                .filter(|_| output.status.success())
+                .map(|text| text.trim_end().to_owned())
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "the venv interpreter {} reports no base prefix",
+                        python.display()
+                    )
+                })?;
+            Ok([
+                ("checkout", checkout.to_string_lossy().into_owned()),
+                ("venv", venv.to_string_lossy().into_owned()),
+                ("interpreter", prefix),
+            ])
+        })
+        .clone()
+}
 
 /// One CLI run: its `{exit, stdout, stderr}` response and whether its timeout expired.
 #[derive(Debug, Clone, PartialEq)]

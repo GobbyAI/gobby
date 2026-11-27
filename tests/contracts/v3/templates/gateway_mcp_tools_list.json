@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_tools_list",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP * /mcp",
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "query": {},
+    "headers": {
+      "Accept": "application/json, text/event-stream",
+      "Mcp-Session-Id": "@mcp_session_id@"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/list",
+      "params": {}
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/mcp",
+        "credential": "operator",
+        "headers": {
+          "Accept": "application/json, text/event-stream"
+        },
+        "body": {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "method": "initialize",
+          "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {
+              "name": "corpus-recorder",
+              "version": "1"
+            }
+          }
+        },
+        "capture_header": {
+          "Mcp-Session-Id": "@mcp_session_id@"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/mcp",
+        "credential": "operator",
+        "headers": {
+          "Accept": "application/json, text/event-stream",
+          "Mcp-Session-Id": "@mcp_session_id@"
+        },
+        "body": {
+          "jsonrpc": "2.0",
+          "method": "notifications/initialized"
+        }
+      }
+    }
+  ],
+  "mask": []
+}

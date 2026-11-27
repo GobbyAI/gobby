@@ -1,8 +1,11 @@
-//! The sealed CLI observer runs a case in R4's sandbox, as the Python recorder runs it.
+//! The sealed CLI observer runs a case in the CLI sandbox, as the Python recorder runs it.
 //!
 //! Each probe is a POSIX `sh` script standing in for the gobby entry point. The stub probe uses
 //! only shell builtins and the stubs themselves; the hung probe runs `sleep` from the system
 //! directories, as a grandchild of the observer, so its kill proves the whole group is killed.
+//! The gdaemon probe compares the sealed home's managed gdaemon with the checkout's own build, and
+//! the host-path probe prints paths under the checkout, its venv and the interpreter prefix. The
+//! machine id probe asks the venv interpreter which machine the CLI runs as.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -41,7 +44,7 @@ fn every_stubbed_tool_resolves_to_its_argv_capturing_stub_first_on_the_path() {
         ["launchctl", "docker", "security", "psql"]
             .iter()
             .all(|tool| tools.iter().any(|listed| listed == tool)),
-        "the shared stub tool list lost an R4 tool: {tools:?}"
+        "the shared stub tool list lost a sandbox tool: {tools:?}"
     );
     let checks: String = tools
         .iter()
@@ -91,6 +94,98 @@ fn a_hung_child_is_killed_at_its_case_timeout_and_reported_as_timed_out() {
         run.response["stderr"],
         json!("gobby schema --help timed out after 0.5s\n"),
         "the timeout notice does not name the case's raw argv as the Python recorder does"
+    );
+}
+
+/// The checkout's own gdaemon build, the binary the Python sandbox installs from
+/// `build_checkout_gdaemon`.
+const CHECKOUT_GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
+
+/// The checkout root, as the Python recorder resolves it.
+fn checkout_root() -> PathBuf {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .canonicalize()
+        .expect("the checkout root resolves")
+}
+
+#[test]
+fn the_sealed_home_holds_the_checkout_gdaemon_where_the_cli_resolves_it() {
+    let body = format!(
+        "g=\"$HOME/.gobby/bin/gdaemon\"\n\
+         if [ -L \"$g\" ]; then printf 'gdaemon=symlink\\n'\n\
+         elif [ -x \"$g\" ] && /usr/bin/cmp -s \"$g\" '{CHECKOUT_GDAEMON}'; then \
+         printf 'gdaemon=checkout\\n'\n\
+         elif [ -e \"$g\" ]; then printf 'gdaemon=other\\n'\n\
+         else printf 'gdaemon=absent\\n'; fi\n"
+    );
+    let dir = tempfile::tempdir().expect("probe dir");
+    let case = case_with(json!({"argv": ["schema", "--help"]}));
+    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+
+    assert_eq!(
+        run.response["stdout"],
+        json!("gdaemon=checkout\n"),
+        "the sealed home's managed bin directory does not hold the checkout gdaemon: {}",
+        run.response
+    );
+}
+
+/// The fixed synthetic machine id every sealed CLI home holds, as the Python sandbox's.
+const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
+
+#[test]
+fn the_sealed_home_holds_the_fixed_synthetic_machine_id_the_cli_resolves() {
+    // The id is compared inside the probe, because the run's text aliases rewrite any id the
+    // probe prints.
+    let python = checkout_root().join(".venv/bin/python");
+    let body = format!(
+        "id=$('{}' -c 'from gobby.utils.machine_id import get_machine_id; \
+         print(get_machine_id())')\n\
+         if [ \"$id\" = '{SANDBOX_MACHINE_ID}' ]; then printf 'machine_id=fixed\\n'\n\
+         else printf 'machine_id=other\\n'; fi\n",
+        python.to_string_lossy()
+    );
+    let dir = tempfile::tempdir().expect("probe dir");
+    let case = case_with(json!({"argv": ["schema", "--help"]}));
+    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+
+    assert_eq!(
+        run.response["stdout"],
+        json!("machine_id=fixed\n"),
+        "the sealed home does not hold the fixed synthetic machine id the CLI resolves: {}",
+        run.response
+    );
+}
+
+#[test]
+fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() {
+    let checkout = checkout_root();
+    let interpreter = checkout.join(".venv/bin/python");
+    let prefix = std::process::Command::new(&interpreter)
+        .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
+        .output()
+        .expect("the venv interpreter reports its base prefix");
+    assert!(prefix.status.success(), "{prefix:?}");
+    let prefix = String::from_utf8(prefix.stdout).expect("a utf-8 prefix");
+    let checkout = checkout.to_string_lossy();
+    let body = format!(
+        "printf 'checkout=%s\\n' '{checkout}/src/gobby/cli/app.py'\n\
+         printf 'venv=%s\\n' '{checkout}/.venv/bin/gobby'\n\
+         printf 'interpreter=%s\\n' '{}/lib/subprocess.py' >&2\n",
+        prefix.trim_end()
+    );
+    let dir = tempfile::tempdir().expect("probe dir");
+    let case = case_with(json!({"argv": ["schema", "--help"]}));
+    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+
+    assert_eq!(
+        run.response,
+        json!({
+            "exit": 0,
+            "stdout": "checkout=@root:checkout@/src/gobby/cli/app.py\nvenv=@root:venv@/bin/gobby\n",
+            "stderr": "interpreter=@root:interpreter@/lib/subprocess.py\n",
+        }),
+        "the checkout, its venv and the interpreter prefix are not aliased as Python aliases them"
     );
 }
 

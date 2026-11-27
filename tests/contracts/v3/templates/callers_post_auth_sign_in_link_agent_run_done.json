@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_auth_sign_in_link_agent_run_done",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:done",
+  "ledger_key": "HTTP POST /api/auth/sign-in-link",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/sign-in-link",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "done",
+        "agent": "synthetic-caller",
+        "status": "completed"
+      }
+    }
+  ],
+  "mask": []
+}

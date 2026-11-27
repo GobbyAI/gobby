@@ -22,15 +22,27 @@ The passes run in this order, and a later pass never scans the text an earlier p
    optional ``Z`` or ``+HH:MM`` / ``-HH:MM`` offset, becomes ``@ts:<r>@``, ``r`` its dense rank by
    instant among the unit's timestamps (equal instants share a rank). A timestamp without an
    offset is read as UTC. A span of that shape that is not a valid date and time stays literal.
-5. Ports. Each declared port (a name and a number) becomes ``@port:<name>@`` where its digits
+5. Tokens. A maximal run of exactly 43 characters of ``[A-Za-z0-9_-]`` (the shape of
+   ``secrets.token_urlsafe(32)``, the hold token ``gobby rollback hold set`` prints) becomes
+   ``@token:<n>@``, ``n`` its first-appearance index. A run is maximal when no character of that
+   class directly precedes or follows it, so longer and shorter runs stay literal. A JSON string
+   escape (``\\b``, ``\\f``, ``\\n``, ``\\r``, ``\\t`` or ``\\uXXXX``, behind an odd number of
+   backslashes) also bounds a run on its left, so a token that JSON output prints straight after
+   an escape is masked too.
+6. Ports. Each declared port (a name and a number) becomes ``@port:<name>@`` where its digits
    stand alone.
 
-Passes 2 to 5 match only where no ASCII letter or digit directly precedes or follows the span.
+Passes 2 to 4 and 6 match only where no ASCII letter or digit directly precedes or follows the span.
 Uppercase UUIDs and SHAs, short SHAs and every undeclared number stay literal.
 
 Each pass scans left to right and never backtracks: at each position it reads the longest span
 of its shape, and a span whose boundary check or validation fails stays literal while the scan
 moves on by one character. The Rust port scans the same way, so both alias the same spans.
+
+Every boundary is judged on the text as printed, not on the literal fragment an earlier pass left
+over: a span an earlier pass aliased still shows its own characters to its neighbours. So a token
+run that starts right after, or ends right before, an aliased span is bounded by that span's
+characters, and a run that would reach into an aliased span stays literal.
 
 A run's declarations are refused when a name is not a token name (``[a-z][a-z0-9_]*``), a root
 is not absolute, is ``/`` or ends with ``/``, two names share a root or a port, or a port is not
@@ -59,6 +71,14 @@ class RunText:
 
 
 @dataclass(frozen=True)
+class _Literal:
+    """A span of the printed text, ``text[start:end]``, that later passes still scan."""
+
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
 class _Alias:
     """A finished alias token; no later pass scans it."""
 
@@ -72,8 +92,10 @@ class _Stamp:
     instant: int
 
 
-type _Piece = str | _Alias | _Stamp
-type _Matcher = Callable[[str, int], tuple[int, _Alias | _Stamp] | None]
+type _Piece = _Literal | _Alias | _Stamp
+# A pass's matcher reads the printed text at an index and finds a span that ends at or before the
+# limit, the end of the literal piece being scanned.
+type _Matcher = Callable[[str, int, int], tuple[int, _Alias | _Stamp] | None]
 
 _TOKEN_NAME = re.compile(r"[a-z][a-z0-9_]*")
 _HEX = frozenset("0123456789abcdef")
@@ -82,6 +104,11 @@ _PATH_CHARS = frozenset(string.ascii_letters + string.digits + "._-")
 _UUID_LENGTH = 36
 _UUID_DASHES = frozenset({8, 13, 18, 23})
 _SHA_LENGTHS = frozenset({40, 64})
+_TOKEN_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
+_TOKEN_LENGTH = 43
+# The letters of the one-letter JSON string escapes, each also a token character.
+_JSON_ESCAPE_LETTERS = frozenset("bfnrt")
+_JSON_HEX = frozenset(string.hexdigits)
 _MAX_FRACTION_DIGITS = 6
 _MICROS = 1_000_000
 
@@ -127,35 +154,39 @@ def _alnum(char: str) -> bool:
     return char.isascii() and char.isalnum()
 
 
-def _scan(pieces: list[_Piece], match: _Matcher) -> list[_Piece]:
-    """Replace each span ``match`` finds in the literal pieces; finished pieces pass through."""
+def _scan(text: str, pieces: list[_Piece], match: _Matcher) -> list[_Piece]:
+    """Replace each span ``match`` finds in the literal pieces; finished pieces pass through.
+
+    ``match`` reads the printed ``text``, so an aliased neighbour still bounds a span, and a span
+    must end inside its literal piece.
+    """
     scanned: list[_Piece] = []
     for piece in pieces:
-        if not isinstance(piece, str):
+        if not isinstance(piece, _Literal):
             scanned.append(piece)
             continue
-        start = index = 0
-        while index < len(piece):
-            found = match(piece, index)
+        start = index = piece.start
+        while index < piece.end:
+            found = match(text, index, piece.end)
             if found is None:
                 index += 1
                 continue
             end, alias = found
             if index > start:
-                scanned.append(piece[start:index])
+                scanned.append(_Literal(start, index))
             scanned.append(alias)
             start = index = end
-        if start < len(piece):
-            scanned.append(piece[start:])
+        if start < piece.end:
+            scanned.append(_Literal(start, piece.end))
     return scanned
 
 
 def _root_matcher(name: str, path: str) -> _Matcher:
     alias = _Alias(f"@root:{name}@")
 
-    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+    def match(text: str, index: int, limit: int) -> tuple[int, _Alias] | None:
         end = index + len(path)
-        if not text.startswith(path, index):
+        if end > limit or not text.startswith(path, index):
             return None
         if _char(text, index - 1) in _PATH_CHARS or _char(text, end) in _PATH_CHARS:
             return None
@@ -170,10 +201,10 @@ def _numbered(kind: str, seen: dict[str, int], value: str) -> _Alias:
 
 
 def _uuid_matcher(seen: dict[str, int]) -> _Matcher:
-    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+    def match(text: str, index: int, limit: int) -> tuple[int, _Alias] | None:
         end = index + _UUID_LENGTH
         span = text[index:end]
-        if len(span) != _UUID_LENGTH:
+        if end > limit or len(span) != _UUID_LENGTH:
             return None
         for offset, char in enumerate(span):
             dash = offset in _UUID_DASHES
@@ -187,15 +218,50 @@ def _uuid_matcher(seen: dict[str, int]) -> _Matcher:
 
 
 def _sha_matcher(seen: dict[str, int]) -> _Matcher:
-    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+    def match(text: str, index: int, limit: int) -> tuple[int, _Alias] | None:
         if _alnum(_char(text, index - 1)):
             return None
         end = index
         while _char(text, end) in _HEX:
             end += 1
-        if end - index not in _SHA_LENGTHS or _alnum(_char(text, end)):
+        if end > limit or end - index not in _SHA_LENGTHS or _alnum(_char(text, end)):
             return None
         return end, _numbered("sha", seen, text[index:end])
+
+    return match
+
+
+def _escaped(text: str, index: int) -> bool:
+    """Whether an odd number of backslashes ends just before ``index``."""
+    slashes = 0
+    while _char(text, index - 1 - slashes) == "\\":
+        slashes += 1
+    return slashes % 2 == 1
+
+
+def _json_escape_ends_at(text: str, index: int) -> bool:
+    """Whether a JSON string escape (``\\b \\f \\n \\r \\t`` or ``\\uXXXX``) ends at ``index``."""
+    letter = index - 1
+    if _char(text, letter) in _JSON_ESCAPE_LETTERS and _escaped(text, letter):
+        return True
+    unicode = index - 5
+    return (
+        _char(text, unicode) == "u"
+        and all(_char(text, at) in _JSON_HEX for at in range(unicode + 1, index))
+        and _escaped(text, unicode)
+    )
+
+
+def _token_matcher(seen: dict[str, int]) -> _Matcher:
+    def match(text: str, index: int, limit: int) -> tuple[int, _Alias] | None:
+        if _char(text, index - 1) in _TOKEN_CHARS and not _json_escape_ends_at(text, index):
+            return None
+        end = index
+        while _char(text, end) in _TOKEN_CHARS:
+            end += 1
+        if end > limit or end - index != _TOKEN_LENGTH:
+            return None
+        return end, _numbered("token", seen, text[index:end])
 
     return match
 
@@ -235,8 +301,8 @@ _TIMESTAMP_FIELDS = (
 )
 
 
-def _timestamp(text: str, index: int) -> tuple[int, _Stamp] | None:
-    """The timestamp that starts at ``index``: its end and its instant, or None."""
+def _timestamp(text: str, index: int, limit: int) -> tuple[int, _Stamp] | None:
+    """The timestamp that starts at ``index`` and ends by ``limit``: its end and instant, or None."""
     if _alnum(_char(text, index - 1)):
         return None
     fields: list[int] = []
@@ -269,7 +335,7 @@ def _timestamp(text: str, index: int) -> tuple[int, _Stamp] | None:
             direction = 1 if sign == "+" else -1
             offset_seconds = direction * (offset_hours * 3600 + offset_minutes * 60)
             end += 6
-    if _alnum(_char(text, end)):
+    if end > limit or _alnum(_char(text, end)):
         return None
     if not 1 <= month <= 12 or not 1 <= day <= _days_in_month(year, month):
         return None
@@ -280,22 +346,24 @@ def _timestamp(text: str, index: int) -> tuple[int, _Stamp] | None:
 
 
 def _port_matcher(names: Mapping[str, str]) -> _Matcher:
-    def match(text: str, index: int) -> tuple[int, _Alias] | None:
+    def match(text: str, index: int, limit: int) -> tuple[int, _Alias] | None:
         if _alnum(_char(text, index - 1)):
             return None
         end = index
         while _char(text, end) in _DIGITS:
             end += 1
         name = names.get(text[index:end])
-        if name is None or _alnum(_char(text, end)):
+        if name is None or end > limit or _alnum(_char(text, end)):
             return None
         return end, _Alias(f"@port:{name}@")
 
     return match
 
 
-def _scan_all(units: list[list[_Piece]], match: _Matcher) -> list[list[_Piece]]:
-    return [_scan(pieces, match) for pieces in units]
+def _scan_all(
+    texts: Sequence[str], units: list[list[_Piece]], match: _Matcher
+) -> list[list[_Piece]]:
+    return [_scan(text, pieces, match) for text, pieces in zip(texts, units, strict=True)]
 
 
 def _ranked(units: list[list[_Piece]]) -> list[list[_Piece]]:
@@ -313,25 +381,27 @@ def _ranked(units: list[list[_Piece]]) -> list[list[_Piece]]:
     ]
 
 
-def _joined(pieces: list[_Piece]) -> str:
+def _joined(text: str, pieces: list[_Piece]) -> str:
     parts: list[str] = []
     for piece in pieces:
         if isinstance(piece, _Stamp):
             raise TextAliasError(f"the timestamp at {piece.instant} was left unranked")
-        parts.append(piece if isinstance(piece, str) else piece.text)
+        parts.append(text[piece.start : piece.end] if isinstance(piece, _Literal) else piece.text)
     return "".join(parts)
 
 
 def alias_texts(texts: Sequence[str], run: RunText) -> list[str]:
     """Alias one unit's texts, in order, with one set of counters and ranks."""
-    units: list[list[_Piece]] = [[text] if text else [] for text in texts]
+    units: list[list[_Piece]] = [[_Literal(0, len(text))] if text else [] for text in texts]
     for name, path in sorted(run.roots, key=lambda root: (-len(root[1].encode()), root[0])):
-        units = _scan_all(units, _root_matcher(name, path))
-    units = _scan_all(units, _uuid_matcher({}))
-    units = _scan_all(units, _sha_matcher({}))
-    units = _ranked(_scan_all(units, _timestamp))
-    units = _scan_all(units, _port_matcher({str(port): name for name, port in run.ports}))
-    return [_joined(pieces) for pieces in units]
+        units = _scan_all(texts, units, _root_matcher(name, path))
+    units = _scan_all(texts, units, _uuid_matcher({}))
+    units = _scan_all(texts, units, _sha_matcher({}))
+    units = _ranked(_scan_all(texts, units, _timestamp))
+    units = _scan_all(texts, units, _token_matcher({}))
+    ports = {str(port): name for name, port in run.ports}
+    units = _scan_all(texts, units, _port_matcher(ports))
+    return [_joined(text, pieces) for text, pieces in zip(texts, units, strict=True)]
 
 
 def alias_cli_response(response: Mapping[str, Any], run: RunText) -> dict[str, Any]:
