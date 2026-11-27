@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_voice_transcribe_session_ended_case",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP POST /api/voice/transcribe",
+  "request": {
+    "method": "POST",
+    "path": "/api/voice/transcribe",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

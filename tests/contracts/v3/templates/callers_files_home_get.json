@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "callers_files_home_get",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/user-md",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/user-md",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

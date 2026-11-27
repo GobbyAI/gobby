@@ -599,6 +599,7 @@ mod tests {
             mask: json!([]),
             waiver: None,
             native_response: None,
+            b64json_answers: Vec::new(),
         }
     }
 
@@ -623,6 +624,7 @@ mod tests {
             mask: document["mask"].clone(),
             waiver: None,
             native_response: None,
+            b64json_answers: Vec::new(),
         }
     }
 

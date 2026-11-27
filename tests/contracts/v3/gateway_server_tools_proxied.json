@@ -1,0 +1,156 @@
+{
+  "schema_version": 3,
+  "name": "gateway_server_tools_proxied",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8",
+    "scope:startup-registry"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/{server_name}/tools",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/corpus-stdio/tools",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "tools": [
+        {
+          "name": "echo",
+          "description": "Return the text.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "text"
+            ],
+            "title": "echoArguments"
+          }
+        },
+        {
+          "name": "big",
+          "description": "Return n lowercase letters.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "title": "N",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ],
+            "title": "bigArguments"
+          }
+        },
+        {
+          "name": "big_exempt",
+          "description": "Return n lowercase letters under the offload-exempt name.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "title": "N",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ],
+            "title": "big_exemptArguments"
+          }
+        },
+        {
+          "name": "fail_once",
+          "description": "Fail the first call for a key, then succeed.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "title": "Key",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "title": "fail_onceArguments"
+          }
+        },
+        {
+          "name": "always_fail",
+          "description": "Always fail.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "title": "always_failArguments"
+          }
+        },
+        {
+          "name": "after_fails",
+          "description": "Always fail; the after rule for this tool raises when it renders.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "title": "after_failsArguments"
+          }
+        },
+        {
+          "name": "blocked_tool",
+          "description": "Answer if reached; the message gate blocks it first.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "title": "blocked_toolArguments"
+          }
+        },
+        {
+          "name": "rewrite_me",
+          "description": "Answer if reached; the before pass fails first.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "default": "",
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "title": "rewrite_meArguments"
+          }
+        }
+      ],
+      "tool_count": 8
+    }
+  },
+  "mask": []
+}

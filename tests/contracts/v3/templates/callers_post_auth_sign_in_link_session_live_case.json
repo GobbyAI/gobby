@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_auth_sign_in_link_session_live_case",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:live",
+  "ledger_key": "HTTP POST /api/auth/sign-in-link",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/sign-in-link",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": []
+}

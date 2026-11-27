@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_signed_run_inactive",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "signed:seat",
+  "ledger_key": "HTTP GET /api/admin/cron/protected-runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/cron/protected-runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-activator",
+        "status": "completed"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_sessions_x_variables_set_session_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:live",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/variables/set",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/6e5a7bca-7730-5120-88db-10e23c8ce58c/variables/set",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic_var",
+      "value": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "live",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "Rule enforced by Gobby: [native-variable-authority]\nThe calling definition for session 6e5a7bca-7730-5120-88db-10e23c8ce58c does not grant write_session_variables."
+    }
+  },
+  "mask": []
+}
