@@ -392,7 +392,7 @@ def _inbox(home: Path) -> dict[str, Any]:
 
 
 def _session_labels(case: dict[str, Any]) -> list[str]:
-    """Every seeded session's label: the runs' parent session when runs are seeded, then the rest."""
+    """Each seeded session's label: the runs' parent session when runs are seeded, then the rest."""
     labels = [PARENT_LABEL] if case["seed"]["runs"] else []
     return labels + [spec["label"] for spec in case["seed"].get("sessions", [])]
 

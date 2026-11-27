@@ -10,8 +10,9 @@ the file counts every worker the supervisor spawns. It reads ``<home>/recovery-p
   original, and on every ``init_subsystems`` keyword default that is the original. A parked target
   writes ``<home>/recovery-parked`` and waits; a raising one writes ``<home>/recovery-raised`` and
   raises, and with ``once`` it raises only while that file is absent and otherwise calls the
-  original, so a replacement worker runs the step. ``fail_run_lookup`` wraps the classification so that its lookup of ``run_id`` raises and
-  writes ``<home>/recovery-lookup-failed``; with ``once`` it fails only while that file is absent.
+  original, so a replacement worker runs the step. ``fail_run_lookup`` wraps the classification
+  so that its lookup of ``run_id`` raises and writes ``<home>/recovery-lookup-failed``; with
+  ``once`` it fails only while that file is absent.
 - ``probe: idle_empty`` makes every session's activity read an idle, empty composer.
 - ``transport: record`` replaces the web chat registry's wake with a fake that appends to
   ``<home>/recovery-transport.jsonl`` and answers delivered, and appends the live-wake and
