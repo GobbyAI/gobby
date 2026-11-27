@@ -21,6 +21,7 @@ import json
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -46,6 +47,7 @@ from tests.contracts.checkouts_remote_checks import (
     outcome,
     recorded_codes,
     result_of,
+    rows_of,
 )
 from tests.contracts.checkouts_remote_checks import committed as _committed
 
@@ -107,6 +109,11 @@ OWNERSHIP_CODES = (
 """Every code the ownership gate and the storage gate behind it can answer."""
 
 REFUSED_FOR_OWNERSHIP = ("machine_not_owned", "ambiguous_reference")
+
+IDEMPOTENT_UNKNOWN: dict[str, dict[str, Any]] = {
+    "delete_worktree": {"success": True, "already_deleted": True},
+}
+"""Tools whose body answers a full id naming no row as already done, with that exact result."""
 
 
 def _case_id(tool: str, reference: str) -> str:
@@ -225,10 +232,16 @@ def test_ambiguous_prefix_is_refused_without_a_frame(case_id: str) -> None:
 @pytest.mark.parametrize("case_id", _of_class("unknown"))
 def test_unknown_reference_is_answered_by_the_tool_without_a_frame(case_id: str) -> None:
     expect = expect_of(case_id)
+    tool = CELLS[case_id][0]
 
     assert frames_of(expect) == [], "nothing is sent"
-    assert (result_of(expect) or {}).get("success") is False, "the tool finds no row"
     assert error_code(expect) not in REFUSED_FOR_OWNERSHIP, "the hub check admits the caller"
+    if tool in IDEMPOTENT_UNKNOWN:
+        assert result_of(expect) == IDEMPOTENT_UNKNOWN[tool], "the tool answers already done"
+        seeded = [row.get("id") for row in rows_of(expect, f"{tool.split('_')[-1]}s")]
+        assert seeded == ["@worktree:main@"], "the seeded row is untouched"
+    else:
+        assert (result_of(expect) or {}).get("success") is False, "the tool finds no row"
 
 
 @pytest.mark.parametrize("case_id", [_case_id(tool, "owned") for tool in sorted(DISPATCHED)])

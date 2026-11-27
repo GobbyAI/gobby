@@ -1,8 +1,9 @@
 """In-process replay and recording for the remote checkout vector family.
 
 Each case runs on the agents launch family's harness: its migrated isolated test-hub schema
-(``hub_schema`` is that family's block, reset per replay), a temporary ``HOME``, the fake
-launcher's no-subprocess guard, the launch world seed plus ``checkouts_remote_world``'s
+(``hub_schema`` is that family's block, reset per replay), a temporary ``HOME``, a frozen
+clock (the workspace stores' ``utc_now`` and the source-control status cache's ``time``), the
+fake launcher's no-subprocess guard, the launch world seed plus ``checkouts_remote_world``'s
 worktree, clone and session rows, and the frame-recording node double installed as every
 consumer's node-command client. Replay clears the source-control status cache before and
 after, so no case answers from an entry another case left. The runners live in
@@ -12,7 +13,9 @@ The observed output is the call's ``result``, or its ``error`` (``type`` and ``m
 when it raised or a checkout read went unavailable; the ``frames`` the double recorded; the
 ``rows`` of ``worktrees``, ``clones`` and ``sessions`` after the call; and, for a checkout
 read, the ``delivery``'s ``latched`` code. Row times are one placeholder token and UUIDs are
-ordinals or seeded role names, as the launch family normalizes them.
+ordinals or seeded role names, as the launch family normalizes them. A harness failure (an
+``AssertionError`` from a runner, or a broken seam) propagates instead of being recorded, so
+only an exception Python raised becomes a recorded ``error``.
 """
 
 from __future__ import annotations
@@ -21,9 +24,11 @@ import asyncio
 import contextlib
 import json
 import os
+import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from gobby.servers.routes import source_control_git
 from tests.contracts import agents_launch_recorder
@@ -32,9 +37,12 @@ from tests.contracts.agents_launcher import fake_launcher
 from tests.contracts.checkouts_remote_calls import CallWorld, run_read, run_status, run_tool
 from tests.contracts.checkouts_remote_world import seed_workspaces
 from tests.contracts.node_double import NodeDouble
+from tests.contracts.vector_clock import FrozenClock, _StandIn, frozen_clock
 from tests.contracts.vector_support import CallLog, reset_process_globals
 
 RECORD_ENV = "GOBBY_CORPUS_RECORD"
+CLOCK_MODULES = ("gobby.storage.worktrees", "gobby.storage.clones")
+"""Workspace stores whose ``utc_now`` reads the frozen clock."""
 
 Writer = Callable[[Path, dict[str, Any]], None]
 Runner = Callable[[CallWorld, Mapping[str, Any]], Any]
@@ -46,6 +54,7 @@ _RUNNERS: dict[str, Runner] = {
     "routing_code": run_tool,
     "checkout_status": run_status,
     "checkout_read": run_read,
+    "reference": run_tool,
 }
 
 
@@ -53,6 +62,16 @@ _RUNNERS: dict[str, Runner] = {
 def hub_schema() -> Iterator[None]:
     """Migrate one isolated test-hub schema for the block; nested blocks reuse it."""
     with agents_launch_recorder.hub_schema():
+        yield
+
+
+@contextlib.contextmanager
+def _frozen_status_cache(clock: FrozenClock) -> Iterator[None]:
+    """Make the status cache's ``time.time`` read ``clock``, so a primed entry never expires."""
+    # The module binds the ``time`` module itself, whose ``time`` name the stand-in replaces.
+    with mock.patch.object(
+        source_control_git, "time", _StandIn(time, "time", clock.now().timestamp)
+    ):
         yield
 
 
@@ -74,11 +93,18 @@ def replay_case(case: dict[str, Any]) -> dict[str, Any]:
             agents_launch_recorder._machine_identity_restored(),
             agents_launch_recorder._case_database() as db,
             agents_launch_recorder._case_root() as root,
+            frozen_clock(utc_now_modules=CLOCK_MODULES) as clock,
+            _frozen_status_cache(clock),
             fake_launcher(calls=CallLog()),
             node.installed(),
         ):
-            seeded = seed_case(db, root, {"sessions": seed.get("sessions", {})})
-            world = CallWorld(workspaces=seed_workspaces(db, seeded, seed), node=node)
+            world_seed = {key: seed[key] for key in ("sessions", "tasks") if key in seed}
+            seeded = seed_case(db, root, world_seed)
+            world = CallWorld(
+                workspaces=seed_workspaces(db, seeded, seed),
+                node=node,
+                cache_time=clock.now().timestamp(),
+            )
             observed = asyncio.run(_observe(runner, world, case_input, kind))
             return agents_launch_recorder._normalize(observed, root, seeded)
     finally:
@@ -91,6 +117,8 @@ async def _observe(
     observed: dict[str, Any]
     try:
         result = await runner(world, case_input)
+    except AssertionError:
+        raise
     except Exception as error:
         observed = {"error": {"type": type(error).__name__, "message": str(error)}}
     else:

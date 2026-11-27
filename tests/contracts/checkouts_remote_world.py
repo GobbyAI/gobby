@@ -2,8 +2,9 @@
 
 Every case starts from the agents launch family's world (one user owning a local and a remote
 machine, one project checked out on both, a parent session) and adds the case's ``seed``
-block: worktree and clone rows, sessions whose workspace path is a seeded worktree, and an
-optional removal of the remote machine's checkout. Seeded rows take fixed ids, in seeding
+block: worktree and clone rows, sessions whose workspace path is a seeded worktree, an
+optional removal of the remote machine's checkout, and an optional hub machine id that has
+no ``machines`` row (``hub_machine: "unregistered"``). Seeded rows take fixed ids, in seeding
 order, and fixed creation times, so a row read back answers the same on every replay; each id
 is aliased as ``worktree:<name>`` or ``clone:<name>``.
 """
@@ -16,9 +17,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.utils import machine_id as machine_id_module
 from tests.contracts.agents_launch_cases import MACHINES, REMOTE_MACHINE_ID, Seeded
 
 SEEDED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+UNREGISTERED_MACHINE_ID = "a1a00000-0000-4000-8000-0000000000ff"
 _ID_PREFIX = {"worktree": "d0d00000-0000-4000-8000-", "clone": "c0c00000-0000-4000-8000-"}
 _PATH_ROOT = {"worktree": "worktrees", "clone": "clones"}
 _TABLE = {"worktree": "worktrees", "clone": "clones"}
@@ -121,4 +124,9 @@ def seed_workspaces(db: HubDatabase, seeded: Seeded, spec: Mapping[str, Any]) ->
         )
     if spec.get("remote_checkout") is False:
         db.execute("DELETE FROM project_checkouts WHERE machine_id = %s", (REMOTE_MACHINE_ID,))
+    if spec.get("hub_machine") == "unregistered":
+        # The replay restores the process's cached machine id after the case.
+        machine_id_module._cached_machine_id = seeded.alias(
+            UNREGISTERED_MACHINE_ID, "unregistered-machine"
+        )
     return workspaces

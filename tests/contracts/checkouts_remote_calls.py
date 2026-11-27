@@ -2,9 +2,11 @@
 
 A tool case builds the worktree and clone tool registries over the case database, wraps
 them as the hub wraps them (``route_node_workspace_tools``) and calls one tool with the
-case's ``args`` as a bound caller (the seeded user, or ``caller: "unbound"`` for hub-internal
-work). A status case asks ``_node_status`` for a node checkout's git state through a minimal
-server, after connecting the node or priming the status cache as the case says. A read case
+case's ``args`` as a bound caller: the seeded user who owns both machines, ``caller:
+"foreign"`` for a user who owns neither, or ``caller: "unbound"`` for hub-internal work. A
+status case asks ``_node_status`` for a node checkout's git state through a minimal server,
+after connecting the node or priming the status cache (stamped by the replay's frozen cache
+clock) as the case says. A read case
 binds a node-origin delivery and sends its ``reads`` through ``checkout.read``: a ``files``
 read asks ``path_facts`` from a worker thread, a ``git`` read runs ``run_git_async`` on the
 daemon loop. Each read's answer is kept in order; the last raised error is the case's error.
@@ -14,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from gobby.servers.routes import source_control, source_control_git
 from gobby.storage.clones import LocalCloneManager
 from gobby.storage.worktrees import LocalWorktreeManager
 from tests.contracts.agents_launch_cases import REMOTE_CHECKOUT
+from tests.contracts.agents_launch_remote import FOREIGN_USER_ID
 from tests.contracts.checkouts_remote_world import Workspaces
 from tests.contracts.node_double import NodeDouble
 from tests.fixtures.postgres import TEST_USER_ID
@@ -40,10 +42,11 @@ if TYPE_CHECKING:
 
 @dataclass
 class CallWorld:
-    """One case's seeded workspaces and node double."""
+    """One case's seeded workspaces, node double and the status cache's frozen time."""
 
     workspaces: Workspaces
     node: NodeDouble
+    cache_time: float
 
 
 def script_node(node: NodeDouble, script: Mapping[str, Any] | None) -> None:
@@ -58,15 +61,30 @@ def script_node(node: NodeDouble, script: Mapping[str, Any] | None) -> None:
         node.script(command, result)
 
 
+class _UnreachedGit:
+    """The hub's git manager for its own checkout; any use beyond ``repo_path`` is a failure.
+
+    The hub hands its registries a git manager, so a tool body runs past its git-context
+    guard as it does in the hub; no case may go on to run git.
+    """
+
+    def __init__(self, repo_path: str) -> None:
+        self.repo_path = repo_path
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"a case used the hub's git manager: {name}")
+
+
 def _registries(world: CallWorld) -> dict[str, InternalToolRegistry]:
     db = world.workspaces.db
     project_id = world.workspaces.seeded.project_id
+    git = cast(Any, _UnreachedGit(world.workspaces.seeded.checkout))
     worktrees = create_worktrees_registry(
-        worktree_storage=LocalWorktreeManager(db), project_id=project_id
+        worktree_storage=LocalWorktreeManager(db), git_manager=git, project_id=project_id
     )
     route_node_workspace_tools(worktrees, kind="worktree", db=db)
     clones = create_clones_registry(
-        clone_storage=LocalCloneManager(db), git_manager=None, project_id=project_id
+        clone_storage=LocalCloneManager(db), git_manager=git, project_id=project_id
     )
     route_node_workspace_tools(clones, kind="clone", db=db)
     return {"worktree": worktrees, "clone": clones}
@@ -75,12 +93,16 @@ def _registries(world: CallWorld) -> dict[str, InternalToolRegistry]:
 async def run_tool(world: CallWorld, case_input: Mapping[str, Any]) -> Any:
     """Call one wrapped worktree or clone tool as the case's caller."""
     tool = str(case_input["tool"])
-    registry = _registries(world)["clone" if tool.endswith("clone") else "worktree"]
+    registry = _registries(world)["clone" if "clone" in tool else "worktree"]
     args = world.workspaces.resolve(dict(case_input.get("args", {})))
     script_node(world.node, case_input.get("script"))
     token = None
-    if case_input.get("caller", "owner") == "owner":
+    caller = case_input.get("caller", "owner")
+    if caller == "owner":
         token = bind_caller(TEST_USER_ID, world.workspaces.db)
+    elif caller == "foreign":
+        foreign = world.workspaces.seeded.alias(FOREIGN_USER_ID, "foreign-user")
+        token = bind_caller(foreign, world.workspaces.db)
     try:
         return await registry.call(tool, args)
     finally:
@@ -101,7 +123,7 @@ async def run_status(world: CallWorld, case_input: Mapping[str, Any]) -> Any:
     if cached is not None:
         # Primed in the store itself, so the seam that writes it stays unreached.
         key = f"remote-status:{machine_id}:{project_id}"
-        source_control_git._cache[key] = (time.time(), dict(cached))
+        source_control_git._cache[key] = (world.cache_time, dict(cached))
     script_node(world.node, case_input.get("script"))
     server = SimpleNamespace(
         session_manager=SimpleNamespace(db=world.workspaces.db), run_db=_run_db
