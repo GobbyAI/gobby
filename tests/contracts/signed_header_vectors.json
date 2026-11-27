@@ -1,5 +1,5 @@
 {
-  "description": "Shared send-time signed header vectors. Each key is a fixed test key derived from its label: the SHA-256 digest of key_prefix + label. An hmac_sha256 or static_token key is that digest's lowercase hex text; an ed25519 key is the digest as the private seed, and the daemon is given the raw public key in hex. A signature covers the signs template with {timestamp} as decimal text and {body} as the exact wire bytes. An expected header value of @daemon_value@ stands for the vector's daemon_value, so a key sent as itself is written once. The Python sender and the Rust self-replay must both produce these headers.",
+  "description": "Shared send-time signed header vectors. Each key is a fixed test key derived from its label: the SHA-256 digest of key_prefix + label. An hmac_sha256 or static_token key is that digest's lowercase hex text, and the daemon is given that same text, so those vectors write no key at all: each test derives it from the label. An ed25519 key is the digest as the private seed, and the daemon is given the raw public key in hex, written as the vector's daemon_value. A signature covers the signs template with {timestamp} as decimal text and {body} as the exact wire bytes. An expected header value of @daemon_value@ stands for the daemon's half of the vector's key. The Python sender and the Rust self-replay must both produce these headers.",
   "key_prefix": "pilot signed header vector key:",
   "vectors": [
     {
@@ -18,8 +18,7 @@
       "headers": {
         "X-Synthetic-Signature": "v0=029635b744bc9042863dec5263a55600b275dd80583a5906da109b0fa35f6293",
         "X-Synthetic-Request-Timestamp": "1700000000"
-      },
-      "daemon_value": "d2a61846f42417d1e7435f146d96896cfdec16aef42c84ed0fbfd6201332f7a4"
+      }
     },
     {
       "name": "hmac_sha256_base64_body_only",
@@ -35,8 +34,7 @@
       "body": "{\"type\":\"synthetic_event\",\"text\":\"signed vector body\"}",
       "headers": {
         "X-Synthetic-Body-Signature": "jjCgq7PJP8ONEP20kQ73w4diPSwX5H/t3ulcrMnJIgs="
-      },
-      "daemon_value": "953264ef2403037b0ca26d3ee8b9bb4970fc1f74468ddc0f7739cea51321d2eb"
+      }
     },
     {
       "name": "ed25519_hex_with_timestamp",
@@ -68,8 +66,7 @@
       "body": "{\"type\":\"synthetic_event\",\"text\":\"signed vector body\"}",
       "headers": {
         "X-Synthetic-Secret-Token": "@daemon_value@"
-      },
-      "daemon_value": "61ef78c56d4a891488174d96f55f47bbe27278ac22f7fefdc28f48a8e5a26e09"
+      }
     }
   ]
 }

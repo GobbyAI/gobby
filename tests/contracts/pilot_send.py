@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from tests.contracts import pilot_policy
+from tests.contracts import pilot_policy, pilot_signing
 
 LOOPBACK = "127.0.0.1"
 
@@ -32,6 +32,7 @@ class PolicyTransport(httpx.BaseTransport):
         origin: str,
         policy: Mapping[str, Any] | None = None,
         families: Mapping[str, Mapping[str, Any]] | None = None,
+        keys: Mapping[str, pilot_signing.SignerKey] | None = None,
     ) -> None:
         self._inner = inner
         self._case: Mapping[str, Any] = case
@@ -39,6 +40,7 @@ class PolicyTransport(httpx.BaseTransport):
         self._origin = origin
         self._policy = policy
         self._families = families
+        self._keys = keys
 
     def bind(self, case: Mapping[str, Any]) -> None:
         """Check the following requests against ``case``."""

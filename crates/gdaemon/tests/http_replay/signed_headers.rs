@@ -76,6 +76,16 @@ mod tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    /// The daemon's half of a vector's key. A symmetric key is given to the daemon as itself, so
+    /// its vector writes no key and the half is derived here; an ed25519 vector writes its public
+    /// key.
+    fn daemon_value(document: &Value, vector: &Value) -> String {
+        match text(&vector["declaration"], "kind") {
+            "ed25519" => text(vector, "daemon_value").to_owned(),
+            _ => lower_hex(&material(document, text(vector, "label"))),
+        }
+    }
+
     #[test]
     fn each_shared_vector_produces_its_headers() {
         let document = vectors();
@@ -88,7 +98,7 @@ mod tests {
             let expected: BTreeMap<String, String> = written
                 .into_iter()
                 .map(|(name, value)| match value.as_str() {
-                    DAEMON_VALUE => (name, text(vector, "daemon_value").to_owned()),
+                    DAEMON_VALUE => (name, daemon_value(&document, vector)),
                     _ => (name, value),
                 })
                 .collect();
@@ -125,7 +135,7 @@ mod tests {
 
             let key = vector_key(kind, text(vector, "label"));
 
-            if key.signing != signing || key.daemon_value != text(vector, "daemon_value") {
+            if key.signing != signing || key.daemon_value != daemon_value(&document, vector) {
                 differing.push(format!(
                     "{}: {} signing bytes, daemon value {:?}",
                     text(vector, "name"),

@@ -9,7 +9,9 @@ in the test or derived from a vector label.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import logging
 import secrets
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,7 +22,7 @@ import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from tests.contracts import pilot_policy, pilot_signing
+from tests.contracts import pilot_policy, pilot_signing, recorder_v3
 from tests.contracts.pilot_policy import FamilyPolicyError, SendRefusedError
 from tests.contracts.pilot_send import PolicyTransport
 
@@ -35,7 +37,8 @@ BODY = b'{"type":"synthetic_event","text":"a signed send"}'
 TIMESTAMP = 1700000000
 # An expected header value that stands for the vector's daemon_value.
 DAEMON_VALUE = "@daemon_value@"
-VECTORS = json.loads(Path(pilot_signing.VECTORS_PATH).read_text())["vectors"]
+VECTOR_DOCUMENT = json.loads(Path(pilot_signing.VECTORS_PATH).read_text())
+VECTORS = VECTOR_DOCUMENT["vectors"]
 DECLARATIONS: dict[str, dict[str, Any]] = {
     "alpha_hmac": {
         "route": "POST /api/synthetic-alpha/echo",
@@ -148,6 +151,18 @@ def _send(
     return len(counting.requests), None
 
 
+def _vector_daemon_value(vector: Mapping[str, Any]) -> str:
+    """The daemon's half of a vector's key.
+
+    A symmetric key is given to the daemon as itself, so its vector writes no key and the half is
+    derived here from the label; an ed25519 vector writes its public key.
+    """
+    if vector["declaration"]["kind"] == "ed25519":
+        return str(vector["daemon_value"])
+    material = (VECTOR_DOCUMENT["key_prefix"] + vector["label"]).encode()
+    return hashlib.sha256(material).hexdigest()
+
+
 def _verifies(public_hex: str, signature_hex: str, message: bytes) -> bool:
     try:
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_hex)).verify(
@@ -162,9 +177,10 @@ def _verifies(public_hex: str, signature_hex: str, message: bytes) -> bool:
 def test_each_shared_vector_produces_its_headers(vector: Mapping[str, Any]) -> None:
     declaration = vector["declaration"]
     key = pilot_signing.vector_key(declaration["kind"], vector["label"])
+    daemon_value = _vector_daemon_value(vector)
 
     expected = {
-        name: vector["daemon_value"] if value == DAEMON_VALUE else value
+        name: daemon_value if value == DAEMON_VALUE else value
         for name, value in vector["headers"].items()
     }
 
@@ -173,7 +189,7 @@ def test_each_shared_vector_produces_its_headers(vector: Mapping[str, Any]) -> N
     )
 
     assert headers == expected, f"{vector['name']} produced the headers {headers}"
-    assert key.daemon_value == vector["daemon_value"], (
+    assert key.daemon_value == daemon_value, (
         f"{vector['name']}: the daemon is given {key.daemon_value!r}, not the vector's half"
     )
 
@@ -308,6 +324,64 @@ def test_check_send_admits_a_declared_signed_header_for_the_declaring_family_onl
     )
     extra = {**signed, "X-Synthetic-Undeclared": "synthetic"}
     reached, refusal = _send(tmp_path / "extra", own, extra)
-    assert reached == 0 and refusal is not None and "X-Synthetic-Undeclared" in refusal, (
+    # The policy reports header names lowercased, as httpx holds them.
+    assert reached == 0 and refusal is not None and "x-synthetic-undeclared" in refusal.lower(), (
         f"an undeclared header was sent beside the declared ones: {refusal}"
     )
+
+
+def test_the_recorder_send_signs_the_wire_body_on_the_policy_client_and_writes_no_key(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    home = tmp_path / "run" / ".gobby-home"
+    home.mkdir(parents=True)
+    operator = "gobby_" + secrets.token_hex(24)
+    (home / "bootstrap.yaml").write_text(f"api_key: {operator}\n")
+    keys = pilot_signing.generate_keys(DECLARATIONS)
+    case = _case(f"{FAMILY}_signed", SIGNED_ROUTE, FAMILY)
+    case["request"]["body"] = {"type": "synthetic_event", "text": "a signed send"}
+    held = copy.deepcopy(case)
+    counting = _Counting()
+    transport = PolicyTransport(
+        counting,
+        case=case,
+        run_root=home.parent,
+        origin=ORIGIN,
+        families=_families(),
+        keys=keys,
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG),
+        httpx.Client(base_url=ORIGIN, transport=transport, trust_env=False) as client,
+    ):
+        recorder_v3._send(
+            "http",
+            case,
+            client,
+            None,
+            operator={"Authorization": f"Bearer {operator}"},
+            scratch=tmp_path / "scratch",
+        )
+
+    assert len(counting.requests) == 1, f"{len(counting.requests)} requests reached the transport"
+    sent = counting.requests[0]
+    missing = sorted(name for name in SIGNED_NAMES if name not in sent.headers)
+    assert missing == [], f"the recorder's request left without the signed headers {missing}"
+    for name, declaration in DECLARATIONS.items():
+        stamp = declaration.get("timestamp_header")
+        timestamp = int(sent.headers[stamp]) if stamp else TIMESTAMP
+        # The signature covers the bytes that left, not a re-serialization of the case body.
+        expected = pilot_signing.signed_headers(
+            declaration, keys[name], body=sent.content, timestamp=timestamp
+        )
+        received = {header: sent.headers[header] for header in expected}
+        assert received == expected, f"{name} did not sign the wire body: {received}"
+    assert case == held, "the send wrote into the case"
+    written = json.dumps(case) + caplog.text
+    held_keys = {
+        name: {key.daemon_value, key.signing.hex(), key.signing.decode("latin-1")}
+        for name, key in keys.items()
+    }
+    leaked = [name for name, texts in held_keys.items() if any(t and t in written for t in texts)]
+    assert leaked == [], f"the case or the log holds the key of {leaked}"
