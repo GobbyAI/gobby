@@ -286,8 +286,9 @@ fn a_tampered_or_foreign_token_is_refused() {
         format!("{BROWSER_COOKIE_PREFIX}{}", rest.replace('.', "")),
         format!("{BROWSER_COOKIE_PREFIX}{body}."),
         rest.clone(),
-        // The prefix is matched case-sensitively.
+        // The prefix is matched case-sensitively, in upper case and in mixed case.
         format!("{}{rest}", BROWSER_COOKIE_PREFIX.to_ascii_uppercase()),
+        format!("{}{rest}", word_capitalized(BROWSER_COOKIE_PREFIX)),
         foreign,
     ];
     let admitted: Vec<bool> = candidates
@@ -296,8 +297,27 @@ fn a_tampered_or_foreign_token_is_refused() {
         .collect();
     assert_eq!(
         admitted,
-        [true, false, false, false, false, false, false, false, false]
+        [
+            true, false, false, false, false, false, false, false, false, false
+        ]
     );
+}
+
+/// `text` with the first letter of each word in upper case, a word starting after any
+/// character that is not alphanumeric.
+fn word_capitalized(text: &str) -> String {
+    let mut word_start = true;
+    text.chars()
+        .map(|c| {
+            let out = if word_start {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            };
+            word_start = !c.is_ascii_alphanumeric();
+            out
+        })
+        .collect()
 }
 
 #[test]

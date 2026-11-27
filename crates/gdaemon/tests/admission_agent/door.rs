@@ -7,8 +7,10 @@
 //!
 //! Admission is answered only on a claimed native path. A path no family claims, a family
 //! routed to `Proxy`, and a native family that does not claim the caller all forward the
-//! request with its `Authorization` untouched, and an unclaimed or proxied request never
-//! reads the agent authority.
+//! request with its `Authorization` untouched. A path no family claims and a family
+//! routed to `Proxy` never read the agent authority. A native family's admission is
+//! computed before the family is asked whether it claims the caller, so a live token there
+//! is read for liveness even when the family declines it and the request is forwarded.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -623,7 +625,15 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
     });
     let live = live_token();
     let expired = run_token(&KEY, RUN, now() - 1);
-    type Row<'a> = (&'a str, Method, &'a str, &'a str, Vec<(&'a str, &'a str)>);
+    // The last field is how many times the request read the agent authority.
+    type Row<'a> = (
+        &'a str,
+        Method,
+        &'a str,
+        &'a str,
+        Vec<(&'a str, &'a str)>,
+        usize,
+    );
     let rows: Vec<Row<'_>> = vec![
         (
             "a path no family claims",
@@ -631,6 +641,7 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
             UNBOUND,
             live.as_str(),
             vec![],
+            0,
         ),
         (
             "a family routed to proxy",
@@ -638,6 +649,7 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
             PROXIED,
             live.as_str(),
             bound(RUN),
+            0,
         ),
         (
             "an expired token on the runtime handshake",
@@ -645,24 +657,32 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
             HANDSHAKE,
             expired.as_str(),
             bound(RUN),
+            0,
+        ),
+        // The handshake is a matrix route, so the live run is read once for liveness
+        // before the runtime family declines the agent caller.
+        (
+            "a live token on the runtime handshake",
+            Method::POST,
+            HANDSHAKE,
+            live.as_str(),
+            bound(RUN),
+            1,
         ),
     ];
     let mut observed = Vec::new();
     let mut expected = Vec::new();
-    for (label, method, path, bearer, pairs) in rows {
+    for (label, method, path, bearer, pairs, reads) in rows {
+        let before = authority.reads();
         let answer = send(&door, request(method, path, &with_bearer(bearer, pairs))).await;
         observed.push((
             label,
             (answer, families.take_served(), take_forwarded(&seen)),
+            authority.reads() - before,
         ));
-        expected.push((label, forwarded(path, bearer)));
+        expected.push((label, forwarded(path, bearer), reads));
     }
     assert_eq!(observed, expected);
-    assert_eq!(
-        authority.reads(),
-        0,
-        "no forwarded request reads the agent authority"
-    );
 }
 
 /// Python's answers to bearers the front door cannot parse, recorded from Python's own
