@@ -18,9 +18,12 @@ isolated daemon resolves from its seeded run database spaces its session expiry 
 terminal host health pings beyond any run, so no pass idles or expires a seeded session and no
 host reconcile orphans a seeded terminal between its seed and its request, without moving the
 configuration revision a recorded case reads. Its schema step runs the stable copy of this
-checkout's gdaemon, which no other process's cargo run removes.
+checkout's gdaemon, which no other process's cargo run removes. The isolated daemon's start
+waits for its websocket under one named bound of at least a minute, so host load does not fail
+a start whose socket answers late.
 
-No daemon starts here: a scripted transport stands in for the run's daemon, the family
+No daemon starts here: a scripted transport stands in for the run's daemon, a sleeping process
+stands in for the isolated daemon whose start waits are faked, the family
 driver runs on fakes that keep what they were given, and the resolved-configuration checks
 seed a test hub schema and resolve it as the runner does. Every comparison that touches a
 run-generated value is computed before its assert, so a failure prints labels and no value.
@@ -83,6 +86,7 @@ from tests.contracts.recorder_v3_redact import (
 )
 from tests.contracts.recorder_v3_seeds import Principal, SeededCase
 from tests.contracts.recorder_v3_support import RecorderError
+from tests.e2e import conftest as e2e
 from tests.fixtures import gdaemon_binary
 
 pytestmark = pytest.mark.unit
@@ -1067,6 +1071,60 @@ def test_a_path_bin_holding_a_foreign_entry_is_refused(tmp_path: Path) -> None:
     assert refused, "a path-bin holding an entry the run did not link is accepted"
     named = refusal is not None and "synthetic-stub" in refusal
     assert named, "the path-bin refusal does not name the foreign entry"
+
+
+# The websocket readiness wait after HTTP health is one named bound that outlasts host load.
+
+MIN_WEBSOCKET_READY_SECONDS = 60.0
+WEBSOCKET_BOUND_SENTINEL = 123.0
+STAND_IN_COMMAND = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+
+def _websocket_wait_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """Start the isolated daemon on a sleeping stand-in; return each websocket wait's bound."""
+    bounds: list[float | None] = []
+
+    def probe(port: int, home: Path, timeout: float | None = None) -> str | None:
+        bounds.append(timeout)
+        return None
+
+    monkeypatch.setattr(e2e, "native_daemon_command", lambda _env, _backend: STAND_IN_COMMAND)
+    monkeypatch.setattr(e2e, "wait_for_daemon_health", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "probe_daemon_websocket", probe)
+    monkeypatch.setattr(recorder_v3_isolation, "await_startup_notice", lambda *_a, **_k: None)
+    monkeypatch.setattr(recorder_v3_isolation, "await_restart_recovery", lambda *_a, **_k: None)
+    project = tmp_path / "project"
+    project.mkdir()
+    config = tmp_path / recorder_v3_isolation.HOME_NAME / "config.yaml"
+    env = {"PATH": os.pathsep.join(recorder_v3_isolation.SYSTEM_PATH_DIRS)}
+    with recorder_v3_isolation.start_isolated_daemon(project, (config, 1, 2), env=env):
+        pass
+    return bounds
+
+
+def test_the_websocket_readiness_wait_is_bounded_at_least_a_minute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bounds = _websocket_wait_bounds(tmp_path, monkeypatch)
+    long_enough = len(bounds) == 1 and (bounds[0] or 0.0) >= MIN_WEBSOCKET_READY_SECONDS
+    assert long_enough, (
+        f"the websocket readiness waits were bounded at {bounds} s, not one wait of at least "
+        f"{MIN_WEBSOCKET_READY_SECONDS:.0f} s"
+    )
+
+
+def test_the_websocket_readiness_wait_uses_the_named_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        recorder_v3_isolation, "WEBSOCKET_READY_TIMEOUT_SECONDS", WEBSOCKET_BOUND_SENTINEL
+    )
+    bounds = _websocket_wait_bounds(tmp_path, monkeypatch)
+    named = bounds == [WEBSOCKET_BOUND_SENTINEL]
+    assert named, (
+        f"the websocket readiness waits were bounded at {bounds} s, not the named "
+        f"WEBSOCKET_READY_TIMEOUT_SECONDS ({WEBSOCKET_BOUND_SENTINEL} s)"
+    )
 
 
 # A missing provider edge is refused before anything starts.
