@@ -20,6 +20,11 @@
       "item": "send_message project_scope_required",
       "reason": "Only a send from the system session needs project_id, and the tool refuses the system session as sender before that check unless the call is daemon-owned execution (a pipeline step or cron action), which no MCP call of a daemon case is; recorded: project_scope_forbidden and send_message_sender_mismatch",
       "owner": "AG-3 native tests"
+    },
+    {
+      "item": "wait_for_coordination owner_missing",
+      "reason": "The tool resolves owner_session before it registers (src/gobby/mcp_proxy/tools/coordination.py:23), so an unknown owner is refused as not found (recorded: agents_mcp_wait_owner_unknown), and a reply wait's default owner is the caller's parent, which the sessions foreign key keeps present; the storage refusal (src/gobby/storage/coordination_waits.py:90) answers only an owner deleted between resolution and registration, which no daemon case can time",
+      "owner": "AG-3 native tests"
     }
   ],
   "admits": [],

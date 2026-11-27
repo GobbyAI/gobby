@@ -1,0 +1,127 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_admit_team_rerun",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b1a6c2f6d9c9568c097fb7b29acdaa92b227a72d"
+  ],
+  "ledger_key": "MCP gobby-agents:admit_team",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "admit_team",
+    "arguments": {
+      "task": "#1",
+      "checkout_mode": "none"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "team": {
+        "pipeline": "synthetic-team-flow",
+        "seats": {
+          "synthetic-seat": {
+            "label": "seat",
+            "agent": "synthetic-team-seat"
+          }
+        },
+        "holder": "synthetic-seat"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    },
+    {
+      "sql": "agents_mcp_admit_team_rerun.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "team": {
+        "team_id": "@uuid:1@",
+        "task_id": "@uuid:2@",
+        "project_id": "315807d3-80bf-53e2-92d0-4150f7e44379",
+        "branch": "main",
+        "base_branch": "main",
+        "worktree_id": null,
+        "worktree_path": null,
+        "reviewers": [],
+        "mode": "single",
+        "tab_title": null,
+        "parent_team_id": null
+      },
+      "task_id": "@uuid:2@",
+      "branch": "main",
+      "worktree": null,
+      "project_path": null,
+      "main_project_path": "@mask@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "pipeline_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "pipeline_name",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "step_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "step_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/team/team_id": "uuid_ordinal",
+    "/response/result/team/task_id": "uuid_ordinal",
+    "/response/result/task_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/main_project_path"
+  ]
+}

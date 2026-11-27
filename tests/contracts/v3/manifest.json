@@ -1771,7 +1771,19 @@
     "agents_mcp_wait_registered.json",
     "agents_mcp_wait_headless_run.json",
     "agents_mcp_admit_team_from_seat.json",
-    "agents_mcp_seats_not_pipeline_child.json"
+    "agents_mcp_seats_not_pipeline_child.json",
+    "agents_mcp_wait_no_session.json",
+    "agents_mcp_wait_no_condition.json",
+    "agents_mcp_wait_owner_required.json",
+    "agents_mcp_wait_reply_no_parent.json",
+    "agents_mcp_wait_background_with_owner.json",
+    "agents_mcp_wait_blank_key.json",
+    "agents_mcp_wait_unknown_status.json",
+    "agents_mcp_wait_zero_timeout.json",
+    "agents_mcp_wait_owner_is_caller.json",
+    "agents_mcp_wait_owner_unknown.json",
+    "agents_mcp_admit_team_rerun.json",
+    "agents_mcp_seats_team_scoped.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},

@@ -25,8 +25,10 @@ is never exempt. Synthetic definitions only: the one bundled name the startup ma
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -122,6 +124,9 @@ ADMISSION_TAG = "recipient_admission"
 OPERATOR = "operator"
 UNRESOLVED = "unresolved"
 RECIPIENT_REFUSED = "message_recipient_not_allowed"
+# The operator's terminal runs the one system definition and has no agent run.
+OPERATOR_AGENT = "default"
+SESSION_PLACEHOLDER = re.compile(r"@session_id:([^@]+)@")
 
 
 def _cases() -> list[dict[str, Any]]:
@@ -614,6 +619,65 @@ def test_recipient_admission_tags_name_known_definitions() -> None:
     assert not unknown, f"admission tags naming no synthetic definition: {unknown}"
 
 
+def _seeded_principals(case: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    principals: dict[str, Mapping[str, Any]] = {}
+    for step in case.get("seed") or []:
+        principal = step.get("principal") if isinstance(step, Mapping) else None
+        if isinstance(principal, Mapping):
+            principals[str(principal.get("label"))] = principal
+    return principals
+
+
+def _admission_mismatches(
+    case: Mapping[str, Any], definitions: set[str], declared: set[str]
+) -> list[str]:
+    """Where an admission tag disagrees with the case's caller or its one recipient.
+
+    The caller is the principal the credential names; the recipient is the principal the
+    ``target_id`` placeholder names. The operator sender is an unspawned session of the
+    ``default`` definition; an unresolved recipient's definition is in neither the definitions
+    file nor the startup.
+    """
+    principals = _seeded_principals(case)
+    caller = principals.get(str(case.get("credential", "")).partition(":")[2])
+    match = SESSION_PLACEHOLDER.fullmatch(str(_arguments(case).get("target_id", "")))
+    recipient = principals.get(match.group(1)) if match else None
+    name = str(case["name"])
+    wrong: list[str] = []
+    for sender, target in _admission_tags(case):
+        if caller is None:
+            wrong.append(f"{name}: the credential names no seeded principal")
+        elif sender == OPERATOR:
+            if caller.get("kind") != "session" or caller.get("agent") != OPERATOR_AGENT:
+                wrong.append(f"{name}: the caller is not an unspawned {OPERATOR_AGENT} session")
+        elif caller.get("agent") != sender:
+            wrong.append(f"{name}: the caller's definition is not {sender}")
+        if recipient is None:
+            wrong.append(f"{name}: target_id names no seeded principal")
+        elif target == UNRESOLVED:
+            if recipient.get("agent") in definitions | declared:
+                wrong.append(f"{name}: the recipient's definition resolves")
+        elif recipient.get("agent") != target:
+            wrong.append(f"{name}: the recipient's definition is not {target}")
+    return wrong
+
+
+def test_recipient_admission_tags_match_seeded_principals() -> None:
+    cases = _cases()
+    definitions = {str(entry["name"]) for entry in _definitions()}
+    declared = set(pilot_family.definition_names(pilot_family.startup(FAMILY), "agents"))
+    tagged = [case for case in cases if _admission_tags(case)]
+    assert tagged, "no agents_mcp case carries a recipient admission tag"
+    wrong = [item for case in tagged for item in _admission_mismatches(case, definitions, declared)]
+    assert not wrong, f"admission tags that disagree with the seeded principals: {wrong}"
+    control = copy.deepcopy(tagged[0])
+    sender, target = _admission_tags(control)[0]
+    control["tags"] = [f"{SCOPE_PREFIX}:{ADMISSION_TAG}:{target}:{sender}"]
+    assert _admission_mismatches(control, definitions, declared), (
+        "the principal check misses a tag whose sender and recipient are swapped"
+    )
+
+
 def test_attachment_stored_once_per_message_or_named() -> None:
     attached = [case for case in _calls(_cases(), ATTACH) if _delivered(case)]
     assert attached or "send_attachment stored" in _exempt_names(), (
@@ -679,14 +743,23 @@ def test_direct_admit_team_from_a_seeded_seat_is_refused_and_writes_nothing() ->
     assert not wrong, f"refused admit_team calls that wrote: {wrong}"
 
 
+def _live_seat_map(case: Mapping[str, Any]) -> Mapping[str, Any]:
+    answer = _answer(case)
+    live = answer.get("live") if isinstance(answer, Mapping) else None
+    return live if isinstance(live, Mapping) else {}
+
+
 def test_team_scoped_seat_check_answered_or_named() -> None:
     checks = [
         case
         for case in _calls(_cases(), SEATS)
-        if _team_seeded(case) and _arguments(case).get("team_id") and not _refused(case)
+        if _team_seeded(case)
+        and _arguments(case).get("team_id")
+        and not _refused(case)
+        and _live_seat_map(case)
     ]
     assert checks or "check_runbook_seats team" in _exempt_names(), (
-        "no seat check names a seeded team, and no row names it"
+        "no seat check maps a live seat of a seeded team, and no row names it"
     )
 
 
