@@ -152,6 +152,9 @@ HANDOFF_CASES: dict[str, Required] = {
     "completion-wait-resolved-by-terminal-delivery": Required(
         "completion_wait", (_TD, "_deliver_and_cleanup_terminal_run_once")
     ),
+    "completion-wait-evicted-by-an-unsubscribed-delivery": Required(
+        "completion_wait", (_TD, "_deliver_and_cleanup_terminal_run_once")
+    ),
     "pipeline-wait-step-returns-the-completion-result": Required(
         "completion_wait", (_REGISTRY, "wait")
     ),
@@ -232,6 +235,7 @@ PERSISTED_CONTENT: dict[str, tuple[str, ...]] = {
 WAIT_ERRORS: dict[str, str] = {
     "completion-wait-timeout-evicts-the-registration": "TimeoutError",
     "completion-wait-result-evicted-before-resume": "CompletionResultEvictedError",
+    "completion-wait-evicted-by-an-unsubscribed-delivery": "CompletionResultEvictedError",
     "completion-wait-unregistered-id-is-refused": "KeyError",
 }
 """Each completion wait that raises and the error type it records."""
@@ -258,6 +262,10 @@ SUBSCRIBED_WAITS = (
     "wait-for-agent-repeated-call-keeps-one-subscription",
 )
 """``wait_for_agent`` calls on an active run, which leave one durable subscription."""
+
+UNSUBSCRIBED_DELIVERY = "completion-wait-evicted-by-an-unsubscribed-delivery"
+WAITER_EVICTED = "completion-waiter-evicted-on-delivery"
+"""The tag marking the waiter's lost result as a divergence the port must not keep."""
 
 DEFAULT_WAIT_STEP_TIMEOUT = 600.0
 REPOST_TIMER = "retained_row_repost_timer"
@@ -600,6 +608,28 @@ def test_wait_is_resolved_by_the_terminal_delivery_of_its_run() -> None:
 
     assert len(statuses) == 1, "the case seeds one run"
     assert (result_of(expect) or {}).get("status") == statuses[0], "the wait gets its status"
+
+
+def test_unsubscribed_delivery_evicts_the_result_its_notify_released() -> None:
+    case = find_case(UNSUBSCRIBED_DELIVERY)
+    assert case is not None, f"the corpus has no case {UNSUBSCRIBED_DELIVERY}"
+    expect = case.get("expect", {})
+    notified = calls_named(expect, NOTIFY)
+
+    assert error_type(expect) == "CompletionResultEvictedError", "the waiter loses the result"
+    assert call_order(expect, (WAIT, NOTIFY, CLEANUP)) == [WAIT, NOTIFY, CLEANUP], (
+        "the waiter blocks, then the delivery notifies, then it evicts the registration"
+    )
+    assert len(notified) == 1, "the delivery notifies once"
+    kwargs = notified[0].get("kwargs", {})
+    status = _input_at(UNSUBSCRIBED_DELIVERY, ("result", "status"))
+    assert (kwargs.get("result") or {}).get("status") == status, "the result is notified"
+    assert kwargs.get("durable_subscriber_count") == 0, "no durable row is read"
+    assert calls_named(expect, "wake") == [], "nobody is woken"
+    assert calls_named(expect, REMOVE_SUBSCRIBERS) == [], "no subscriber row is removed"
+    assert (expect.get("registry") or {}).get("registered") == [], "the registration is gone"
+    tagged = [tag.split(":", 1)[-1] for tag in case.get("tags", [])]
+    assert WAITER_EVICTED in tagged, "the lost result is tagged as a divergence"
 
 
 def test_wait_step_with_an_invalid_timeout_waits_the_default() -> None:

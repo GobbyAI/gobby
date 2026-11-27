@@ -18,6 +18,7 @@
       "complete-and-notify-delivers-the-composed-result-once",
       "complete-and-notify-missing-run-returns-false",
       "completion-wait-after-notify-returns-at-once",
+      "completion-wait-evicted-by-an-unsubscribed-delivery",
       "completion-wait-resolved-by-terminal-delivery",
       "completion-wait-result-evicted-before-resume",
       "completion-wait-returns-the-notified-result",

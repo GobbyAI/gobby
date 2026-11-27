@@ -21,7 +21,11 @@ terminal or a provider CLI, and none signals a process.
   delivery still settles; and a rerun after a failed subscriber-row removal.
 - `cases/completion_wait.json`: a wait answered by a later or an earlier notification, a
   timeout, a result evicted before the waiter resumes, an unregistered id, a wait resolved by
-  a terminal delivery, and a pipeline wait step with a valid and an invalid timeout.
+  a terminal delivery, and a pipeline wait step with a valid and an invalid timeout. A waiter
+  blocked on a run registered with no subscriber and no wake callback loses the delivered
+  result to the delivery's cleanup and raises `CompletionResultEvictedError`; that case is
+  tagged `known_bad_candidate:completion-waiter-evicted-on-delivery` and must not be ported
+  as is.
 - `cases/wait_for_agent.json`: a terminal run, an active run (once, twice, and bound to a live
   terminal), a run that settles while the subscription is written, an unknown run, no calling
   session, no completion registry, a failed subscription write and a headless caller; a

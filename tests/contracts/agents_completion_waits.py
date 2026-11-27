@@ -1,7 +1,7 @@
 """Completion wait and ``wait_for_agent`` runners for the agents completion vector family.
 
 A ``completion_wait`` case blocks on the case's completion id (``@completion@``; the run's id
-for ``delivery``) in the logged registry, as ``input.op`` names:
+for ``delivery`` and ``unsubscribed_delivery``) in the logged registry, as ``input.op`` names:
 
 - ``wait_then_notify``: a waiter starts, then ``input.result`` is notified.
 - ``notify_then_wait``: ``input.result`` is notified, then a waiter starts.
@@ -10,6 +10,8 @@ for ``delivery``) in the logged registry, as ``input.op`` names:
 - ``unregistered``: a waiter waits on an id nobody registered.
 - ``delivery``: a waiter starts on the seeded terminal run, then
   ``deliver_existing_terminal_run`` delivers it.
+- ``unsubscribed_delivery``: the run's id is registered with no subscriber, a waiter starts
+  on it, then ``deliver_and_cleanup_terminal_run`` delivers ``input.result``.
 - ``step``: a pipeline wait step with ``input.wait`` as its block, then ``input.result`` is
   notified.
 
@@ -88,6 +90,23 @@ async def run_completion_wait(world: World, case_input: Mapping[str, Any]) -> An
             run_id=RUN_ID,
             run_db=terminal_delivery.run_terminal_delivery_offload,
         )
+        return await waiter
+    if op == "unsubscribed_delivery":
+        registry.register(completion_id, [])
+        waiter = asyncio.create_task(registry.wait(completion_id))
+        await _started()
+        try:
+            await terminal_delivery.deliver_and_cleanup_terminal_run(
+                db=world.db,
+                completion_registry=registry,
+                run_id=RUN_ID,
+                result=result,
+                message=str(case_input.get("message", "")),
+                run_db=terminal_delivery.run_terminal_delivery_offload,
+            )
+        except BaseException:
+            waiter.cancel()
+            raise
         return await waiter
     if op == "step":
         registry.register(completion_id, [])

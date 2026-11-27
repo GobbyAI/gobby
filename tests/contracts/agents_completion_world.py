@@ -22,8 +22,8 @@ local and a remote machine, one project and an active parent session, plus the c
   ``continuation_prompt`` as the registration's prompt.
 - ``wake``: ``dispatcher`` (the default) wakes through a real ``WakeDispatcher`` over the case
   database, whose message store fails every write when ``persist`` is ``fails``; ``scripted``
-  answers each session with its ``wake_outcomes`` entry. ``hold_first_wake`` holds the first
-  wake until the runner releases it.
+  answers each session with its ``wake_outcomes`` entry; ``none`` builds the registry with no
+  wake callback. ``hold_first_wake`` holds the first wake until the runner releases it.
 - ``registry_fails``: registry methods (``notify``) that raise before they run;
   ``registry: false`` builds no registry.
 
@@ -507,8 +507,9 @@ def build_world(context: CaseContext, case_input: Mapping[str, Any], completion_
     if case_input.get("hold_first_wake"):
         world.gate = WakeGate()
     if case_input.get("registry", True):
+        callback = None if case_input.get("wake") == "none" else wake_callback(world)
         world.registry = RecordingRegistry(
-            context.calls, wake_callback(world), case_input.get("registry_fails", ())
+            context.calls, callback, case_input.get("registry_fails", ())
         )
         registered = world.sessions("registered")
         if registered:

@@ -526,6 +526,113 @@
       }
     },
     {
+      "id": "completion-wait-evicted-by-an-unsubscribed-delivery",
+      "kind": "completion_wait",
+      "provenance": "synthetic",
+      "description": "A waiter blocks on a run registered with no subscriber in a registry with no wake callback; deliver_and_cleanup_terminal_run notifies the result and evicts the registration before the waiter resumes, so the waiter raises CompletionResultEvictedError and loses the delivered result. Do not port: the Rust side delivers the result to every waiter the notify released, whatever the cleanup timing.",
+      "tags": [
+        "known_bad_candidate:completion-waiter-evicted-on-delivery"
+      ],
+      "input": {
+        "run": {
+          "status": "success"
+        },
+        "wake": "none",
+        "op": "unsubscribed_delivery",
+        "result": {
+          "status": "success"
+        },
+        "message": "Synthetic run finished"
+      },
+      "expect": {
+        "error": {
+          "type": "CompletionResultEvictedError",
+          "message": "Completion result '@run@' was removed before the waiter resumed"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wait",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "timeout": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "success",
+                "run_id": "@run@"
+              },
+              "message": "Synthetic run finished",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
       "id": "pipeline-wait-step-returns-the-completion-result",
       "kind": "completion_wait",
       "provenance": "synthetic",

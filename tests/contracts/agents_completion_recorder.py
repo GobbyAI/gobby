@@ -100,7 +100,7 @@ def replay_case(case: dict[str, Any]) -> dict[str, Any]:
     """Run one case through the Python completion path and return its observed output."""
     case_input: Mapping[str, Any] = case.get("input", {})
     runner, completion_id = _runner(str(case["kind"]))
-    if case_input.get("op") == "delivery":
+    if case_input.get("op") in {"delivery", "unsubscribed_delivery"}:
         completion_id = RUN_ID
     _reset_globals()
     calls = CallLog()
