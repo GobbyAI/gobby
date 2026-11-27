@@ -79,13 +79,15 @@ class ProviderEdgeMissingError(RuntimeError):
     """A recording or a recorder daemon was asked to start without a provider edge."""
 
 
-def require_provider_edge(edge: object, what: str) -> None:
+def require_provider_edge[Edge](edge: Edge | None, what: str) -> Edge:
     """Refuse ``what`` when it was given no provider edge; no default edge is made up.
 
-    A daemon without an edge would send its outbound HTTPS to the public internet.
+    A daemon without an edge would send its outbound HTTPS to the public internet. The given
+    edge is returned, so a caller holds it as present from here on.
     """
     if edge is None:
         raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
+    return edge
 
 
 class RoleProvenanceError(RuntimeError):

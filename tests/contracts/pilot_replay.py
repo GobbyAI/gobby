@@ -567,6 +567,7 @@ class GroupDaemon:
 
     ``run_case`` runs a committed case through the recorder's case sequence, which calls the
     one pipeline around its send, and returns the response and the recorded deltas it observed.
+    A missing provider edge is refused before the run database opens.
     """
 
     def __init__(
@@ -582,6 +583,7 @@ class GroupDaemon:
 
         from tests.contracts import recorder_v3, recorder_v3_isolation
 
+        recorder_v3_isolation.require_provider_edge(edge, "a replay group daemon")
         self._stack = ExitStack()
         self.startup = group_startup(group, family, manifest)
         self.scratch = run_root

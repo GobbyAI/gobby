@@ -33,6 +33,7 @@ from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.recorder_v3_isolation import (
     isolated_daemon_env,
     prebuild_native_bin,
+    require_provider_edge,
     start_isolated_daemon,
 )
 from tests.contracts.recorder_v3_startup import apply_family_startup, daemon_variables
@@ -232,19 +233,19 @@ def recorder_daemon(
     ``base_url`` is the guarded DATABASE_URL the run derives from; ``database_url`` is the run's
     own database. The caller owns the database and drops it after this context exits. ``startup``
     is one family's startup block: its config, channel rows and secrets are written before the
-    daemon starts. ``edge`` is the provider edge the daemon's outbound HTTPS is routed through.
+    daemon starts. ``edge`` is the provider edge the daemon's outbound HTTPS is routed through;
+    without one the daemon is refused before anything is prepared.
     """
+    require_provider_edge(edge, "a recorder daemon")
     with isolated_daemon(database_url, base_url, startup, edge) as daemon:
         yield daemon
 
 
-def provider_edge_variables(edge: FakeEdge | None) -> dict[str, str]:
+def provider_edge_variables(edge: FakeEdge) -> dict[str, str]:
     """The child-map variables that route the daemon's HTTPS through the edge.
 
     The loopback addresses stay direct, and the test authority is the trust root.
     """
-    if edge is None:
-        return {}
     host, port = edge.address
     return {
         "HTTPS_PROXY": f"http://{host}:{port}",
@@ -308,8 +309,10 @@ def isolated_daemon(
 
     The run root is the e2e project directory and holds the run home, the run-owned native bin
     directory and the write-audit log. A root the caller does not pass is a fresh temporary
-    directory, removed on exit; a passed root is left for the caller.
+    directory, removed on exit; a passed root is left for the caller. A missing provider edge
+    is refused before any directory, project or process is prepared.
     """
+    present_edge = require_provider_edge(edge, "an isolated daemon")
     if not worktree_override_accepted(base_url):
         raise RecorderDaemonError("the hub guard refused the worktree daemon override")
     owned = run_root is None
@@ -350,7 +353,7 @@ def isolated_daemon(
         env = isolated_daemon_env(
             home,
             base_url=base_url,
-            edge_variables=provider_edge_variables(edge),
+            edge_variables=provider_edge_variables(present_edge),
             audit_root=audit_root,
         )
         env.update(daemon_variables(startup))
@@ -369,9 +372,7 @@ def isolated_daemon(
                 git_histories=dict((startup or {}).get("git_histories") or {}),
             )
             if startup is not None and startup.get("channels"):
-                if edge is None:
-                    raise RecorderDaemonError("a startup channel needs a provider edge")
-                _await_live_channel(daemon, edge)
+                _await_live_channel(daemon, present_edge)
             yield daemon
     finally:
         if database is not None:
