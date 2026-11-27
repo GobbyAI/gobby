@@ -385,6 +385,7 @@ The hook barrier and readiness ops:
   (failed steps: <names>)` at error level and returns `false`. The driver marks the
   startup-progress row ready only when the reply is `true` and no slot of the attempt failed.
   A reply that is not a JSON boolean is malformed.
+
 The session, handoff and wake ops run after the classification slot and before the readiness
 op, in this order. The driver builds their params from the classification's outcome and from
 one completeness value: the barrier is complete only when the classification returned and its
@@ -400,8 +401,10 @@ classification the outcome is the fail-closed one: unsafe, nothing excluded and 
 - Session reconciliation. The op runs the worker's wake dispatcher's
   `reconcile_restart_active_sessions` with the three params. The driver sends the restart
   horizon the drain received and the outcome's `excluded_session_ids`. It sends
-  `recovery_safe = session_recovery_safe AND barrier_complete`, so after a failed barrier the
-  params are fail-closed: `recovery_safe` false and no exclusions. With `recovery_safe` false
+  `recovery_safe = session_recovery_safe AND barrier_complete`. After a failed drain or
+  classification slot the params are fail-closed: `recovery_safe` false and no exclusions. A
+  classification that returned unsafe keeps its exclusions and sends `recovery_safe` false.
+  With `recovery_safe` false
   the dispatcher idles nothing and does not keep the horizon for later wakes. The op logs the
   count when it idled any session.
 - Turn-end idle hold. `held_session_ids` names the queued children: the outcome's
