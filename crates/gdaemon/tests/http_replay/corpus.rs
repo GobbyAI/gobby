@@ -24,6 +24,8 @@ use super::normalize::{PATTERN, parse_pattern, parse_unordered};
 
 #[path = "corpus_cli_files.rs"]
 mod cli_files;
+#[path = "corpus_startup.rs"]
+mod startup;
 
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
 pub const ACCEPTED_SCHEMAS: [u64; 2] = [2, 3];

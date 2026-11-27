@@ -1,0 +1,41 @@
+{
+  "family": "vector_family",
+  "vectors": [
+    {
+      "name": "scalar_value",
+      "config": {"hook_extensions.webhooks.enabled": true},
+      "error": null
+    },
+    {
+      "name": "string_list_on_a_plain_list_key",
+      "config": {"tool_result_offload.exempt_tools": ["synthetic-server/synthetic_tool"]},
+      "error": null
+    },
+    {
+      "name": "object_list_on_a_fielded_list_key",
+      "config": {
+        "hook_extensions.webhooks.endpoints": [
+          {
+            "name": "vector-hook",
+            "url": "https://hook.example/vector",
+            "events": ["session-start"],
+            "retry_count": 2,
+            "timeout": 5.0,
+            "can_block": false
+          }
+        ]
+      },
+      "error": null
+    },
+    {
+      "name": "object_value",
+      "config": {"hook_extensions.webhooks.enabled": {"on": true}},
+      "error": "startup 'vector_family' config maps keys to scalar values or lists of strings"
+    },
+    {
+      "name": "string_member_on_a_fielded_list_key",
+      "config": {"hook_extensions.webhooks.endpoints": ["https://hook.example/vector"]},
+      "error": "startup vector_family config hook_extensions.webhooks.endpoints item 0 must be an object with the fields the config registry declares"
+    }
+  ]
+}
