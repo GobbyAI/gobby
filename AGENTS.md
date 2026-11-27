@@ -160,7 +160,12 @@ how the system behaves so you can work with it instead of being surprised by it.
     validates and processes their YAML through the engine; their authorities,
     exemptions and routing are declared in that YAML. Tests enumerate bundled YAML
     generically (syntax validation plus engine dry run) and use synthetic definitions
-    for behavior.
+    for behavior. The same holds for bundled skills and third-party MCP servers: no
+    code or test pins one by name, text or tool list. Everything under
+    `src/gobby/install/shared/` is example content of the kind a user writes; it
+    changes often, users write their own, and Gobby carries no item-specific tests
+    or hardcoded behavior for any of it. The scans identify a bundled item by its file name or
+    path (`tests/fixtures/bundled_references.py`), with no hand-kept word list.
 17. Version every bundled definition change. Any commit that changes a bundled rule,
     skill, skill reference, pipeline or agent definition under `src/gobby/install/shared/`
     bumps that file's semver in the same commit, so a later improvement loop can tell
