@@ -691,7 +691,8 @@ def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
                 admitting.append(f"{method} {route}: {credential}")
         if method == "GET":
             browser = _case("synthetic_refusal_row", "browser:holder", method, route)
-            headers = {"Cookie": "gobby_session=browser-testing." + secrets.token_urlsafe(32)}
+            cookie = BROWSER_COOKIE_PREFIX + secrets.token_urlsafe(32)
+            headers = {"Cookie": f"gobby_session={cookie}"}
             if _sent_or_refused(tmp_path / str(next(sends)), browser, headers=headers) != "refused":
                 admitting.append(f"{method} {route}: browser:holder")
     assert not admitting, f"admitting forms the policy sends on refusal-only rows: {admitting}"

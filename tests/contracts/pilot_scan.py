@@ -25,6 +25,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from gobby.servers.browser_sessions import PREFIX as BROWSER_COOKIE_PREFIX
 from tests.contracts.comms.credential_scan import find_credential_shapes
 from tests.fixtures.hub_guard import TEST_HUB_DBNAME, TEST_HUB_PORT, TEST_HUB_USER
 
@@ -46,7 +47,7 @@ CREDENTIAL_HEADERS = (
 _PASSWORD = re.escape(TEST_HUB_USER)
 TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("agent_token", re.compile(r"gobby-agent-v1\.")),
-    ("browser_token", re.compile(r"browser-testing\.")),
+    ("browser_token", re.compile(re.escape(BROWSER_COOKIE_PREFIX))),
     ("api_key", re.compile(r"(?<![A-Za-z0-9])gobby_[A-Za-z0-9]{32,}")),
     ("session_cookie", re.compile(r"gobby_session=")),
     ("bearer", re.compile(r"Bearer\s+(?!@)[A-Za-z0-9._~+/=-]+")),

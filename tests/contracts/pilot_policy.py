@@ -23,6 +23,7 @@ from urllib.parse import unquote
 import httpx
 import yaml
 
+from gobby.servers import browser_sessions
 from tests.contracts import pilot_family, v3_pins
 
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
@@ -30,7 +31,8 @@ TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
 FAMILY_POLICY_DIR = Path(__file__).resolve().parent / "family_policy"
 HOME_NAME = ".gobby-home"
 AGENT_PREFIX = "gobby-agent-v1."
-BROWSER_PREFIX = "browser-testing."
+# The class B browser cookie prefix is the product's wire value; the harness holds no copy of it.
+BROWSER_PREFIX = browser_sessions.PREFIX
 SESSION_COOKIE = "gobby_session"
 GRANT_HEADER = "x-gobby-runtime-grant"
 BREAK_GLASS_HEADER = "x-gobby-break-glass"
