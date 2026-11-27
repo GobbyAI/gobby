@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "gateway_rest_wrapper_stale",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/corpus-stdio/tools/wait_for_output",
+    "query": {},
+    "headers": {
+      "X-Gobby-MCP-Wrapper-Protocol-Version": "0"
+    },
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "mask": []
+}

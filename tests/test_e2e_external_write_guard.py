@@ -379,3 +379,23 @@ def test_live_guard_covers_database_and_unresolved_path_attempts(
     else:
         with pytest.raises(pytest.fail.Exception, match="escaped.db"):
             next(guard)
+
+
+def test_in_process_audit_exempts_the_build_cache_and_nothing_beside_it(tmp_path: Path) -> None:
+    from tests.fixtures.external_write_audit import observe_writes
+    from tests.fixtures.gdaemon_binary import STABLE_COPY_DIR
+
+    root = tmp_path / ".gobby"
+    root.mkdir()
+    lock_dir = root / "cache" / "cargo-target" / "debug" / STABLE_COPY_DIR
+    with observe_writes(root) as observer:
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "build.lock").write_bytes(b"")
+        assert observer.writes == []
+        (root / "cache-other").mkdir()
+        (root / "state.json").write_text("{}")
+
+    assert [write.split(" ", 1)[1] for write in observer.writes] == [
+        "os.mkdir: ~/.gobby/cache-other",
+        "open: ~/.gobby/state.json",
+    ]

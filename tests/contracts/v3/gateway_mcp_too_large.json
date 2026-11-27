@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_too_large",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "tool_name": "big",
+      "arguments": {
+        "n": 20000
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "4b1e80d4-8243-5e56-b62e-eac781db3049"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"offloaded\": false,\n  \"stored\": false,\n  \"reason\": \"too_large\",\n  \"server_name\": \"corpus-stdio\",\n  \"tool_name\": \"big\",\n  \"content_kind\": \"json\",\n  \"total_chars\": 20018,\n  \"stored_chars\": 0,\n  \"retrieval_available\": false,\n  \"guidance\": \"Output is 20018 chars, over the 10000 char storage cap. The result was not stored; the tail is not retrievable from Gobby. Re-query the tool with a narrower request.\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tool_results",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "session_id",
+        "server_name",
+        "tool_name",
+        "content_kind",
+        "total_chars",
+        "stored_chars"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

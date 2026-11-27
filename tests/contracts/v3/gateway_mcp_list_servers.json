@@ -1,0 +1,235 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_list_servers",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8",
+    "scope:startup-registry"
+  ],
+  "ledger_key": "MCP HTTP gobby:list_mcp_servers",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_mcp_servers",
+    "arguments": {
+      "session_id": "@session_id:caller@",
+      "project_id": "cc096bc5-ad48-5d99-b131-a570d91a035f"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "http": {
+        "method": "GET",
+        "path": "/api/mcp/corpus-stdio/tools",
+        "credential": "agent_run:caller"
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"servers\": [\n    {\n      \"name\": \"gobby-decisions\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-tasks\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-tasks-ops\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-plans\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-feedback\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-results\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-sessions\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-memory\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-review-learning\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-workflows\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-metrics\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-agents\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-worktrees\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-workspaces\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-clones\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-merge\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-hub\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-config\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-voice\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-skills\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"gobby-cron\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"internal\"\n    },\n    {\n      \"name\": \"corpus-stdio\",\n      \"state\": \"connected\",\n      \"enabled\": true,\n      \"transport\": \"stdio\",\n      \"scope\": \"global\"\n    }\n  ],\n  \"total\": 22,\n  \"connected\": 22,\n  \"templates\": []\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "servers": [
+          {
+            "name": "gobby-decisions",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-tasks",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-tasks-ops",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-plans",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-feedback",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-results",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-sessions",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-memory",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-review-learning",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-workflows",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-metrics",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-agents",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-worktrees",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-workspaces",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-clones",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-merge",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-hub",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-config",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-voice",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-skills",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "gobby-cron",
+            "state": "connected",
+            "enabled": true,
+            "transport": "internal"
+          },
+          {
+            "name": "corpus-stdio",
+            "state": "connected",
+            "enabled": true,
+            "transport": "stdio",
+            "scope": "global"
+          }
+        ],
+        "total": 22,
+        "connected": 22,
+        "templates": []
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "e4a8ac08-aee4-5246-85c2-9c1a20003c73"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-caller",
+              "listed_servers": [
+                "corpus-stdio"
+              ]
+            },
+            "after": {
+              "_agent_type": "synthetic-caller",
+              "listed_servers": [
+                "corpus-stdio"
+              ],
+              "servers_listed": true
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

@@ -34,6 +34,16 @@ class _FakeDaemon:
         return {}
 
 
+class _Edge:
+    """A provider edge that serves no host: a group daemon is refused without one."""
+
+    def hits(self) -> list[dict[str, Any]]:
+        return []
+
+    def clear(self) -> None:
+        return None
+
+
 def _project(run_root: Path) -> None:
     """Lay out the run root as the group daemon's e2e project and git repository."""
     (run_root / ".gobby").mkdir(parents=True)
@@ -46,7 +56,10 @@ def _replay_scratch(monkeypatch: pytest.MonkeyPatch, run_root: Path) -> Path:
     seen: list[Path] = []
 
     @contextmanager
-    def fake_daemon(run: object, *, run_root: Path, startup: object = None) -> Iterator[Any]:
+    def fake_daemon(
+        run: object, *, run_root: Path, startup: object = None, edge: object = None
+    ) -> Iterator[Any]:
+        recorder_v3_isolation.require_provider_edge(edge, "a recorder daemon")
         _project(run_root)
         yield _FakeDaemon(run_root)
 
@@ -67,7 +80,7 @@ def _replay_scratch(monkeypatch: pytest.MonkeyPatch, run_root: Path) -> Path:
     monkeypatch.setattr(recorder_v3, "open_run_database", fake_database)
     monkeypatch.setattr(recorder_v3, "observe_template", fake_observe)
     monkeypatch.setattr(pilot_replay, "_seed_registry", no_seed)
-    group = pilot_replay.GroupDaemon(FAMILY, FAMILY, {}, run_root)
+    group = pilot_replay.GroupDaemon(FAMILY, FAMILY, {}, run_root, edge=_Edge())
     try:
         group.run_case(CASE)
     finally:

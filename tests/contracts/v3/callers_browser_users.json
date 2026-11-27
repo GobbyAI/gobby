@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "callers_browser_users",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/users/{user_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/users/20000000-0000-4000-8000-000000000001",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "mask": []
+}

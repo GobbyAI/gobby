@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_class_a_break_glass_session_selector",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "break_glass",
+  "target": "backend",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/auth/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/status",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "c0c0e514-4a1b-4c2d-8e3f-000000008c01"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "authenticated": false
+    }
+  },
+  "mask": []
+}
