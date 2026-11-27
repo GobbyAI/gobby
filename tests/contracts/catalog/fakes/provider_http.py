@@ -47,13 +47,18 @@ class PortBusyError(RuntimeError):
 
 @dataclass(frozen=True)
 class ScriptedReply:
-    """One answer for a route: the status, the JSON body and any extra headers."""
+    """One answer for a route: the status, the JSON body and any extra headers.
+
+    A ``hold`` reply is kept back from its request until the case boundary releases it
+    (``release_held``) or the fake stops; the request itself is logged when it arrives.
+    """
 
     method: str
     path: str
     status: int = 200
     body: Any = None
     headers: Mapping[str, str] = field(default_factory=dict)
+    hold: bool = False
 
 
 class _Server(ThreadingHTTPServer):
@@ -154,6 +159,18 @@ class LoopbackProvider:
         with self._lock:
             self._log.clear()
             self._served.clear()
+
+    def pending(self) -> list[int]:
+        """The arrival numbers of the held requests whose replies are not yet released."""
+        return []
+
+    def reply_events(self) -> list[dict[str, Any]]:
+        """``{arrival, event}`` items in order: ``held`` and ``released`` for a held request,
+        and ``replied`` once any request's reply is written."""
+        return []
+
+    def release_held(self) -> None:
+        """Release every held reply, so each held request is answered now."""
 
     def _answer(self, method: str, target: str, content_type: str | None, raw: bytes) -> Any:
         """Log one request and return the reply that answers it, or ``None`` when unscripted."""
