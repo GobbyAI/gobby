@@ -64,6 +64,8 @@ pub(super) const CWD_FIXTURES_PATH: &str = concat!(
 
 const MODE_KEY: &str = "sandbox";
 const CWD_KEY: &str = "cwd";
+/// The archive variant an `archive` cwd case runs beside, one the shared fixture file lists.
+pub(super) const ARCHIVE_KEY: &str = "archive";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
 const INVOCATION_KEYS: [&str; 5] = ["argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY];
 const POLICY_KEYS: [&str; 6] = [

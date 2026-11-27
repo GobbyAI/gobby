@@ -59,6 +59,8 @@ MODE_KEY = "sandbox"
 CWD_KEY = "cwd"
 CWD_FIXTURES_FILE = Path(__file__).resolve().parent / "cli_cwd_fixtures.json"
 CWD_FIXTURES = frozenset(json.loads(CWD_FIXTURES_FILE.read_text(encoding="utf-8"))["fixtures"])
+# The archive variant an ``archive`` cwd case runs beside, one the shared fixture file lists.
+ARCHIVE_KEY = "archive"
 # The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
 INVOCATION_KEYS = frozenset({"argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY})
 POLICY_KEYS = frozenset(

@@ -3,25 +3,53 @@
 //!
 //! A cli case's `invocation.cwd` names `scratch` (the sealed run's empty cwd, the default),
 //! `project` (the family daemon's project directory, which a replay target does not have) or
-//! `git` (a fresh one-commit repository under the sealed home, at the file's pinned `head`).
+//! `git` (a fresh one-commit repository under the sealed home, at the file's pinned `head`), or
+//! `archive` (a fresh directory under the sealed home holding the synthetic pack archive of the
+//! variant the invocation's `archive` key names, whose bytes have that variant's pinned `sha256`;
+//! the Python module's docstring gives its byte layout).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
 
+use super::super::cli_send_policy::ARCHIVE_KEY;
 pub(super) use super::super::cli_send_policy::CWD_FIXTURES_PATH;
 use super::super::corpus::Case;
 
 /// The fixture a case runs in when its invocation names none.
 const DEFAULT_CWD: &str = "scratch";
 
-fn git_spec() -> Result<Value, String> {
+/// One fixture's spec, `key`, from the shared cwd fixture file.
+fn fixture_spec(key: &str) -> Result<Value, String> {
     let text = std::fs::read_to_string(CWD_FIXTURES_PATH)
         .map_err(|error| format!("cannot read the cwd fixture file: {error}"))?;
     let document: Value = serde_json::from_str(&text)
         .map_err(|error| format!("the cwd fixture file is not JSON: {error}"))?;
-    Ok(document["git"].clone())
+    Ok(document[key].clone())
+}
+
+fn git_spec() -> Result<Value, String> {
+    fixture_spec("git")
+}
+
+/// Build `case_name`'s `archive` fixture of `variant` afresh under `home`, and return its
+/// directory.
+///
+/// Red stub: it makes the directory and writes no archive yet.
+pub(super) fn archive_fixture(
+    home: &Path,
+    case_name: &str,
+    variant: &str,
+) -> Result<PathBuf, String> {
+    let spec = fixture_spec("archive")?;
+    let dir = spec["dir"]
+        .as_str()
+        .ok_or_else(|| "the archive fixture gives no dir".to_owned())?;
+    let dir = home.join(dir).join(case_name);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("the {variant} archive fixture {}: {error}", dir.display()))?;
+    Ok(dir)
 }
 
 fn spec_text<'a>(spec: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -138,6 +166,28 @@ pub(super) fn case_cwd(case: &Case, home: &Path, scratch: &Path) -> Result<PathB
             case.name
         )),
         "git" => git_fixture(home, &case.name),
+        "archive" => {
+            if !is_directory_name(&case.name) {
+                return Err(format!(
+                    "cli case {:?} is not an archive fixture directory name",
+                    case.name
+                ));
+            }
+            let named = case
+                .invocation
+                .as_ref()
+                .and_then(|invocation| invocation.get(ARCHIVE_KEY))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let variant = match named {
+                Some(variant) => variant,
+                None => fixture_spec("archive")?["default_variant"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "the archive fixture names no default variant".to_owned())?,
+            };
+            archive_fixture(home, &case.name, &variant)
+        }
         other => Err(format!(
             "cli case {:?} names the cwd {other:?}, which is not a cwd fixture",
             case.name
