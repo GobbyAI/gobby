@@ -93,6 +93,9 @@ pub struct Case {
     pub mask: Value,
     pub waiver: Option<String>,
     pub native_response: Option<Value>,
+    /// The comparison-document pointers whose base64url-JSON answers contract back to their clear
+    /// form (the case's `b64json_answers` key, see `b64_json.rs`).
+    pub b64json_answers: Vec<String>,
 }
 
 /// A case file that the loader refuses.
@@ -259,6 +262,7 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         mask,
         waiver,
         native_response: value.get("native_response").cloned(),
+        b64json_answers: Vec::new(),
         name,
     })
 }

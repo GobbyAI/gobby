@@ -7,9 +7,11 @@
 //! before the stub answers the recording, writing the JSON exactly as Python's
 //! `json.dumps(value, sort_keys=True, separators=(",", ":"))` does (keys sorted at every level,
 //! `\uXXXX` escapes in lowercase hex for every character outside printable ASCII) and dropping
-//! the padding. The answer values a case names under `b64json_answers` are contracted back to the
-//! clear form only when re-encoding that form gives back the same bytes. The Python recorder and
-//! replay (`tests/contracts/b64json_placeholder.py`) expand and contract identically, by the
+//! the padding. The stub answers the recording with every placeholder expanded, declared or not.
+//! The answer values a case names under `b64json_answers` are contracted back to the clear form
+//! only when both replays can hold that form (every string valid Unicode: a lone surrogate escape,
+//! which `serde_json` cannot hold, is kept as answered) and re-encoding it gives back the same
+//! bytes. The Python recorder and replay (`tests/contracts/b64json_placeholder.py`) expand and contract identically, by the
 //! shared vectors in `tests/contracts/b64json_vectors.json`. The module names no route, tool or
 //! skill.
 
@@ -35,6 +37,21 @@ pub(super) fn contract(document: Value, pointers: &[String]) -> Value {
     document
 }
 
+/// A case's request and the recording its stub answers, each with every placeholder expanded.
+pub(super) fn expanded_exchange(
+    request: &Value,
+    recording: Value,
+) -> Result<(Value, Value), PlaceholderError> {
+    Ok((expand(request.clone())?, expand(recording)?))
+}
+
+/// An observed `response` with the answers at `pointers` contracted; each pointer addresses the
+/// comparison document, so it starts with `/response`.
+pub(super) fn contracted_response(response: Value, pointers: &[String]) -> Value {
+    let mut document = contract(serde_json::json!({ "response": response }), pointers);
+    document["response"].take()
+}
+
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
@@ -52,7 +69,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{ANSWERS_KEY, PREFIX_KEY, PlaceholderError, contract, expand};
-    use crate::http_replay::corpus::parse_case;
+    use crate::http_replay::corpus::{Case, parse_case};
     use crate::http_replay::corpus_pilot::V3_KEY_ORDER;
     use crate::http_replay::{
         Replay, Transports, classify, expanded, no_waivers, observe, open_window, v3_case,
@@ -64,6 +81,8 @@ mod tests {
     const VECTOR_COUNT: usize = 42;
     /// The answer pointer the echo case declares.
     const TITLE_POINTER: &str = "/response/body/title";
+    /// The answer pointer the self-replay case masks and leaves undeclared.
+    const DESCRIPTION_POINTER: &str = "/response/body/description";
 
     fn vectors() -> Vec<Value> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -167,14 +186,25 @@ mod tests {
     }
 
     /// The large-body create case sending a cursor-shaped value as its title, its answer echoing
-    /// the clear form at the declared pointer, keys in the loader's order.
-    fn echo_case(placeholder: &Value) -> Value {
+    /// the clear form at the title pointer. `description` is its answer's description: the clear
+    /// text, or an undeclared placeholder the case masks.
+    fn echo_value(placeholder: &Value, description: &Value) -> Value {
         let (mut value, _) = v3_case("tasks_http_create_large_body.json");
         value["name"] = json!("tasks_http_create_b64json_echo");
         value["request"]["body"]["title"] = placeholder.clone();
         value["request"]["body"]["description"] = json!("synthetic description");
         value["response"]["body"]["title"] = placeholder.clone();
-        value["response"]["body"]["description"] = json!("synthetic description");
+        value["response"]["body"]["description"] = description.clone();
+        if description != "synthetic description" {
+            value["mask"] = json!([DESCRIPTION_POINTER]);
+        }
+        value
+    }
+
+    /// The echo case as the loader reads it: the declared answer pointers sit in the loader's key
+    /// order. The end-to-end tests set the parsed declaration directly, so a refusing loader
+    /// fails only `the_loader_admits_declared_answer_pointers`.
+    fn declared(mut value: Value) -> Value {
         value[ANSWERS_KEY] = json!([TITLE_POINTER]);
         let mut ordered = Map::new();
         for key in V3_KEY_ORDER {
@@ -225,28 +255,40 @@ mod tests {
         (addr, received)
     }
 
+    /// The echo case loaded without its declaration, then declaring the title pointer as the
+    /// loader will once it reads `b64json_answers`.
+    fn echo_case(placeholder: &Value, description: &Value) -> Case {
+        let mut case = parse_case(&echo_value(placeholder, description))
+            .expect("the undeclared echo case loads");
+        case.b64json_answers = vec![TITLE_POINTER.to_owned()];
+        case
+    }
+
     #[test]
     fn the_loader_admits_declared_answer_pointers() {
         let placeholder = vector("RT_PREFIX")["placeholder"].clone();
+        let value = declared(echo_value(&placeholder, &json!("synthetic description")));
 
-        let parsed = parse_case(&echo_case(&placeholder));
+        let parsed = parse_case(&value).map(|case| case.b64json_answers);
 
-        assert!(parsed.is_ok(), "the loader refused the case: {parsed:?}");
+        assert_eq!(
+            parsed,
+            Ok(vec![TITLE_POINTER.to_owned()]),
+            "the loader did not keep the declared pointers"
+        );
     }
 
     #[tokio::test]
     async fn a_b64json_case_sends_the_encoded_value_and_observes_its_clear_form() {
-        // The backend answers the recording with its placeholder expanded, as the daemon echoes
-        // the text it stored, so the observation holds the clear form only if `observe`
-        // contracts the declared answer.
+        // The backend answers the encoded value, as the daemon echoes the text it stored, so the
+        // observation holds the clear form only if `observe` contracts the declared answer.
         let round_trip = vector("RT_PREFIX");
         let placeholder = round_trip["placeholder"].clone();
-        let parsed = parse_case(&echo_case(&placeholder));
-        assert!(parsed.is_ok(), "the loader refused the case: {parsed:?}");
-        let case = parsed.expect("the case loads");
+        let case = echo_case(&placeholder, &json!("synthetic description"));
         let window = open_window();
-        let recording = expand(case.response.clone().expect("a response")).expect("expands");
-        let (backend, received) = keeping_backend(&expanded(recording, &window)).await;
+        let mut answer = case.response.clone().expect("a response");
+        answer["body"]["title"] = round_trip["encoded"].clone();
+        let (backend, received) = keeping_backend(&expanded(answer, &window)).await;
         let mut transports = Transports::recorded();
         transports.http_backend = Some(backend);
         let home = tempfile::tempdir().expect("home");
@@ -280,12 +322,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_b64json_case_self_replays_through_the_recorded_stub() {
-        // The stub answers the recording; it must answer the encoded value, and the observation
-        // must hold the clear form again, as a committed case's self-replay does.
+        // The stub answers the recording with every placeholder expanded: the undeclared, masked
+        // description is observed encoded, and the declared title holds its clear form again, as a
+        // committed case's self-replay does.
         let placeholder = vector("RT_PREFIX")["placeholder"].clone();
-        let parsed = parse_case(&echo_case(&placeholder));
-        assert!(parsed.is_ok(), "the loader refused the case: {parsed:?}");
-        let case = parsed.expect("the case loads");
+        let undeclared = vector("RT_CURSOR");
+        let case = echo_case(&placeholder, &undeclared["placeholder"]);
         let window = open_window();
         let home = tempfile::tempdir().expect("home");
 
@@ -294,6 +336,12 @@ mod tests {
             .expect("observe");
         let replay = classify(&case, &no_waivers(), &observed, &window);
 
+        assert_eq!(
+            observed.response["body"]["description"],
+            undeclared["encoded"],
+            "the stub answered {}",
+            shown(&observed.response["body"]["description"])
+        );
         assert_eq!(
             observed.response["body"]["title"], placeholder,
             "the self-replayed title is not its clear form"

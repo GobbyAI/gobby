@@ -150,7 +150,7 @@
     {
       "id": "PT_LONE_SURROGATE",
       "kind": "passthrough",
-      "note": "a lone surrogate escape",
+      "note": "a lone surrogate escape: Python re-encodes it to the same bytes, but Rust cannot hold the clear form, so neither replay contracts it",
       "value": "eyJhIjoiXHVkODAwIn0"
     },
     {
