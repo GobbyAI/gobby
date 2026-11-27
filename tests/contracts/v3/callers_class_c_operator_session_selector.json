@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "callers_class_c_operator_session_selector",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "c0c0e514-4a1b-4c2d-8e3f-000000008c01"
+    },
+    "body": {
+      "server_name": "gobby-tasks",
+      "tool_name": "list_tasks",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "mask": []
+}

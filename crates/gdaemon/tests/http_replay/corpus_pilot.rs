@@ -1,6 +1,8 @@
 //! Pilot case shapes: credential names, the `target`, `daemon`, `group` and `tags` keys, and the
 //! per-case seed kinds, checked as the Python loader checks them.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use super::corpus::CorpusError;
@@ -129,6 +131,75 @@ pub fn is_seed_step(step: &Value) -> bool {
             map.contains_key("git") && map.keys().all(|key| GIT_STEP_KEYS.contains(&key.as_str()));
         single || git
     })
+}
+
+/// The REST tool route, the one path on which an `http` seed step may expect a tool failure.
+const REST_TOOL_SEED_PREFIX: &str = "/api/mcp/";
+
+/// Refuse an `http` seed step's `expect` unless it is `tool_failure` on the REST tool route.
+pub fn check_seed_expect(step: &Value) -> Result<(), String> {
+    let Some(expect) = step.get("http").and_then(|http| http.get("expect")) else {
+        return Ok(());
+    };
+    if expect.as_str() != Some("tool_failure") {
+        return Err("a seed step's expect must be 'tool_failure'".to_owned());
+    }
+    let path = step["http"].get("path").and_then(Value::as_str);
+    if !path.is_some_and(|path| path.starts_with(REST_TOOL_SEED_PREFIX)) {
+        return Err(format!(
+            "a seed step's expect applies only under {REST_TOOL_SEED_PREFIX}"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse an `http` seed step's `capture_header` unless it maps header names to distinct
+/// `@placeholder@` names (Python `_check_seed_capture`). `bound` holds the placeholders the earlier
+/// steps of the seed captured into: a placeholder is bound once in the whole seed, and this step's
+/// placeholders are added to it.
+pub fn check_seed_capture(step: &Value, bound: &mut BTreeSet<String>) -> Result<(), String> {
+    let Some(capture) = step.get("http").and_then(|http| http.get("capture_header")) else {
+        return Ok(());
+    };
+    let refused = || {
+        "a seed step's capture_header maps header names to distinct @placeholder@ names".to_owned()
+    };
+    let map = capture
+        .as_object()
+        .filter(|map| !map.is_empty())
+        .ok_or_else(refused)?;
+    let mut seen = Vec::new();
+    for (name, placeholder) in map {
+        let placeholder = placeholder.as_str().ok_or_else(refused)?;
+        if name.is_empty() || name.trim() != name || !is_placeholder(placeholder) {
+            return Err(refused());
+        }
+        if seen.contains(&placeholder) {
+            return Err(refused());
+        }
+        seen.push(placeholder);
+    }
+    let mut rebound: Vec<&str> = seen
+        .iter()
+        .copied()
+        .filter(|placeholder| bound.contains(*placeholder))
+        .collect();
+    if !rebound.is_empty() {
+        rebound.sort_unstable();
+        return Err(format!(
+            "a seed step's capture_header captures into {}, which an earlier seed step bound",
+            rebound.join(", ")
+        ));
+    }
+    bound.extend(seen.into_iter().map(str::to_owned));
+    Ok(())
+}
+
+/// Whether `text` is `@<label>@` with a `[a-z][a-z0-9_]*` label.
+fn is_placeholder(text: &str) -> bool {
+    text.strip_prefix('@')
+        .and_then(|rest| rest.strip_suffix('@'))
+        .is_some_and(is_label)
 }
 
 /// The case's `target`, `front_door` when the key is omitted.

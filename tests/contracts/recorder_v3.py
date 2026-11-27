@@ -60,7 +60,11 @@ from tests.contracts.normalizers_v3 import (
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
 from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
-from tests.contracts.recorder_v3_captures import check_home_captures, home_files_root
+from tests.contracts.recorder_v3_captures import (
+    check_home_captures,
+    home_captures,
+    home_files_root,
+)
 from tests.contracts.recorder_v3_captures import pg_notify_capture as pg_notify_capture
 from tests.contracts.recorder_v3_captures import ws_publish_capture as ws_publish_capture
 from tests.contracts.recorder_v3_delta import files_captures as files_captures
@@ -75,10 +79,13 @@ from tests.contracts.recorder_v3_support import (
     CAPTURE_QUIET_SECONDS,
     ProviderEdgeCapture,
     ProviderEdgeLog,
+    check_after_activation,
+    fill_captured,
     recorded_db_delta,
     recorder_credential_headers,
     refuse_pending_captures,
     send_mcp_rest,
+    with_captured_headers,
 )
 from tests.contracts.recorder_v3_support import RecorderError as RecorderError
 from tests.contracts.recorder_v3_support import send_seed_http as send_seed_http
@@ -569,17 +576,24 @@ def _run_case(
             run, daemon, case, client=client, registry=run_registry, operator=operator
         )
         context = prepared.context
+        captured: dict[str, str] = {}
 
         def seed_http(step: Mapping[str, Any]) -> None:
+            step = fill_captured(step, captured)
             if context is None:
-                send_seed_http(client, step, operator=operator)
+                captured.update(
+                    send_seed_http(client, step, operator=operator, registry=run_registry)
+                )
                 return
             resolved = resolve_step(step, prepared, str(case.get("name")))
-            send_seed_http(
-                pool.client({**case, "credential": resolved["credential"]}),
-                resolved,
-                operator=operator,
-                context=context,
+            captured.update(
+                send_seed_http(
+                    pool.client({**case, "credential": resolved["credential"]}),
+                    resolved,
+                    operator=operator,
+                    context=context,
+                    registry=run_registry,
+                )
             )
 
         apply_seed(run, seed, send_http=seed_http)
@@ -623,10 +637,11 @@ def _run_case(
 
             def deliver(sent: Mapping[str, Any]) -> Any:
                 if context is None:
-                    return _send(kind, sent, client, daemon, operator=operator, scratch=scratch)
+                    filled = with_captured_headers(sent, captured)
+                    return _send(kind, filled, client, daemon, operator=operator, scratch=scratch)
                 return _send(
                     kind,
-                    prepared.sent,
+                    with_captured_headers(prepared.sent, captured),
                     client,
                     daemon,
                     operator=operator,
@@ -647,6 +662,10 @@ def _run_case(
         assert collected.window is not None
         window = Window(start=collected.window.start, end=finished)
         after = [snapshot_table(run, entry) for entry in entries]
+        # Outside the case's window and snapshots, so the probe is never part of its answer.
+        if kind == "http":
+            request = case["request"]
+            check_after_activation(request["method"], request["path"], client, daemon)
     observed_db = [
         table_delta(b, a, e, window=window) for b, a, e in zip(before, after, entries, strict=True)
     ]
@@ -655,7 +674,7 @@ def _run_case(
         if effect["channel"] == "files_home_write":
             root = home_files_root(daemon.home, effect["match"])
             delta = files_delta(files_before[index], snapshot_files(root, effect["match"]["glob"]))
-            items: list[Any] = files_captures(delta)
+            items: list[Any] = home_captures(delta, effect["match"])
             check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
         else:
             items = drained[index]
@@ -709,6 +728,7 @@ def _send(
             str(case.get("credential", "none")),
             context=context,
             landed=lambda: recorder_credential_headers(client, case["credential"], operator),
+            request=case.get("request"),
         )
 
     if kind == "http":
@@ -820,16 +840,21 @@ def record_template(
     registry: SecretRegistry | None = None,
     seed_registry: bool = False,
     role_issuers: Mapping[str, Sequence[str]] | None = None,
+    after_pass_observation: Mapping[str, Any] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one raw template and return the recorded case, keys in the frozen order.
 
     A capture that holds a provider request still in flight is refused, never recorded. With
     ``seed_registry`` the registry first takes the run's secrets. With ``role_issuers`` the
-    roles the case newly records in the run database must match that block.
+    roles the case newly records in the run database must match that block. The after-pass
+    block and the response secret fields go to the observation; the tags it derives follow the
+    template's own tags, and a case the after-pass block names is refused unless the marker it
+    derived is the block's exception class.
     """
     if seed_registry and registry is not None:
         pilot_replay._seed_registry(registry, daemon, run)
-    case, _tags = observe_template(
+    case, tags = observe_template(
         run,
         daemon,
         template,
@@ -838,8 +863,28 @@ def record_template(
         edge=edge,
         registry=registry,
         role_issuers=role_issuers,
+        after_pass_observation=after_pass_observation,
+        response_secret_fields=response_secret_fields,
     )
-    return case
+    _refuse_missing_marker(str(case.get("name")), tags, after_pass_observation)
+    if not tags:
+        return case
+    own = list(case.get("tags", []))
+    merged = {**case, "tags": [*own, *(tag for tag in tags if tag not in own)]}
+    return {key: merged[key] for key in corpus_v3.V3_KEY_ORDER if key in merged}
+
+
+def _refuse_missing_marker(
+    name: str, tags: Sequence[str], after_pass_observation: Mapping[str, Any] | None
+) -> None:
+    """Refuse an after-pass case whose derived marker is absent or names another class."""
+    if after_pass_observation is None or name not in after_pass_observation.get("cases", []):
+        return
+    expected = f"{pilot_replay.OBSERVED_TAG_PREFIX}{after_pass_observation['exception_class']}"
+    if list(tags) != [expected]:
+        raise RecorderError(
+            f"{name}: the after pass marker is {list(tags)}, not [{expected!r}]; not written"
+        )
 
 
 def observe_template(
@@ -963,23 +1008,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         recorder_v3_pins.write_pins(args.family)
         return 0
     scratch = Path(tempfile.mkdtemp(prefix="recorder-v3-"))
-    if args.family is not None:
-        pilot_replay.record_family_to(
-            args.family,
-            out=args.out,
-            corpus_dir=V3_DIR,
-            scratch=scratch,
-            reverse=args.reverse,
-            cases=names,
-        )
-        return 0
-    manifest = corpus_v3.load_manifest(V3_DIR)
-    shared = set(manifest.get("shared_families", []))
-    documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
     edge = FakeEdge(scratch / "edge")
     (scratch / "edge").mkdir(parents=True, exist_ok=True)
     edge.start()
     try:
+        if args.family is not None:
+            pilot_replay.record_family_to(
+                args.family,
+                out=args.out,
+                corpus_dir=V3_DIR,
+                scratch=scratch,
+                reverse=args.reverse,
+                cases=names,
+                edge=edge,
+            )
+            return 0
+        manifest = corpus_v3.load_manifest(V3_DIR)
+        shared = set(manifest.get("shared_families", []))
+        documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
         for document in (doc for doc in documents if doc.get("family") not in shared):
             startup = startup_for(str(document.get("family", "")), manifest)
             registry = SecretRegistry()

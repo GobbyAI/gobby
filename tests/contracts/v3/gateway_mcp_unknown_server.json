@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_unknown_server",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "corpus-unknown",
+      "tool_name": "echo",
+      "arguments": {
+        "text": "hello"
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "bb2c3a84-6a8c-5596-9cf0-08cbb4b0b383"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "Error: Server 'corpus-unknown' not found in project scope bb2c3a84-6a8c-5596-9cf0-08cbb4b0b383",
+          "type": "text"
+        }
+      ],
+      "isError": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}
