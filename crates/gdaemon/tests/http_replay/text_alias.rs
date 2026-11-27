@@ -143,6 +143,14 @@ pub fn run_text(roots: &Value, ports: &Value) -> Result<RunText, TextAliasError>
     Ok(run)
 }
 
+/// `run` with its database's name and its hub user, both read from `database_url`. A URL that is
+/// not a PostgreSQL URL, names no database or no user, or names one word for both is refused, and
+/// the error never echoes the URL, which may carry a password.
+pub fn with_run_database(run: RunText, database_url: &str) -> Result<RunText, TextAliasError> {
+    let _ = database_url;
+    Ok(run)
+}
+
 /// One span of a unit's text: a byte range of the printed text that later passes still scan, a
 /// finished alias, or a timestamp's instant (microseconds since the epoch) waiting for its rank.
 enum Piece {

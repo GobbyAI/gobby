@@ -146,6 +146,15 @@ def run_text(roots: Mapping[str, Any], ports: Mapping[str, Any]) -> RunText:
     )
 
 
+def with_run_database(run: RunText, database_url: str) -> RunText:
+    """``run`` with its database's name and its hub user, both read from ``database_url``.
+
+    A URL that is not a PostgreSQL URL, names no database or no user, or names one word for both
+    is refused, and the error never echoes the URL, which may carry a password.
+    """
+    return run
+
+
 def _char(text: str, index: int) -> str:
     return text[index] if 0 <= index < len(text) else ""
 

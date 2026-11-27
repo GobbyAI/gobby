@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::corpus::parse_case;
-use super::text_alias::{alias_response, alias_texts, run_text};
+use super::text_alias::{alias_response, alias_texts, run_text, with_run_database};
 use super::{Replay, Transports, classify, contracts_dir, no_waivers, observe, open_window};
 use super::{read_value, v3_case};
 
@@ -83,6 +83,68 @@ fn a_token_run_beside_an_earlier_alias_is_bounded_by_the_printed_text() {
     assert!(
         !vectors.is_empty(),
         "the vector file has no token boundary vectors"
+    );
+    for vector in vectors {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let run = run_text(&vector["roots"], &vector["ports"])
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let aliased = alias_texts(&texts(&vector["texts"]), &run);
+        assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
+    }
+}
+
+#[test]
+fn run_database_vectors_alias_the_run_database_and_hub_user_as_whole_words() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["run_database_vectors"]
+        .as_array()
+        .expect("run_database_vectors");
+    assert!(
+        !vectors.is_empty(),
+        "the vector file has no run database vectors"
+    );
+    for vector in vectors {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let url = vector["database_url"]
+            .as_str()
+            .expect("a run database vector names its database_url");
+        let run = run_text(&vector["roots"], &vector["ports"])
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let run = with_run_database(run, url);
+        match vector["expect"].as_str() {
+            Some("pass") => {
+                let run = run.unwrap_or_else(|error| panic!("{id}: {error}"));
+                let aliased = alias_texts(&texts(&vector["texts"]), &run);
+                assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
+            }
+            Some("fail") => {
+                let expected = vector["error"]
+                    .as_str()
+                    .expect("fail vectors name an error");
+                let Err(error) = run else {
+                    panic!("{id} must be refused with {expected:?}");
+                };
+                let message = error.to_string();
+                assert!(
+                    message.contains(expected),
+                    "{id}: {message} lacks {expected:?}"
+                );
+                assert!(!message.contains(url), "{id}: the error echoes its URL");
+            }
+            other => panic!("{id}: unknown expect {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn response_time_vectors_mask_each_printed_duration_and_nothing_else() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["response_time_vectors"]
+        .as_array()
+        .expect("response_time_vectors");
+    assert!(
+        !vectors.is_empty(),
+        "the vector file has no response time vectors"
     );
     for vector in vectors {
         let id = vector["id"].as_str().unwrap_or("vector");
