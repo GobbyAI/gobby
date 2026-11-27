@@ -839,12 +839,18 @@ def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
 
 def _check_git_delta(match: Mapping[str, Any], file_name: str) -> None:
     """A ``git_delta`` effect lists the repositories it snapshots, each a relative path that
-    stays under the run root (``checkout`` names the case checkout)."""
+    stays under the run root (``checkout`` names the case checkout). Its optional ``paths`` list
+    the repository-relative files whose content hashes each state carries."""
     repos = match.get("repos")
     named = isinstance(repos, list) and all(_is_run_relative(repo) for repo in repos)
     if not named or not repos:
         raise CorpusError(
             f"{file_name}: a git_delta side effect needs a repos list of paths under the run root"
+        )
+    paths = match.get("paths", [])
+    if not isinstance(paths, list) or not all(_is_run_relative(path) for path in paths):
+        raise CorpusError(
+            f"{file_name}: a git_delta side effect's paths are relative paths in the repository"
         )
 
 

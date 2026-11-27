@@ -2,20 +2,24 @@
 
 ``harness_startup`` applies a startup entry's harness keys (``catalog.harness_startup``) around
 one recorder daemon: it writes the stubs into the run's ``path-bin``, starts the loopback fakes,
-and puts each fake's base URL in place of its ``@loopback:<name>@`` config placeholder. The rest
-of the entry goes on to the startup applier. ``with_fakes`` hands the started fakes to the cases
-on the daemon itself, and the case sequence then calls the rest:
+and puts each fake's base URL in place of its ``@loopback:<name>@`` config placeholder. A
+``qdrant`` key starts a disposable docker Qdrant behind a holdable proxy and points the daemon's
+Qdrant URL at the proxy. The rest of the entry goes on to the startup applier. ``with_fakes``
+hands what was started to the cases on the daemon itself, and the case sequence then calls the
+rest:
 
 - ``case_boundary`` once per case, after its seeds: every fake's log and reply sequences restart,
   and each ``git_delta`` effect's repositories are snapshotted;
 - ``loopback_capture`` for each ``provider_loopback`` effect, around the send;
 - ``git_delta_items`` for each ``git_delta`` effect, after the send: one ``{repo, delta}`` item
   per listed repository, ``checkout`` meaning the case's seeded checkout and any other name a
-  path under the run root.
+  path under the run root. The effect's optional ``match.paths`` are hashed in each state, so a
+  changed tracked file shows in ``delta.files`` even when its refs and status lines do not change.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, fields
@@ -27,12 +31,17 @@ from tests.contracts.catalog.fakes.provider_http import (
     ProviderLoopbackCapture,
     ScriptedReply,
 )
-from tests.contracts.catalog.fakes.qdrant import HoldableProxy, QdrantContainer
+from tests.contracts.catalog.fakes.qdrant import (
+    HoldableProxy,
+    QdrantContainer,
+    docker_precondition,
+)
 from tests.contracts.catalog.fakes.stubs import StubExecutable, StubReply
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     LOOPBACK_PLACEHOLDER,
     QDRANT_KEY,
+    QDRANT_URL_KEY,
     harness_startup_problem,
     loopback_placeholders,
 )
@@ -43,6 +52,16 @@ from tests.contracts.recorder_v3_startup import StartupError
 from tests.contracts.recorder_v3_support import RecorderError
 
 CHECKOUT_REPO = "checkout"
+
+
+@dataclass(frozen=True)
+class StartedHarness:
+    """What one daemon's harness startup started: its loopback fakes, and its disposable Qdrant
+    with the proxy in front of it when the entry names ``qdrant``."""
+
+    fakes: Mapping[str, LoopbackProvider] = field(default_factory=dict)
+    qdrant_container: QdrantContainer | None = None
+    qdrant_proxy: HoldableProxy | None = None
 
 
 @dataclass(frozen=True)
@@ -103,29 +122,40 @@ def _substituted(
     }
 
 
+def _start_qdrant(stack: ExitStack) -> tuple[QdrantContainer, HoldableProxy]:
+    """Start a disposable Qdrant container, and a holdable proxy in front of it, on ``stack``.
+
+    The container is removed when the stack closes, also when the daemon's scope raises.
+    """
+    precondition = docker_precondition()
+    if not precondition.available:
+        raise StartupError(f"the {QDRANT_KEY} startup key needs docker: {precondition.reason}")
+    container = stack.enter_context(QdrantContainer(run_token=uuid.uuid4().hex[:16]))
+    proxy = stack.enter_context(HoldableProxy(container.url))
+    return container, proxy
+
+
 @contextmanager
 def harness_startup(
     startup: Mapping[str, Any] | None, run_root: Path
-) -> Iterator[tuple[Mapping[str, Any] | None, dict[str, LoopbackProvider]]]:
-    """Apply the entry's harness keys for one daemon; yield the rest and the started fakes.
+) -> Iterator[tuple[Mapping[str, Any] | None, StartedHarness]]:
+    """Apply the entry's harness keys for one daemon; yield the rest and what was started.
 
     An entry with no harness key and no loopback placeholder passes through unchanged. The fakes
-    stop when the scope ends.
+    and the proxy stop, and the Qdrant container is removed, when the scope ends.
     """
     config = dict((startup or {}).get("config") or {})
     if startup is None or not (
         HARNESS_STARTUP_KEYS & set(startup) or loopback_placeholders(config)
     ):
-        yield startup, {}
+        yield startup, StartedHarness()
         return
     problem = harness_startup_problem(startup)
     if problem is not None:
         raise StartupError(problem)
-    if QDRANT_KEY in startup:
-        # Refused before any daemon starts: a daemon with no Qdrant URL opens the host's own.
-        raise StartupError(f"the {QDRANT_KEY} startup key is not applied yet")
     install_stub_executables(run_root, _stubs(startup.get("stubs") or []))
     with ExitStack() as stack:
+        container, proxy = _start_qdrant(stack) if QDRANT_KEY in startup else (None, None)
         fakes = {
             name: stack.enter_context(_fake(name, entry))
             for name, entry in (startup.get("loopback_fakes") or {}).items()
@@ -133,15 +163,22 @@ def harness_startup(
         rest = {key: value for key, value in startup.items() if key not in HARNESS_STARTUP_KEYS}
         if config:
             rest["config"] = _substituted(config, fakes)
-        yield rest, fakes
+        if proxy is not None:
+            rest["config"] = {**rest.get("config", {}), QDRANT_URL_KEY: proxy.base_url}
+        yield rest, StartedHarness(fakes, container, proxy)
 
 
-def with_fakes(daemon: RecorderDaemon, fakes: Mapping[str, LoopbackProvider]) -> RecorderDaemon:
-    """The daemon as the cases see it: holding ``fakes`` when its startup started any."""
-    if not fakes:
+def with_fakes(daemon: RecorderDaemon, started: StartedHarness) -> RecorderDaemon:
+    """The daemon as the cases see it: holding what its startup started, when it started any."""
+    if not started.fakes and started.qdrant_container is None:
         return daemon
     values = {item.name: getattr(daemon, item.name) for item in fields(daemon)}
-    return CatalogRecorderDaemon(**values, loopback_fakes=dict(fakes))
+    return CatalogRecorderDaemon(
+        **values,
+        loopback_fakes=dict(started.fakes),
+        qdrant_container=started.qdrant_container,
+        qdrant_proxy=started.qdrant_proxy,
+    )
 
 
 def _fakes_of(daemon: Any) -> Mapping[str, LoopbackProvider]:
@@ -158,8 +195,9 @@ def _repo(daemon: Any, repo: str, checkout: Path | None) -> Path:
 
 def _states(daemon: Any, effect: Mapping[str, Any], checkout: Path | None) -> dict[str, Any]:
     run_root = Path(daemon.home.parent)
+    paths = tuple(str(path) for path in effect["match"].get("paths") or ())
     return {
-        repo: git_state(_repo(daemon, repo, checkout), run_root=run_root)
+        repo: git_state(_repo(daemon, repo, checkout), run_root=run_root, paths=paths)
         for repo in effect["match"]["repos"]
     }
 
