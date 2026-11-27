@@ -1,5 +1,12 @@
-//! The startup block check [`super::load_manifest`] applies, the same rule as the Python loader
-//! (`tests/contracts/corpus_v3.py` `_check_startup_entry`).
+//! The startup checks [`super::load_manifest`] applies, with the same rules and refusal text as
+//! the Python loader (`tests/contracts/corpus_v3.py` `load_manifest`, `_check_startup` and
+//! `_check_startup_entry`).
+//!
+//! Rust checks the manifest shape around each entry: `groups` maps declared families to objects
+//! of named groups, `startup` appears only in schema 3 and is keyed by declared families, and
+//! every group or startup entry is an object with only the startup keys. Inside an entry it
+//! checks the config block only. The secrets, channels, definitions, MCP servers, git histories
+//! and SQL seed checks live in the Python loader alone.
 //!
 //! A startup config value is a scalar, or a list on a key the config registry types as a list
 //! (`crates/gcore/assets/config/runtime_config_contract.json`, which the registry generates).
@@ -17,32 +24,81 @@ use serde_json::{Map, Value};
 /// The declared fields of each config key the registry types as a list of objects.
 type ListFields = BTreeMap<String, Map<String, Value>>;
 
-/// Checks the startup block of `manifest`, returning the refusal detail.
+/// The keys a group or startup entry may carry (Python `STARTUP_KEYS`). The shared vectors pin
+/// one admitted entry with every key, and the Python test checks that entry against its own set.
+const STARTUP_KEYS: [&str; 10] = [
+    "config",
+    "channels",
+    "secrets",
+    "definitions",
+    "mcp_servers",
+    "break_glass",
+    "git_histories",
+    "sql",
+    "keep_cors_origins",
+    "synthetic_only",
+];
+
+/// Checks the groups and startup blocks of `manifest`, returning the refusal detail.
 ///
-/// Group additions are checked first, under the label `<family>/<group>`, then each family's
-/// startup entry, in the order the Python loader checks them.
+/// The groups map is checked first, then each group's additions under the label
+/// `<family>/<group>`, then the startup block and each family's entry, in the order the Python
+/// loader checks them.
 pub(super) fn check_startup(manifest: &Value) -> Result<(), String> {
-    if let Some(groups) = manifest.get("groups").and_then(Value::as_object) {
-        for (family, declared) in groups {
-            for (group, additions) in declared.as_object().into_iter().flatten() {
-                check_entry_config(additions, &format!("{family}/{group}"))?;
+    let declared = |family: &str| {
+        manifest
+            .get("families")
+            .and_then(Value::as_object)
+            .is_some_and(|families| families.contains_key(family))
+    };
+    if let Some(groups) = manifest.get("groups") {
+        let groups = groups
+            .as_object()
+            .filter(|groups| {
+                groups
+                    .iter()
+                    .all(|(family, named)| declared(family) && named.is_object())
+            })
+            .ok_or_else(|| "groups must map manifest families to named groups".to_owned())?;
+        for (family, named) in groups {
+            for (group, additions) in named.as_object().into_iter().flatten() {
+                check_entry(additions, &format!("{family}/{group}"))?;
             }
         }
     }
-    for (family, entry) in manifest
-        .get("startup")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        check_entry_config(entry, family)?;
+    let Some(startup) = manifest.get("startup") else {
+        return Ok(());
+    };
+    if manifest.get("schema_version").and_then(Value::as_u64) != Some(3) {
+        return Err("startup is valid only in schema 3".to_owned());
+    }
+    let startup = startup
+        .as_object()
+        .ok_or_else(|| "startup must be an object keyed by family".to_owned())?;
+    for (family, entry) in startup {
+        if !declared(family) {
+            return Err(format!(
+                "startup names family '{family}', which the manifest does not declare"
+            ));
+        }
+        check_entry(entry, family)?;
     }
     Ok(())
 }
 
-/// Checks the config block of one startup entry.
-fn check_entry_config(entry: &Value, family: &str) -> Result<(), String> {
-    let Some(config) = entry.as_object().and_then(|entry| entry.get("config")) else {
+/// Checks one group or startup entry: an object with only the startup keys, then its config.
+fn check_entry(entry: &Value, family: &str) -> Result<(), String> {
+    let entry = entry
+        .as_object()
+        .ok_or_else(|| format!("startup '{family}' must be an object"))?;
+    if let Some(unknown) = entry
+        .keys()
+        .filter(|key| !STARTUP_KEYS.contains(&key.as_str()))
+        .min()
+    {
+        return Err(format!("startup '{family}' has unknown key '{unknown}'"));
+    }
+    let Some(config) = entry.get("config") else {
         return Ok(());
     };
     let fields = registry_list_fields();
