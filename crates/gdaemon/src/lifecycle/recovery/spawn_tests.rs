@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 
 use super::RECOVERY_ORDER;
 use super::driver::RecoveryDriver;
+use super::tests::capturing;
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
@@ -1438,7 +1439,7 @@ async fn a_job_gated_on_the_dream_and_feedback_steps_starts_after_both() {
 
 /// A job gated on a slot that failed is released when the order passes it, and does not start.
 #[tokio::test]
-async fn a_job_gated_on_a_failed_slot_does_not_start() {
+async fn a_job_gated_on_a_failed_slot_does_not_start_case() {
     let mut rig = Rig::rust(json!({(DREAM): {"op_failed": "probe dream failure"}}));
     let home = rig.home.path().to_path_buf();
     let job = gated_job(
@@ -1449,7 +1450,7 @@ async fn a_job_gated_on_a_failed_slot_does_not_start() {
         ],
         &home,
     );
-    let reached = supervise_past_readiness(&mut rig, NO_START_WATCH).await;
+    let (reached, warnings) = capturing(supervise_past_readiness(&mut rig, NO_START_WATCH)).await;
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
     assert!(reached, "spawn 1 called the readiness op");
     assert_eq!(
@@ -1468,6 +1469,13 @@ async fn a_job_gated_on_a_failed_slot_does_not_start() {
         )),
         "the released job names the failed slot and does not start"
     );
+    let logged = format!(
+        "recovery prerequisite memory_dream_reconcile did not succeed; {GATED_JOB} not started"
+    );
+    assert!(
+        warnings.contains(&logged),
+        "the job logs its line at warn: {warnings:?}"
+    );
 }
 
 /// A job gated on a reserved slot, which no spawn of this order succeeds, does not start.
@@ -1476,7 +1484,7 @@ async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
     let mut rig = Rig::rust(json!({}));
     let home = rig.home.path().to_path_buf();
     let job = gated_job(&rig.progress, &[RecoverySlot::CronScheduler], &home);
-    let reached = supervise_past_readiness(&mut rig, NO_START_WATCH).await;
+    let (reached, warnings) = capturing(supervise_past_readiness(&mut rig, NO_START_WATCH)).await;
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
     assert!(reached, "spawn 1 called the readiness op");
     assert_eq!(
@@ -1488,5 +1496,11 @@ async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
             ),
         )),
         "the released job names the reserved slot and does not start"
+    );
+    let logged =
+        format!("recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started");
+    assert!(
+        warnings.contains(&logged),
+        "the job logs its line at warn: {warnings:?}"
     );
 }

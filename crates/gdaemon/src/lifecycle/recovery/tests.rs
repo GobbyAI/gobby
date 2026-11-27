@@ -509,7 +509,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
 }
 
 /// Awaits `work` with every warn event of this thread captured.
-async fn capturing<F: Future>(work: F) -> (F::Output, Vec<String>) {
+pub(super) async fn capturing<F: Future>(work: F) -> (F::Output, Vec<String>) {
     let warnings = Warnings::default();
     let subscriber = Registry::default().with(warnings.clone());
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -2453,6 +2453,11 @@ async fn the_same_outcome_payload_after_success_and_after_failure_gives_the_same
             "{label}"
         );
         assert_eq!(
+            ops(&channel).last().map(String::as_str),
+            Some(READY),
+            "{label}"
+        );
+        assert_eq!(
             incomplete_step(&result),
             Some("hook_barrier_classification"),
             "{label}: {result:?}"
@@ -2507,6 +2512,11 @@ async fn a_failed_barrier_sends_the_monitor_barrier_complete_false() {
             Some(monitor_request(false)),
             "{step}"
         );
+        assert_eq!(
+            ops(&channel).last().map(String::as_str),
+            Some(READY),
+            "{step}"
+        );
         assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
     }
 }
@@ -2524,6 +2534,7 @@ async fn a_lookup_failure_sends_the_monitor_false_and_the_agent_step_no_runs() {
         failed_steps(&channel),
         Some(json!(["hook_barrier_classification"]))
     );
+    assert_eq!(ops(&channel).last().map(String::as_str), Some(READY));
     assert_eq!(
         incomplete_step(&result),
         Some("hook_barrier_classification"),
@@ -2581,6 +2592,11 @@ async fn a_failed_barrier_sends_the_pipeline_op_barrier_complete_false_and_withh
                     .contains(&RecoverySlot::CompletionSubscriberRecovery),
             "{step}: the completion slot is withheld: {reached:?}"
         );
+        assert_eq!(
+            sent.last().map(String::as_str),
+            Some(READY),
+            "{step}: {sent:?}"
+        );
         assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
     }
 }
@@ -2631,8 +2647,10 @@ async fn a_failed_monitor_slot_still_runs_pipeline_recovery() {
 
 #[tokio::test]
 async fn a_caught_sandbox_failure_continues_to_completion_recovery() {
-    // A sandbox failure the op catches returns a count of zero.
-    let (fx, channel, _row, result) = run_replies(Replies::complete(clean())).await;
+    let mut replies = Replies::complete(clean());
+    replies.sandbox = Answer::OpFailed;
+    replies.ready = ready(false);
+    let (fx, channel, _row, result) = run_replies(replies).await;
     let sent = ops(&channel);
     let sandbox_at = sent.iter().position(|op| op == SANDBOX);
     assert_eq!(
@@ -2640,15 +2658,21 @@ async fn a_caught_sandbox_failure_continues_to_completion_recovery() {
             .and_then(|at| sent.get(at + 1))
             .map(String::as_str),
         Some(COMPLETION),
-        "the completion request follows the sandbox request: {sent:?}"
+        "the completion request follows the failed sandbox request: {sent:?}"
     );
     let reached = fx.progress.current();
     assert!(
-        reached.succeeded.contains(&RecoverySlot::SandboxReaping),
-        "{reached:?}"
+        reached.failed.contains(&RecoverySlot::SandboxReaping)
+            && !reached.succeeded.contains(&RecoverySlot::SandboxReaping),
+        "the sandbox failure is recorded: {reached:?}"
     );
-    assert_eq!(failed_steps(&channel), Some(json!([])));
-    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+    assert_eq!(failed_steps(&channel), Some(json!(["sandbox_reaping"])));
+    assert_eq!(
+        result.ok(),
+        Some(OrderReport {
+            failed: vec![RecoverySlot::SandboxReaping],
+        })
+    );
 }
 
 #[tokio::test]
