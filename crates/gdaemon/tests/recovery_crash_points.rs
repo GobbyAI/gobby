@@ -113,8 +113,9 @@ const OWNED_LATER: [OwnedLater; 5] = [
         owner: "R5",
     },
 ];
-/// The checkpoint-3 cases the plan lists, with the no-live-transport case and its recorded
-/// control: those the corpus records plus those owned later.
+/// The checkpoint-3 cases: the 24 planned cases the corpus records, the two no-live-transport
+/// cases (the raise case and its recorded control) and the two planned cases a later chunk
+/// owns, 28 in all.
 const CHECKPOINT_3_CASES: usize = 28;
 /// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
 /// pending timeout has passed for a run created two hours before seeding.

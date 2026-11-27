@@ -1,9 +1,12 @@
 //! The barrier carry: the drain's and the classification's replies decoded, the
-//! classification's params built from the drain, and the class of a failed recovery call.
+//! classification's params built from the drain, each consumer's params built from the
+//! carried outcome, the tracker records of a step's reply, and the class of a failed recovery
+//! call.
 //!
 //! A reply that does not decode is always `ProtocolViolation::Malformed`.
 
 use gobby_core::recovery_step::{BarrierOutcome, DrainFields};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::lifecycle::worker_handshake::{ProtocolViolation, WorkerCallError};
@@ -62,9 +65,38 @@ pub fn hold_params(complete: Option<bool>, queued_session_ids: &[String]) -> Val
     }
 }
 
-/// The wake step's params: the queued children to hold.
+/// The wake and completion steps' params: the queued children to hold.
 pub fn queued_hold_params(queued_session_ids: &[String]) -> Value {
     serde_json::json!({ "held_session_ids": queued_session_ids })
+}
+
+/// The agent-run step's params. After a complete barrier every active run is reconciled
+/// except the queued ones; otherwise no run is.
+pub fn agent_run_params(complete: Option<bool>, queued_run_ids: &[String]) -> Value {
+    if complete == Some(true) {
+        serde_json::json!({ "run_ids": null, "excluded_run_ids": queued_run_ids })
+    } else {
+        serde_json::json!({ "run_ids": [], "excluded_run_ids": [] })
+    }
+}
+
+/// The monitor step's params: the barrier's completeness alone.
+pub fn barrier_complete_params(complete: Option<bool>) -> Value {
+    serde_json::json!({ "barrier_complete": complete == Some(true) })
+}
+
+/// The tracker records a step's reply carries for the startup row.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct StepRecords {
+    /// The names recorded as completed, in order.
+    pub completed: Vec<String>,
+    /// Each failed record's name and Python text, in order.
+    pub errors: Vec<(String, String)>,
+}
+
+/// Decodes a `{completed, errors}` reply.
+pub fn decode_records(value: &Value) -> Result<StepRecords, ProtocolViolation> {
+    serde_json::from_value(value.clone()).map_err(|_| ProtocolViolation::Malformed)
 }
 
 /// What a failed recovery call does to the order.
