@@ -3,4 +3,5 @@
 
 pub mod dispatch;
 pub mod routing;
+pub mod session;
 pub mod surface;

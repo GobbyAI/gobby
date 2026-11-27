@@ -86,6 +86,10 @@ mod mcp_mount;
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
 
+#[path = "mcp_session.rs"]
+#[cfg(unix)]
+mod mcp_session;
+
 #[path = "native_ws_transport.rs"]
 mod native_ws_transport;
 
