@@ -180,6 +180,7 @@ async def _recover_agent_runs_after_restart(
     *,
     include_fenced: bool = False,
     run_ids: frozenset[str] | None = None,
+    excluded_run_ids: frozenset[str] = frozenset(),
 ) -> int:
     """Rehydrate completion events for active agent rows after daemon restart."""
     if runner.agent_runner is None or runner.completion_registry is None:
@@ -199,7 +200,8 @@ async def _recover_agent_runs_after_restart(
         if not batch:
             break
         for run in batch:
-            if run_ids is not None and str(run.id) not in run_ids:
+            listed_id = str(run.id)
+            if (run_ids is not None and listed_id not in run_ids) or listed_id in excluded_run_ids:
                 continue
             if not include_fenced and is_reconciliation_pending(run):
                 continue

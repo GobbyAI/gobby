@@ -9,8 +9,13 @@ from gobby.runner_init.project_purge import init_project_purge
 from gobby.runner_init.services import mark_service_degraded
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from gobby.config.app import DaemonConfig
+    from gobby.config.sessions import FeedbackReviewConfig
+    from gobby.feedback.service import FeedbackReviewService
     from gobby.runner import GobbyRunner
+    from gobby.scheduler.executor import CronExecutor
     from gobby.system_automation import PipelineHeartbeatService
 
 logger = logging.getLogger(__name__)
@@ -52,6 +57,38 @@ def _init_pipeline_heartbeat(runner: GobbyRunner) -> PipelineHeartbeatService | 
         mark_service_degraded(runner, "pipeline_heartbeat")
         logger.exception("Failed to initialize pipeline heartbeat maintenance")
         return None
+
+
+def recover_feedback_cron(
+    runner: GobbyRunner,
+    *,
+    service: FeedbackReviewService,
+    cron_executor: CronExecutor,
+    config: FeedbackReviewConfig,
+    register: Callable[..., object],
+) -> int:
+    """Mark orphaned feedback runs interrupted, then register their cron handlers.
+
+    Construction and the worker's recovery op share this one path. A failed mark skips
+    the registration; any failure degrades the feedback cron and returns 0.
+    """
+    try:
+        interrupted = service.store.mark_running_interrupted()
+        if interrupted:
+            logger.info("Marked %d orphaned feedback run(s) interrupted", interrupted)
+        registered = register(
+            cron_storage=runner.cron_storage,
+            cron_executor=cron_executor,
+            service=service,
+            config=config,
+            project_id=runner.project_id,
+        )
+        logger.debug("Feedback cron handlers registered: %s", registered)
+        return interrupted
+    except Exception:
+        mark_service_degraded(runner, "feedback_review_cron")
+        logger.exception("Failed to register feedback cron handler")
+        return 0
 
 
 def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
@@ -186,26 +223,23 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
                 git_manager=runner.git_manager,
                 daemon_config=config,
             )
-            runner.feedback_review_service = FeedbackReviewService(
+            feedback_service = FeedbackReviewService(
                 runner.database,
                 feedback_reviewer,
                 feedback_review_config,
                 runner.task_manager,
             )
-            interrupted = runner.feedback_review_service.store.mark_running_interrupted()
-            if interrupted:
-                logger.info("Marked %d orphaned feedback review run(s) interrupted", interrupted)
-            registered = register_feedback_review_cron(
-                cron_storage=runner.cron_storage,
+            runner.feedback_review_service = feedback_service
+            recover_feedback_cron(
+                runner,
+                service=feedback_service,
                 cron_executor=cron_executor,
-                service=runner.feedback_review_service,
                 config=feedback_review_config,
-                project_id=runner.project_id,
+                register=register_feedback_review_cron,
             )
-            logger.debug("Feedback review cron handlers registered: %s", registered)
         except Exception:
             mark_service_degraded(runner, "feedback_review_cron")
-            logger.exception("Failed to register feedback review cron handler")
+            logger.exception("Failed to register feedback cron handler")
 
         runner.code_index_pruner = None
         runner.code_index_nightly_repairer = None

@@ -321,10 +321,13 @@ slashes on POSIX; a set or
   recursion limit. The facade probes the canonical writer before it answers.
 - A worker op binds no caller and no daemon-owned execution. The caller-ownership facts
   below apply to every op.
-- Op signatures. An op is a function whose parameters are keyword-only and named exactly as
-  its registration's `params` keys; an op with no params takes none. The facade calls
-  `function(**decoded)`. A positional-only parameter, or a declared key the function does not
-  take (so a `**params` function cannot serve a declared key), is a registration fault, and
+- Op signatures. The convention is that an op's parameters are keyword-only and named exactly
+  as its registration's `params` keys, and an op with no params takes none. The facade calls
+  `function(**decoded)`. The signature checker in `src/gobby/worker/ops.py` enforces less than
+  the convention: it faults only a positional-only parameter, a declared key the function
+  does not take as a named parameter (so a `**params` function cannot serve a declared key),
+  and a required parameter (one with no default) that the registration does not declare. A
+  positional-or-keyword parameter passes the checker. A fault is a registration fault, and
   the call is `op_failed`.
 - Owner context. The facade binds the worker's runner as the owner with
   `owner_scope(owner)` (`src/gobby/worker/gate.py`) around both the op call and the await of
@@ -382,6 +385,48 @@ The hook barrier and readiness ops:
   (failed steps: <names>)` at error level and returns `false`. The driver marks the
   startup-progress row ready only when the reply is `true` and no slot of the attempt failed.
   A reply that is not a JSON boolean is malformed.
+
+The session, handoff and wake ops run after the classification slot and before the readiness
+op, in this order. The driver builds their params from the classification's outcome and from
+one completeness value: the barrier is complete only when the classification returned and its
+`session_recovery_safe` is true (see Classification above). After a failed drain or
+classification the outcome is the fail-closed one: unsafe, nothing excluded and nothing queued.
+
+| Op | Params | Result |
+|---|---|---|
+| `recovery.restart_session_reconciliation` | `{restart_horizon_ms: Int, excluded_session_ids: StrArray, recovery_safe: Bool}` | array of the session ids the dispatcher idled |
+| `recovery.dead_handoff_resume` | `{barrier_complete: Bool, held_session_ids: StrArray}` | `null` |
+| `recovery.wake_replay_open` | `{held_session_ids: StrArray}` | `null` |
+
+- Session reconciliation. The op runs the worker's wake dispatcher's
+  `reconcile_restart_active_sessions` with the three params. The driver sends the restart
+  horizon the drain received and the outcome's `excluded_session_ids`. It sends
+  `recovery_safe = session_recovery_safe AND barrier_complete`. After a failed drain or
+  classification slot the params are fail-closed: `recovery_safe` false and no exclusions. A
+  classification that returned unsafe keeps its exclusions and sends `recovery_safe` false.
+  With `recovery_safe` false
+  the dispatcher idles nothing and does not keep the horizon for later wakes. The op logs the
+  count when it idled any session.
+- Turn-end idle hold. `held_session_ids` names the queued children: the outcome's
+  `queued_session_ids` after a complete barrier, and an empty list otherwise. The handoff op
+  and the wake op each set, when the list is not empty, a hold on the worker's wake dispatcher
+  that stands in for its turn-end idle reconcile. For a held session that reconcile returns
+  `held` and logs it instead of idling the session; every other session goes to the
+  dispatcher's own reconcile. The hold lasts for the worker's life, and a second hold on the
+  same dispatcher widens the held set instead of wrapping it again. It holds only the
+  turn-end half; the restart half is guarded by the session step's exclusions.
+- Dead handoff resume. The driver sends `barrier_complete`, the same completeness value the
+  session step's `recovery_safe` reads, and `held_session_ids`. After an incomplete barrier the
+  driver sends `barrier_complete` false with an empty list, and the op logs that it skipped and
+  returns without delivering any staged handoff and without setting a hold. After a complete
+  barrier it sets the hold and then redelivers the staged handoffs whose dispatch died.
+- Wake replay open. The driver never invokes the wake op after an incomplete barrier: it
+  withholds the slot, logs a warning on `gobby.lifecycle` that names it, and publishes it as
+  the attempt's position without counting it as succeeded, so no wake is delivered, acknowledged or removed in that attempt. The
+  completion-subscriber slot is withheld by the same rule. After a complete barrier the op sets
+  the hold, binds the wake replay coordinator to the worker's running loop and opens it. With
+  no coordinator it returns after the hold.
+
 - Failed calls. An `op_failed` reply, or another error reply from the invoke set, fails that
   slot, and the order goes on. A lost reply, a protocol violation (an undecodable reply
   included), an oversized request or a missing credential ends the worker's start, and the
