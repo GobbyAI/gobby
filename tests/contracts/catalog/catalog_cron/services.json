@@ -1733,15 +1733,15 @@
       }
     },
     {
-      "id": "display_name_github_word",
+      "id": "display_name_multi_segment_words",
       "kind": "vector",
       "target": "default_cron_display_name",
       "kwargs": {
-        "name": "gobby:github-sample-sync",
+        "name": "gobby:sample-nightly:weekly-sync",
         "project_names": {}
       },
       "expect": {
-        "result": "GitHub sample sync"
+        "result": "Sample nightly weekly sync"
       }
     }
   ]

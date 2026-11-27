@@ -15,11 +15,7 @@
       {"method": "GET", "route": "/api/cron/runs/{run_id}"}
     ],
     "cron_absent": [
-      {
-        "method": "GET",
-        "route": "/api/admin/cron/active-run-count",
-        "reason": "no Python route serves this path; its 404 is recorded because the cron plan names it"
-      }
+      {"method": "GET", "route": "/api/admin/cron/active-run-count"}
     ]
   },
   "tools": {

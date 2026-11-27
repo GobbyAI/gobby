@@ -95,7 +95,7 @@ SERVICE_CASE_IDS = (
     "display_name_gobby_prefix",
     "display_name_project_uuid_segment",
     "display_name_monitor_pattern",
-    "display_name_github_word",
+    "display_name_multi_segment_words",
 )
 
 

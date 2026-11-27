@@ -3358,19 +3358,19 @@
             "config": {
               "restart_protected": false
             },
-            "started_seconds_ago": 60
+            "started_seconds_ago": 120
           },
           {
             "label": "flag-absent",
             "config": {},
-            "started_seconds_ago": 60
+            "started_seconds_ago": 180
           },
           {
             "label": "flag-text",
             "config": {
               "restart_protected": "yes"
             },
-            "started_seconds_ago": 60
+            "started_seconds_ago": 240
           }
         ]
       },
@@ -3385,17 +3385,17 @@
             },
             "protected_runs": [
               {
-                "run_id": "run:flag-true",
-                "job_id": "job:flag-true",
-                "job_name": "catalog-cron-flag-true",
-                "started_at": "<set at runtime>",
-                "elapsed_seconds": 60.0,
-                "remaining_seconds": 1380.0
-              },
-              {
                 "run_id": "run:flag-text",
                 "job_id": "job:flag-text",
                 "job_name": "catalog-cron-flag-text",
+                "started_at": "<set at runtime>",
+                "elapsed_seconds": 240.0,
+                "remaining_seconds": 1200.0
+              },
+              {
+                "run_id": "run:flag-true",
+                "job_id": "job:flag-true",
+                "job_name": "catalog-cron-flag-true",
                 "started_at": "<set at runtime>",
                 "elapsed_seconds": 60.0,
                 "remaining_seconds": 1380.0
