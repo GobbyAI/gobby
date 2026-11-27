@@ -65,14 +65,24 @@ pub fn class_a_candidate(headers: &HeaderMap) -> Option<String> {
 /// Whether `Authorization` names the bearer scheme, which Python's legacy order decides
 /// before it reads the cookie.
 pub fn bearer_scheme(headers: &HeaderMap) -> bool {
-    headers.get(AUTHORIZATION).is_some_and(|authorization| {
-        // `authorization.split(maxsplit=1)`, then `parts[0].casefold() == "bearer"`. No
-        // latin-1 character other than ASCII casefolds into "bearer", so an ASCII
-        // case-insensitive comparison is exact.
-        let text = latin1(authorization);
-        let scheme = text.split(is_py_space).find(|part| !part.is_empty());
-        scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
-    })
+    bearer_token(headers).is_some()
+}
+
+/// The credential after the bearer scheme, split as Python's
+/// `authorization.split(maxsplit=1)` splits it: `None` when `Authorization` does not name
+/// the bearer scheme, and `Some(None)` when it names the scheme with nothing after it.
+/// The token keeps any trailing whitespace, as Python's second part does.
+pub fn bearer_token(headers: &HeaderMap) -> Option<Option<String>> {
+    let text = latin1(headers.get(AUTHORIZATION)?);
+    let rest = text.trim_start_matches(is_py_space);
+    let (scheme, after) = rest.split_at(rest.find(is_py_space).unwrap_or(rest.len()));
+    // `parts[0].casefold() == "bearer"`. No latin-1 character other than ASCII casefolds
+    // into "bearer", so an ASCII case-insensitive comparison is exact.
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = after.trim_start_matches(is_py_space);
+    Some((!token.is_empty()).then(|| token.to_owned()))
 }
 
 /// The admission for a class A token through `verifier`. An empty token is refused

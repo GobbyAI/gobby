@@ -33,7 +33,7 @@ use super::browser_testing::{ObservedPeer, decided_confinement};
 use super::internal_call::VerifiedCredential;
 use super::{request_path, ws};
 use browser::class_b_candidate;
-use cookie::{bearer_scheme, class_a_candidate, verify_cookie};
+use cookie::{bearer_token, class_a_candidate, verify_cookie};
 use grant_route::match_grant_route;
 use local::{
     BreakGlassRequest, break_glass_admits, presents_session_selector,
@@ -195,7 +195,7 @@ async fn credential(
     if (key.is_some() || break_glass) && presents_session_selector(request.headers) {
         return Some(Admission::Rejected(session_requires_bound_credential()));
     }
-    let legacy = legacy(state, request.headers, key, break_glass).await;
+    let legacy = legacy(state, request, key, break_glass).await;
     if match_grant_route(request.method, request.path).is_some() {
         return Some(Admission::Rejected(grant_refusal(legacy)));
     }
@@ -241,7 +241,7 @@ fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest<'_>) 
 /// then a bearer, then the class A cookie.
 async fn legacy(
     state: &FrontDoorState,
-    headers: &HeaderMap,
+    request: &AdmissionRequest<'_>,
     key: Option<&ResolvedKey>,
     break_glass: bool,
 ) -> Option<Admission> {
@@ -255,14 +255,48 @@ async fn legacy(
     if break_glass {
         return Some(Admission::Admitted(Caller::BreakGlass));
     }
-    if bearer_scheme(headers) {
-        // A bearer that is not a resolved API key is an agent token, which no native
-        // verifier admits yet, so it is refused rather than read as any caller.
-        return Some(Admission::Rejected(Refusal::new(
+    if let Some(token) = bearer_token(request.headers) {
+        return Some(agent_bearer(state, request, token).await);
+    }
+    let token = class_a_candidate(request.headers)?;
+    Some(verify_cookie(state.session_cookies.as_deref(), &token).await)
+}
+
+/// The admission for a bearer that is not a resolved API key, which Python reads as an
+/// agent token: verified with the signing key in the credential home, then held to the
+/// capability matrix, the liveness of its capability and its identity headers. Without
+/// an agent authority or a credential home no token can be checked, so every bearer is
+/// refused with `invalid_token`.
+async fn agent_bearer(
+    state: &FrontDoorState,
+    request: &AdmissionRequest<'_>,
+    token: Option<String>,
+) -> Admission {
+    let (Some(authority), Some(home)) = (
+        state.agent_authority.as_deref(),
+        state.credential_home.as_deref(),
+    ) else {
+        return Admission::Rejected(Refusal::new(
             StatusCode::UNAUTHORIZED,
             Some("invalid_token"),
-        )));
-    }
-    let token = class_a_candidate(headers)?;
-    Some(verify_cookie(state.session_cookies.as_deref(), &token).await)
+        ));
+    };
+    // Python refuses the bearer scheme with no credential after it as `missing_auth`.
+    let Some(token) = token else {
+        return Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")));
+    };
+    let agent_request = agent::AgentRequest {
+        method: request.method,
+        path: request.path,
+        headers: request.headers,
+    };
+    agent::classify(&token, home, unix_now(), authority, &agent_request).await
+}
+
+/// The wall clock in Unix seconds, the clock Python checks a token's expiry against.
+fn unix_now() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
 }
