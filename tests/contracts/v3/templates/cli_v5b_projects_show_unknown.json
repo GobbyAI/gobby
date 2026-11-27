@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_show_unknown",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby projects show",
+  "invocation": {
+    "argv": [
+      "projects",
+      "show",
+      "cli-v5b-absent-project"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

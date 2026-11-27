@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby mcp-proxy",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

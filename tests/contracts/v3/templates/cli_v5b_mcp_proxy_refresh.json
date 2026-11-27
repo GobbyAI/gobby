@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_refresh",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby mcp-proxy refresh",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "refresh",
+      "--server",
+      "cli-v5b-fixture"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "mask": []
+}

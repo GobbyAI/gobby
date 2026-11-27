@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_status",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms status",
+  "invocation": {
+    "argv": [
+      "comms",
+      "status"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

@@ -1201,9 +1201,10 @@
     "closure_nodefault": {"parity": "proxy", "origin": "python"},
     "gateway": {"parity": "proxy", "origin": "python"},
     "callers": {"parity": "proxy", "origin": "python"},
-    "cli_v5a": {"parity": "proxy", "origin": "python"}
+    "cli_v5a": {"parity": "proxy", "origin": "python"},
+    "cli_v5b": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "cli_v5a"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "cli_v5a", "cli_v5b"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -1458,6 +1459,35 @@
           {"name": "cli-v5a-webhook", "url": "https://cli-v5a-webhook.example/hook", "retry_count": 0}
         ]
       }
+    },
+    "cli_v5b": {
+      "synthetic_only": true,
+      "config": {"communications.enabled": true, "code_index.enabled": true},
+      "channels": [
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+          "channel_type": "slack",
+          "name": "cli-v5b-slack",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:cli_v5b_slack_bot_token",
+            "signing_secret": "$secret:cli_v5b_slack_signing_secret",
+            "default_destination": "C0CLIV5B0001"
+          }
+        },
+        {
+          "id": "c5b00000-0000-4000-8000-0000000000c2",
+          "channel_type": "gobby_chat",
+          "name": "cli-v5b-retired-channel",
+          "enabled": true,
+          "config": {}
+        }
+      ],
+      "secrets": ["cli_v5b_slack_bot_token", "cli_v5b_slack_signing_secret"],
+      "mcp_servers": [
+        {"name": "cli-v5b-fixture", "transport": "stdio", "command": "@python@", "args": ["-I", "@fixtures@/gateway/fixture_mcp_server.py"]},
+        {"name": "cli-v5b-retired-server", "transport": "stdio", "command": "cli-v5b-absent-command", "enabled": false, "description": "Synthetic server for remove."}
+      ]
     }
   },
   "groups": {

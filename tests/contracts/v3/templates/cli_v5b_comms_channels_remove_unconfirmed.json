@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_remove_unconfirmed",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms channels remove",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "remove",
+      "cli-v5b-kept-channel"
+    ],
+    "stdin": "n\n"
+  },
+  "mask": []
+}

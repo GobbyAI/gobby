@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_list_servers",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby mcp-proxy list-servers",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "list-servers"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "mask": []
+}
