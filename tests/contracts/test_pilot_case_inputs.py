@@ -13,7 +13,10 @@ during a case has its declared secret leaves registered before the answer is wri
 compared, and a case that captures the run home's runtime directory records that file as its
 path and presence only. A family recording and a family replay pass one provider edge to every
 group daemon and every case, and every recorder entry point that starts a daemon refuses a
-missing edge before it opens a run database or prepares a daemon.
+missing edge before it opens a run database or prepares a daemon. The isolated daemon's boot
+config spaces its session expiry passes beyond any run, so no pass idles or expires a seeded
+session between its seed and its request, and its schema step runs the stable copy of this
+checkout's gdaemon, which no other process's cargo run removes.
 
 No daemon starts here: a scripted transport stands in for the run's daemon, and the family
 driver runs on fakes that keep what they were given. Every comparison that touches a
@@ -41,7 +44,9 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 
+from gobby.config.sessions import SessionLifecycleConfig
 from gobby.runtime_grants.signed_request import (
     SIGNED_MAC_HEADER,
     SIGNED_NONCE_HEADER,
@@ -72,6 +77,7 @@ from tests.contracts.recorder_v3_redact import (
 )
 from tests.contracts.recorder_v3_seeds import Principal, SeededCase
 from tests.contracts.recorder_v3_support import RecorderError
+from tests.fixtures import gdaemon_binary
 
 pytestmark = pytest.mark.unit
 
@@ -87,6 +93,10 @@ GRANT_FILE = Path("runtime") / "managed-executions" / EXECUTION_ID / "grant.json
 HEAD = "1" * 40
 # A case with no seed and no db_delta reads no run database.
 NO_RUN_DATABASE: Any = None
+# Longer than any recording or replay on one daemon: a session expiry interval at least this
+# long runs no pass after the start's own.
+QUIET_RUN_BOUND_MINUTES = 24 * 60
+UNUSED_DATABASE_URL = "postgresql://unused.invalid/none"
 
 
 def _run_home(tmp_path: Path) -> tuple[Path, str]:
@@ -1191,3 +1201,51 @@ def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
     assert refusal is not None, "a recording in its own run without a provider edge is not refused"
     nothing = started == [] and recorded == []
     assert nothing, "a refused recording in its own run started a daemon or recorded its case"
+
+
+def test_isolated_daemon_boot_config_spaces_session_expiry_passes_beyond_a_run(
+    tmp_path: Path,
+) -> None:
+    from tests.contracts import recorder_daemon_v3
+
+    config_path = recorder_daemon_v3._write_home(
+        tmp_path / "home", database_url=UNUSED_DATABASE_URL, http_port=47331, ws_port=47431
+    )
+    config = yaml.safe_load(config_path.read_text())
+    lifecycle = config.get("session_lifecycle") or {}
+    interval = lifecycle.get("expire_check_interval_minutes")
+    quiet = isinstance(interval, int) and interval >= QUIET_RUN_BOUND_MINUTES
+    assert quiet, "the isolated daemon boot config lets a session expiry pass run during a run"
+    accepted = SessionLifecycleConfig.model_validate(lifecycle).expire_check_interval_minutes
+    assert accepted == interval, "the daemon's config model does not keep the expiry interval"
+
+
+def test_isolated_daemon_schema_step_runs_the_stable_gdaemon_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts import recorder_daemon_v3
+
+    artifact = tmp_path / "cargo-output" / "gdaemon"
+    artifact.parent.mkdir()
+    artifact.write_bytes(b"synthetic gdaemon build output")
+    target = tmp_path / "target"
+    ran: list[list[str]] = []
+
+    def fake_build(repo_root: Path, env: Mapping[str, str], binary_name: str) -> Path:
+        return artifact
+
+    def fake_run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        ran.append([str(part) for part in command])
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
+    monkeypatch.setattr(gdaemon_binary, "_BUILT", {})
+    monkeypatch.setattr(gdaemon_binary, "_STABLE", {})
+    monkeypatch.setattr(gdaemon_binary, "_cargo_build_gdaemon", fake_build)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    recorder_daemon_v3._apply_schema(UNUSED_DATABASE_URL, tmp_path / "home")
+    stable_dir = target / "debug" / gdaemon_binary.STABLE_COPY_DIR
+    programs = [Path(command[0]) for command in ran]
+    stable = len(programs) == 1 and programs[0].is_relative_to(stable_dir)
+    assert stable, "the schema step did not run the stable gdaemon copy"
+    assert ran[0][1:] == ["schema", "apply"], "the schema step did not run schema apply"
