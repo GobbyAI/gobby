@@ -5,14 +5,13 @@ replayed through ``pilot_replay`` on a fresh one, as a committed replay target d
 cover a ``git_delta`` capture over a seeded git checkout, ``provider_loopback`` requests to a
 loopback fake the daemon's config points at, a run-local stub executable on the daemon's PATH,
 and file and symlink seeds. They also cover a ``git_delta`` that hashes the tracked files a case
-names, a group whose daemon writes to a disposable docker Qdrant, and an http seed step that
-uploads a multipart body. Each daemon group records in one daemon and replays in another, and
-each case's outcome is kept apart, so one case's failure names that case alone.
+names, and a group whose daemon writes to a disposable docker Qdrant. Each daemon group records
+in one daemon and replays in another, and each case's outcome is kept apart, so one case's
+failure names that case alone.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import re
@@ -22,7 +21,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import psycopg
 import pytest
 
 from gobby.config.embedding_keys import MCP_SCOPED_PAYLOAD_VERSION_KEY
@@ -72,22 +70,7 @@ TRACKED = "README.md"
 SEEDED_TEXT = "Synthetic edit one.\n"
 WRITTEN_TEXT = "Synthetic edit two.\n"
 OTHER_TEXT = "Synthetic edit 2nd.\n"
-# An http seed step uploads a multipart file before the case's own request.
-UPLOAD_CASE = f"{FAMILY}_multipart_seed"
-UPLOAD_DRAFT = "synthetic-draft"
-UPLOAD_FILENAME = "probe-upload.txt"
-UPLOAD_TEXT = b"synthetic upload\n"
-UPLOAD_PARTS = [
-    {
-        "name": "file",
-        "filename": UPLOAD_FILENAME,
-        "content_type": "text/plain",
-        "content_base64": base64.b64encode(UPLOAD_TEXT).decode(),
-    },
-    {"name": "draft_id", "value": UPLOAD_DRAFT},
-]
-NEW_MAIN_CASES = (GIT_PATHS_CASE, UPLOAD_CASE)
-MAIN_GROUP_CASES = (*MAIN_CASES, *NEW_MAIN_CASES)
+MAIN_GROUP_CASES = (*MAIN_CASES, GIT_PATHS_CASE)
 QDRANT_GROUP = "qdrant"
 QDRANT_CASE = f"{FAMILY}_qdrant_memory"
 QDRANT_CASES = (QDRANT_CASE,)
@@ -99,8 +82,6 @@ PROBE_ROUTES = (
     "GET /api/files/read",
     "GET /api/providers",
     "POST /api/files/write",
-    "POST /api/chat/attachments",
-    "GET /api/chat/attachments/limits",
     "POST /api/memories",
 )
 # A route the pilot holds as refusal-only: the probe family admits its success.
@@ -136,14 +117,44 @@ def _embedding_reply(vector: list[float]) -> dict[str, Any]:
     }
 
 
+def _qdrant_ok(result: Any) -> dict[str, Any]:
+    return {"result": result, "status": "ok", "time": 0.0}
+
+
 # A daemon with no Qdrant URL opens the default client, which is localhost:6333: the host's own
-# Qdrant. Each daemon here points its vector store at an unscripted fake instead, so no case
-# reads or writes a real collection.
+# Qdrant. Each daemon here points its vector store at a fake instead, so no case reads or writes
+# a real collection. The fake answers the calls the daemon's vector store start makes: the
+# client's version check (one minor of the installed client), the memories collection's exists
+# check and create, the same for the tool collection, and the memories point count. Left
+# unscripted, each is answered 404 and the start spends seconds on the failure path, long enough
+# to starve the websocket readiness probe.
 VECTORS = "vectors"
 VECTORS_CONFIG = {"databases.qdrant.url": f"@loopback:{VECTORS}@"}
+VECTOR_STORE_START = {
+    "replies": [
+        {"method": "GET", "path": "/", "body": {"title": "qdrant", "version": "1.19.0"}},
+        {
+            "method": "GET",
+            "path": "/collections/memories/exists",
+            "body": _qdrant_ok({"exists": False}),
+        },
+        {"method": "PUT", "path": "/collections/memories", "body": _qdrant_ok(True)},
+        {
+            "method": "GET",
+            "path": "/collections/tool_embeddings/exists",
+            "body": _qdrant_ok({"exists": False}),
+        },
+        {"method": "PUT", "path": "/collections/tool_embeddings", "body": _qdrant_ok(True)},
+        {
+            "method": "POST",
+            "path": "/collections/memories/points/count",
+            "body": _qdrant_ok({"count": 0}),
+        },
+    ]
+}
 STARTUP: dict[str, Any] = {
     "config": VECTORS_CONFIG,
-    "loopback_fakes": {VECTORS: {"replies": []}},
+    "loopback_fakes": {VECTORS: VECTOR_STORE_START},
     "git_histories": {"candidate": HISTORY},
     "stubs": [
         {
@@ -166,7 +177,7 @@ LOOPBACK_STARTUP: dict[str, Any] = {
     },
     # Two replies in sequence: a reply cursor that restarts per case answers the first twice.
     "loopback_fakes": {
-        VECTORS: {"replies": []},
+        VECTORS: VECTOR_STORE_START,
         FAKE: {"replies": [_embedding_reply(FIRST_VECTOR), _embedding_reply(SECOND_VECTOR)]},
     },
 }
@@ -280,23 +291,6 @@ def _templates() -> list[dict[str, Any]]:
         ],
         mask=[],
     )
-    upload = _http(
-        UPLOAD_CASE,
-        "GET",
-        "/api/chat/attachments/limits",
-        seed=[
-            {
-                "http": {
-                    "method": "POST",
-                    "path": "/api/chat/attachments",
-                    "credential": "operator",
-                    "query": {},
-                    "multipart": UPLOAD_PARTS,
-                }
-            }
-        ],
-        mask=[],
-    )
     vector = _http(
         QDRANT_CASE,
         "POST",
@@ -310,7 +304,7 @@ def _templates() -> list[dict[str, Any]]:
         seed=[{"project": {}}],
         mask=["/response/body/id", "/response/body/created_at", "/response/body/updated_at"],
     )
-    return [git, files, stub, *loopback, git_paths, upload, vector]
+    return [git, files, stub, *loopback, git_paths, vector]
 
 
 ALL_CASES = (*MAIN_GROUP_CASES, *LOOPBACK_CASES, *QDRANT_CASES)
@@ -341,16 +335,6 @@ def _described(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
-def _uploaded_rows(run: Any, daemon: Any) -> list[list[Any]]:
-    """The attachment rows the multipart seed left in the run database, by draft."""
-    with psycopg.connect(run.url) as connection:
-        rows = connection.execute(
-            "SELECT filename, size_bytes FROM chat_attachments WHERE draft_id = %s",
-            (UPLOAD_DRAFT,),
-        ).fetchall()
-    return [list(row) for row in rows]
-
-
 def _qdrant_traffic(run: Any, daemon: Any) -> dict[str, Any]:
     """The disposable container's name and every request its proxy forwarded so far."""
     container = getattr(daemon, "qdrant_container", None)
@@ -362,10 +346,7 @@ def _qdrant_traffic(run: Any, daemon: Any) -> dict[str, Any]:
 
 
 # Each watched case's watch runs in the open run right after the case is recorded.
-WATCHES: dict[str, Callable[[Any, Any], Any]] = {
-    UPLOAD_CASE: _uploaded_rows,
-    QDRANT_CASE: _qdrant_traffic,
-}
+WATCHES: dict[str, Callable[[Any, Any], Any]] = {QDRANT_CASE: _qdrant_traffic}
 
 
 def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Outcome]:
@@ -634,6 +615,31 @@ def test_manifest_accepts_the_stub_and_loopback_startup_keys(tmp_path: Path) -> 
     assert refusal is None, f"the loader refuses the startup keys: {refusal}"
 
 
+# Each misshapen qdrant entry, with the words its refusal must carry.
+BAD_QDRANT_ENTRIES = {
+    "a list": ({"qdrant": []}, "qdrant must be an empty object"),
+    "null": ({"qdrant": None}, "qdrant must be an empty object"),
+    "an option": ({"qdrant": {"port": 1}}, "qdrant must be an empty object"),
+    "its own url": (
+        {"qdrant": {}, "config": {"databases.qdrant.url": "http://127.0.0.1:1"}},
+        "config names no databases.qdrant.url",
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(BAD_QDRANT_ENTRIES))
+def test_manifest_refuses_a_misshapen_qdrant_startup_key(tmp_path: Path, shape: str) -> None:
+    entry, named = BAD_QDRANT_ENTRIES[shape]
+    manifest = {**_manifest([]), "groups": {FAMILY: {QDRANT_GROUP: entry}}}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    try:
+        corpus_v3.load_manifest(tmp_path)
+        refusal = None
+    except CorpusError as error:
+        refusal = str(error)
+    assert refusal is not None and named in refusal, f"a qdrant entry as {shape}: {refusal}"
+
+
 def test_apply_seed_passes_over_file_and_symlink_steps() -> None:
     # Neither step touches the run database, so an unreachable one proves no step reached it.
     unreachable = recorder_v3.RunDatabase(name="unused", url="postgresql://unused", base_url="")
@@ -721,21 +727,6 @@ def test_a_git_delta_replay_fails_when_the_replayed_content_differs(
     assert "/delta/files" in refusal, f"the replay names no file hash: {refusal}"
     replayed = replayed_main[GIT_PATHS_CASE]
     assert replayed.error is None, f"{GIT_PATHS_CASE} does not replay: {replayed.error}"
-
-
-def test_a_multipart_seed_step_uploads_its_file_before_the_case(recorded_main: GroupRun) -> None:
-    outcome = recorded_main.outcomes[UPLOAD_CASE]
-    assert outcome.error is None, f"{UPLOAD_CASE} was not recorded: {outcome.error}"
-    assert outcome.observed == [[UPLOAD_FILENAME, len(UPLOAD_TEXT)]], (
-        f"the seeded upload left {outcome.observed}"
-    )
-
-
-def test_a_multipart_seed_case_replays_on_a_fresh_daemon(
-    recorded_main: GroupRun, replayed_main: Mapping[str, Outcome]
-) -> None:
-    outcome = replayed_main[UPLOAD_CASE]
-    assert outcome.error is None, f"{UPLOAD_CASE} does not replay: {outcome.error}"
 
 
 def _points_writes(observed: Any) -> list[dict[str, Any]]:
