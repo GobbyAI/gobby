@@ -19,11 +19,12 @@ from typing import Any
 
 import yaml
 
+from tests.fixtures.bundled_references import bundled_references
+
 CONTRACTS_DIR = Path(__file__).resolve().parent
 V3_DIR = CONTRACTS_DIR / "v3"
 MANIFEST_PATH = V3_DIR / "manifest.json"
 REPO_ROOT = CONTRACTS_DIR.parents[1]
-BUNDLED_WORKFLOWS_DIR = REPO_ROOT / "src" / "gobby" / "install" / "shared" / "workflows"
 LEDGER_PATH = REPO_ROOT / "docs" / "port" / "ledger.md"
 PIN_PACKAGE = "tests.contracts.v3_pins"
 UNDECLARED_PROBE_RULE = "synthetic-undeclared-probe"
@@ -113,19 +114,8 @@ def definition_names(entry: Mapping[str, Any], kind: str) -> set[str]:
 
 
 def bundled_definition_names() -> set[str]:
-    """The names of the bundled rules, agents and pipelines, ``default`` excepted."""
-    names: set[str] = set()
-    for path in (BUNDLED_WORKFLOWS_DIR / "rules").rglob("*.yaml"):
-        body = yaml.safe_load(path.read_text())
-        if isinstance(body, dict) and isinstance(body.get("rules"), dict):
-            names.update(str(name) for name in body["rules"])
-    for subdir in ("agents", "pipelines"):
-        for path in (BUNDLED_WORKFLOWS_DIR / subdir).rglob("*.yaml"):
-            body = yaml.safe_load(path.read_text())
-            if isinstance(body, dict) and isinstance(body.get("name"), str):
-                names.add(body["name"])
-    names.discard("default")
-    return names
+    """What counts as naming a bundled item, from the shared scan source; never ``default``."""
+    return set(bundled_references().excluding({"default"}).exact())
 
 
 def _is_rest_discovery_route(method: Any, path: Any) -> bool:
