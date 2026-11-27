@@ -29,6 +29,7 @@ use crate::lifecycle::worker_handshake::{
     ChannelError, ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
+use crate::startup::progress::UNNAMED_STEP;
 
 const GENERATION: u64 = 7;
 /// The bind instant a driver is built with.
@@ -2194,6 +2195,490 @@ async fn handoff_and_wake_run_in_order_after_the_session_step() {
     }
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
     assert_eq!(row.count("ready"), 1, "{:?}", row.calls());
+}
+
+// The construction, agent-run, sandbox, completion, monitor and pipeline slots.
+
+const FEEDBACK: &str = "recovery.feedback_orphan_mark";
+const DREAM: &str = "recovery.memory_dream_reconcile";
+const WORKTREE: &str = "recovery.worktree_delete_recovery";
+const AGENT_RUN: &str = "recovery.agent_run_reconciliation";
+const SANDBOX: &str = "recovery.sandbox_reaping";
+const COMPLETION: &str = "recovery.completion_subscriber_recovery";
+const MONITOR: &str = "recovery.agent_lifecycle_monitor";
+const PIPELINE: &str = "recovery.pipeline_recovery";
+/// The two record names the worker's tracker reports for the row.
+const MONITOR_STEP: &str = "Agent lifecycle monitor";
+const PIPELINE_STEP: &str = "Pipeline recovery";
+/// The error text of the monitor's and the pipeline step's skip records.
+const SKIPPED: &str = "skipped: the hook replay barrier is incomplete";
+/// Every request of a clean order over the compiled table in a hub-capable mode, in order.
+const CLEAN_ORDER_OPS: [&str; 14] = [
+    FEEDBACK, DREAM, WORKTREE, DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, AGENT_RUN, SANDBOX,
+    COMPLETION, MONITOR, PIPELINE, READY,
+];
+
+/// The reply of an op that returns a count.
+fn count(n: u64) -> Answer {
+    Answer::Result(json!(n))
+}
+
+/// A monitor or pipeline reply: the tracker's completed names and its `[name, text]` errors.
+fn step_records(completed: &[&str], errors: &[(&str, &str)]) -> Answer {
+    let errors: Vec<Value> = errors
+        .iter()
+        .map(|(name, text)| json!([name, text]))
+        .collect();
+    Answer::Result(json!({ "completed": completed, "errors": errors }))
+}
+
+/// One order's replies over the compiled table, which the script answers in request order.
+struct Replies {
+    /// The drain's reply, then the classification's when the drain returned.
+    barrier: Vec<Answer>,
+    /// Whether the barrier is complete. The wake and completion steps are withheld, and so
+    /// take no reply, when it is not.
+    complete: bool,
+    sandbox: Answer,
+    monitor: Answer,
+    /// `None` when the mode skips the pipeline slot.
+    pipeline: Option<Answer>,
+    ready: Answer,
+}
+
+impl Replies {
+    /// A complete barrier whose classification answers `classification`; every later step
+    /// returns, and the readiness op sets the flag.
+    fn complete(classification: Answer) -> Self {
+        Self {
+            barrier: vec![drain_reply(), classification],
+            complete: true,
+            sandbox: count(0),
+            monitor: step_records(&[MONITOR_STEP], &[]),
+            pipeline: Some(step_records(&[PIPELINE_STEP], &[])),
+            ready: ready(true),
+        }
+    }
+
+    /// An incomplete barrier from `barrier`; the monitor and pipeline ops return their skip
+    /// records, and the readiness op sets no flag.
+    fn incomplete(barrier: Vec<Answer>) -> Self {
+        Self {
+            barrier,
+            complete: false,
+            sandbox: count(0),
+            monitor: step_records(&[], &[(MONITOR_STEP, SKIPPED)]),
+            pipeline: Some(step_records(&[], &[(PIPELINE_STEP, SKIPPED)])),
+            ready: ready(false),
+        }
+    }
+
+    fn answers(self) -> Vec<Answer> {
+        // The feedback mark's count, the dream reconcile's ids and the worktree task's null.
+        let mut answers = vec![count(0), Answer::Result(json!([])), nothing()];
+        answers.extend(self.barrier);
+        answers.extend([idled(&[]), nothing()]);
+        if self.complete {
+            answers.push(nothing());
+        }
+        answers.extend([count(0), self.sandbox]);
+        if self.complete {
+            answers.push(count(0));
+        }
+        answers.push(self.monitor);
+        answers.extend(self.pipeline);
+        answers.push(self.ready);
+        answers
+    }
+}
+
+/// The two barriers whose slot failed: an `op_failed` drain and an `op_failed`
+/// classification, each with the step that ends the attempt.
+fn failed_slot_barriers() -> [(Vec<Answer>, &'static str); 2] {
+    [
+        (vec![Answer::OpFailed], "hook_inbox_drain"),
+        (
+            vec![drain_reply(), Answer::OpFailed],
+            "hook_barrier_classification",
+        ),
+    ]
+}
+
+/// The three incomplete barriers: the two failed slots and a returned lookup failure.
+fn incomplete_barriers() -> [(Vec<Answer>, &'static str); 3] {
+    let [drain, classification] = failed_slot_barriers();
+    [
+        drain,
+        classification,
+        (
+            vec![drain_reply(), lookup_failed()],
+            "hook_barrier_classification",
+        ),
+    ]
+}
+
+/// The agent-run request's params.
+fn agent_run_request(run_ids: Value, excluded: &[&str]) -> Value {
+    json!({ "run_ids": run_ids, "excluded_run_ids": excluded })
+}
+
+/// The monitor request's params.
+fn monitor_request(barrier_complete: bool) -> Value {
+    json!({ "barrier_complete": barrier_complete })
+}
+
+/// The pipeline request's params.
+fn pipeline_request(barrier_complete: bool, held: &[&str]) -> Value {
+    json!({ "barrier_complete": barrier_complete, "held_session_ids": held })
+}
+
+/// The row's recovery records, in order.
+fn row_records(row: &FakeRow) -> Vec<String> {
+    row.calls()
+        .into_iter()
+        .filter(|call| call.starts_with("record "))
+        .collect()
+}
+
+/// Runs the compiled order in a standalone start over `replies`.
+async fn run_replies(replies: Replies) -> (Fixture, Observed, FakeRow, OrderResult) {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel(replies.answers());
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    (fx, channel, row, result)
+}
+
+#[tokio::test]
+async fn monitor_and_pipeline_records_reach_the_row_with_pythons_names() {
+    let (_fx, _channel, row, result) = run_replies(Replies::complete(clean())).await;
+    assert_eq!(
+        row_records(&row),
+        [
+            format!("record {MONITOR_STEP} completed"),
+            format!("record {PIPELINE_STEP} completed"),
+        ],
+        "{:?}",
+        row.calls()
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_suffixed_pipeline_record_is_recorded_under_the_base_name() {
+    let mut replies = Replies::complete(clean());
+    replies.pipeline = Some(step_records(
+        &[],
+        &[("Pipeline recovery (p1)", "boom"), ("probe step", "boom")],
+    ));
+    let (_fx, _channel, row, _result) = run_replies(replies).await;
+    assert_eq!(
+        row_records(&row),
+        [
+            format!("record {MONITOR_STEP} completed"),
+            format!("record {PIPELINE_STEP} failed"),
+            format!("record {UNNAMED_STEP} failed"),
+        ],
+        "a project's pipeline record takes the base name, and an unknown name is unnamed: {:?}",
+        row.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_settled_barrier_sends_the_agent_run_step_null() {
+    let (_fx, channel, _row, result) = run_replies(Replies::complete(clean())).await;
+    assert_eq!(
+        params(&channel, AGENT_RUN),
+        Some(agent_run_request(Value::Null, &[]))
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_failed_barrier_sends_the_agent_run_step_an_empty_id_list() {
+    for (barrier, step) in failed_slot_barriers() {
+        let (_fx, channel, _row, result) = run_replies(Replies::incomplete(barrier)).await;
+        assert_eq!(
+            params(&channel, AGENT_RUN),
+            Some(agent_run_request(json!([]), &[])),
+            "{step}"
+        );
+        assert_eq!(
+            ops(&channel).last().map(String::as_str),
+            Some(READY),
+            "{step}"
+        );
+        assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_outcome_payload_after_success_and_after_failure_gives_the_same_barrier_inputs() {
+    let orders = [
+        (
+            "a returned lookup failure",
+            vec![drain_reply(), lookup_failed()],
+        ),
+        (
+            "an op_failed classification",
+            vec![drain_reply(), Answer::OpFailed],
+        ),
+    ];
+    let mut session_requests = Vec::new();
+    for (label, barrier) in orders {
+        let (_fx, channel, _row, result) = run_replies(Replies::incomplete(barrier)).await;
+        assert_eq!(
+            params(&channel, AGENT_RUN),
+            Some(agent_run_request(json!([]), &[])),
+            "{label}"
+        );
+        assert_eq!(
+            params(&channel, PIPELINE),
+            Some(pipeline_request(false, &[])),
+            "{label}"
+        );
+        assert_eq!(
+            params(&channel, MONITOR),
+            Some(monitor_request(false)),
+            "{label}"
+        );
+        assert!(
+            !ops(&channel).iter().any(|op| op == COMPLETION),
+            "{label}: no completion request is sent: {:?}",
+            ops(&channel)
+        );
+        assert_eq!(
+            failed_steps(&channel),
+            Some(json!(["hook_barrier_classification"])),
+            "{label}"
+        );
+        assert_eq!(
+            incomplete_step(&result),
+            Some("hook_barrier_classification"),
+            "{label}: {result:?}"
+        );
+        session_requests.push(params(&channel, SESSION));
+    }
+    assert_eq!(
+        session_requests[0], session_requests[1],
+        "the session step cannot tell the two barriers apart"
+    );
+    assert_eq!(
+        session_requests[0],
+        Some(session_request(BIND_MS, &[], false))
+    );
+}
+
+#[tokio::test]
+async fn a_complete_barrier_sends_the_agent_run_step_null_and_the_consumers_true() {
+    let (_fx, channel, _row, result) =
+        run_replies(Replies::complete(classified(false, true, &["s1"]))).await;
+    assert_eq!(
+        params(&channel, AGENT_RUN),
+        Some(agent_run_request(Value::Null, &[]))
+    );
+    assert_eq!(params(&channel, COMPLETION), Some(wake_request(&[])));
+    assert_eq!(
+        params(&channel, PIPELINE),
+        Some(pipeline_request(true, &[]))
+    );
+    assert_eq!(params(&channel, MONITOR), Some(monitor_request(true)));
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn an_unsettled_complete_barrier_sends_the_monitor_barrier_complete_true() {
+    let (_fx, channel, _row, result) =
+        run_replies(Replies::complete(classified(false, true, &["s1"]))).await;
+    assert_eq!(
+        params(&channel, MONITOR),
+        Some(monitor_request(true)),
+        "the monitor's gate is the barrier's completeness alone, never `settled`"
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_failed_barrier_sends_the_monitor_barrier_complete_false() {
+    for (barrier, step) in failed_slot_barriers() {
+        let (_fx, channel, _row, result) = run_replies(Replies::incomplete(barrier)).await;
+        assert_eq!(
+            params(&channel, MONITOR),
+            Some(monitor_request(false)),
+            "{step}"
+        );
+        assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_failure_sends_the_monitor_false_and_the_agent_step_no_runs() {
+    let (_fx, channel, _row, result) =
+        run_replies(Replies::incomplete(vec![drain_reply(), lookup_failed()])).await;
+    assert_eq!(params(&channel, MONITOR), Some(monitor_request(false)));
+    assert_eq!(
+        params(&channel, AGENT_RUN),
+        Some(agent_run_request(json!([]), &[]))
+    );
+    assert_eq!(
+        failed_steps(&channel),
+        Some(json!(["hook_barrier_classification"]))
+    );
+    assert_eq!(
+        incomplete_step(&result),
+        Some("hook_barrier_classification"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_run_is_excluded_from_the_agent_step_and_its_child_held() {
+    let (_fx, channel, _row, result) = run_replies(Replies::complete(queued_child())).await;
+    assert_eq!(
+        params(&channel, AGENT_RUN),
+        Some(agent_run_request(Value::Null, &["r1"]))
+    );
+    assert_eq!(params(&channel, COMPLETION), Some(wake_request(&["c1"])));
+    assert_eq!(
+        params(&channel, PIPELINE),
+        Some(pipeline_request(true, &["c1"]))
+    );
+    assert_eq!(params(&channel, MONITOR), Some(monitor_request(true)));
+    assert_eq!(failed_steps(&channel), Some(json!([])));
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn a_failed_barrier_sends_the_pipeline_op_barrier_complete_false_and_withholds_the_completion_op()
+ {
+    for (barrier, step) in incomplete_barriers() {
+        let (fx, channel, _row, result) = run_replies(Replies::incomplete(barrier)).await;
+        assert_eq!(
+            params(&channel, PIPELINE),
+            Some(pipeline_request(false, &[])),
+            "{step}"
+        );
+        let sent = ops(&channel);
+        let sandbox_at = sent.iter().position(|op| op == SANDBOX);
+        assert_eq!(
+            sandbox_at
+                .and_then(|at| sent.get(at + 1))
+                .map(String::as_str),
+            Some(MONITOR),
+            "{step}: the monitor request follows the sandbox request: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|op| op == COMPLETION),
+            "{step}: no completion request is sent: {sent:?}"
+        );
+        let reached = fx.progress.current();
+        assert!(
+            !reached
+                .succeeded
+                .contains(&RecoverySlot::CompletionSubscriberRecovery)
+                && !reached
+                    .failed
+                    .contains(&RecoverySlot::CompletionSubscriberRecovery),
+            "{step}: the completion slot is withheld: {reached:?}"
+        );
+        assert_eq!(incomplete_step(&result), Some(step), "{step}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_skipped_monitor_record_reaches_the_row_as_a_failed_record() {
+    let ((_fx, _channel, row, _result), warnings) =
+        capturing(run_replies(Replies::incomplete(vec![
+            drain_reply(),
+            lookup_failed(),
+        ])))
+        .await;
+    assert_eq!(
+        row_records(&row),
+        [
+            format!("record {MONITOR_STEP} failed"),
+            format!("record {PIPELINE_STEP} failed"),
+        ],
+        "{:?}",
+        row.calls()
+    );
+    let logged = format!("recovery record {MONITOR_STEP} failed: {SKIPPED}");
+    assert!(warnings.contains(&logged), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn a_failed_monitor_slot_still_runs_pipeline_recovery() {
+    let mut replies = Replies::complete(clean());
+    replies.monitor = Answer::OpFailed;
+    replies.ready = ready(false);
+    let (_fx, channel, _row, result) = run_replies(replies).await;
+    assert_eq!(
+        failed_steps(&channel),
+        Some(json!(["agent_lifecycle_monitor"]))
+    );
+    assert_eq!(
+        params(&channel, PIPELINE),
+        Some(pipeline_request(true, &[])),
+        "the pipeline slot runs after the failed monitor slot"
+    );
+    assert_eq!(
+        result.ok(),
+        Some(OrderReport {
+            failed: vec![RecoverySlot::AgentLifecycleMonitor],
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_caught_sandbox_failure_continues_to_completion_recovery() {
+    // A sandbox failure the op catches returns a count of zero.
+    let (fx, channel, _row, result) = run_replies(Replies::complete(clean())).await;
+    let sent = ops(&channel);
+    let sandbox_at = sent.iter().position(|op| op == SANDBOX);
+    assert_eq!(
+        sandbox_at
+            .and_then(|at| sent.get(at + 1))
+            .map(String::as_str),
+        Some(COMPLETION),
+        "the completion request follows the sandbox request: {sent:?}"
+    );
+    let reached = fx.progress.current();
+    assert!(
+        reached.succeeded.contains(&RecoverySlot::SandboxReaping),
+        "{reached:?}"
+    );
+    assert_eq!(failed_steps(&channel), Some(json!([])));
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+}
+
+#[tokio::test]
+async fn pipeline_recovery_is_skipped_in_node_mode() {
+    let fx = Fixture::new(RECOVERY_ORDER, &[], RunMode::Node);
+    let row = FakeRow::default();
+    let mut replies = Replies::complete(clean());
+    replies.pipeline = None;
+    let mut channel = fx.channel(replies.answers());
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    let expected: Vec<&str> = CLEAN_ORDER_OPS
+        .into_iter()
+        .filter(|op| *op != PIPELINE)
+        .collect();
+    assert_eq!(
+        ops(&channel),
+        expected,
+        "the monitor request is sent and the pipeline request is not"
+    );
+    let reached = fx.progress.current();
+    assert!(
+        !reached.succeeded.contains(&RecoverySlot::PipelineRecovery)
+            && !reached.failed.contains(&RecoverySlot::PipelineRecovery),
+        "{reached:?}"
+    );
+    assert_eq!(
+        row_records(&row),
+        [format!("record {MONITOR_STEP} completed")]
+    );
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
 }
 
 // Send and Sync.

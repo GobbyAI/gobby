@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gobby_core::family::StartupRecorder;
+use gobby_core::startup_step::StepOutcome;
 use serde::Serialize;
 
 /// The only step and subsystem names the body may carry. A family that needs a name on the row
@@ -173,6 +174,11 @@ impl StartupProgress {
             error: WORKER_PHASE_FAILED,
         };
         self.records().phase_errors.push(entry);
+    }
+
+    /// Records a recovery step the worker's order reported, with `outcome`.
+    pub fn record_recovery_step(&self, name: &'static str, outcome: StepOutcome) {
+        StartupRecorder::record_step(self, "recovery", name, outcome.as_str());
     }
 
     /// The compact JSON body of the startup-progress row.

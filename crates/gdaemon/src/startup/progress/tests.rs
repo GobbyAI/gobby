@@ -387,6 +387,56 @@ fn begin_spawn_clears_spawn_records_and_keeps_process_records() {
 }
 
 #[test]
+fn recovery_step_names_render_on_the_row() {
+    let progress = fixed_clock(0.0);
+    progress.record_recovery_step("Agent lifecycle monitor", StepOutcome::Completed);
+    progress.record_recovery_step("Pipeline recovery", StepOutcome::Completed);
+    assert_eq!(
+        body_json(&progress)["steps_completed"],
+        json!(["Agent lifecycle monitor", "Pipeline recovery"]),
+        "both recovery names render by name, not as {UNNAMED_STEP}"
+    );
+}
+
+#[test]
+fn recovery_records_reset_at_each_spawn() {
+    let progress = fixed_clock(0.0);
+    progress.record_hub_step();
+    progress.record_step("family-a", "config_runtime", "completed");
+    progress.record_recovery_step("Agent lifecycle monitor", StepOutcome::Completed);
+
+    progress.begin_spawn();
+    progress.record_recovery_step("Agent lifecycle monitor", StepOutcome::Completed);
+
+    assert_eq!(
+        body_json(&progress)["steps_completed"],
+        json!([HUB_STEP, "config_runtime", "Agent lifecycle monitor"]),
+        "the process records survive the spawn, and the respawned worker's recovery record \
+         appears once"
+    );
+}
+
+#[test]
+fn a_failed_recovery_record_shows_the_fixed_text() {
+    let progress = fixed_clock(0.0);
+    progress.record_recovery_step("Pipeline recovery", StepOutcome::Failed);
+    let body = body_json(&progress);
+    assert_eq!(
+        body["errors"],
+        json!([error_entry(
+            "Pipeline recovery",
+            "failed; see the daemon log"
+        )]),
+        "a failed recovery record carries its name and only the fixed text"
+    );
+    assert_eq!(
+        body["steps_completed"],
+        json!([]),
+        "a failed record completes nothing"
+    );
+}
+
+#[test]
 fn install_dir_is_set_and_never_serialized() {
     let progress = fixed_clock(0.0);
     progress.set_install_dir("/x");

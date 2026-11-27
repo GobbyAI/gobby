@@ -53,6 +53,30 @@ READY = "recovery.restart_recovery_ready"
 SESSION = "recovery.restart_session_reconciliation"
 HANDOFF = "recovery.dead_handoff_resume"
 WAKE = "recovery.wake_replay_open"
+FEEDBACK = "recovery.feedback_orphan_mark"
+DREAM = "recovery.memory_dream_reconcile"
+WORKTREE = "recovery.worktree_delete_recovery"
+AGENT_RUN = "recovery.agent_run_reconciliation"
+SANDBOX = "recovery.sandbox_reaping"
+COMPLETION = "recovery.completion_subscriber_recovery"
+MONITOR = "recovery.agent_lifecycle_monitor"
+PIPELINE = "recovery.pipeline_recovery"
+SERVED = (
+    DRAIN,
+    CLASSIFY,
+    READY,
+    SESSION,
+    HANDOFF,
+    WAKE,
+    FEEDBACK,
+    DREAM,
+    WORKTREE,
+    AGENT_RUN,
+    SANDBOX,
+    COMPLETION,
+    MONITOR,
+    PIPELINE,
+)
 POLL_SECONDS = 0.05
 
 HOME = Path(os.environ.get("GOBBY_HOME") or Path(sys.argv[-1]).parent)
@@ -200,11 +224,52 @@ async def wake_replay_open(*, held_session_ids: list[str]) -> object:
     return await _worker().answer(WAKE, {"held_session_ids": list(held_session_ids)}, None)
 
 
+async def feedback_orphan_mark() -> object:
+    return await _worker().answer(FEEDBACK, {}, 0)
+
+
+async def memory_dream_reconcile() -> object:
+    return await _worker().answer(DREAM, {}, [])
+
+
+async def worktree_delete_recovery() -> object:
+    return await _worker().answer(WORKTREE, {}, None)
+
+
+async def agent_run_reconciliation(
+    *, run_ids: list[str] | None, excluded_run_ids: list[str]
+) -> object:
+    params = {
+        "run_ids": None if run_ids is None else list(run_ids),
+        "excluded_run_ids": list(excluded_run_ids),
+    }
+    return await _worker().answer(AGENT_RUN, params, 0)
+
+
+async def sandbox_reaping() -> object:
+    return await _worker().answer(SANDBOX, {}, 0)
+
+
+async def completion_subscriber_recovery(*, held_session_ids: list[str]) -> object:
+    return await _worker().answer(COMPLETION, {"held_session_ids": list(held_session_ids)}, 0)
+
+
+async def agent_lifecycle_monitor(*, barrier_complete: bool) -> object:
+    default: dict[str, list[Any]] = {"completed": [], "errors": []}
+    return await _worker().answer(MONITOR, {"barrier_complete": barrier_complete}, default)
+
+
+async def pipeline_recovery(*, barrier_complete: bool, held_session_ids: list[str]) -> object:
+    params = {"barrier_complete": barrier_complete, "held_session_ids": list(held_session_ids)}
+    default: dict[str, list[Any]] = {"completed": [], "errors": []}
+    return await _worker().answer(PIPELINE, params, default)
+
+
 # The real ops' names and param specs, each served by this module's function of the same name.
 SYNTHETIC_OPS = {
     name: DomainOp(name=name, func=f"{__name__}:{name.removeprefix('recovery.')}", params=op.params)
     for name, op in OPS.items()
-    if name in (DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY)
+    if name in SERVED
 }
 
 

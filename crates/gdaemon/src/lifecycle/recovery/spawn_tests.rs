@@ -1345,3 +1345,148 @@ async fn a_retried_round_after_a_fatal_pre_spawn_error_starts_with_no_failure() 
     );
     assert!(ready, "the retried round's order marks the row ready");
 }
+
+// Jobs gated on recovery slots.
+
+const FEEDBACK: &str = "recovery.feedback_orphan_mark";
+const DREAM: &str = "recovery.memory_dream_reconcile";
+/// The synthetic gated job's name in its log line.
+const GATED_JOB: &str = "probe gated job";
+/// How long a test watches, after the readiness op, for a gated job that must not start.
+const NO_START_WATCH: Duration = Duration::from_secs(1);
+
+/// What a synthetic gated job did once its wait returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JobOutcome {
+    /// It started; the ops spawn 1 had recorded by then.
+    Started(Vec<String>),
+    /// It did not start: the prerequisite that did not succeed, and the line it logged.
+    NotStarted(RecoverySlot, String),
+}
+
+/// Spawns a synthetic job that awaits `wait_satisfied(prerequisites)` and records what it did.
+fn gated_job(
+    progress: &RecoveryProgress,
+    prerequisites: &'static [RecoverySlot],
+    home: &Path,
+) -> Arc<Mutex<Option<JobOutcome>>> {
+    let outcome = Arc::new(Mutex::new(None));
+    let sink = outcome.clone();
+    let progress = progress.clone();
+    let home = home.to_path_buf();
+    tokio::spawn(async move {
+        let done = match progress.wait_satisfied(prerequisites).await {
+            Ok(_) => JobOutcome::Started(spawn_ops(&home, 1)),
+            Err(unsatisfied) => {
+                let line = format!(
+                    "recovery prerequisite {} did not succeed; {GATED_JOB} not started",
+                    unsatisfied.slot.name()
+                );
+                tracing::warn!(target: "gobby.lifecycle", "{line}");
+                JobOutcome::NotStarted(unsatisfied.slot, line)
+            }
+        };
+        *lock(&sink) = Some(done);
+    });
+    outcome
+}
+
+/// Supervises until spawn 1 called the readiness op, then watches `extra` more.
+async fn supervise_past_readiness(rig: &mut Rig, extra: Duration) -> bool {
+    let home = rig.home.path().to_path_buf();
+    supervise(&mut rig.supervisor, async {
+        let reached = wait_until(SPAWN_WAIT, || op_call(&home, 1, READY).is_some()).await;
+        if reached {
+            tokio::time::sleep(extra).await;
+        }
+        reached
+    })
+    .await
+}
+
+/// A job gated on the feedback and dream slots starts once both succeeded.
+#[tokio::test]
+async fn a_job_gated_on_the_dream_and_feedback_steps_starts_after_both() {
+    let mut rig = Rig::rust(json!({}));
+    let home = rig.home.path().to_path_buf();
+    let job = gated_job(
+        &rig.progress,
+        &[
+            RecoverySlot::FeedbackOrphanMark,
+            RecoverySlot::MemoryDreamReconcile,
+        ],
+        &home,
+    );
+    let reached = supervise_past_readiness(&mut rig, NO_START_WATCH).await;
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(reached, "spawn 1 called the readiness op");
+    let outcome = lock(&job).clone();
+    let started_after = match &outcome {
+        Some(JobOutcome::Started(ops)) => Some(ops.clone()),
+        _ => None,
+    };
+    assert!(
+        started_after.is_some(),
+        "the job started once both steps succeeded: {outcome:?}"
+    );
+    let ops = started_after.unwrap_or_default();
+    assert!(
+        ops.iter().any(|op| op == FEEDBACK) && ops.iter().any(|op| op == DREAM),
+        "the job started after the fixture recorded both steps: {ops:?}"
+    );
+}
+
+/// A job gated on a slot that failed is released when the order passes it, and does not start.
+#[tokio::test]
+async fn a_job_gated_on_a_failed_slot_does_not_start() {
+    let mut rig = Rig::rust(json!({(DREAM): {"op_failed": "probe dream failure"}}));
+    let home = rig.home.path().to_path_buf();
+    let job = gated_job(
+        &rig.progress,
+        &[
+            RecoverySlot::FeedbackOrphanMark,
+            RecoverySlot::MemoryDreamReconcile,
+        ],
+        &home,
+    );
+    let reached = supervise_past_readiness(&mut rig, NO_START_WATCH).await;
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(reached, "spawn 1 called the readiness op");
+    assert_eq!(
+        failed_steps(&home, 1),
+        Some(json!(["memory_dream_reconcile"])),
+        "readiness names the failed dream slot"
+    );
+    assert_eq!(
+        lock(&job).clone(),
+        Some(JobOutcome::NotStarted(
+            RecoverySlot::MemoryDreamReconcile,
+            format!(
+                "recovery prerequisite memory_dream_reconcile did not succeed; {GATED_JOB} not \
+                 started"
+            ),
+        )),
+        "the released job names the failed slot and does not start"
+    );
+}
+
+/// A job gated on a reserved slot, which no spawn of this order succeeds, does not start.
+#[tokio::test]
+async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
+    let mut rig = Rig::rust(json!({}));
+    let home = rig.home.path().to_path_buf();
+    let job = gated_job(&rig.progress, &[RecoverySlot::CronScheduler], &home);
+    let reached = supervise_past_readiness(&mut rig, NO_START_WATCH).await;
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(reached, "spawn 1 called the readiness op");
+    assert_eq!(
+        lock(&job).clone(),
+        Some(JobOutcome::NotStarted(
+            RecoverySlot::CronScheduler,
+            format!(
+                "recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started"
+            ),
+        )),
+        "the released job names the reserved slot and does not start"
+    );
+}
