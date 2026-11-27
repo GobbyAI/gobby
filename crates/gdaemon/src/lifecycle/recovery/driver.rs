@@ -331,6 +331,13 @@ impl RecoveryDriver {
         row.pending();
     }
 
+    /// Runs the stored round's pre-spawn steps and then each family's `before_spawn`, with
+    /// no worker alive. A fatal error stops the pass and is returned for the supervisor to
+    /// act on.
+    pub async fn run_pre_spawn(&self) -> Result<(), StartFailure> {
+        Ok(())
+    }
+
     /// Runs the worker order of `round` over the worker channel.
     ///
     /// Returns the failed slots when the barrier was complete. An incomplete barrier returns

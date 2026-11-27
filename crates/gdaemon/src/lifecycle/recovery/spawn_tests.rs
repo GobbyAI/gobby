@@ -1,6 +1,7 @@
 //! A real supervisor drives the recovery order: only in Rust mode, after the five initialize
 //! phases, with the start's restart horizon, again on every respawn, and with the startup row
-//! pending from the start of each attempt and through each backoff.
+//! pending from the start of each attempt and through each backoff. Before each spawn, with
+//! no worker alive, it runs the pre-spawn steps and each family's `before_spawn`.
 //!
 //! The backend is the fixture worker `tests/fixtures/recovery_worker.py`, which serves the real
 //! worker facade with a synthetic create and synthetic recovery ops and records each phase and
@@ -10,24 +11,26 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use gobby_core::bootstrap::RunMode;
+use axum::Router;
+use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::FamilyContext;
-use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::lifecycle::{ActivationEntry, HookError, SpawnKind};
 use gobby_core::recovery_step::{
-    NativeRecoveryStep, RecoveryProgress, RecoveryRegistry, RecoverySlot, Registration, StepInput,
-    StepOutput, StepTiming,
+    DrainFields, NativeRecoveryStep, Reached, RecoveryProgress, RecoveryRegistry, RecoverySlot,
+    Registration, StepInput, StepOutput, StepTiming,
 };
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::RECOVERY_ORDER;
 use super::driver::RecoveryDriver;
-use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor};
+use crate::front_door::FrontDoorState;
+use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::progress::shared;
@@ -97,16 +100,17 @@ fn fixture_config(home: &Path, script: &Value) -> BackendConfig {
     config
 }
 
-/// A driver over the compiled order with `native` registrations.
+/// A driver over the compiled order with `native` registrations and the activation `entries`.
 fn driver(
     ctx: &FamilyContext,
     progress: &RecoveryProgress,
     native: Vec<Registration>,
+    entries: Vec<ActivationEntry<FrontDoorState>>,
 ) -> RecoveryDriver {
     RecoveryDriver::new(
         RECOVERY_ORDER,
         native,
-        Vec::new(),
+        entries,
         ctx.clone(),
         progress.clone(),
         RunMode::Standalone,
@@ -126,24 +130,38 @@ fn supervisor(
     BackendSupervisor::with_runner(None, claim, config, mode).with_recovery(driver)
 }
 
-/// One Rust-mode supervisor over the fixture worker, with no native step.
+/// One Rust-mode supervisor over the fixture worker.
 struct Rig {
     home: tempfile::TempDir,
     ctx: FamilyContext,
+    progress: RecoveryProgress,
+    driver: Arc<RecoveryDriver>,
     supervisor: BackendSupervisor,
 }
 
 impl Rig {
+    /// A rig with no native step and no family.
     fn rust(script: Value) -> Self {
+        Self::with(script, Vec::new(), Vec::new())
+    }
+
+    /// A rig whose driver holds `native` registrations and the activation `entries`.
+    fn with(
+        script: Value,
+        native: Vec<Registration>,
+        entries: Vec<ActivationEntry<FrontDoorState>>,
+    ) -> Self {
         let home = tempfile::tempdir().expect("a temporary home");
         let ctx = FamilyContext::unconfigured();
         let progress = RecoveryProgress::new();
         let config = fixture_config(home.path(), &script);
-        let driver = Arc::new(driver(&ctx, &progress, Vec::new()));
-        let supervisor = supervisor(home.path(), config, RunnerMode::Rust, driver);
+        let driver = Arc::new(driver(&ctx, &progress, native, entries));
+        let supervisor = supervisor(home.path(), config, RunnerMode::Rust, driver.clone());
         Self {
             home,
             ctx,
+            progress,
+            driver,
             supervisor,
         }
     }
@@ -152,6 +170,15 @@ impl Rig {
 /// Runs the supervisor's lifetime until `observe` returns, then stops it and returns what was
 /// observed. The lifetime must end cleanly.
 async fn supervise<T>(supervisor: &mut BackendSupervisor, observe: impl Future<Output = T>) -> T {
+    supervise_to_exit(supervisor, observe).await.1
+}
+
+/// [`supervise`], also returning how the lifetime ended. A lifetime that ends on its own
+/// still waits for `observe`.
+async fn supervise_to_exit<T>(
+    supervisor: &mut BackendSupervisor,
+    observe: impl Future<Output = T>,
+) -> (SupervisorExit, T) {
     let (stop, stop_rx) = watch::channel(false);
     let observed = async {
         let value = observe.await;
@@ -159,8 +186,7 @@ async fn supervise<T>(supervisor: &mut BackendSupervisor, observe: impl Future<O
         value
     };
     let (exit, value) = tokio::join!(supervisor.run(stop_rx), observed);
-    exit.expect("the supervisor's lifetime ends cleanly");
-    value
+    (exit.expect("the supervisor's lifetime ends cleanly"), value)
 }
 
 /// Every status the supervisor published, in order, collected while it runs.
@@ -223,6 +249,66 @@ impl Statuses {
         list[first_at..second_at]
             .iter()
             .any(|status| matches!(status, BackendStatus::Backoff { .. }))
+    }
+
+    /// Whether a backoff was published before the first start, or at all when nothing started.
+    fn backoff_before_first_start(&self) -> bool {
+        let list = self.list();
+        let first_start = list
+            .iter()
+            .position(|status| matches!(status, BackendStatus::Starting { .. }))
+            .unwrap_or(list.len());
+        list[..first_start]
+            .iter()
+            .any(|status| matches!(status, BackendStatus::Backoff { .. }))
+    }
+
+    /// The reason of the refusal the supervisor published, if it published one.
+    fn refused(&self) -> Option<String> {
+        self.list().into_iter().find_map(|status| match status {
+            BackendStatus::Refused { reason } => Some(reason),
+            _ => None,
+        })
+    }
+}
+
+/// The recovery progress at each start the supervisor published, with whether that spawn's
+/// fixture had recorded no phase yet. The k-th start is the fixture's spawn k.
+#[derive(Clone, Default)]
+struct StartSnapshots(Arc<Mutex<Vec<(Reached, bool)>>>);
+
+impl StartSnapshots {
+    fn collect(
+        supervisor: &BackendSupervisor,
+        progress: &RecoveryProgress,
+        home: &Path,
+    ) -> (Self, JoinHandle<()>) {
+        let snapshots = Self::default();
+        let sink = snapshots.clone();
+        let progress = progress.clone();
+        let home = home.to_path_buf();
+        let mut states = supervisor.subscribe();
+        let collector = tokio::spawn(async move {
+            loop {
+                let starting =
+                    matches!(*states.borrow_and_update(), BackendStatus::Starting { .. });
+                if starting {
+                    let reached = progress.current();
+                    let mut taken = lock(&sink.0);
+                    let spawn = u64::try_from(taken.len() + 1).unwrap_or(u64::MAX);
+                    let no_phase = spawn_records(&home, spawn, "phase").is_empty();
+                    taken.push((reached, no_phase));
+                }
+                if states.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        (snapshots, collector)
+    }
+
+    fn list(&self) -> Vec<(Reached, bool)> {
+        lock(&self.0).clone()
     }
 }
 
@@ -336,8 +422,224 @@ impl NativeRecoveryStep for Counting {
     }
 }
 
+/// A native step that answers each call from its zero-based call index.
+struct Scripted {
+    calls: AtomicUsize,
+    answer: fn(usize) -> Result<StepOutput, HookError>,
+}
+
+impl Scripted {
+    fn new(answer: fn(usize) -> Result<StepOutput, HookError>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            answer,
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl NativeRecoveryStep for Scripted {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let answer = (self.answer)(call);
+        Box::pin(async move { answer })
+    }
+}
+
+fn fatal(relaunch_could_clear: bool) -> HookError {
+    HookError::Fatal {
+        message: "probe fatal".into(),
+        relaunch_could_clear,
+    }
+}
+
+/// The registrations with `step` as the one pre-spawn step, under the synthetic family.
+fn pre_spawn_step(step: Arc<dyn NativeRecoveryStep>) -> Vec<Registration> {
+    let registry = RecoveryRegistry::default();
+    registry
+        .register(
+            FAMILY,
+            RecoverySlot::PendingInteractionExpire,
+            StepTiming::EveryStart,
+            step,
+        )
+        .expect("the pre-spawn slot takes one registration");
+    registry.freeze()
+}
+
+/// What a pre-spawn step saw when it ran.
+#[derive(Clone, Debug)]
+struct Sighting {
+    /// The last pid the fixture recorded, if any worker recorded one.
+    last_pid: Option<u64>,
+    /// Whether that pid still named a process.
+    alive: bool,
+    /// Whether the supervisor's status was `Starting`.
+    starting: bool,
+}
+
+/// A native pre-spawn step that records whether a worker was alive when it ran.
+#[derive(Default)]
+struct Liveness {
+    /// The home and the supervisor's status, bound once the supervisor exists.
+    watch: OnceLock<(PathBuf, watch::Receiver<BackendStatus>)>,
+    seen: Mutex<Vec<Sighting>>,
+}
+
+impl Liveness {
+    fn bind(&self, home: &Path, states: watch::Receiver<BackendStatus>) {
+        assert!(
+            self.watch.set((home.to_path_buf(), states)).is_ok(),
+            "the probe is bound once"
+        );
+    }
+
+    fn sightings(&self) -> Vec<Sighting> {
+        lock(&self.seen).clone()
+    }
+}
+
+/// Whether `pid` names a process: `kill(pid, 0)` did not fail with ESRCH.
+fn process_exists(pid: u64) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 delivers nothing; the call only reports whether the pid names a process.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+impl NativeRecoveryStep for Liveness {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        let sighting = match self.watch.get() {
+            Some((home, states)) => {
+                let last_pid = records(home)
+                    .iter()
+                    .rev()
+                    .find_map(|record| record["pid"].as_u64());
+                Sighting {
+                    last_pid,
+                    alive: last_pid.is_some_and(process_exists),
+                    starting: matches!(*states.borrow(), BackendStatus::Starting { .. }),
+                }
+            }
+            None => Sighting {
+                last_pid: None,
+                alive: false,
+                starting: false,
+            },
+        };
+        lock(&self.seen).push(sighting);
+        Box::pin(async { Ok(StepOutput::Done) })
+    }
+}
+
+/// A synthetic static family whose `before_spawn` records each spawn kind it is given.
+#[derive(Default)]
+struct SpawnKinds {
+    seen: Mutex<Vec<SpawnKind>>,
+}
+
+impl SpawnKinds {
+    fn seen(&self) -> Vec<SpawnKind> {
+        lock(&self.seen).clone()
+    }
+}
+
+impl RouteFamily<FrontDoorState> for SpawnKinds {
+    fn name(&self) -> &'static str {
+        "probe_spawn_family"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn before_spawn<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        spawn: SpawnKind,
+    ) -> BoxFut<'a, Result<(), HookError>> {
+        lock(&self.seen).push(spawn);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A leaked `SpawnKinds` family and the one native activation entry that holds it.
+fn spawn_kinds() -> (&'static SpawnKinds, Vec<ActivationEntry<FrontDoorState>>) {
+    let family: &'static SpawnKinds = Box::leak(Box::new(SpawnKinds::default()));
+    let entries = vec![ActivationEntry {
+        family,
+        backend: RouteBackend::Native,
+    }];
+    (family, entries)
+}
+
+/// The drain fields of an empty inbox: an output the pre-spawn slot does not take.
+fn empty_drain() -> DrainFields {
+    DrainFields {
+        replayed: 0,
+        timed_out: false,
+        unresolved_run_ids: Vec::new(),
+        unresolved_session_ids: Vec::new(),
+        residue_hook_count: 0,
+        live_hook_count: 0,
+        receipt_count: 0,
+    }
+}
+
+/// What a Rust-mode run with a failing pre-spawn step showed after spawn 1's order.
+struct FailedPreSpawn {
+    home: tempfile::TempDir,
+    ctx: FamilyContext,
+    /// Whether spawn 1 called its readiness op.
+    reached: bool,
+    /// The row's `restart_recovery_pending` after the order.
+    pending: bool,
+}
+
+/// Runs a clean fixture order with `step` as the pre-spawn step until spawn 1's readiness op,
+/// then watches three times the first crash backoff for a replacement.
+async fn run_with_failing_pre_spawn(step: Arc<dyn NativeRecoveryStep>) -> FailedPreSpawn {
+    let mut rig = Rig::with(json!({}), pre_spawn_step(step), Vec::new());
+    let home = rig.home.path().to_path_buf();
+    let (reached, pending) = supervise(&mut rig.supervisor, async {
+        let reached = wait_until(SPAWN_WAIT, || op_call(&home, 1, READY).is_some()).await;
+        if reached {
+            wait_until(Duration::from_secs(3), || op_pids(&home).len() > 1).await;
+        }
+        (reached, recovery_pending())
+    })
+    .await;
+    // The temporary home moves out of the rig, so the records stay readable.
+    FailedPreSpawn {
+        home: rig.home,
+        ctx: rig.ctx.clone(),
+        reached,
+        pending,
+    }
+}
+
 /// A Python-mode supervisor with a driver installed runs no recovery step: neither its native
-/// pre-spawn step nor its native slotted step, across three spawns, and the row is untouched.
+/// pre-spawn step, nor its native slotted step, nor a family's `before_spawn`, across three
+/// spawns, and the row is untouched.
 #[tokio::test]
 async fn python_mode_runs_no_recovery_step() {
     let home = tempfile::tempdir().expect("a temporary home");
@@ -362,7 +664,8 @@ async fn python_mode_runs_no_recovery_step() {
         .expect("the slotted slot takes one registration");
     let ctx = FamilyContext::unconfigured();
     let progress = RecoveryProgress::new();
-    let driver = Arc::new(driver(&ctx, &progress, registry.freeze()));
+    let (family, entries) = spawn_kinds();
+    let driver = Arc::new(driver(&ctx, &progress, registry.freeze(), entries));
     let mut config =
         BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sh","-c","exit 0"]"#))
             .expect("backend config");
@@ -390,6 +693,11 @@ async fn python_mode_runs_no_recovery_step() {
         slotted.calls.load(Ordering::SeqCst),
         0,
         "no slotted step ran"
+    );
+    assert_eq!(
+        family.seen(),
+        Vec::<SpawnKind>::new(),
+        "no before_spawn ran"
     );
     assert!(!recovery_pending(), "the row's readiness is untouched");
     assert_eq!(driver.round().n, 0, "no round began");
@@ -686,4 +994,354 @@ async fn a_dead_worker_reports_recovery_pending_during_its_backoff() {
         Some(true),
         "the row reports recovery pending during the backoff after the worker died"
     );
+}
+
+/// The pre-spawn step runs once before each of three spawns, each time with no worker alive
+/// and before the supervisor reports the new child starting.
+#[tokio::test]
+async fn pre_spawn_step_runs_with_no_worker_alive_at_each_start_and_respawn() {
+    let probe = Arc::new(Liveness::default());
+    let mut rig = Rig::with(
+        json!({"by_spawn": {"1": {"exit_after": READY}, "2": {"exit_after": READY}}}),
+        pre_spawn_step(probe.clone()),
+        Vec::new(),
+    );
+    let home = rig.home.path().to_path_buf();
+    probe.bind(&home, rig.supervisor.subscribe());
+    let (statuses, collector) = Statuses::collect(&rig.supervisor);
+    let third_ready = supervise(
+        &mut rig.supervisor,
+        wait_until(SPAWN_WAIT, || op_call(&home, 3, READY).is_some()),
+    )
+    .await;
+    collector.abort();
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(third_ready, "spawn 3 ran its order");
+    let seen = probe.sightings();
+    assert_eq!(
+        seen.len(),
+        statuses.starts(),
+        "the pre-spawn step ran once per spawn: {seen:?}"
+    );
+    for (index, sighting) in seen.iter().enumerate() {
+        assert!(
+            !sighting.starting,
+            "run {index} came before the supervisor reported a starting child: {sighting:?}"
+        );
+        assert!(
+            !sighting.alive,
+            "run {index} saw no live worker: {sighting:?}"
+        );
+        if index > 0 {
+            assert!(
+                sighting.last_pid.is_some(),
+                "run {index} saw the previous worker's recorded pid: {sighting:?}"
+            );
+        }
+    }
+}
+
+/// On each spawn the pre-spawn pass publishes its slot before the worker records its first
+/// phase, and the worker order does not run the step again.
+#[tokio::test]
+async fn the_pre_spawn_pass_publishes_its_slot_before_the_worker_order() {
+    let step = Scripted::new(|_| Ok(StepOutput::Done));
+    let mut rig = Rig::with(
+        json!({"by_spawn": {"1": {"exit_after": READY}}}),
+        pre_spawn_step(step.clone()),
+        Vec::new(),
+    );
+    let home = rig.home.path().to_path_buf();
+    let (snapshots, watcher) = StartSnapshots::collect(&rig.supervisor, &rig.progress, &home);
+    let (statuses, collector) = Statuses::collect(&rig.supervisor);
+    let second_ready = supervise(
+        &mut rig.supervisor,
+        wait_until(SPAWN_WAIT, || op_call(&home, 2, READY).is_some()),
+    )
+    .await;
+    watcher.abort();
+    collector.abort();
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(second_ready, "spawn 2 ran its order");
+    let taken = snapshots.list();
+    assert_eq!(
+        taken.len(),
+        statuses.starts(),
+        "one snapshot per start: {taken:?}"
+    );
+    for (reached, no_phase) in &taken {
+        assert!(
+            no_phase,
+            "spawn {}'s snapshot preceded its first phase",
+            reached.spawn
+        );
+        assert_eq!(
+            reached.last,
+            Some(RecoverySlot::PendingInteractionExpire),
+            "spawn {} published its pre-spawn slot before its worker order: {reached:?}",
+            reached.spawn
+        );
+    }
+    assert_eq!(
+        step.calls(),
+        statuses.starts(),
+        "after the order the pre-spawn step ran once per spawn"
+    );
+}
+
+/// A family's `before_spawn` sees the first start, then a respawn.
+#[tokio::test]
+async fn before_spawn_sees_first_start_then_respawn() {
+    let (family, entries) = spawn_kinds();
+    let mut rig = Rig::with(
+        json!({"by_spawn": {"1": {"exit_after": READY}}}),
+        Vec::new(),
+        entries,
+    );
+    let home = rig.home.path().to_path_buf();
+    let second_ready = supervise(
+        &mut rig.supervisor,
+        wait_until(SPAWN_WAIT, || op_call(&home, 2, READY).is_some()),
+    )
+    .await;
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(second_ready, "spawn 2 ran its order");
+    assert_eq!(
+        family.seen(),
+        [SpawnKind::FirstStart, SpawnKind::Respawn],
+        "before_spawn saw the first start, then the respawn"
+    );
+}
+
+/// A round whose pre-spawn pass failed fatally spawned nothing, so the next round is still the
+/// first start: its `before_spawn` sees `FirstStart` and its drain takes the bind instant.
+#[tokio::test]
+async fn a_round_that_spawned_nothing_keeps_first_start() {
+    let step = Scripted::new(|call| {
+        if call == 0 {
+            Err(fatal(true))
+        } else {
+            Ok(StepOutput::Done)
+        }
+    });
+    let (family, entries) = spawn_kinds();
+    let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), entries);
+    let home = rig.home.path().to_path_buf();
+    let drained = supervise(
+        &mut rig.supervisor,
+        wait_until(SPAWN_WAIT, || op_call(&home, 1, DRAIN).is_some()),
+    )
+    .await;
+    assert!(drained, "the first worker drained");
+    assert_eq!(
+        family.seen(),
+        [SpawnKind::FirstStart],
+        "the round that spawned nothing ran no before_spawn, and the next round's saw the \
+         first start"
+    );
+    assert_eq!(
+        step.calls(),
+        2,
+        "the first round's pass failed fatally and the next round ran it again"
+    );
+    let drain = op_call(&home, 1, DRAIN).expect("spawn 1 drained");
+    assert_eq!(
+        drain["params"]["restart_horizon_ms"],
+        json!(BIND_MS),
+        "the first worker drains with the whole start's bind instant"
+    );
+}
+
+/// A shutdown requested before the spawn runs no pre-spawn step and begins no round. The
+/// positive control is the same driver's earlier lifetime, which ran the step once.
+#[tokio::test]
+async fn a_shutdown_requested_before_spawn_runs_no_pre_spawn_step() {
+    let step = Scripted::new(|_| Ok(StepOutput::Done));
+    let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), Vec::new());
+    let home = rig.home.path().to_path_buf();
+    let ready = supervise(
+        &mut rig.supervisor,
+        wait_until(SPAWN_WAIT, || op_call(&home, 1, READY).is_some()),
+    )
+    .await;
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(ready, "spawn 1 ran its order");
+    assert_eq!(
+        step.calls(),
+        1,
+        "a running lifetime ran the pre-spawn step before its spawn"
+    );
+    let mut stopping = supervisor(
+        &home,
+        fixture_config(&home, &json!({})),
+        RunnerMode::Rust,
+        rig.driver.clone(),
+    );
+    let (stop, stop_rx) = watch::channel(true);
+    let exit = stopping
+        .run(stop_rx)
+        .await
+        .expect("the stopping lifetime ends cleanly");
+    drop(stop);
+    assert_eq!(exit, SupervisorExit::Stopped, "the lifetime stopped");
+    assert_eq!(
+        step.calls(),
+        1,
+        "a shutdown requested before the spawn ran no pre-spawn step"
+    );
+    assert_eq!(rig.driver.round().n, 1, "and began no round");
+}
+
+/// A fatal pre-spawn error a relaunch could clear spawns no child: the supervisor backs off
+/// and the next round runs the pass again.
+#[tokio::test]
+async fn a_fatal_pre_spawn_error_that_a_relaunch_could_clear_spawns_nothing_and_backs_off() {
+    let step = Scripted::new(|_| Err(fatal(true)));
+    let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), Vec::new());
+    let (statuses, collector) = Statuses::collect(&rig.supervisor);
+    supervise(
+        &mut rig.supervisor,
+        wait_until(SPAWN_WAIT, || step.calls() >= 2 || statuses.starts() >= 1),
+    )
+    .await;
+    collector.abort();
+    assert_eq!(
+        statuses.starts(),
+        0,
+        "no child was spawned: {:?}",
+        statuses.list()
+    );
+    assert!(
+        statuses.backoff_before_first_start(),
+        "the supervisor backed off: {:?}",
+        statuses.list()
+    );
+    assert!(
+        step.calls() >= 2,
+        "the next round ran the pass again: {} calls",
+        step.calls()
+    );
+}
+
+/// A fatal pre-spawn error no relaunch can clear refuses the backend with the family's name
+/// and spawns no child.
+#[tokio::test]
+async fn a_fatal_pre_spawn_error_a_relaunch_cannot_clear_refuses_the_backend() {
+    let step = Scripted::new(|_| Err(fatal(false)));
+    let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), Vec::new());
+    let (statuses, collector) = Statuses::collect(&rig.supervisor);
+    let (exit, ()) = supervise_to_exit(&mut rig.supervisor, async {
+        wait_until(SPAWN_WAIT, || {
+            statuses.refused().is_some() || statuses.starts() >= 1
+        })
+        .await;
+    })
+    .await;
+    collector.abort();
+    assert_eq!(
+        exit,
+        SupervisorExit::Refused,
+        "the supervisor refused: {:?}",
+        statuses.list()
+    );
+    assert_eq!(
+        statuses.refused(),
+        Some(FAMILY.to_owned()),
+        "the refusal names the family"
+    );
+    assert_eq!(statuses.starts(), 0, "no child was spawned");
+}
+
+/// An ordinary pre-spawn failure is a failed slot: every worker slot still runs, readiness
+/// names the slot and stays closed, the family is degraded, and the worker is kept.
+#[tokio::test]
+async fn a_failed_pre_spawn_step_keeps_readiness_closed() {
+    let step = Scripted::new(|_| {
+        Err(HookError::Ordinary {
+            message: "probe".into(),
+        })
+    });
+    let run = run_with_failing_pre_spawn(step).await;
+    let home = run.home.path();
+    assert!(phases_ran(home, 1), "spawn 1 ran its five phases");
+    assert!(run.reached, "spawn 1 called the readiness op");
+    assert_eq!(
+        spawn_ops(home, 1),
+        ORDER_OPS,
+        "every slot of the worker order still ran"
+    );
+    assert_eq!(
+        failed_steps(home, 1),
+        Some(json!([RecoverySlot::PendingInteractionExpire.name()])),
+        "readiness names the failed pre-spawn slot"
+    );
+    assert!(run.pending, "the row stays pending after the order");
+    assert!(
+        run.ctx.degraded().contains(FAMILY),
+        "the ordinary failure degrades the family"
+    );
+    assert_eq!(
+        op_pids(home).len(),
+        1,
+        "an ordinary failure does not respawn the worker"
+    );
+}
+
+/// A pre-spawn step that returns an output other than `Done` is a failed slot.
+#[tokio::test]
+async fn a_wrong_pre_spawn_output_is_a_failed_slot() {
+    let step = Scripted::new(|_| Ok(StepOutput::Drain(empty_drain())));
+    let run = run_with_failing_pre_spawn(step).await;
+    let home = run.home.path();
+    assert!(phases_ran(home, 1), "spawn 1 ran its five phases");
+    assert!(run.reached, "spawn 1 called the readiness op");
+    assert_eq!(
+        spawn_ops(home, 1),
+        ORDER_OPS,
+        "every slot of the worker order still ran"
+    );
+    assert_eq!(
+        failed_steps(home, 1),
+        Some(json!([RecoverySlot::PendingInteractionExpire.name()])),
+        "readiness names the failed pre-spawn slot"
+    );
+    assert!(run.pending, "the row stays pending after the order");
+}
+
+/// A round retried after a fatal pre-spawn error reuses the spawn number and starts with no
+/// failure, so its readiness opens.
+#[tokio::test]
+async fn a_retried_round_after_a_fatal_pre_spawn_error_starts_with_no_failure() {
+    let step = Scripted::new(|call| {
+        if call == 0 {
+            Err(fatal(true))
+        } else {
+            Ok(StepOutput::Done)
+        }
+    });
+    let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), Vec::new());
+    let home = rig.home.path().to_path_buf();
+    let (statuses, collector) = Statuses::collect(&rig.supervisor);
+    let ready = supervise(
+        &mut rig.supervisor,
+        wait_until(SPAWN_WAIT, || {
+            op_call(&home, 1, READY).is_some() && !recovery_pending()
+        }),
+    )
+    .await;
+    collector.abort();
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(
+        statuses.backoff_before_first_start(),
+        "the first round spawned nothing and backed off: {:?}",
+        statuses.list()
+    );
+    assert_eq!(step.calls(), 2, "the second round ran the pass again");
+    assert_eq!(rig.driver.round().n, 1, "the second round reused spawn 1");
+    assert_eq!(
+        failed_steps(&home, 1),
+        Some(json!([])),
+        "the retried round carries no failure"
+    );
+    assert!(ready, "the retried round's order marks the row ready");
 }
