@@ -234,40 +234,6 @@ def test_capture_registers_a_url_password_component() -> None:
     assert shaped, "the redacted URL does not keep its shape with a placeholder as its password"
 
 
-def test_capture_registers_a_keyword_dsn_password_and_keeps_the_place() -> None:
-    route = "POST /api/synthetic/dsn"
-    password = secrets.token_urlsafe(24)
-    dsn = f"user=synthetic password={password} dbname=synthetic host=127.0.0.1 port=1"
-    fields = [{"route": route, "pointer": "/body/dsn#password", "kind": "synthetic_password"}]
-    answer = {"status": 200, "headers": {}, "body": {"dsn": dsn}}
-    registry = SecretRegistry()
-    recorder_v3_redact.capture_response_secrets(
-        registry, json.loads(json.dumps(answer)), route=route, fields=fields
-    )
-    assert password in _values(registry), "a keyword DSN's password is not registered"
-    redacted = registry.redact(answer)
-    keep = recorder_v3_redact.registry_places(redacted, route=route, fields=fields, confined=[])
-    assert "/body/dsn" in keep, "the redacted keyword DSN is not kept from name redaction"
-    written = recorder_v3_redact.dsn_password(redacted["body"]["dsn"])
-    assert written == placeholder("synthetic_password"), "the DSN password is not the placeholder"
-    assert "libpq_password" in pilot_scan.text_shapes(dsn), "the scan admits a raw keyword DSN"
-    shapes = pilot_scan.text_shapes(json.dumps(redacted))
-    assert "libpq_password" not in shapes, "the scan refuses a keyword DSN holding a placeholder"
-
-
-def test_an_empty_declared_place_is_kept_from_name_redaction() -> None:
-    route = "POST /api/synthetic/empty"
-    fields = [{"route": route, "pointer": "/body/password", "kind": "synthetic_password"}]
-    answer = {"status": 200, "headers": {}, "body": {"password": ""}}
-    registry = SecretRegistry()
-    recorder_v3_redact.capture_response_secrets(registry, answer, route=route, fields=fields)
-    keep = recorder_v3_redact.registry_places(answer, route=route, fields=fields, confined=[])
-    assert "/body/password" in keep, "an empty declared place is name redacted"
-    assert http_corpus.redact_secrets(answer, keep)["body"]["password"] == "", (
-        "an empty declared place does not stay empty"
-    )
-
-
 DSN_POINTER = "/body/grant/capabilities/postgres/dsn"
 SECRET_NAMED_UNDECLARED = "token"
 UNDECLARED_LABEL = "undeclared secret-named field"

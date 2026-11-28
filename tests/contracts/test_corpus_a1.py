@@ -43,6 +43,8 @@ SECRET_TEMPLATE_VALUE = "@secret_value@"
 # A hex run at least as long as the run-generated secret value: the value or a copy holding it.
 RUN_SECRET_SHAPE = re.compile(rf"[0-9a-f]{{{2 * SECRET_VALUE_BYTES},}}")
 HANDSHAKE_PREFIX = "a1_runtime_handshake_"
+# A backend case is named <prefix>backend_<rest>, and its front-door twin <prefix><rest>.
+BACKEND_MARKER = "backend_"
 PRINCIPAL_TABLE = "principal_bindings"
 # The owner kind of the principal the recorder's own grant mint issues: its operator handshake
 # is an interactive principal.
@@ -332,6 +334,25 @@ def test_a1_cases_pinned() -> None:
     assert sorted(pinned) == sorted(files), "the A1 pin differs from its case files"
     every = pilot_family.pin(None, "ALL")
     assert every is not None and set(files) <= set(every), "A1 cases are not in the full pin"
+
+
+def test_a1_backend_cases_have_named_front_door_twins() -> None:
+    cases = {str(case["name"]): case for case in _cases("a1_runtime")}
+    backend = [name for name, case in cases.items() if case.get("target") == "backend"]
+    assert backend, "the a1_runtime family has no backend case"
+    wrong: list[str] = []
+    for name in backend:
+        prefix, marker, rest = name.partition(BACKEND_MARKER)
+        twin = cases.get(prefix + rest) if marker and rest else None
+        if twin is None or twin.get("target", "front_door") == "backend":
+            wrong.append(f"{name}: no front-door twin named {prefix + rest}")
+        elif (twin.get("request"), twin.get("ledger_key"), twin.get("credential")) != (
+            cases[name].get("request"),
+            cases[name].get("ledger_key"),
+            cases[name].get("credential"),
+        ):
+            wrong.append(f"{name}: its twin sends another request")
+    assert not wrong, f"backend cases without a named front-door twin: {wrong}"
 
 
 def test_a1_bundled_name_scan() -> None:

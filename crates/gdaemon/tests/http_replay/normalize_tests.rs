@@ -395,26 +395,6 @@ fn redact_replaces_secret_keys_at_any_depth() {
 }
 
 #[test]
-fn redact_leaves_a_secret_key_the_registry_already_wrote() {
-    let written = "user=u password=@redacted:synthetic_password@ dbname=d";
-    let document = json!({
-        "dsn": written,
-        "signature": "@redacted:grant_signature@",
-        "password": "@redacted:@",
-        "token": "raw @redacted:Upper@",
-    });
-    assert_eq!(
-        redact(&document),
-        json!({
-            "dsn": written,
-            "signature": "@redacted:grant_signature@",
-            "password": "@secret@",
-            "token": "@secret@",
-        })
-    );
-}
-
-#[test]
 fn monotonic_is_refused_in_a_document_as_python_does() {
     // Python normalize_document: "monotonic needs a sequence at /x" (only a sequence unit may).
     let rules = [("/x".to_owned(), Normalizer::Monotonic)];

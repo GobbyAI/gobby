@@ -1,11 +1,13 @@
 {
   "schema_version": 3,
-  "name": "a1_runtime_challenge_interactive_backend_refused",
+  "name": "a1_runtime_challenge_interactive",
   "kind": "http",
   "family": "a1_runtime",
   "backend": "up",
-  "target": "backend",
   "credential": "none",
+  "tags": [
+    "head:d3ebd1c92ec5284173f2d656e37c8f360e09d750"
+  ],
   "ledger_key": "HTTP POST /api/runtime/handshake/challenge",
   "request": {
     "method": "POST",
@@ -18,6 +20,16 @@
     }
   },
   "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "body": {
+      "proof": "@redacted:challenge_proof@"
+    }
+  },
   "db_delta": [],
   "mask": []
 }
