@@ -8,6 +8,8 @@
 //!
 //! [`ContextHandles`] is how every gateway test builds a family context: it starts the
 //! runtime over a context and installs the result as that context's extension.
+//! [`host_policy_at_start`] is how every gateway test gets a host policy: the one the
+//! runtime builds when it starts.
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -24,6 +26,7 @@ use gobby_core::family::{
     Extensions as ContextExtensions, FamilyContext, FramePublisher, PublishRefused, config_channel,
 };
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::mcp::guards::HostPolicy;
 use gobby_daemon::mcp::runtime::{NativeRuntime, NodeNameRead, start};
 use gobby_daemon::mcp::session::OwnerKey;
 use gobby_daemon::mcp::surface::GatewayMount;
@@ -101,6 +104,39 @@ impl ContextHandles {
 /// A node-name read that never finds a name.
 pub(crate) fn no_node_name() -> NodeNameRead {
     Arc::new(|| None)
+}
+
+/// The host policy the native runtime of a listener bound to `bind_host` builds when it
+/// starts over configuration `values`, with the node name read as `node_name`. Tests get a
+/// [`HostPolicy`] only this way.
+pub(crate) async fn host_policy_at_start(
+    bind_host: &str,
+    values: Value,
+    node_name: Option<&'static str>,
+) -> Option<HostPolicy> {
+    let handles = ContextHandles::new(None, epoch(1, values));
+    let read: NodeNameRead = Arc::new(move || node_name.map(str::to_owned));
+    let runtime = start(
+        &handles.context(ContextExtensions::new()),
+        bind_host,
+        GatewayMount::Native,
+        read,
+    )
+    .await;
+    runtime.host_policy().cloned()
+}
+
+/// [`host_policy_at_start`] for a synchronous test, on a runtime of its own.
+pub(crate) fn host_policy_at_start_blocking(
+    bind_host: &str,
+    values: Value,
+    node_name: Option<&'static str>,
+) -> Option<HostPolicy> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime")
+        .block_on(host_policy_at_start(bind_host, values, node_name))
 }
 
 /// A node-name read that answers [`NODE`] and records the thread of each read.

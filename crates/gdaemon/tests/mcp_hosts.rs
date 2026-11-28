@@ -32,9 +32,7 @@ use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, Resolv
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
-use gobby_daemon::mcp::guards::{
-    AnswerBody, Exposure, ExposureMode, HostPolicy, SdkAnswer, Verdict, admitted_hosts, legacy,
-};
+use gobby_daemon::mcp::guards::{AnswerBody, Exposure, ExposureMode, SdkAnswer, Verdict, legacy};
 use gobby_daemon::mcp::surface::{BODY_CAP, GatewayMount};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -43,6 +41,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::net::TcpListener;
+
+use crate::mcp_runtime::host_policy_at_start;
 
 /// The bind host of Python's host tests (the bootstrap default).
 const BIND: &str = "127.0.0.1";
@@ -214,16 +214,21 @@ impl Case {
         map
     }
 
-    /// The native guard verdict under this row's allowance, with the node name read by a
-    /// fake that answers [`NODE`].
-    fn guard(&self, headers: &HeaderMap, body: &[u8]) -> Verdict {
-        let configured: Vec<String> = self
-            .configured
-            .iter()
-            .map(|host| (*host).to_owned())
-            .collect();
-        let admitted = admitted_hosts(&configured, self.exposure, &mut || Some(NODE.to_owned()));
-        let policy = HostPolicy::for_bind(BIND, &admitted);
+    /// The native guard verdict under the host policy a native runtime builds when it starts
+    /// over this row's configuration, with the node name read by a fake that answers
+    /// [`NODE`].
+    async fn guard(&self, headers: &HeaderMap, body: &[u8]) -> Verdict {
+        let mode = match self.exposure.mode {
+            ExposureMode::Off => "off",
+            ExposureMode::Tailnet => "tailnet",
+            ExposureMode::Funnel => "funnel",
+        };
+        let values = json!({
+            "mcp_allowed_hosts": self.configured,
+            "mcp_exposure.mode": mode,
+            "mcp_exposure.port": self.exposure.port,
+        });
+        let policy = host_policy_at_start(BIND, values, Some(NODE)).await;
         legacy(policy.as_ref(), &Method::POST, headers, body)
     }
 
@@ -237,7 +242,7 @@ impl Case {
         let bearer = format!("Bearer {}", api_key_format::generate());
         let headers = self.headers(&bearer);
         let body = initialize(self.oversize);
-        let verdict = self.guard(&headers, &body);
+        let verdict = self.guard(&headers, &body).await;
         let mut request = Request::builder()
             .method(Method::POST)
             .uri("/mcp")

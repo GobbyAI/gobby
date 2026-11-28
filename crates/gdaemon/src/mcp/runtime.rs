@@ -14,12 +14,16 @@
 //! internal caller (an `Arc<dyn InternalCall>` extension) and, in tests only, an
 //! `Arc<dyn EffectBarrier>` extension. A mount that serves nothing natively builds nothing.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use gobby_core::admission::InternalCall;
 use gobby_core::family::FamilyContext;
+use gobby_core::tailscale;
+use serde_json::{Map, Value};
+use tokio::task::JoinHandle;
 
-use super::guards::HostPolicy;
+use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
 use super::session::{EffectBarrier, SessionTable};
 use super::surface::GatewayMount;
 
@@ -27,10 +31,17 @@ use super::surface::GatewayMount;
 /// [`start`] runs it on a blocking thread.
 pub type NodeNameRead = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// The production node-name read: `tailscale status --json`, found on `PATH` as Python's
+/// `shutil.which("tailscale")` finds it, under the five-second deadline.
+pub fn tailscale_node_name() -> NodeNameRead {
+    Arc::new(|| tailscale::node_name(Path::new("tailscale"), tailscale::READ_TIMEOUT))
+}
+
 /// The gateway state one listener built at start.
 pub struct NativeRuntime {
     host_policy: Option<HostPolicy>,
     sessions: Option<Arc<SessionTable>>,
+    cleanup: Option<JoinHandle<()>>,
 }
 
 impl NativeRuntime {
@@ -47,28 +58,66 @@ impl NativeRuntime {
     }
 }
 
+impl Drop for NativeRuntime {
+    /// Stops the session table's cleanup task, so no task outlives the runtime.
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup.abort();
+        }
+    }
+}
+
 /// Builds the gateway state of a listener bound to `bind_host` under `mount`, reading the
-/// node name through `node_name`.
+/// node name through `node_name`. It runs inside a Tokio runtime, where the cleanup task
+/// is spawned.
 pub async fn start(
     ctx: &FamilyContext,
     bind_host: &str,
     mount: GatewayMount,
     node_name: NodeNameRead,
 ) -> NativeRuntime {
-    let _ = (bind_host, node_name);
-    let sessions = match (mount, ctx.subscribe_backend()) {
-        (GatewayMount::Native, Some(backend)) => {
-            ctx.extension::<Arc<dyn InternalCall>>().map(|internal| {
-                let barrier = ctx
-                    .extension::<Arc<dyn EffectBarrier>>()
-                    .map(|barrier| Arc::clone(&*barrier));
-                Arc::new(SessionTable::new(backend, Arc::clone(&*internal), barrier))
-            })
-        }
-        _ => None,
-    };
+    if mount == GatewayMount::Proxy {
+        return NativeRuntime {
+            host_policy: None,
+            sessions: None,
+            cleanup: None,
+        };
+    }
+    let epoch = ctx.config_epoch();
+    let name = read_node_name(&epoch.active_values, node_name).await;
+    let host_policy = listener_hosts(mount, &epoch.active_values, &mut || name.clone())
+        .and_then(|admitted| HostPolicy::for_bind(bind_host, &admitted));
+    let sessions = ctx.subscribe_backend().and_then(|backend| {
+        ctx.extension::<Arc<dyn InternalCall>>().map(|internal| {
+            let barrier = ctx
+                .extension::<Arc<dyn EffectBarrier>>()
+                .map(|barrier| Arc::clone(&*barrier));
+            Arc::new(SessionTable::new(backend, Arc::clone(&*internal), barrier))
+        })
+    });
+    let cleanup = sessions
+        .as_ref()
+        .map(|table| tokio::spawn(Arc::clone(table).cleanup()));
     NativeRuntime {
-        host_policy: None,
+        host_policy,
         sessions,
+        cleanup,
+    }
+}
+
+/// Reads the node name once on a blocking thread while `values` expose `/mcp`, and never
+/// otherwise. A read that cannot finish admits no name, as a failed read does.
+async fn read_node_name(values: &Map<String, Value>, node_name: NodeNameRead) -> Option<String> {
+    if Exposure::from_values(values).mode == ExposureMode::Off {
+        return None;
+    }
+    match tokio::task::spawn_blocking(move || node_name()).await {
+        Ok(name) => name,
+        Err(error) => {
+            tracing::warn!(
+                "/mcp exposure host not admitted; Tailscale node name read failed: {error}"
+            );
+            None
+        }
     }
 }

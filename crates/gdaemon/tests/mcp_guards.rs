@@ -19,6 +19,8 @@ use gobby_daemon::mcp::guards::{
 use gobby_daemon::mcp::surface::GatewayMount;
 use serde_json::{Map, Value, json};
 
+use crate::mcp_runtime::host_policy_at_start_blocking;
+
 /// Hosts a configuration admits beyond loopback: a bare name, the same name on a listed
 /// port, and a port wildcard.
 const CONFIGURED: [&str; 3] = [
@@ -59,8 +61,14 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     map
 }
 
+/// The host policy a native runtime started on `bind` builds with `admitted` configured,
+/// and `/mcp` not exposed.
+fn policy_at_start(bind: &str, admitted: &[&str]) -> Option<HostPolicy> {
+    host_policy_at_start_blocking(bind, json!({ "mcp_allowed_hosts": admitted }), None)
+}
+
 fn loopback_policy() -> Option<HostPolicy> {
-    HostPolicy::for_bind("127.0.0.1", &strings(&CONFIGURED))
+    policy_at_start("127.0.0.1", &CONFIGURED)
 }
 
 /// The SDK's plain-text refusal, sent with no content type.
@@ -308,7 +316,7 @@ fn a_loopback_bind_allows_the_sdk_loopback_forms_then_the_admitted_hosts() {
         ("bracketed ::1", ("[::1]", vec![]), None),
     ];
     let (observed, expected) = table(rows, |(bind, admitted)| {
-        HostPolicy::for_bind(bind, &strings(admitted)).map(|policy| {
+        policy_at_start(bind, admitted).map(|policy| {
             (
                 policy.allowed_hosts().to_vec(),
                 policy.allowed_origins().to_vec(),
@@ -486,7 +494,7 @@ fn the_origin_check_gives_the_sdk_verdict() {
 
 #[test]
 fn off_loopback_neither_host_nor_origin_is_checked() {
-    let open = HostPolicy::for_bind("0.0.0.0", &strings(&CONFIGURED));
+    let open = policy_at_start("0.0.0.0", &CONFIGURED);
     let guarded = loopback_policy();
     let attack = headers(&[("host", "attacker.example.test"), ("origin", "null")]);
     let observed = vec![
@@ -1261,7 +1269,7 @@ fn the_session_transport_checks_run_in_the_sdk_order() {
 
 #[test]
 fn off_loopback_the_session_transport_still_checks_the_body_type() {
-    let open = HostPolicy::for_bind("0.0.0.0", &strings(&CONFIGURED));
+    let open = policy_at_start("0.0.0.0", &CONFIGURED);
     let rows: Vec<(&str, Request, Verdict)> = vec![
         (
             "another Host and a null Origin",

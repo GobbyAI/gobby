@@ -1362,7 +1362,9 @@ async fn any_backend_publish_drops_every_entry_once_cleanup_runs() {
 }
 
 /// Idle expiry drops an entry 1800 s after its last request ended, never while a request
-/// is in flight or a relayed GET stream is open.
+/// is in flight or a relayed GET stream is open. The runtime's cleanup task runs on the
+/// same paused clock, so the table is counted before and after the expiry instead of
+/// reading how many entries the test's own sweep removed.
 #[tokio::test(start_paused = true)]
 async fn idle_expiry_drops_only_quiet_entries() {
     let fx = fixture(Reply::Result).await;
@@ -1375,8 +1377,10 @@ async fn idle_expiry_drops_only_quiet_entries() {
     let streaming = fx.table.stream("streaming");
     tokio::time::advance(Duration::from_secs(1000)).await;
     drop(fx.table.request("recent"));
+    let before_expiry = fx.table.len();
     tokio::time::advance(Duration::from_secs(801)).await;
-    let swept = fx.table.sweep();
+    fx.table.sweep();
+    let swept = (before_expiry, fx.table.len());
     let kept: Vec<_> = ["quiet", "in flight", "streaming", "recent"]
         .iter()
         .map(|session| (*session, fx.table.entry(session).is_some()))
@@ -1393,7 +1397,7 @@ async fn idle_expiry_drops_only_quiet_entries() {
             4,
             true,
             true,
-            1,
+            (4, 3),
             vec![
                 ("quiet", false),
                 ("in flight", true),
