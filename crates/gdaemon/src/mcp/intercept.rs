@@ -296,6 +296,19 @@ impl Call<'_> {
             .post_dispatch()
             .after(&context, &call, &result)
             .await;
+        if let Some(leases) = self.tools.leases()
+            && result.get("error_code").and_then(Value::as_str) == Some("INVALID_ARGUMENTS")
+            && result.get("schema").is_some_and(Value::is_object)
+        {
+            match self.table.fence(&ticket).await {
+                Ok(_effect) => {
+                    leases
+                        .record(&context.session_id, &call.server, &call.tool)
+                        .await
+                }
+                Err(_) => leases.skip(&call.server, &call.tool),
+            }
+        }
         answer(call_tool::shape(result, guard.capped))
     }
 }
