@@ -483,6 +483,8 @@ async fn admission_resets_when_the_backend_drains() -> Result<()> {
 /// What one observed stop drain showed: whether the worker was still alive when admission
 /// closed, and how long after the stop admission stayed Open.
 struct ObservedDrain {
+    /// The worker's pid, from its `Starting` status.
+    pid: u32,
     alive_at_close: bool,
     open_after_stop: Duration,
 }
@@ -587,19 +589,20 @@ async fn observe_armed_stop_drain(
         let open_after_stop = stopped_at.elapsed();
         // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
         let alive = unsafe { libc::kill(i32::try_from(pid)?, 0) } == 0;
-        Ok::<_, anyhow::Error>((generation, alive, open_after_stop))
+        Ok::<_, anyhow::Error>((pid, generation, alive, open_after_stop))
     };
     let (exit, observed) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), observe)
     })
     .await?;
     assert_eq!(exit?, SupervisorExit::Stopped);
-    let (generation, alive_at_close, open_after_stop) = observed?;
+    let (pid, generation, alive_at_close, open_after_stop) = observed?;
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
     assert!(!snapshot.opened_worker_live);
     Ok(ObservedDrain {
+        pid,
         alive_at_close,
         open_after_stop,
     })
@@ -637,13 +640,18 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LifecycleInfo {
     }
 }
 
-/// Stops the supervisor over `command`'s worker and returns the drain's log line.
-async fn drain_line(command: &str, drain_timeout: Duration, armed: Option<&str>) -> Result<String> {
+/// Stops the supervisor over `command`'s worker and returns the drain's log line with the
+/// worker's pid.
+async fn drain_line(
+    command: &str,
+    drain_timeout: Duration,
+    armed: Option<&str>,
+) -> Result<(String, u32)> {
     use tracing_subscriber::layer::SubscriberExt as _;
     let lines = LifecycleInfo::default();
     let subscriber = tracing_subscriber::Registry::default().with(lines.clone());
     let _guard = tracing::subscriber::set_default(subscriber);
-    observe_armed_stop_drain(command, drain_timeout, armed).await?;
+    let observed = observe_armed_stop_drain(command, drain_timeout, armed).await?;
     let lines = lines
         .0
         .lock()
@@ -654,42 +662,43 @@ async fn drain_line(command: &str, drain_timeout: Duration, armed: Option<&str>)
         .filter(|line| line.contains("worker drained"))
         .collect();
     match drained.as_slice() {
-        [line] => Ok((*line).clone()),
+        [line] => Ok(((*line).clone(), observed.pid)),
         _ => anyhow::bail!("one drain line was logged: {lines:?}"),
     }
 }
 
 /// The stop drain logs the worker's pid, generation and how it exited: by its signal, by its
-/// own exit code, or killed at the drain bound.
+/// own exit code, or with its leader killed at the drain bound.
 #[tokio::test]
 async fn the_stop_drain_logs_how_the_worker_exited() -> Result<()> {
     let grace = Duration::from_secs(20);
-    let signalled = drain_line(r#"["/bin/sleep","60"]"#, grace, None).await?;
+    let (signalled, pid) = drain_line(r#"["/bin/sleep","60"]"#, grace, None).await?;
+    let fields: Vec<&str> = signalled.split(' ').collect();
     for field in [
-        "pid=",
-        "generation=Some(1)",
-        "signal=Some(15)",
-        "code=None",
-        "killed=false",
+        format!("pid={pid}"),
+        "generation=1".to_owned(),
+        "signal=Some(15)".to_owned(),
+        "code=None".to_owned(),
+        "leader_killed=false".to_owned(),
     ] {
-        assert!(signalled.contains(field), "{field} in {signalled}");
+        assert!(fields.contains(&field.as_str()), "{field} in {signalled}");
     }
-    let clean = drain_line(
+    let (clean, _) = drain_line(
         r#"["/bin/sh","-c","trap 'exit 0' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#,
         grace,
         Some("armed"),
     )
     .await?;
-    for field in ["code=Some(0)", "signal=None", "killed=false"] {
+    for field in ["code=Some(0)", "signal=None", "leader_killed=false"] {
         assert!(clean.contains(field), "{field} in {clean}");
     }
-    let killed = drain_line(
+    let (killed, _) = drain_line(
         r#"["/bin/sh","-c","trap '' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#,
         Duration::from_secs(1),
         Some("armed"),
     )
     .await?;
-    for field in ["signal=Some(9)", "killed=true"] {
+    for field in ["signal=Some(9)", "leader_killed=true"] {
         assert!(killed.contains(field), "{field} in {killed}");
     }
     Ok(())

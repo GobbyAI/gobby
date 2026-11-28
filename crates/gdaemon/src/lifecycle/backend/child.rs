@@ -42,10 +42,12 @@ pub(super) struct BackendChild {
     generation: Option<u64>,
 }
 
-/// How a drained child ended: its status, and whether the drain killed it at the grace's end.
+/// How a drained child ended: its status, and whether the drain sent the SIGKILL that ended a
+/// leader still alive at the grace's end. A leader that exited on its own reads false even when
+/// the drain then killed descendants it left in the group.
 pub(super) struct Drained {
     pub(super) status: ExitStatus,
-    pub(super) killed: bool,
+    pub(super) leader_killed: bool,
 }
 
 impl BackendChild {
@@ -220,7 +222,7 @@ impl BackendChild {
             self.finish_stderr().await;
             return Ok(Drained {
                 status,
-                killed: false,
+                leader_killed: false,
             });
         }
         // The drain returns when the leader exits inside the grace, so its caller sees the exit
@@ -231,14 +233,17 @@ impl BackendChild {
             status = self.child.wait() => Some(status?),
             () = sleep_until(Instant::now() + deadline) => None,
         };
-        self.kill_group()?;
-        let killed = exited.is_none();
+        // A kill that found no group to signal sent nothing, so it ended no leader.
+        let leader_killed = self.kill_group()? && exited.is_none();
         let status = match exited {
             Some(status) => status,
             None => timeout(Duration::from_secs(5), self.child.wait()).await??,
         };
         self.finish_stderr().await;
-        Ok(Drained { status, killed })
+        Ok(Drained {
+            status,
+            leader_killed,
+        })
     }
 
     pub(super) fn signal_owned_group(&mut self, signal: i32) -> io::Result<bool> {
@@ -260,10 +265,11 @@ impl BackendChild {
         }
     }
 
-    pub(super) fn kill_group(&mut self) -> io::Result<()> {
-        self.signal_owned_group(libc::SIGKILL)?;
+    /// Kills the owned group. Returns whether SIGKILL was delivered to it.
+    pub(super) fn kill_group(&mut self) -> io::Result<bool> {
+        let sent = self.signal_owned_group(libc::SIGKILL)?;
         self.group = None;
-        Ok(())
+        Ok(sent)
     }
 }
 

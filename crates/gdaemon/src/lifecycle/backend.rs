@@ -16,6 +16,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::Write as _,
+    os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::Arc,
@@ -646,11 +647,11 @@ impl BackendSupervisor {
             .await?;
         tracing::info!(
             target: "gobby.lifecycle",
-            pid = ?pid,
-            generation = ?backend.worker_generation(),
+            pid,
+            generation = backend.worker_generation(),
             code = ?drained.status.code(),
-            signal = ?std::os::unix::process::ExitStatusExt::signal(&drained.status),
-            killed = drained.killed,
+            signal = ?drained.status.signal(),
+            leader_killed = drained.leader_killed,
             "stop drain: worker drained"
         );
         self.reset_admission();
