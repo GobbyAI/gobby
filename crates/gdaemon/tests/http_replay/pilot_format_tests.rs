@@ -346,7 +346,7 @@ fn the_loader_takes_a_pattern_normalizer() {
             .expect("case object")
             .clone();
         let mask = object.remove("mask").expect("mask");
-        object.insert("normalizers".into(), json!({"/body/text": spec}));
+        object.insert("normalizers".into(), json!({"/response/body/text": spec}));
         object.insert("mask".into(), mask);
         Value::Object(object)
     };
@@ -426,7 +426,7 @@ fn the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match() {
             .expect("case object")
             .clone();
         let mask = object.remove("mask").expect("mask");
-        object.insert("normalizers".into(), json!({"/body/text": spec}));
+        object.insert("normalizers".into(), json!({"/response/body/text": spec}));
         object.insert("mask".into(), mask);
         Value::Object(object)
     };
@@ -449,7 +449,7 @@ fn the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match() {
 }
 
 /// A synthetic case of the placement row's kind carrying `spec` where the row places it.
-fn placed_case(row: &Value, spec: &Value) -> Value {
+pub(super) fn placed_case(row: &Value, spec: &Value) -> Value {
     let kind = row["kind"].as_str().expect("kind");
     let pointer = row["pointer"].as_str().expect("pointer");
     let (ledger_key, call_key, call, response) = match kind {
@@ -539,6 +539,99 @@ fn the_loader_places_a_pattern_rule_only_on_an_http_or_mcp_response() {
     assert!(
         problems.is_empty(),
         "the loader does not hold these pattern placements: {problems:?}"
+    );
+}
+
+#[test]
+fn a_case_level_pattern_rule_points_under_the_response() {
+    let file = pattern_vector_file();
+    let rules = file["rules"].as_array().expect("rules");
+    let outside: Vec<&Value> = file["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| {
+            row["at"] == "response"
+                && matches!(row["kind"].as_str(), Some("http" | "mcp"))
+                && !row["pointer"]
+                    .as_str()
+                    .is_some_and(|pointer| pointer.starts_with("/response"))
+        })
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> = outside
+        .iter()
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["http", "mcp"].into_iter().collect(),
+        "the placements list needs an http and an mcp row outside /response"
+    );
+    let problems: Vec<String> = outside
+        .iter()
+        .filter_map(|row| {
+            let spec = rules
+                .iter()
+                .find(|rule| rule["id"] == row["rule"])
+                .map(|rule| rule["spec"].clone())
+                .expect("a placement names a declared rule");
+            let refusal = parse_case(&placed_case(row, &spec))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(row, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "a pattern rule outside /response is not refused: {problems:?}"
+    );
+}
+
+/// `/responsefoo` and `/responses` are not under `/response`, so a pattern rule there is refused.
+#[test]
+fn a_pointer_that_only_shares_the_response_text_prefix_is_refused() {
+    let file = pattern_vector_file();
+    let rules = file["rules"].as_array().expect("rules");
+    let lookalikes: Vec<&Value> = file["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| {
+            row["at"] == "response"
+                && matches!(row["kind"].as_str(), Some("http" | "mcp"))
+                && row["pointer"].as_str().is_some_and(|pointer| {
+                    pointer.starts_with("/response")
+                        && pointer != "/response"
+                        && !pointer.starts_with("/response/")
+                })
+        })
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> = lookalikes
+        .iter()
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["http", "mcp"].into_iter().collect(),
+        "the placements list needs an http and an mcp row that only shares the /response prefix"
+    );
+    let problems: Vec<String> = lookalikes
+        .iter()
+        .filter_map(|row| {
+            let spec = rules
+                .iter()
+                .find(|rule| rule["id"] == row["rule"])
+                .map(|rule| rule["spec"].clone())
+                .expect("a placement names a declared rule");
+            let refusal = parse_case(&placed_case(row, &spec))
+                .err()
+                .map(|error| error.to_string());
+            pattern_rule_problem(row, refusal)
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "a pointer sharing only the /response prefix is admitted: {problems:?}"
     );
 }
 

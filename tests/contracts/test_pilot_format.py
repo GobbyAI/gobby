@@ -820,6 +820,54 @@ def test_a_pattern_rule_points_only_at_an_http_or_mcp_response(tmp_path: Path) -
     assert problems == {}, f"the loader does not hold these pattern placements: {problems}"
 
 
+def test_a_case_level_pattern_rule_points_under_the_response(tmp_path: Path) -> None:
+    """On an http or mcp case, a pattern rule whose pointer leaves /response is refused."""
+    rules = {rule["id"]: rule["spec"] for rule in PATTERN_VECTORS["rules"]}
+    outside = [
+        row
+        for row in PATTERN_VECTORS["placements"]
+        if row["at"] == "response"
+        and row["kind"] in {"http", "mcp"}
+        and not row["pointer"].startswith("/response")
+    ]
+    assert {row["kind"] for row in outside} == {"http", "mcp"}, (
+        "the placements list needs an http and an mcp row outside /response"
+    )
+    problems: dict[str, str] = {}
+    for row in outside:
+        loaded = _load(tmp_path / row["id"], [_placed_case(row, rules[row["rule"]])])
+        if not isinstance(loaded, str):
+            problems[row["id"]] = "admitted"
+        elif row["error"] not in loaded:
+            problems[row["id"]] = f"refused with {loaded}"
+    assert problems == {}, f"a pattern rule outside /response is not refused: {problems}"
+
+
+def test_a_pointer_that_only_shares_the_response_text_prefix_is_refused(tmp_path: Path) -> None:
+    """/responsefoo and /responses are not under /response, so a pattern rule there is refused."""
+    rules = {rule["id"]: rule["spec"] for rule in PATTERN_VECTORS["rules"]}
+    lookalikes = [
+        row
+        for row in PATTERN_VECTORS["placements"]
+        if row["at"] == "response"
+        and row["kind"] in {"http", "mcp"}
+        and row["pointer"].startswith("/response")
+        and row["pointer"] != "/response"
+        and not row["pointer"].startswith("/response/")
+    ]
+    assert {row["kind"] for row in lookalikes} == {"http", "mcp"}, (
+        "the placements list needs an http and an mcp row that only shares the /response prefix"
+    )
+    problems: dict[str, str] = {}
+    for row in lookalikes:
+        loaded = _load(tmp_path / row["id"], [_placed_case(row, rules[row["rule"]])])
+        if not isinstance(loaded, str):
+            problems[row["id"]] = "admitted"
+        elif row["error"] not in loaded:
+            problems[row["id"]] = f"refused with {loaded}"
+    assert problems == {}, f"a pointer sharing only the /response prefix is admitted: {problems}"
+
+
 def test_tags_key_vocabulary(tmp_path: Path) -> None:
     good = [
         HEAD_TAG,
