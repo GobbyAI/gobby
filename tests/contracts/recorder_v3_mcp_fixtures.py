@@ -175,7 +175,7 @@ def _launcher_source(script: Path) -> str:
     )
 
 
-def _install_launcher(path_bin: Path, name: str, script: Path) -> None:
+def _install_launcher(path_bin: Path, name: str, script: Path) -> tuple[str, ...]:
     launcher = path_bin / name
     launcher.write_text(_launcher_source(script), encoding="utf-8")
     launcher.chmod(0o755)
@@ -183,6 +183,8 @@ def _install_launcher(path_bin: Path, name: str, script: Path) -> None:
         # Windows resolves a bare name through PATHEXT, so the name needs a .cmd beside it.
         command = path_bin / f"{name}.cmd"
         command.write_text(f'@"{sys.executable}" "{launcher}" %*\r\n', encoding="utf-8")
+        return name, command.name
+    return (name,)
 
 
 def _start_http(run_dir: Path, name: str, script: Path) -> str:
@@ -305,8 +307,8 @@ def fixture_server_id(name: str) -> str:
 
 def install_mcp_fixtures(
     block: Any, *, database: PostgresHubDatabase, project_root: Path
-) -> dict[str, str]:
-    """Install, start and register every fixture ``block`` lists; the http URLs by name.
+) -> set[str]:
+    """Install, start and register the fixtures, returning the files installed on the run PATH.
 
     Every entry is checked before the first write or start.
     """
@@ -316,17 +318,18 @@ def install_mcp_fixtures(
     run_dir = project_root / RUN_FIXTURE_DIR
     run_dir.mkdir(parents=True, exist_ok=True)
     urls: dict[str, str] = {}
+    written: set[str] = set()
     for entry in entries:
         script = SCRIPTS_DIR / entry.script
         if entry.transport == "stdio":
-            _install_launcher(path_bin, entry.served, script)
+            written.update(_install_launcher(path_bin, entry.served, script))
         else:
             urls[entry.name] = _start_http(run_dir, entry.name, script)
             (run_dir / URLS_FILE).write_text(json.dumps(urls, sort_keys=True), encoding="utf-8")
     templates = _register_templates(database, entries)
     for entry in entries:
         _register(database, entry, urls.get(entry.name), templates)
-    return urls
+    return written
 
 
 def fixture_urls(run_root: Path) -> dict[str, str]:

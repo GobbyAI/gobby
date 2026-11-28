@@ -425,6 +425,7 @@ def isolated_daemon(
     directory and the write-audit log. A root the caller does not pass is a fresh temporary
     directory, removed on exit; a passed root is left for the caller. A missing provider edge
     is refused before any directory, project or process is prepared.
+    Startup declares its PATH files alongside the caller's declared entries.
     """
     present_edge = require_provider_edge(edge, "an isolated daemon")
     if not worktree_override_accepted(base_url):
@@ -452,8 +453,9 @@ def isolated_daemon(
         # The persistent capability key exists before the start, so it is registered before the
         # first case and the daemon reads the same key rather than creating one.
         read_managed_signing_key(home / "bootstrap.yaml")
+        written: tuple[str, ...] = ()
         if startup is not None:
-            apply_run_startup(
+            written = apply_run_startup(
                 startup,
                 database=database,
                 home=home,
@@ -469,7 +471,7 @@ def isolated_daemon(
             base_url=base_url,
             edge_variables=provider_edge_variables(present_edge),
             audit_root=audit_root,
-            path_bin_entries=path_bin_entries,
+            path_bin_entries=(*path_bin_entries, *written) if written else path_bin_entries,
         )
         env.update(daemon_variables(startup))
         with start_isolated_daemon(

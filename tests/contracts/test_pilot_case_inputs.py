@@ -1504,9 +1504,9 @@ def _launch_below_the_pick(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _
         "seed_runtime_config",
         "ensure_local_api_key",
         "read_managed_signing_key",
-        "apply_family_startup",
     ):
         monkeypatch.setattr(recorder_daemon_v3, step, nothing)
+    monkeypatch.setattr(recorder_daemon_v3, "apply_run_startup", lambda _entry, **_options: ())
     monkeypatch.setattr(recorder_daemon_v3, "provider_edge_variables", lambda edge: {})
     monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon_env", lambda home, **options: {})
     monkeypatch.setattr(recorder_daemon_v3, "daemon_variables", lambda startup: {})

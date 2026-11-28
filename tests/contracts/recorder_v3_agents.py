@@ -65,10 +65,16 @@ def _scripts(block: Mapping[str, Any], root: Path) -> dict[str, Path]:
     return scripts
 
 
+class FamilyAgentLaunchers(dict[str, Path]):
+    """Launchers keyed by binary, with every file installed on the run PATH."""
+
+    path_bin_entries: set[str]
+
+
 def install_family_agents(
     block: Mapping[str, Any], path_bin: Path, *, root: Path = V3_DIR
-) -> dict[str, Path]:
-    """Install the fake agents ``block`` names in ``path_bin``; the launchers keyed by binary.
+) -> FamilyAgentLaunchers:
+    """Install the named fake agents and report their launchers and PATH files.
 
     Every script is checked before the first write. The agent wire installer writes a launcher
     for each of its clients, and the launchers of binaries the block does not name are removed
@@ -76,14 +82,19 @@ def install_family_agents(
     to start without one); the recording reads the daemon's WS frames, never a fake's capture.
     """
     scripts = _scripts(block, root)
-    launchers = loader.install_fakes(path_bin)
+    launchers = FamilyAgentLaunchers(loader.install_fakes(path_bin))
     for binary in [name for name in launchers if name not in scripts]:
         for unnamed in (path_bin / binary, path_bin / f"{binary}.cmd"):
             unnamed.unlink(missing_ok=True)
         del launchers[binary]
+    written = {loader.BASELINE_FILE}
     for binary, script in scripts.items():
-        shutil.copyfile(script, path_bin / f"{binary}{SCRIPT_SUFFIX}")
+        script_name = f"{binary}{SCRIPT_SUFFIX}"
+        shutil.copyfile(script, path_bin / script_name)
+        # On Windows the loader returns the .cmd wrapper beside the bare launcher.
+        written.update((binary, launchers[binary].name, script_name))
     (path_bin / loader.BASELINE_FILE).write_text(json.dumps({}) + "\n", encoding="utf-8")
+    launchers.path_bin_entries = written
     return launchers
 
 
@@ -111,8 +122,8 @@ def apply_run_startup(
     home: Path,
     project_root: Path,
     machine_id: str,
-) -> None:
-    """Apply one daemon's startup entry: its run fixtures, then its engines or family keys.
+) -> tuple[str, ...]:
+    """Apply one daemon's startup entry and return the files installed on its run PATH.
 
     The fake agents go into the run root's ``path-bin``; the fixture MCP servers are installed,
     started and registered by ``recorder_v3_mcp_fixtures``. An entry with ``engines`` is applied
@@ -123,19 +134,24 @@ def apply_run_startup(
     from tests.contracts.recorder_v3_mcp_fixtures import MCP_FIXTURES_KEY, install_mcp_fixtures
     from tests.contracts.recorder_v3_startup import apply_family_startup
 
+    written: set[str] = set()
     run_keys = (FAKE_AGENTS_KEY, MCP_FIXTURES_KEY)
     family = {key: value for key, value in entry.items() if key not in run_keys}
     if FAKE_AGENTS_KEY in entry:
         path_bin = project_root / PATH_BIN_NAME
         path_bin.mkdir(parents=True, exist_ok=True)
-        install_family_agents(entry, path_bin)
+        written.update(install_family_agents(entry, path_bin).path_bin_entries)
     if MCP_FIXTURES_KEY in entry:
-        install_mcp_fixtures(entry[MCP_FIXTURES_KEY], database=database, project_root=project_root)
+        written.update(
+            install_mcp_fixtures(
+                entry[MCP_FIXTURES_KEY], database=database, project_root=project_root
+            )
+        )
     if stores.ENGINES_KEY not in family:
         apply_family_startup(
             family, database=database, home=home, project_root=project_root, machine_id=machine_id
         )
-        return
+        return tuple(sorted(written))
     switches = family[stores.ENGINES_KEY]
     edged = [name for name in EDGE_SWITCHES if isinstance(switches, Mapping) and switches.get(name)]
     if edged:
@@ -149,3 +165,4 @@ def apply_run_startup(
     stores.apply_engine_startup(
         run_entry, database=database, home=home, project_root=project_root, machine_id=machine_id
     )
+    return tuple(sorted(written))
