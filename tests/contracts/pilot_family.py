@@ -58,16 +58,17 @@ def case_file_names(cases: Sequence[Mapping[str, Any]]) -> list[str]:
 
 
 def _referenced_yaml(node: Any) -> Iterator[Path]:
-    if isinstance(node, Mapping):
-        for value in node.values():
-            yield from _referenced_yaml(value)
-    elif isinstance(node, list):
-        for value in node:
-            yield from _referenced_yaml(value)
-    elif isinstance(node, str) and node.endswith((".yaml", ".yml")):
-        path = (V3_DIR / node).resolve()
-        if path.is_file() and path.is_relative_to(V3_DIR):
-            yield path
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, Mapping):
+            pending.extend(reversed(tuple(current.values())))
+        elif isinstance(current, list):
+            pending.extend(reversed(current))
+        elif isinstance(current, str) and current.endswith((".yaml", ".yml")):
+            path = (V3_DIR / current).resolve()
+            if path.is_file() and path.is_relative_to(V3_DIR):
+                yield path
 
 
 def family_files(cases: Sequence[Mapping[str, Any]], families: Sequence[str]) -> list[Path]:
@@ -146,14 +147,24 @@ def is_discovery_case(case: Mapping[str, Any]) -> bool:
 
 
 def _blank_discovery_text(node: Any) -> Any:
-    if isinstance(node, Mapping):
-        return {
-            key: "" if key in DISCOVERY_TEXT_FIELDS else _blank_discovery_text(value)
-            for key, value in node.items()
-        }
-    if isinstance(node, list):
-        return [_blank_discovery_text(item) for item in node]
-    return node
+    root: list[Any] = [None]
+    pending: list[tuple[dict[Any, Any] | list[Any], Any, Any]] = [(root, 0, node)]
+    while pending:
+        parent, key, value = pending.pop()
+        if isinstance(value, Mapping):
+            mapping: dict[Any, Any] = {}
+            parent[key] = mapping
+            pending.extend(
+                (mapping, child_key, "" if child_key in DISCOVERY_TEXT_FIELDS else child)
+                for child_key, child in reversed(tuple(value.items()))
+            )
+        elif isinstance(value, list):
+            sequence = [None] * len(value)
+            parent[key] = sequence
+            pending.extend((sequence, index, value[index]) for index in reversed(range(len(value))))
+        else:
+            parent[key] = value
+    return root[0]
 
 
 def _blank_text_content(item: Any) -> Any:
@@ -202,27 +213,32 @@ def _decoded_strings(node: Any, seen: dict[int, Any] | None = None) -> Iterator[
     Mappings, lists, tuples and sets are each descended once, so an alias cycle ends. ``seen``
     holds every visited container, which keeps its id from being reused by a later one.
     """
-    if isinstance(node, _CONTAINERS):
-        seen = {} if seen is None else seen
-        if id(node) in seen:
-            return
-        seen[id(node)] = node
-    if isinstance(node, Mapping):
-        for key, value in node.items():
-            yield str(key)
-            yield from _decoded_strings(value, seen)
-    elif isinstance(node, _CONTAINERS):
-        for item in node:
-            yield from _decoded_strings(item, seen)
-    elif isinstance(node, str):
-        try:
-            parsed = json.loads(node)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, (Mapping, list)):
-            yield from _decoded_strings(parsed, seen)
-        else:
-            yield node
+    seen = {} if seen is None else seen
+    pending = [(node, False)]
+    while pending:
+        current, is_key = pending.pop()
+        if is_key:
+            yield str(current)
+            continue
+        if isinstance(current, _CONTAINERS):
+            if id(current) in seen:
+                continue
+            seen[id(current)] = current
+        if isinstance(current, Mapping):
+            for key, value in reversed(tuple(current.items())):
+                pending.append((value, False))
+                pending.append((key, True))
+        elif isinstance(current, _CONTAINERS):
+            pending.extend((item, False) for item in reversed(tuple(current)))
+        elif isinstance(current, str):
+            try:
+                parsed = json.loads(current)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (Mapping, list)):
+                pending.append((parsed, False))
+            else:
+                yield current
 
 
 def _yaml_scan_text(path: Path, text: str) -> str:

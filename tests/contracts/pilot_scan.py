@@ -200,16 +200,21 @@ def _escape(token: str) -> str:
 
 def _strings(node: Any, pointer: str = "") -> Iterator[tuple[str, str, bool]]:
     """Every string of a document with its pointer; the flag marks a key."""
-    if isinstance(node, Mapping):
-        for key, value in node.items():
-            child = f"{pointer}/{_escape(str(key))}"
-            yield child, str(key), True
-            yield from _strings(value, child)
-    elif isinstance(node, list):
-        for index, value in enumerate(node):
-            yield from _strings(value, f"{pointer}/{index}")
-    elif isinstance(node, str):
-        yield pointer, node, False
+    pending = [(pointer, node, False)]
+    while pending:
+        current, value, is_key = pending.pop()
+        if isinstance(value, Mapping):
+            for key, child in reversed(tuple(value.items())):
+                key_text = str(key)
+                child_pointer = f"{current}/{_escape(key_text)}"
+                pending.append((child_pointer, child, False))
+                pending.append((child_pointer, key_text, True))
+        elif isinstance(value, list):
+            pending.extend(
+                (f"{current}/{index}", value[index], False) for index in reversed(range(len(value)))
+            )
+        elif isinstance(value, str):
+            yield current, value, is_key
 
 
 def _admitted(value: str, *, file: str, pointer: str, allowed: Sequence[ProofShapeEntry]) -> bool:
