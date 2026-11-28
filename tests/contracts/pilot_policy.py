@@ -18,13 +18,15 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
+import jwt
 import yaml
 
 from gobby.servers import browser_sessions
 from tests.contracts import pilot_family, v3_pins
+from tests.contracts.comms.fake_edge import at_pointer
 
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
@@ -121,7 +123,15 @@ class FamilyPolicyError(ValueError):
 
 FAMILY_REQUIRED_KEYS = frozenset({"family", "cannot_record", "admits"})
 FAMILY_OPTIONAL_KEYS = frozenset(
-    {"routes", "tools", "role_issuers", "signed_headers", "daemon_side", "pipelines"}
+    {
+        "routes",
+        "tools",
+        "role_issuers",
+        "signed_headers",
+        "daemon_side",
+        "pipelines",
+        "issued_tokens",
+    }
 )
 SIGNING_KINDS = ("hmac_sha256", "ed25519", "static_token")
 SIGNING_ENCODINGS = ("hex", "base64")
@@ -129,6 +139,16 @@ SIGNING_ENCODINGS = ("hex", "base64")
 # names what it signs, its value template and the signature's encoding.
 _SIGNED_FIELDS = frozenset({"route", "header", "kind", "secret"})
 _SIGNATURE_FIELDS = frozenset({"signs", "value", "encoding"})
+# Every issued token declaration names these, and may name the claims it copies from the wire
+# body. A provider presents its token as a bearer, and the issuer sets the time claims itself.
+_ISSUED_FIELDS = frozenset(
+    {"route", "header", "value", "key_set", "kid", "claims", "lifetime_seconds"}
+)
+_ISSUED_OPTIONAL = frozenset({"body_claims"})
+ISSUED_HEADER = "Authorization"
+ISSUED_VALUE = "Bearer {token}"
+ISSUED_ALGORITHM = "RS256"
+ISSUER_CLAIMS = frozenset({"iat", "nbf", "exp"})
 _ADMITS_ENTRY = re.compile(r"([A-Z]+) (/\S*)")
 
 
@@ -366,6 +386,74 @@ def _check_signed_headers(
         _check_signed_declaration(seen, label, declaration)
 
 
+def _check_issued_declaration(
+    seen: dict[str, set[Any]], label: str, declaration: Mapping[str, Any]
+) -> None:
+    if set(declaration) - _ISSUED_FIELDS - _ISSUED_OPTIONAL or _ISSUED_FIELDS - set(declaration):
+        raise FamilyPolicyError(
+            f"{label} must give {sorted(_ISSUED_FIELDS)} and may give only"
+            f" {sorted(_ISSUED_OPTIONAL)} besides"
+        )
+    match = _ADMITS_ENTRY.fullmatch(str(declaration["route"]))
+    if match is None or (match.group(1), match.group(2)) not in seen["routes"]:
+        raise FamilyPolicyError(f"{label} issues a token on a route outside the inventory")
+    header, value = declaration["header"], declaration["value"]
+    if not isinstance(header, str) or header.lower() != ISSUED_HEADER.lower():
+        raise FamilyPolicyError(f"{label} presents its token other than as {ISSUED_HEADER}")
+    if value != ISSUED_VALUE:
+        raise FamilyPolicyError(f"{label} presents its token other than as {ISSUED_VALUE!r}")
+    try:
+        key_set = urlsplit(declaration["key_set"])
+        https_host = key_set.scheme == "https" and bool(key_set.hostname)
+    except (TypeError, AttributeError, ValueError):
+        https_host = False
+    if not https_host:
+        raise FamilyPolicyError(f"{label} names a key set that is not an https URL with a host")
+    if not isinstance(declaration["kid"], str) or not declaration["kid"]:
+        raise FamilyPolicyError(f"{label} names no key id")
+    claims = declaration["claims"]
+    if not isinstance(claims, Mapping) or not all(isinstance(name, str) for name in claims):
+        raise FamilyPolicyError(f"{label} is malformed: claims must map claim names to values")
+    body_claims = declaration.get("body_claims", {})
+    if not isinstance(body_claims, Mapping) or not all(
+        isinstance(name, str) and isinstance(pointer, str) and pointer.startswith("/")
+        for name, pointer in body_claims.items()
+    ):
+        raise FamilyPolicyError(
+            f"{label} is malformed: body_claims must map claim names to JSON pointers"
+        )
+    if ISSUER_CLAIMS & (set(claims) | set(body_claims)):
+        raise FamilyPolicyError(f"{label} must leave iat, nbf and exp to the issuer")
+    lifetime = declaration["lifetime_seconds"]
+    if not isinstance(lifetime, int) or isinstance(lifetime, bool) or lifetime <= 0:
+        raise FamilyPolicyError(
+            f"{label} is malformed: lifetime_seconds must be a positive whole number"
+        )
+    if match.group(0) in seen["issued.routes"]:
+        raise FamilyPolicyError(
+            f"{label} names {match.group(0)}, but its route already carries an issued token"
+        )
+    seen["issued.routes"].add(match.group(0))
+
+
+def _check_issued_tokens(seen: dict[str, set[Any]], document: Mapping[str, Any], name: str) -> None:
+    """Refuse an issued tokens block unless each declaration presents a bearer on a route in
+    the inventory, names an https key set, a key id, the claims it always carries and a positive
+    lifetime; a block name, and an issued token on one route, are each declared once."""
+    block = document.get("issued_tokens", {})
+    if not isinstance(block, Mapping) or not all(
+        isinstance(entry, str) and entry and isinstance(declaration, Mapping)
+        for entry, declaration in block.items()
+    ):
+        raise FamilyPolicyError(f"{name}: issued_tokens must map block names to declarations")
+    for entry, declaration in block.items():
+        label = f"{name}: the issued token {entry}"
+        if entry in seen["issued.blocks"]:
+            raise FamilyPolicyError(f"{label} is already declared")
+        seen["issued.blocks"].add(entry)
+        _check_issued_declaration(seen, label, declaration)
+
+
 def signed_declarations(
     families: Mapping[str, Mapping[str, Any]], case: Mapping[str, Any], method: str, path: str
 ) -> list[tuple[str, Mapping[str, Any]]]:
@@ -466,6 +554,8 @@ def load_family_policies(
         "signed.blocks": set(),
         "signed.secrets": set(),
         "signed.headers": set(),
+        "issued.blocks": set(),
+        "issued.routes": set(),
     }
     listed = {
         str(case): str(prefix)
@@ -496,6 +586,7 @@ def load_family_policies(
         _check_inventory(seen, document, name, policy)
         _check_role_issuers(listed, document, name, names)
         _check_signed_headers(seen, document, name)
+        _check_issued_tokens(seen, document, name)
         check_family_calls(seen, document, name, policy)
         families[family] = document
     return families
@@ -818,6 +909,79 @@ def _check_credential(declared: str, effective: str, case: Mapping[str, Any]) ->
         raise _refuse(case, f"the headers present {effective}, the case declares {declared}")
 
 
+def _issued_declaration(
+    families: Mapping[str, Mapping[str, Any]], case: Mapping[str, Any], method: str, path: str
+) -> Mapping[str, Any] | None:
+    """The issued token declaration the case's credential names, when the case's own family
+    declares it on ``method path``; None otherwise."""
+    label = str(case.get("credential", "")).partition(":")[2]
+    document = families.get(str(case.get("family"))) if case.get("family") is not None else None
+    declaration = (document or {}).get("issued_tokens", {}).get(label)
+    if not isinstance(declaration, Mapping):
+        return None
+    match = _ADMITS_ENTRY.fullmatch(str(declaration.get("route")))
+    if match is None or match.group(1) != method or not route_matches(match.group(2), path):
+        return None
+    return declaration
+
+
+def _presents_issued_token(request: httpx.Request, declaration: Mapping[str, Any]) -> bool:
+    """Whether the request's bearer has the declared shape: an RS256 token under the declared
+    key id that carries every declared claim, and each body claim equal to the wire body's
+    value at its pointer. The send policy holds no run key, so the signature is not checked
+    here; the daemon checks it against the key set the provider edge serves."""
+    prefix, _, suffix = ISSUED_VALUE.partition("{token}")
+    value = request.headers.get(ISSUED_HEADER, "")
+    if not value.startswith(prefix) or not value.endswith(suffix):
+        return False
+    token = value[len(prefix) : len(value) - len(suffix)]
+    try:
+        header = jwt.get_unverified_header(token)
+        claims = jwt.decode(token, options={"verify_signature": False})
+    except jwt.InvalidTokenError:
+        return False
+    if header.get("alg") != ISSUED_ALGORITHM or header.get("kid") != declaration["kid"]:
+        return False
+    if any(claims.get(name) != claim for name, claim in declaration["claims"].items()):
+        return False
+    body_claims: Mapping[str, str] = declaration.get("body_claims", {})
+    if not body_claims:
+        return True
+    try:
+        document = json.loads(request.content)
+    except ValueError:
+        return False
+    return all(
+        name in claims and claims[name] == at_pointer(document, pointer)
+        for name, pointer in body_claims.items()
+    )
+
+
+def _check_issued(
+    request: httpx.Request,
+    case: Mapping[str, Any],
+    families: Mapping[str, Mapping[str, Any]],
+    method: str,
+    path: str,
+    effective: str,
+) -> None:
+    """Refuse an issued credential unless the case's own family declares it on this route and
+    the request presents that declaration's bearer. The bearer's wire class stays invalid: it
+    is admitted only here, never as a daemon credential."""
+    declared = str(case.get("credential"))
+    declaration = _issued_declaration(families, case, method, path)
+    if declaration is None:
+        raise _refuse(
+            case,
+            f"the credential {declared} is not declared on {method} {path} for the family"
+            f" {case.get('family')}",
+        )
+    if effective != "invalid" or not _presents_issued_token(request, declaration):
+        raise _refuse(
+            case, f"the {ISSUED_HEADER} header is not the token the credential {declared} declares"
+        )
+
+
 def _check_mcp(
     request: httpx.Request, case: Mapping[str, Any], policy: Mapping[str, Any], declared: str
 ) -> None:
@@ -891,7 +1055,10 @@ def check_send(
         raise _refuse(case, "the canonical path differs from the declared path")
     declared = str(case.get("credential", "none"))
     effective = effective_credential(request, run_root=run_root)
-    _check_credential(declared, effective, case)
+    if _declared_kind(declared) == "issued":
+        _check_issued(request, case, families, method, path, effective)
+    else:
+        _check_credential(declared, effective, case)
     landed = str(case.get("name")) in policy.get("landed", {}).get("cases", [])
     signed = frozenset(
         str(header).lower()
