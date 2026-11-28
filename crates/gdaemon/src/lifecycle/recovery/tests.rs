@@ -1354,7 +1354,7 @@ async fn a_native_registration_runs_in_its_slot_and_suppresses_the_python_op() {
     let cases = [
         (RecoverySlot::HookInboxDrain, DRAIN),
         (RecoverySlot::HookBarrierClassification, CLASSIFY),
-        (RecoverySlot::RecoveryReady, READY),
+        (RecoverySlot::SandboxReaping, SANDBOX),
     ];
     for (slot, suppressed) in cases {
         let fx = Fixture::new(
@@ -2891,8 +2891,49 @@ impl Lifetimes {
 
     /// Ends the lease lifetime with `exit`.
     fn end_lifetime(&self, exit: SupervisorExit) {
-        self.driver.after_lifetime(&Ok(exit));
+        self.driver.after_lifetime(&Ok(exit), &self.row);
     }
+}
+
+#[tokio::test]
+async fn a_lost_lease_after_a_ready_order_leaves_the_row_pending() {
+    let exits = [
+        SupervisorExit::LeaseLost,
+        SupervisorExit::Standby,
+        SupervisorExit::RestartTerminals,
+    ];
+    let mut last_calls = Vec::new();
+    for exit in exits {
+        let lifetimes = Lifetimes::new(&[]);
+        lifetimes.clean_attempt().await;
+        assert_eq!(
+            lifetimes.row.calls().last().map(String::as_str),
+            Some("ready")
+        );
+        lifetimes.end_lifetime(exit);
+        last_calls.push(lifetimes.row.calls().pop());
+    }
+    assert_eq!(
+        last_calls,
+        vec![Some("pending".to_owned()); exits.len()],
+        "the recovery row must return to pending after each exit: {exits:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_error_after_a_ready_order_leaves_the_row_pending() {
+    let lifetimes = Lifetimes::new(&[]);
+    lifetimes.clean_attempt().await;
+    let row = &lifetimes.row;
+    assert_eq!(row.calls().last().map(String::as_str), Some("ready"));
+    lifetimes
+        .driver
+        .after_lifetime(&Err(anyhow::anyhow!("synthetic")), row);
+    assert_eq!(
+        row.calls().last().map(String::as_str),
+        Some("pending"),
+        "the recovery row must return to pending after an error"
+    );
 }
 
 #[tokio::test]

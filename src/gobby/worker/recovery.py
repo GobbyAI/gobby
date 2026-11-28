@@ -252,6 +252,8 @@ async def agent_run_reconciliation(
         if reconciled > 0:
             logger.info("Reconciled %d active agent run(s) after daemon restart", reconciled)
         return reconciled
+    if not run_ids:
+        return 0
     resolved_run_ids: set[str] = set()
     reconciled = await runner_lifecycle_reconcile._reconcile_agent_runs_after_restart(
         runner,

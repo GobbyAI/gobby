@@ -87,6 +87,11 @@ impl RecoverySlot {
                 | Self::PipelineRecovery
         )
     }
+
+    /// Whether the slot is filled only by the worker's own op, so no native step may hold it.
+    pub const fn worker_owned(self) -> bool {
+        matches!(self, Self::RecoveryReady)
+    }
 }
 
 /// When a registration runs: on every worker start, or once per supervisor process.
@@ -203,8 +208,9 @@ pub struct RecoveryRegistry {
 }
 
 impl RecoveryRegistry {
-    /// Registers `step` for `slot`. Each slot takes one registration. Barrier and hold-installing
-    /// slots refuse `OncePerProcess` timing. All registrations after `freeze` are refused.
+    /// Registers `step` for `slot`. Each eligible slot takes one registration. Worker-owned
+    /// slots refuse native steps, and barrier and hold-installing slots refuse `OncePerProcess`
+    /// timing. All registrations after `freeze` are refused.
     pub fn register(
         &self,
         family: &'static str,
@@ -218,6 +224,9 @@ impl RecoveryRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.frozen {
             return Err(RecoveryRefused::Frozen);
+        }
+        if slot.worker_owned() {
+            return Err(RecoveryRefused::WorkerOwnedSlot { slot });
         }
         if timing == StepTiming::OncePerProcess
             && matches!(
@@ -272,6 +281,10 @@ pub enum RecoveryRefused {
     },
     /// A hold-installing step must run on every spawn to hold the barrier's queued sessions.
     HoldSlotOncePerProcess {
+        slot: RecoverySlot,
+    },
+    /// The worker's own op fills this slot, so it cannot take a native step.
+    WorkerOwnedSlot {
         slot: RecoverySlot,
     },
 }

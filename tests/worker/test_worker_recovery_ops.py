@@ -765,8 +765,10 @@ async def test_agent_run_op_with_an_empty_list_reconciles_nothing() -> None:
     runner, _queued, _running = _exited_world()
     runner.managed_credential_manager = MagicMock()
     resume = AsyncMock(return_value=SimpleNamespace(success=True, error=None))
+    reconcile = AsyncMock(return_value=0)
 
     with (
+        patch(f"{_RECONCILE}._reconcile_agent_runs_after_restart", new=reconcile),
         patch("gobby.agents.run_completion.bound_task_is_closed", return_value=False),
         patch("gobby.agents.resume_executor.resume_agent_run", new=resume),
     ):
@@ -781,6 +783,7 @@ async def test_agent_run_op_with_an_empty_list_reconciles_nothing() -> None:
     assert runner.completion_registry.registered == set()
     runner.managed_credential_manager.rotate_due.assert_not_called()
     runner.managed_credential_manager.reconcile.assert_not_called()
+    reconcile.assert_not_awaited()
 
 
 async def test_python_agent_run_step_terminalizes_an_unclassified_run_with_an_exited_terminal(
