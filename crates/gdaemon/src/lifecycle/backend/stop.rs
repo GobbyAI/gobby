@@ -13,18 +13,18 @@
 //! supervise loop's exit path.
 
 use std::process::ExitStatus;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{io, path::Path, sync::Arc};
 
 use anyhow::Result;
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExit};
 use crate::lifecycle::shutdown_intent::{
     Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, open_slot,
-    publish_intent, try_close_slot,
+    publish_intent,
 };
 use crate::lifecycle::stop::budget::{MARKER_IO, StopBudget};
 use crate::lifecycle::stop::control::{
@@ -32,10 +32,6 @@ use crate::lifecycle::stop::control::{
 };
 use crate::lifecycle::worker_exchange::ExchangeDriver;
 use crate::startup::progress::shared;
-
-/// How long the driver waits to close the marker slot. A writer still holding the slot's lock
-/// then is inside its renames on a stalled file system, and its stop never respawns.
-const SLOT_CLOSE: Duration = Duration::from_millis(50);
 
 /// How W1 publishes a committed stop's marker. Production's binding calls `publish_intent`; a
 /// test binding can delay, fail or stall the write.
@@ -111,19 +107,11 @@ impl BackendSupervisor {
         self
     }
 
-    /// The supervisor whose blocking slot close waits `delay` before it takes the lock, as a
-    /// blocking pool slow to schedule it would.
-    #[cfg(test)]
-    pub(crate) fn with_slot_close_delay(mut self, delay: Duration) -> Self {
-        self.slot_close_delay = Some(delay);
-        self
-    }
-
     /// The supervisor whose stops wait `wait` for the worker after SIGTERM, in place of
     /// `budget::WORKER_WAIT`, so a test can run the deadline in real time. It replaces the stop
     /// control, so it comes before any `stop_control` call.
     #[cfg(test)]
-    pub(crate) fn with_worker_wait(mut self, wait: Duration) -> Self {
+    pub(crate) fn with_worker_wait(mut self, wait: std::time::Duration) -> Self {
         let (stop, requests) = crate::lifecycle::stop::control::StopControl::waiting(wait);
         self.stop = stop;
         self.stop_requests = tokio::sync::Mutex::new(requests);
@@ -163,7 +151,7 @@ impl BackendSupervisor {
         let sigterm_at = Instant::now();
         // The slot closes before a failed SIGTERM ends the stop, so no late writer renames
         // after it.
-        let pending = request.marker.is_some() && self.close_marker_slot(stop_id, pulse).await;
+        let pending = request.marker.is_some() && self.close_marker_slot(stop_id);
         let signalled = signalled?;
         let reap_end = budget.reap_end(sigterm_at);
         drain_from_sigterm(backend, exchange, signalled, budget, sigterm_at, pulse).await?;
@@ -220,7 +208,7 @@ impl BackendSupervisor {
                 self.write_marker(spec, budget, stop_id, driver_start, pulse)
                     .await,
             );
-            pending = self.close_marker_slot(stop_id, pulse).await;
+            pending = self.close_marker_slot(stop_id);
         }
         match request.intent {
             StopIntent::Restart if !pending => None,
@@ -359,32 +347,14 @@ impl BackendSupervisor {
         None
     }
 
-    /// Closes the marker slot, so a writer still running publishes nothing. Returns whether
-    /// the close missed its bound, with the writer still inside its renames.
-    async fn close_marker_slot(&self, stop_id: u64, pulse: &mut Pulse<'_>) -> bool {
-        let slot = Arc::clone(self.stop.marker_slot());
-        // A free lock closes here, so the close never waits on the blocking pool to run it.
-        if try_close_slot(&slot, stop_id) {
-            return false;
+    /// Closes the marker slot at once, so a writer still running publishes nothing. Returns
+    /// whether this stop's writer was already inside its renames (pending).
+    fn close_marker_slot(&self, stop_id: u64) -> bool {
+        let pending = close_slot(self.stop.marker_slot(), stop_id);
+        if pending {
+            tracing::warn!(target: "gobby.daemon", "stop marker pending: file system stalled");
         }
-        #[cfg(test)]
-        let delay = self.slot_close_delay;
-        let close = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(delay) = delay {
-                std::thread::sleep(delay);
-            }
-            close_slot(&slot, stop_id);
-        });
-        if pulse
-            .through(None, timeout(SLOT_CLOSE, close))
-            .await
-            .is_ok()
-        {
-            return false;
-        }
-        tracing::warn!(target: "gobby.daemon", "stop marker pending: file system stalled");
-        true
+        pending
     }
 }
 

@@ -561,7 +561,8 @@ impl MarkerPublish for TestPublish {
                 real(details)
             }
             Write::HoldLock => {
-                let _held = slot.hold();
+                // Inside its renames: past the revocation check, with the lock held.
+                let _held = slot.hold_publishing(stop_id);
                 self.hold_until_released();
                 Ok(Published::SlotClosed)
             }

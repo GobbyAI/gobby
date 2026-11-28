@@ -503,8 +503,8 @@ async fn failed_sigterm_still_closes_the_slot_on_a_late_writer() {
     );
 }
 
-/// A blocking pool that schedules the slot close late must not leave the slot open: with no
-/// writer inside its renames, the close needs no scheduling at all.
+/// The slot close runs on no blocking pool, so however late one would schedule it the slot is
+/// closed when the failed stop ends: with no writer inside its renames, nothing is pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slot_closes_on_a_failed_sigterm_however_late_the_blocking_pool_runs() {
     let lines = logs();
@@ -513,8 +513,7 @@ async fn slot_closes_on_a_failed_sigterm_however_late_the_blocking_pool_runs() {
     let publish = TestPublish::new(Write::GateFirst);
     let mut supervisor = stop_supervisor(&home, &free_script())
         .with_marker_publish(publish.clone())
-        .with_failing_sigterm(libc::EPERM)
-        .with_slot_close_delay(Duration::from_secs(5));
+        .with_failing_sigterm(libc::EPERM);
     let control = supervisor.stop_control();
     let ops = supervisor.worker_ops();
     let life = Lifetime::new();
@@ -526,7 +525,7 @@ async fn slot_closes_on_a_failed_sigterm_however_late_the_blocking_pool_runs() {
             (ended, marker_files(&home))
         })
         .await;
-    // Released while the delayed close is still asleep, so only a close that ran already stops it.
+    // Released after the stop ended, so only a close that already ran stops it.
     let late = release_late_writer(&home, &publish, &after).await;
     assert!(ended, "the failed SIGTERM ended the lifetime");
     assert!(
@@ -554,7 +553,7 @@ async fn slot_closes_on_a_failed_sigterm_however_late_the_blocking_pool_runs() {
 
 /// A stale holder of the publish lock, such as an earlier stop's writer inside its renames,
 /// must not delay this stop's close: once the failed stop ends, its own late writer finds the
-/// slot closed, however late the lock frees and the blocking pool runs.
+/// slot closed, however late the lock frees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contended_slot_closes_on_a_failed_sigterm_before_the_lock_frees() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
@@ -562,8 +561,7 @@ async fn contended_slot_closes_on_a_failed_sigterm_before_the_lock_frees() {
     let publish = TestPublish::new(Write::GateFirst);
     let mut supervisor = stop_supervisor(&home, &free_script())
         .with_marker_publish(publish.clone())
-        .with_failing_sigterm(libc::EPERM)
-        .with_slot_close_delay(Duration::from_secs(5));
+        .with_failing_sigterm(libc::EPERM);
     let control = supervisor.stop_control();
     let slot = Arc::clone(control.marker_slot());
     let ops = supervisor.worker_ops();
@@ -588,7 +586,7 @@ async fn contended_slot_closes_on_a_failed_sigterm_before_the_lock_frees() {
             (held, ended, marker_files(&home))
         })
         .await;
-    // The lock frees, then the writer runs while the delayed close is still asleep.
+    // The lock frees, then the writer runs: only the close's revocation stops it.
     let _ = free_tx.send(());
     let late = release_late_writer(&home, &publish, &after).await;
     assert!(held, "the stale holder took the lock after the slot opened");

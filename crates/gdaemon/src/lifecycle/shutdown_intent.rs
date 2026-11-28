@@ -6,7 +6,10 @@ use std::{
     collections::HashSet,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
 };
 use tokio::sync::{Notify, watch};
 
@@ -207,14 +210,47 @@ pub enum Published {
 
 /// The one marker slot a stop control owns, shared by the driver and its blocking writer. Its
 /// lock is held only around the slot check and the two renames, never across an await.
+///
+/// The close never takes the lock. `revoked` and `publishing` are a SeqCst pair: the close
+/// stores `revoked` then loads `publishing`, and a writer under the lock stores `publishing`
+/// then loads `revoked`. At least one sees the other, so either the writer publishes nothing or
+/// the close reports it pending. Stop ids start at 1, and 0 means none.
 pub struct MarkerSlot {
     publish_lock: std::sync::Mutex<SlotState>,
+    /// The last stop whose close ran: its writer publishes nothing once it reads this.
+    revoked: AtomicU64,
+    /// The stop whose writer is past its revocation check and inside its renames.
+    publishing: AtomicU64,
+}
+
+/// Clears `publishing` on every exit of a writer's renames, rename errors included.
+struct Publishing<'a> {
+    slot: &'a MarkerSlot,
+    stop_id: u64,
+}
+
+impl<'a> Publishing<'a> {
+    fn begin(slot: &'a MarkerSlot, stop_id: u64) -> Self {
+        slot.publishing.store(stop_id, SeqCst);
+        Self { slot, stop_id }
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .slot
+            .publishing
+            .compare_exchange(self.stop_id, 0, SeqCst, SeqCst);
+    }
 }
 
 impl MarkerSlot {
     pub fn new() -> Self {
         Self {
             publish_lock: std::sync::Mutex::new(SlotState::Closed),
+            revoked: AtomicU64::new(0),
+            publishing: AtomicU64::new(0),
         }
     }
 
@@ -234,6 +270,17 @@ impl MarkerSlot {
     pub(crate) fn hold(&self) -> std::sync::MutexGuard<'_, SlotState> {
         self.lock()
     }
+
+    /// Holds the lock as `stop_id`'s writer inside its renames does, past its revocation
+    /// check, until the returned guards drop.
+    #[cfg(test)]
+    pub(crate) fn hold_publishing(
+        &self,
+        stop_id: u64,
+    ) -> (std::sync::MutexGuard<'_, SlotState>, impl Drop + '_) {
+        let state = self.lock();
+        (state, Publishing::begin(self, stop_id))
+    }
 }
 
 impl Default for MarkerSlot {
@@ -247,29 +294,25 @@ pub fn open_slot(slot: &MarkerSlot, stop_id: u64) {
     *slot.lock() = SlotState::Open(stop_id);
 }
 
-/// Closes `slot` for the stop `stop_id`, so its writer still running publishes nothing. A slot
-/// a later stop already opened stays open: a close that missed its bound and runs after a
-/// respawn leaves the successor's writer alone. Blocking: it waits for a writer that is inside
-/// its renames.
-pub fn close_slot(slot: &MarkerSlot, stop_id: u64) {
-    let mut state = slot.lock();
-    if *state == SlotState::Open(stop_id) {
-        *state = SlotState::Closed;
-    }
-}
-
-/// `close_slot` without blocking: false when a writer holds the lock inside its renames, and
-/// nothing changed.
-pub fn try_close_slot(slot: &MarkerSlot, stop_id: u64) -> bool {
-    let mut state = match slot.publish_lock.try_lock() {
-        Ok(state) => state,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return false,
+/// Closes `slot` for the stop `stop_id`, so its writer still running publishes nothing, and
+/// returns whether that writer is already inside its renames (pending). Never blocks: any
+/// holder of the lock, this stop's writer or a stale one, leaves the revocation in force. A
+/// slot a later stop already opened stays open for the successor's writer.
+pub fn close_slot(slot: &MarkerSlot, stop_id: u64) -> bool {
+    slot.revoked.store(stop_id, SeqCst);
+    let pending = slot.publishing.load(SeqCst) == stop_id;
+    // The state follows when the lock is free; the revocation alone stops the writer.
+    let state = match slot.publish_lock.try_lock() {
+        Ok(state) => Some(state),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     };
-    if *state == SlotState::Open(stop_id) {
+    if let Some(mut state) = state
+        && *state == SlotState::Open(stop_id)
+    {
         *state = SlotState::Closed;
     }
-    true
+    pending
 }
 
 const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
@@ -361,6 +404,10 @@ pub fn publish_intent(
     {
         let state = slot.lock();
         if *state != SlotState::Open(stop_id) {
+            return Ok(Published::SlotClosed);
+        }
+        let _publishing = Publishing::begin(slot, stop_id);
+        if slot.revoked.load(SeqCst) == stop_id {
             return Ok(Published::SlotClosed);
         }
         // Python's order: the persistent source record, then the active marker.
