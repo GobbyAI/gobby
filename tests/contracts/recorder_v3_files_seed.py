@@ -15,13 +15,15 @@ USER.md that is not UTF-8, a symlink in its checkout or a file it cannot read, w
 ``root`` is ``files_home`` (the run home's ``files`` directory) or ``checkout`` (the case's
 seeded checkout). Each entry holds exactly one of ``text``, ``base64`` or ``symlink`` and an
 optional octal ``mode``. Entries are written in order, after the case's other per-case seeds.
-A path is relative and stays under its root; a symlink's target stays under the run root.
+A path is relative and stays under its root; a symlink's target stays under the run root. A
+text or base64 entry never writes through a symlink already at its path, from any step.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import os
 import re
 from collections.abc import Mapping
@@ -89,6 +91,8 @@ def _plan(
     target = root / relative
     if not _inside(target.parent, root):
         raise FilesSeedError(f"{case_name}: files seed path {relative!r} leaves its root")
+    if "symlink" not in entry and target.is_symlink():
+        raise FilesSeedError(f"{case_name}: files seed path {relative!r} is an existing symlink")
     mode = entry.get("mode")
     if "mode" in entry and (not isinstance(mode, str) or _MODE.fullmatch(mode) is None):
         raise FilesSeedError(f"{case_name}: files seed mode {mode!r} is not octal")
@@ -150,8 +154,22 @@ def _write(target: Path, entry: Mapping[str, Any], *, root: Path, case_name: str
         os.symlink(str(entry["symlink"]), target)
         return
     if "text" in entry:
-        target.write_bytes(str(entry["text"]).encode("utf-8"))
+        data = str(entry["text"]).encode("utf-8")
     else:
-        target.write_bytes(base64.b64decode(str(entry["base64"]), validate=True))
-    if "mode" in entry:
-        os.chmod(target, int(str(entry["mode"]), 8))
+        data = base64.b64decode(str(entry["base64"]), validate=True)
+    # O_NOFOLLOW refuses a final symlink at write time, and the mode goes to the opened file,
+    # so neither the bytes nor the mode can reach a link's target.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    try:
+        # 0o666 under the umask is the mode write_bytes gave an entry without its own mode.
+        fd = os.open(target, flags, 0o666)
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        raise FilesSeedError(
+            f"{case_name}: files seed path {entry['path']!r} is an existing symlink"
+        ) from error
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        if "mode" in entry:
+            os.fchmod(handle.fileno(), int(str(entry["mode"]), 8))
