@@ -982,6 +982,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     edge.start()
     try:
         if args.family is not None:
+            from tests.contracts import pilot_policy
+            from tests.contracts.platform_secret_fields import platform_response_secret_fields
+
+            # The replay path's fields: a platform family's minted key or cookie is redacted,
+            # and the extra routes match no pilot family's case.
+            fields = platform_response_secret_fields(pilot_policy.load_policy())
             pilot_replay.record_family_to(
                 args.family,
                 out=args.out,
@@ -989,6 +995,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scratch=scratch,
                 reverse=args.reverse,
                 cases=names,
+                response_secret_fields=fields,
                 edge=edge,
             )
             return 0
