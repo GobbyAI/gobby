@@ -221,18 +221,54 @@ fn two_incomplete_generations(daemon: &gobby_test_support::full_daemon::FullDaem
     block
 }
 
-/// A barrier that fails in every generation is loud: `/api/health` and a gated write's 503 name
-/// the failing slot and the count, `gobby status` prints them, and `gobby stop` falls back to the
-/// signal path once the shutdown request gets the gate's 503.
-#[test]
-fn a_repeating_sealed_barrier_is_reported_and_gobby_stop_takes_the_signal_path() {
-    let Some(_url) = test_hub() else { return };
+/// The parts of a plain stop or restart refusal on a gate that never opened: the explanation
+/// that a worker an earlier supervisor started cannot be ruled out, and the override flag.
+fn refused_for_an_earlier_worker(output: &std::process::Output) -> bool {
+    let text = output_text(output);
+    !output.status.success() && text.contains("earlier supervisor") && text.contains("--force")
+}
+
+/// Whether `/api/admin/{action}` got the gate's 503 and the CLI then took the signal path.
+fn gated_then_signalled(calls: &[Value], action: &str) -> bool {
+    let path = json!(format!("/api/admin/{action}"));
+    calls
+        .iter()
+        .any(|call| call["path"] == path && call["status"] == json!(503))
+        && calls
+            .iter()
+            .any(|call| call["kind"] == json!("signal_stop"))
+}
+
+/// Seeds a home whose barrier fails in every generation and waits for two incomplete ones.
+fn repeating_sealed_barrier(
+    seed_commands: Vec<Vec<&'static str>>,
+) -> (gobby_test_support::full_daemon::FullDaemon, Value) {
     let daemon = start(Case {
         park: raise_at_classification(false),
+        seed_commands,
         ..Case::default()
     });
-    let home = home_of(&daemon);
     let block = two_incomplete_generations(&daemon);
+    let home = home_of(&daemon);
+    let pid_file = std::fs::read_to_string(home.join("gobby.pid")).unwrap_or_default();
+    assert_eq!(
+        pid_file.trim().parse::<u32>().ok(),
+        Some(daemon.daemon_pid()),
+        "the home's pid file names this run's gdaemon before any stop or restart"
+    );
+    (daemon, block)
+}
+
+/// A barrier that fails in every generation is loud: `/api/health` and a gated write's 503 name
+/// the failing slot and the count, and `gobby status` prints them. Its fresh supervisor has never
+/// seen a worker it opened exit, so a plain `gobby stop` is refused with the earlier-worker
+/// explanation and the override; `gobby stop --force` then falls back to the signal path once
+/// the shutdown request gets the gate's 503. Every write is refused throughout.
+#[test]
+fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_signal_path() {
+    let Some(_url) = test_hub() else { return };
+    let (daemon, block) = repeating_sealed_barrier(Vec::new());
+    let home = home_of(&daemon);
     assert_eq!(
         block["failing_slot"],
         json!(CLASSIFICATION),
@@ -259,29 +295,28 @@ fn a_repeating_sealed_barrier_is_reported_and_gobby_stop_takes_the_signal_path()
             && text.contains(&format!("failing slot {CLASSIFICATION}")),
         "gobby status prints the admission block: {text}"
     );
-    let pid_file = std::fs::read_to_string(home.join("gobby.pid")).unwrap_or_default();
-    assert_eq!(
-        pid_file.trim().parse::<u32>().ok(),
-        Some(daemon.daemon_pid()),
-        "the home's pid file names this run's gdaemon before any stop"
-    );
-    let stop = gobby_cli(&daemon, &["stop"]);
-    let text = output_text(&stop);
-    assert!(stop.status.success(), "gobby stop completes: {text}");
-    let calls = json_lines(&home, CLI_LOG);
-    let shutdown = calls
-        .iter()
-        .find(|call| call["path"] == json!("/api/admin/shutdown"));
-    assert_eq!(
-        shutdown.map(|call| call["status"].clone()),
-        Some(json!(503)),
-        "the shutdown request got the gate's 503: {calls:?}"
-    );
+    let plain = gobby_cli(&daemon, &["stop"]);
     assert!(
-        calls
-            .iter()
-            .any(|call| call["kind"] == json!("signal_stop")),
-        "the CLI took the signal path: {calls:?}"
+        refused_for_an_earlier_worker(&plain),
+        "a plain gobby stop is refused for a possible earlier worker and names --force: {}",
+        output_text(&plain)
+    );
+    let write = probe_write(&daemon);
+    assert!(
+        gated(&write),
+        "the refused stop left the daemon gated: {write:?}"
+    );
+    let forced = gobby_cli(&daemon, &["stop", "--force"]);
+    let text = output_text(&forced);
+    assert!(
+        forced.status.success(),
+        "gobby stop --force completes: {text}"
+    );
+    let calls = json_lines(&home, CLI_LOG);
+    assert!(
+        gated_then_signalled(&calls, "shutdown"),
+        "the forced stop's shutdown request got the gate's 503 and it took the signal path: \
+         {calls:?}\n{text}"
     );
     // gdaemon is the harness's unreaped child, so its pid outlives it; the closed front door is
     // the observable stop.
@@ -293,49 +328,72 @@ fn a_repeating_sealed_barrier_is_reported_and_gobby_stop_takes_the_signal_path()
     assert!(!report.processes_alive_at_drop);
 }
 
-/// With every write refused by a barrier that keeps failing, `gobby restart` completes: its
-/// restart request gets the gate's 503, it stops the daemon on the signal path and starts it
-/// again.
+/// With every write refused by a barrier that keeps failing, a plain `gobby restart` is refused
+/// for a possible earlier worker and names the override, stopping nothing. `gobby restart
+/// --force` completes: the daemon's health answers with the gate's 503, so it sends no restart
+/// request, stops the daemon on the signal path and then runs its start half through to the
+/// launch, which the CLI wrapper records instead of starting a daemon the harness does not own.
+/// No write is served at any point.
 #[test]
-fn a_repeating_sealed_barrier_lets_gobby_restart_complete() {
+fn a_repeating_sealed_barrier_refuses_a_plain_restart_and_a_forced_restart_completes() {
     let Some(_url) = test_hub() else { return };
-    let daemon = start(Case {
-        park: raise_at_classification(false),
-        ..Case::default()
-    });
+    // The restart's start half proves the managed sandbox only when a sandbox is enabled.
+    let (daemon, _) = repeating_sealed_barrier(vec![vec![
+        "config",
+        "agent_sandbox.enabled=false",
+        "web_chat_sandbox.enabled=false",
+    ]]);
     let home = home_of(&daemon);
-    two_incomplete_generations(&daemon);
-    let pid_file = std::fs::read_to_string(home.join("gobby.pid")).unwrap_or_default();
-    assert_eq!(
-        pid_file.trim().parse::<u32>().ok(),
-        Some(daemon.daemon_pid()),
-        "the home's pid file names this run's gdaemon before the restart"
-    );
-    let restart = gobby_cli(&daemon, &["restart"]);
-    let text = output_text(&restart);
+    let plain = gobby_cli(&daemon, &["restart"]);
+    let plain_text = output_text(&plain);
+    let plain_calls = json_lines(&home, CLI_LOG);
+    let write_after_plain = probe_write(&daemon);
+    let forced = gobby_cli(&daemon, &["restart", "--force"]);
+    let text = output_text(&forced);
     let calls = json_lines(&home, CLI_LOG);
-    // A daemon the restart started is the CLI's, not the harness's: stop it before teardown.
-    if get(&daemon, "/api/health").is_some() {
-        let restarted = std::fs::read_to_string(home.join("gobby.pid")).unwrap_or_default();
-        if restarted.trim().parse::<u32>().ok() != Some(daemon.daemon_pid()) {
-            gobby_cli(&daemon, &["stop"]);
-        }
-    }
+    let write_after_restart = probe_write(&daemon);
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
-    let requested = calls
-        .iter()
-        .find(|call| call["path"] == json!("/api/admin/restart"));
-    assert_eq!(
-        requested.map(|call| call["status"].clone()),
-        Some(json!(503)),
-        "the restart request got the gate's 503: {calls:?}\n{text}"
+    assert!(
+        refused_for_an_earlier_worker(&plain),
+        "a plain gobby restart is refused for a possible earlier worker and names --force: \
+         {plain_text}"
     );
     assert!(
-        calls
+        !plain_calls
             .iter()
             .any(|call| call["kind"] == json!("signal_stop")),
-        "the restart stopped the daemon on the signal path: {calls:?}\n{text}"
+        "the refused restart stopped nothing: {plain_calls:?}"
     );
-    assert!(restart.status.success(), "gobby restart completes: {text}");
+    assert!(
+        gated(&write_after_plain),
+        "the refused restart left the daemon gated: {write_after_plain:?}"
+    );
+    assert!(
+        forced.status.success(),
+        "gobby restart --force completes: {calls:?}\n{text}"
+    );
+    let forced_calls = &calls[plain_calls.len()..];
+    assert!(
+        forced_calls
+            .iter()
+            .filter(|call| call["status"].is_number())
+            .all(|call| call["status"] == json!(503) && call["gated"] == json!(true)),
+        "every request of the forced restart got the gate's 503: {forced_calls:?}"
+    );
+    let order: Vec<&Value> = forced_calls
+        .iter()
+        .map(|call| &call["kind"])
+        .filter(|kind| *kind == "signal_stop" || *kind == "start_launch")
+        .collect();
+    assert_eq!(
+        order,
+        [&json!("signal_stop"), &json!("start_launch")],
+        "the forced restart stopped on the signal path, then launched its start: \
+         {forced_calls:?}\n{text}"
+    );
+    assert!(
+        write_after_restart.is_none(),
+        "no write is served after the restart either: {write_after_restart:?}"
+    );
 }

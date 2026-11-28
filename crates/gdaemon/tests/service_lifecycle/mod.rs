@@ -299,9 +299,14 @@ fn gobby_cli(daemon: &FullDaemon, args: &[&str]) -> std::process::Output {
         .env_clear()
         .env(
             "PATH",
+            // The home has no managed bin, so the CLI resolves gdaemon to the binary under test.
             format!(
-                "/usr/bin:/bin:/usr/sbin:/sbin:{}",
-                python.parent().unwrap_or(&python).display()
+                "/usr/bin:/bin:/usr/sbin:/sbin:{}:{}",
+                python.parent().unwrap_or(&python).display(),
+                Path::new(GDAEMON)
+                    .parent()
+                    .unwrap_or(Path::new(GDAEMON))
+                    .display()
             ),
         )
         .env("HOME", &home)
@@ -309,6 +314,9 @@ fn gobby_cli(daemon: &FullDaemon, args: &[&str]) -> std::process::Output {
         .env("GOBBY_CONFIG", home.join("config.yaml"))
         .env("GOBBY_TEST_PROTECT", "1")
         .env("GOBBY_E2E_ISOLATED_HOME", &home)
+        // The checkout under test may be a linked worktree; this home's daemon syncs its
+        // templates into the harness database only.
+        .env("GOBBY_ALLOW_WORKTREE_DAEMON", "1")
         .env("PYTHONPATH", repo.join("src"))
         .output()
         .expect("run the operator CLI wrapper")
